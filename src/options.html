@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Manhwa Translator settings</title>
+<style>
+  body { font: 16px sans-serif; max-width: 34rem; margin: 1rem auto; padding: 0 1rem; }
+  label { display: block; margin: 1rem 0 0.3rem; font-weight: 600; }
+  input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: 0.5rem; font: 14px monospace; }
+  small { color: #666; }
+  button { margin-top: 1.2rem; padding: 0.6rem 1.2rem; font-size: 16px; }
+</style>
+<h1>Manhwa Translator</h1>
+<label for="orKey">OpenRouter key (reader, free models)</label>
+<input id="orKey" type="password" autocomplete="off" />
+<small>Use a key with a $0 credit limit so only <code>:free</code> models can run.</small>
+<label for="clineKey">Cline key (translator, ClinePass)</label>
+<input id="clineKey" type="password" autocomplete="off" />
+<small>Empty: the reader model also translates.</small>
+<label for="reader">Reader model (OpenRouter, vision)</label>
+<input id="reader" type="text" />
+<label for="translator">Translator model (Cline)</label>
+<input id="translator" type="text" />
+<small>Only <code>cline-pass/…</code> ids use the subscription; other ids bill Cline credits.</small>
+<label><input id="caps" type="checkbox" /> ALL CAPS with Wild Words (needs your font in the build)</label>
+<button id="save">Save</button> <span id="msg"></span>
+<script src="options.js"></script>

@@ -1,0 +1,136 @@
+// Content script: pick reading-sized images at/below the viewport (nearest first, so translation runs ahead of the
+// reader), send them to the background, and overlay each translated unit: a cleaned patch or solid box over the
+// original text, the English fitted on top. Floating bar: auto on/off (remembered per site) and show-original.
+import "./ext";
+import type { TranslateReply } from "./ext";
+import type { Unit } from "./pipeline";
+
+type State = "working" | "done" | "error";
+const state = new WeakMap<HTMLImageElement, State>();
+const layers = new Map<HTMLImageElement, { layer: HTMLDivElement; units: Unit[] }>();
+const autoKey = `auto:${location.hostname}`;
+let auto = false, caps = false, inFlight = 0, done = 0, lastError = "";
+
+const style = document.createElement("style");
+style.textContent = `
+@font-face{font-family:TLCN;font-weight:700;src:url(${browser.runtime.getURL("fonts/ComicNeue-Bold.woff2")})}
+@font-face{font-family:TLWW;src:url(${browser.runtime.getURL("fonts/WildWords-Roman.ttf")})}
+.tl-layer{position:absolute;pointer-events:none;z-index:2147483000;overflow:hidden}
+.tl-layer.tl-hidden{display:none}
+.tl-patch{position:absolute;background-size:100% 100%}
+.tl-text{position:absolute;display:flex;align-items:center;justify-content:center}
+.tl-text span{font:700 16px TLCN,'Comic Neue',sans-serif;line-height:1.12;text-align:center;text-wrap:balance;overflow-wrap:break-word}
+.tl-caps .tl-text span{font-family:TLWW,TLCN,sans-serif;font-weight:400;text-transform:uppercase;line-height:1.05}
+.tl-text span.tl-chat{white-space:pre-line;text-align:left;text-wrap:wrap}
+.tl-bar{position:fixed;right:10px;bottom:70px;z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
+.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006}
+.tl-bar button.tl-on{background:#c2185bdd}`;
+document.documentElement.append(style);
+
+// --- floating bar
+const bar = document.createElement("div");
+bar.className = "tl-bar";
+const autoBtn = document.createElement("button"), origBtn = document.createElement("button");
+origBtn.textContent = "Original";
+bar.append(origBtn, autoBtn);
+document.documentElement.append(bar);
+function paint() {
+  autoBtn.className = auto ? "tl-on" : "";
+  autoBtn.textContent = !auto ? "TL off" : lastError ? "TL ⚠" : inFlight ? `TL … ${done}` : `TL ✓ ${done}`;
+  autoBtn.title = lastError;
+}
+autoBtn.onclick = async () => {
+  if (lastError && auto) { alert(`Translator: ${lastError}`); lastError = ""; }
+  else { auto = !auto; await browser.storage.local.set({ [autoKey]: auto }); }
+  paint();
+};
+origBtn.onclick = () => {
+  origBtn.classList.toggle("tl-on");
+  for (const { layer } of layers.values()) layer.classList.toggle("tl-hidden", origBtn.classList.contains("tl-on"));
+};
+
+// --- overlay
+const pct = (v: number, of: number) => `${(v / of) * 100}%`;
+function fit(box: HTMLDivElement, span: HTMLSpanElement) {
+  let lo = 6, hi = 64;
+  while (hi - lo > 0.5) {
+    const mid = (lo + hi) / 2;
+    span.style.fontSize = `${mid}px`;
+    if (span.scrollHeight <= box.clientHeight && span.scrollWidth <= box.clientWidth) lo = mid;
+    else hi = mid;
+  }
+  // Leave breathing room like the source lettering instead of filling every usable pixel.
+  span.style.fontSize = `${lo * 0.8}px`;
+}
+function place(img: HTMLImageElement) {
+  const l = layers.get(img);
+  if (!l) return;
+  Object.assign(l.layer.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.offsetWidth}px`, height: `${img.offsetHeight}px` });
+  for (const el of l.layer.querySelectorAll<HTMLDivElement>(".tl-text")) fit(el, el.firstElementChild as HTMLSpanElement);
+}
+const resized = new ResizeObserver((entries) => { for (const e of entries) place(e.target as HTMLImageElement); });
+
+function render(img: HTMLImageElement, units: Unit[]) {
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const layer = document.createElement("div");
+  layer.className = `tl-layer${caps ? " tl-caps" : ""}${origBtn.classList.contains("tl-on") ? " tl-hidden" : ""}`;
+  for (const u of units) {
+    const patch = document.createElement("div");
+    patch.className = "tl-patch";
+    Object.assign(patch.style, { left: pct(u.box.x1, W), top: pct(u.box.y1, H), width: pct(u.box.x2 - u.box.x1, W), height: pct(u.box.y2 - u.box.y1, H) });
+    if (u.patch) patch.style.backgroundImage = `url("${u.patch}")`;
+    else Object.assign(patch.style, { background: `rgb(${u.bg})`, borderRadius: "6px" });
+    const text = document.createElement("div");
+    text.className = "tl-text";
+    Object.assign(text.style, { left: pct(u.area.x1, W), top: pct(u.area.y1, H), width: pct(u.area.x2 - u.area.x1, W), height: pct(u.area.y2 - u.area.y1, H) });
+    const span = document.createElement("span");
+    span.textContent = u.en;
+    if (u.chat) span.className = "tl-chat";
+    // a soft outline in the surface color keeps text readable where it spreads past the patch
+    Object.assign(span.style, { color: `rgb(${u.fg})`, textShadow: `0 0 2px rgb(${u.bg}),0 0 2px rgb(${u.bg})` });
+    text.append(span);
+    layer.append(patch, text);
+  }
+  img.after(layer);
+  layers.set(img, { layer, units });
+  resized.observe(img);
+  place(img);
+}
+
+// --- queue: every second, images at/below the viewport top, nearest first; the background works one at a time
+const srcOf = (img: HTMLImageElement) => img.currentSrc || img.src || img.dataset.src || "";
+function candidates() {
+  const vw = document.documentElement.clientWidth;
+  return [...document.images]
+    .filter((img) => !state.has(img) && /^https?:/.test(srcOf(img)) && img.clientWidth >= Math.min(400, vw * 0.6) && img.getBoundingClientRect().bottom > 0)
+    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+}
+async function work(img: HTMLImageElement) {
+  state.set(img, "working");
+  inFlight++;
+  paint();
+  try {
+    const r = (await browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page: location.href })) as TranslateReply;
+    if ("error" in r) { state.set(img, "error"); lastError = r.error; return; }
+    if (!img.complete || !img.naturalWidth) await new Promise((res) => img.addEventListener("load", res, { once: true }));
+    render(img, r.units);
+    state.set(img, "done");
+    done++;
+  } catch (e) {
+    state.set(img, "error");
+    lastError = String(e);
+  } finally {
+    inFlight--;
+    paint();
+  }
+}
+setInterval(() => {
+  if (!auto || document.hidden || lastError) return;
+  for (const img of candidates().slice(0, Math.max(0, 2 - inFlight))) void work(img);
+}, 1000);
+
+browser.storage.local.get([autoKey, "settings"]).then((s) => {
+  auto = s[autoKey] === true;
+  caps = (s.settings as { caps?: boolean } | undefined)?.caps === true;
+  paint();
+});
