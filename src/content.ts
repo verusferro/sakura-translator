@@ -60,7 +60,7 @@ function fit(box: HTMLDivElement, span: HTMLSpanElement) {
     else hi = mid;
   }
   // Leave breathing room like the source lettering instead of filling every usable pixel.
-  span.style.fontSize = `${lo * 0.8}px`;
+  span.style.fontSize = `${lo * (box.dataset.kind === "narration" ? 0.9 : 0.8)}px`;
 }
 function place(img: HTMLImageElement) {
   const l = layers.get(img);
@@ -82,6 +82,7 @@ function render(img: HTMLImageElement, units: Unit[]) {
     else Object.assign(patch.style, { background: `rgb(${u.bg})`, borderRadius: "6px" });
     const text = document.createElement("div");
     text.className = "tl-text";
+    text.dataset.kind = u.kind;
     Object.assign(text.style, { left: pct(u.area.x1, W), top: pct(u.area.y1, H), width: pct(u.area.x2 - u.area.x1, W), height: pct(u.area.y2 - u.area.y1, H) });
     const span = document.createElement("span");
     span.textContent = u.en;

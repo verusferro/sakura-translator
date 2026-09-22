@@ -7,7 +7,7 @@ import { createDetector } from "./detector";
 import { DEFAULTS } from "./settings";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 1; // bump when the pipeline output changes
+const CACHE_VERSION = 2; // bump when the pipeline output changes
 
 let detect: Env["detect"] | null = null;
 async function detector() {
@@ -29,20 +29,36 @@ async function get(url: string, tries = 6): Promise<Response> {
   }
 }
 
-async function decode(url: string): Promise<ImageData> {
+const WINDOW = 4096, OVERLAP = 512;
+async function translateDecoded(url: string, env: Env, ctx: Context): Promise<Unit[]> {
   const bmp = await createImageBitmap(await (await get(url)).blob());
-  const cv = new OffscreenCanvas(bmp.width, bmp.height);
-  const cx = cv.getContext("2d")!;
-  cx.drawImage(bmp, 0, 0);
-  bmp.close();
-  return cx.getImageData(0, 0, cv.width, cv.height);
+  const units: Unit[] = [];
+  try {
+    for (let top = 0; top < bmp.height;) {
+      const height = Math.min(WINDOW, bmp.height - top);
+      const cv = new OffscreenCanvas(bmp.width, height);
+      const cx = cv.getContext("2d")!;
+      cx.drawImage(bmp, 0, top, bmp.width, height, 0, 0, bmp.width, height);
+      const previous = ctx.previous.slice();
+      const local = await translateImage(env, cx.getImageData(0, 0, bmp.width, height), ctx);
+      cv.width = cv.height = 1;
+      const from = top ? OVERLAP / 2 : 0, to = top + height < bmp.height ? height - OVERLAP / 2 : height;
+      const kept = local.filter((u) => (u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to);
+      ctx.previous.splice(0, ctx.previous.length, ...previous, ...kept.map(({ src, en }) => ({ src, en })));
+      ctx.previous.splice(0, Math.max(0, ctx.previous.length - 40));
+      for (const u of kept) units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top } });
+      if (top + height >= bmp.height) break;
+      top += WINDOW - OVERLAP;
+    }
+    return units;
+  } finally { bmp.close(); }
 }
 
 async function jpeg(img: Img, b: Box, outlines: Box[] = []): Promise<string> {
   const x1 = Math.max(0, b.x1), y1 = Math.max(0, b.y1), x2 = Math.min(img.width, b.x2), y2 = Math.min(img.height, b.y2);
   const cv = new OffscreenCanvas(Math.max(1, x2 - x1), Math.max(1, y2 - y1));
   const cx = cv.getContext("2d")!;
-  // pipeline images are ImageData (decode() above); the dirty rect copies just the region
+  // pipeline images are window-sized ImageData from translateDecoded(); copy only the requested region
   cx.putImageData(img as ImageData, -x1, -y1, x1, y1, x2 - x1, y2 - y1);
   cx.strokeStyle = "red";
   cx.lineWidth = 3;
@@ -68,7 +84,7 @@ async function translate(src: string, page: string): Promise<TranslateReply> {
     const ctxKey = `ctx:${series(page)}`;
     const ctx = ((await browser.storage.local.get(ctxKey))[ctxKey] as Context | undefined) ?? { previous: [], glossary: {} };
     const env: Env = { detect: await detector(), jpeg, settings, log: (m) => console.log(`[translator] ${m}`) };
-    const units = await translateImage(env, await decode(src), ctx);
+    const units = await translateDecoded(src, env, ctx);
     await browser.storage.local.set({ [key]: units, [ctxKey]: ctx });
     return units;
   });

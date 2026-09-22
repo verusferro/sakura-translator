@@ -34,6 +34,7 @@ const union = (a: B, b: B): B => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Ma
 const toBox = (b: B): Box => ({ x1: Math.round(b[0]), y1: Math.round(b[1]), x2: Math.round(b[2]), y2: Math.round(b[3]) });
 const json = (s: string) => JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1));
 const KINDS = "speech|thought|shout|whisper|narration|system|handwritten|sign|sfx|chat|watermark|none";
+const isCredit = (s: string) => /(?:https?:\/\/|www\.|discord(?:\.gg)?|patreon|(?:translation|translator|traduc(?:ción|ido|tor)|scanlation|typeset|cleaner|proofread|raw provider)\s*:)/iu.test(s);
 
 // --- detection: square tiles (the model trained on 640×640 resizes of vertically split webtoons), then suppression
 async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<Det[]> {
@@ -66,19 +67,33 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
 
 // --- providers
 async function vlm(env: Env, content: unknown[], maxTokens = 3000): Promise<string> {
-  for (let i = 0; ; i++) {
-    const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.settings.orKey}`, "Content-Type": "application/json" },
-      // reasoning off: with it on, the reader thought for 2.7k tokens and answered nothing
-      body: JSON.stringify({ model: env.settings.reader, temperature: 0.1, max_tokens: maxTokens, reasoning: { enabled: false }, messages: [{ role: "user", content }] }),
-    });
-    // OpenRouter chat completion shape; only the fields we read
-    const body = (await r.json()) as { error?: { code?: number }; choices?: { message?: { content?: string } }[] };
-    if (body.error?.code === 429 && i < 3) { env.log("reader rate-limited, backing off"); await new Promise((res) => setTimeout(res, 15_000 * 2 ** i)); continue; }
-    if (body.error) throw new Error(`reader: ${JSON.stringify(body.error).slice(0, 200)}`);
-    return body.choices?.[0]?.message?.content ?? "";
+  let lastError = "no reader model configured";
+  for (const model of env.settings.reader.split(",").map((s) => s.trim()).filter(Boolean)) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${env.settings.orKey}`, "Content-Type": "application/json" },
+          // reasoning off: with it on, the reader thought for 2.7k tokens and answered nothing
+          body: JSON.stringify({ model, temperature: 0.1, max_tokens: maxTokens, reasoning: { enabled: false }, messages: [{ role: "user", content }] }),
+        });
+        const body = (await r.json()) as { error?: { code?: number }; choices?: { message?: { content?: string } }[] };
+        if (body.error) {
+          lastError = JSON.stringify(body.error).slice(0, 200);
+          if (Number(body.error.code) !== 429) break;
+          throw new Error(lastError);
+        }
+        const answer = body.choices?.[0]?.message?.content;
+        if (!answer) throw new Error("empty response");
+        return answer;
+      } catch (e) {
+        lastError = String(e instanceof Error ? e.message : e);
+        if (!attempt) { env.log(`reader ${model} failed, retrying`); await new Promise((res) => setTimeout(res, 5_000)); }
+      }
+    }
+    env.log(`reader ${model} failed, trying fallback`);
   }
+  throw new Error(`reader: ${lastError}`);
 }
 const img64 = (b64: string) => ({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${b64}` } });
 
@@ -120,7 +135,9 @@ Return JSON only:
 async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
   const system = `You translate webtoon text (Korean or Spanish) into natural, concise English, like a good scanlation.
 - Sentence case, never ALL CAPS. Keep honorifics (-ssi, hyung, noona, oppa, sunbae) where natural.
-- Chat messages: one message per line (separate lines with \\n). Keep usernames, @handles and emotes unchanged; translate only the message.
+- Chat messages: one message per line (separate lines with \n). Keep usernames, @handles and emotes unchanged; translate only the message.
+- Never add chat usernames, handles, groups, sites, or credits to the glossary.
+- Narration must be especially concise so it fits the original line.
 - sfx: an English onomatopoeia.
 - Keep it short enough to fit the original space.
 - Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. If such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Never use same_as on an item without "continues": true (it is somewhere else on the page).
@@ -132,7 +149,7 @@ Output JSON only: {"items":[{"id":1,"en":"...","same_as":null}],"glossary_add":{
     method: "POST",
     headers: { Authorization: `Bearer ${cline ? env.settings.clineKey : env.settings.orKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: cline ? env.settings.translator : env.settings.reader, temperature: 0.2,
+      model: cline ? env.settings.translator : env.settings.reader.split(",")[0]!.trim(), temperature: 0.2,
       ...(cline ? {} : { reasoning: { enabled: false } }),
       messages: [{ role: "system", content: system }, { role: "user", content: user }],
     }),
@@ -154,17 +171,18 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
   const dets: Det[][] = [];
   for (const c of chunks) dets.push(await detectChunk(env, img, c[1], c[3]));
 
-  // watermarks: narrow boxes hugging a page edge repeating ≥3 times with ~the same x-span and height; the whole
-  // column they occupy becomes an ignore band (stamps cut by a chunk boundary come back with other heights)
+  // Repeated narrow text is a watermark. Edge stamps need three matches; middle-page stamps need four to avoid
+  // mistaking similarly sized dialogue boxes for credits. Keep exact middle boxes and full-height edge bands.
   const sig = (b: B) => `${Math.round((b[0] / W) * 20)},${Math.round((b[2] / W) * 20)},${Math.round(((b[3] - b[1]) / W) * 5)}`;
-  const stampShape = (b: B) => b[2] - b[0] < W * 0.4 && (b[0] < W * 0.12 || b[2] > W * 0.88);
+  const atEdge = (b: B) => b[0] < W * 0.12 || b[2] > W * 0.88;
+  const stampShape = (b: B) => b[2] - b[0] < W * (atEdge(b) ? 0.4 : 0.25);
   const sigCount: Record<string, number> = {};
   for (const d of dets.flat()) if (d.cls !== 0 && stampShape(d.box)) sigCount[sig(d.box)] = (sigCount[sig(d.box)] ?? 0) + 1;
-  const isWatermark = (d: Det) => d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= 3;
+  const isWatermark = (d: Det) => d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (atEdge(d.box) ? 3 : 4);
   const wm = dets.flat().filter(isWatermark).map((d) => d.box);
-  const bands: Box[] = [];
+  const ignore: Box[] = wm.map(toBox);
   for (const side of [wm.filter((b) => b[0] < W * 0.12), wm.filter((b) => b[2] > W * 0.88)])
-    if (side.length) bands.push({ x1: Math.max(0, Math.round(Math.min(...side.map((b) => b[0])) - 4)), y1: 0, x2: Math.min(W, Math.round(Math.max(...side.map((b) => b[2])) + 4)), y2: H });
+    if (side.length) ignore.push({ x1: Math.max(0, Math.round(Math.min(...side.map((b) => b[0])) - 4)), y1: 0, x2: Math.min(W, Math.round(Math.max(...side.map((b) => b[2])) + 4)), y2: H });
 
   const units: Unit[] = [];
   let nextId = 1;
@@ -177,7 +195,7 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
     const parts: Part[] = [];
     const byBubble: Record<number, Part> = {};
     const add = (text: B, r: Read) => {
-      if (r.kind === "watermark" || r.kind === "none" || !r.src?.trim()) return;
+      if (r.kind === "watermark" || r.kind === "none" || !r.src?.trim() || isCredit(r.src)) return;
       const cx = (text[0] + text[2]) / 2, cy = (text[1] + text[3]) / 2;
       const bi = bubbles.findIndex((b) => cx > b.box[0] && cx < b.box[2] && cy > b.box[1] && cy < b.box[3]);
       if (bi >= 0 && byBubble[bi]) { const p = byBubble[bi]; p.text = union(p.text, text); p.src += "\n" + r.src; return; }
@@ -192,8 +210,10 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
     for (const u of rd.unmarked) {
       if (u.kind === "watermark" || u.kind === "none" || !Array.isArray(u.bbox_2d)) continue;
       const [x1, y1, x2, y2] = u.bbox_2d.map((v, j) => (v / 1000) * (j % 2 ? ch : W) + (j % 2 ? chunk[1] : 0)) as B;
-      const s = snapBox(img.data, W, H, toBox([x1, y1, x2, y2]), bands);
+      const coarse = toBox([x1, y1, x2, y2]);
+      const s = snapBox(img.data, W, H, coarse, ignore);
       if (s) add([s.x1, s.y1, s.x2, s.y2], u);
+      else if (u.kind === "sfx" && area([x1, y1, x2, y2]) < W * ch * 0.08) add([coarse.x1, coarse.y1, coarse.x2, coarse.y2], u);
     }
     // overlapping boxes for one block get read twice, not always identically: same block = boxes touch and either
     // ≥60% of the smaller is covered or ≥70% of the shorter reading's words appear in the longer; keep the longer
@@ -216,7 +236,7 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
     }
     // free text: grow over the rest of its block (a box covering one line of two left the other untouched)
     for (const p of parts.filter((p) => p.free)) {
-      const g = growBlock(img.data, W, H, toBox(p.text), bands);
+      const g = growBlock(img.data, W, H, toBox(p.text), ignore);
       p.text = p.layout = [g.x1, g.y1, g.x2, g.y2];
     }
     parts.sort((a, b) => a.text[1] - b.text[1]);
@@ -246,7 +266,9 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
         else bad = true;
       }
       if (bad && attempt === 0) { env.log("translation merged non-adjacent items, retranslating"); continue; }
-      Object.assign(ctx.glossary, tl.glossary_add);
+      const story = parts.filter((p) => p.kind !== "chat").map((p) => p.src).join("\n");
+      for (const [key, value] of Object.entries(tl.glossary_add))
+        if (!/^@|^[\p{Lu}\d_.-]{3,}$/u.test(key) || story.includes(key)) ctx.glossary[key] = value;
       for (const p of parts) p.en = byId[p.id]?.en ?? "";
       for (const [target, p] of merges) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); p.en = ""; }
       break;
@@ -254,21 +276,24 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
 
     for (const p of parts) {
       if (!p.en?.trim()) continue;
+      const chatKind = p.kind === "chat";
+      if (chatKind) p.en = p.en.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
       ctx.previous.push({ src: p.src, en: p.en });
-      const box = toBox([Math.max(0, p.text[0] - 4), Math.max(0, p.text[1] - 4), Math.min(W, p.text[2] + 4), Math.min(H, p.text[3] + 4)]);
-      const { bg, flat } = ringStats(img.data, W, H, box, bands);
+      const box = toBox([Math.max(0, p.text[0] - 8), Math.max(0, p.text[1] - 8), Math.min(W, p.text[2] + 8), Math.min(H, p.text[3] + 8)]);
+      const { bg, flat } = ringStats(img.data, W, H, box, ignore);
       // flat surface: erase in place and ship the cleaned pixels; otherwise a solid box in the surface color
-      const c = flat >= 0.85 ? cleanBox(img.data, W, H, box, bg, bands) : null;
+      const c = flat >= 0.85 ? cleanBox(img.data, W, H, box, bg, ignore) : null;
       const patch = c ? `data:image/jpeg;base64,${await env.jpeg(img, box)}` : undefined;
       const light = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 > 128;
-      const lines = p.en.split("\n");
-      const chat = lines.length >= 3 && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
+      const en = p.en;
+      const lines = en.split("\n");
+      const chat = chatKind || lines.length >= 3 && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
       // free text on an erased flat surface may spread a little past the original (English runs longer);
       // on a solid box it stays inside so it never covers art
       const a = p.free && patch && !chat
         ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
         : p.free ? box : toBox(p.layout);
-      units.push({ box, area: a, bg, fg: c?.ink ?? (light ? [0, 0, 0] : [255, 255, 255]), patch, en: chat ? p.en : p.en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat });
+      units.push({ box, area: a, bg, fg: c?.ink ?? (light ? [0, 0, 0] : [255, 255, 255]), patch, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat });
     }
   }
   ctx.previous.splice(0, Math.max(0, ctx.previous.length - 40));

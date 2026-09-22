@@ -119,13 +119,12 @@ export function snapBox(px: Pixels, w: number, h: number, b: Box, ignore: Box[] 
  * a panel apart), stopping at anything taller than 1.6× (art, not a line), then widens to the ink's horizontal extent.
  * The line height is measured inside the box, not taken as the box height: for a multi-line chat block the box
  * height allowed 360 px gaps and the box swallowed the neighbouring blocks.
- * Line detection only counts ink in the central 76% of the page width: an unflagged edge stamp beside a line made
- * every row look inked, so the "line" measured 300 px and growth stopped.
+ * Known watermark boxes are ignored, so the scan can safely include text near either page edge.
  */
 export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = [], tol = 60): Box {
   const { bg } = ringStats(px, w, h, b, ignore); // the median still lands on the surface: glyphs are the minority
-  const sx1 = Math.max(0, Math.round(b.x1 - (b.x2 - b.x1) * 0.1), Math.round(w * 0.12));
-  const sx2 = Math.min(w, Math.round(b.x2 + (b.x2 - b.x1) * 0.1), Math.round(w * 0.88));
+  const sx1 = Math.max(0, Math.round(b.x1 - (b.x2 - b.x1) * 0.1));
+  const sx2 = Math.min(w, Math.round(b.x2 + (b.x2 - b.x1) * 0.1));
   const rowInk = (y: number) => {
     let n = 0;
     for (let x = sx1; x < sx2; x++) if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, bg) > tol) n++;
