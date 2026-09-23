@@ -15,8 +15,8 @@ const image = (busy = false): Img => {
   return { data, width, height };
 };
 
-// One observable-path check for the issue fixes: provider fallback, chat layout/context, glossary filtering,
-// credit skipping, padding, and missed SFX on busy art.
+// One observable-path check for provider fallback, chat layout/context, glossary filtering,
+// credit skipping, padding, and leaving sound effects in the original artwork.
 test("pipeline issue fixes", async () => {
   const realFetch = globalThis.fetch;
   let read: object, translated: object, models: string[] = [], translations = 0;
@@ -54,12 +54,15 @@ test("pipeline issue fixes", async () => {
     expect(await translateImage(env, image(), { previous: [], glossary: {} })).toEqual([]);
     expect(translations).toBe(0);
 
-    env.detect = async () => ({ labels: [], boxes: [], scores: [] });
-    read = { items: [], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "툭!" }] };
+    read = { items: [{ id: 1, kind: "sfx", src: "툭!" }], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "탁" }] };
     translated = { items: [{ id: 1, en: "Tap!", same_as: null }], glossary_add: {} };
-    const sfx = await translateImage(env, image(true), { previous: [], glossary: {} });
-    expect(sfx).toHaveLength(1);
-    expect(sfx[0]).toMatchObject({ src: "툭!", en: "Tap!", patch: undefined });
+    expect(await translateImage(env, image(true), { previous: [], glossary: {} })).toEqual([]);
+    expect(translations).toBe(0);
+
+    read = { items: [{ id: 1, kind: "speech", src: "안녕" }], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "탁" }] };
+    translated = { items: [{ id: 1, en: "Hello", same_as: null }], glossary_add: {} };
+    const speech = await translateImage(env, image(), { previous: [], glossary: {} });
+    expect(speech.map((u) => [u.kind, u.en])).toEqual([["speech", "Hello"]]);
   } finally {
     globalThis.fetch = realFetch;
   }

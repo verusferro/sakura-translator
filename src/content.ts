@@ -1,6 +1,6 @@
-// Content script: pick reading-sized images at/below the viewport (nearest first, so translation runs ahead of the
-// reader), send them to the background, and overlay each translated unit: a cleaned patch or solid box over the
-// original text, the English fitted on top. Floating bar: auto on/off (remembered per site) and show-original.
+// Content script: pick reading-sized images near the viewport (up to ~8 screens ahead), send them to the
+// background, and overlay each translated unit: a cleaned patch or solid box over the original text, the English
+// fitted on top. Floating bar: auto on/off (remembered per site) and show-original.
 import "./ext";
 import type { TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
@@ -83,7 +83,12 @@ function render(img: HTMLImageElement, units: Unit[]) {
     const text = document.createElement("div");
     text.className = "tl-text";
     text.dataset.kind = u.kind;
-    Object.assign(text.style, { left: pct(u.area.x1, W), top: pct(u.area.y1, H), width: pct(u.area.x2 - u.area.x1, W), height: pct(u.area.y2 - u.area.y1, H) });
+    // centre the English on the original lettering, which sits centred in its bubble; the detected bubble box can
+    // include a tail or a neighbouring bubble, and centring on it pushed text towards the bottom. Clip to the area.
+    const cx = (u.box.x1 + u.box.x2) / 2, cy = (u.box.y1 + u.box.y2) / 2;
+    const hw = Math.max((u.box.x2 - u.box.x1) / 2, Math.min(cx - u.area.x1, u.area.x2 - cx));
+    const hh = Math.max((u.box.y2 - u.box.y1) / 2, Math.min(cy - u.area.y1, u.area.y2 - cy));
+    Object.assign(text.style, { left: pct(cx - hw, W), top: pct(cy - hh, H), width: pct(2 * hw, W), height: pct(2 * hh, H) });
     const span = document.createElement("span");
     span.textContent = u.en;
     if (u.chat) span.className = "tl-chat";
@@ -98,16 +103,22 @@ function render(img: HTMLImageElement, units: Unit[]) {
   place(img);
 }
 
-// --- queue: every second, images at/below the viewport top, nearest first; the background works one at a time
+// --- queue: every second, visible/nearby images first; the background works one at a time
 const srcOf = (img: HTMLImageElement) => img.currentSrc || img.src || img.dataset.src || "";
 function candidates() {
   const vw = document.documentElement.clientWidth;
   return [...document.images]
-    .filter((img) => !state.has(img) && /^https?:/.test(srcOf(img)) && img.clientWidth >= Math.min(400, vw * 0.6) && img.getBoundingClientRect().bottom > 0)
+    .filter((img) => {
+      if (state.has(img) || !/^https?:/.test(srcOf(img)) || img.clientWidth < Math.min(400, vw * 0.6)) return false;
+      const { top, bottom } = img.getBoundingClientRect();
+      // ~8 screens ahead keeps translation (6–17 s per image) in front of normal reading without chasing the far end
+      return bottom > 0 && top < innerHeight * 8;
+    })
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 }
 async function work(img: HTMLImageElement) {
   state.set(img, "working");
+  img.loading = "eager"; // Browser lazy loading must not leave a queued translation waiting for an image forever.
   inFlight++;
   paint();
   try {

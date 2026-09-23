@@ -15,8 +15,8 @@ export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; en: 
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
   detect: DetectFn;
-  /** base64 JPEG (no data: prefix) of `box` of `img`, with optional red outlines (image coords) */
-  jpeg(img: Img, box: Box, outlines?: Box[]): Promise<string>;
+  /** base64 JPEG (no data: prefix) of `box` of `img`, with optional red outlines (image coords), upscaled by `scale` */
+  jpeg(img: Img, box: Box, outlines?: Box[], scale?: number): Promise<string>;
   settings: Settings;
   log(msg: string): void;
 }
@@ -32,9 +32,13 @@ const area = (a: B) => (a[2] - a[0]) * (a[3] - a[1]);
 const iou = (a: B, b: B) => overlap(a, b) / (area(a) + area(b) - overlap(a, b) || 1);
 const union = (a: B, b: B): B => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
 const toBox = (b: B): Box => ({ x1: Math.round(b[0]), y1: Math.round(b[1]), x2: Math.round(b[2]), y2: Math.round(b[3]) });
-const json = (s: string) => JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1));
+// models sometimes write HTML line breaks inside strings (reader: "크,<br/>그야...", translator: "time to <br/>be brave!")
+const json = (s: string) => JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1).replace(/<br\s*\/?>/gi, "\\n"));
 const KINDS = "speech|thought|shout|whisper|narration|system|handwritten|sign|sfx|chat|watermark|none";
-const isCredit = (s: string) => /(?:https?:\/\/|www\.|discord(?:\.gg)?|patreon|(?:translation|translator|traduc(?:ción|ido|tor)|scanlation|typeset|cleaner|proofread|raw provider)\s*:)/iu.test(s);
+const isCredit = (s: string) => /(?:https?:\/\/|www\.|\b[\w-]{3,}\.(?:com|net|org|co|io|me|xyz|gg|to|cc|site|online)\b|discord(?:\.gg)?|patreon|lee(?:lo)? (?:antes|primero) en|read (?:it )?(?:first|earlier|ahead) at|(?:link|enlace).{0,40}(?:navegador|browser)|mejor calidad|best quality|(?:translation|translator|traduc(?:ción|ido|tor)|scanlation|typeset|cleaner|proofread|raw provider)\s*:)/iu.test(s);
+// Text entirely inside the outer 15% of the page width is a vertical site stamp (webtoon lettering is horizontal and
+// sits inward); stamps cut by a chunk edge or found by the reader as "missed text" slipped past the repeat check.
+const inEdgeStrip = (b: B, W: number) => b[2] <= W * 0.15 || b[0] >= W * 0.85;
 
 // --- detection: square tiles (the model trained on 640×640 resizes of vertically split webtoons), then suppression
 async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<Det[]> {
@@ -71,24 +75,29 @@ async function vlm(env: Env, content: unknown[], maxTokens = 3000): Promise<stri
   for (const model of env.settings.reader.split(",").map((s) => s.trim()).filter(Boolean)) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        // `cline-pass/…` ids draw on the ClinePass subscription; everything else is an OpenRouter model
+        const cline = model.startsWith("cline-pass/");
+        const r = await fetch(cline ? "https://api.cline.bot/api/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions", {
           method: "POST",
-          headers: { Authorization: `Bearer ${env.settings.orKey}`, "Content-Type": "application/json" },
+          headers: { Authorization: `Bearer ${cline ? env.settings.clineKey : env.settings.orKey}`, "Content-Type": "application/json" },
           // reasoning off: with it on, the reader thought for 2.7k tokens and answered nothing
-          body: JSON.stringify({ model, temperature: 0.1, max_tokens: maxTokens, reasoning: { enabled: false }, messages: [{ role: "user", content }] }),
+          body: JSON.stringify({ model, temperature: 0.1, max_tokens: maxTokens, ...(cline ? {} : { reasoning: { enabled: false } }), messages: [{ role: "user", content }] }),
+          // ClinePass normally answers a crop in 1–4 s but occasionally stalls 20+ s; a fresh request is faster
+          ...(cline ? { signal: AbortSignal.timeout(12_000) } : {}),
         });
-        const body = (await r.json()) as { error?: { code?: number }; choices?: { message?: { content?: string } }[] };
+        type Completion = { choices?: { message?: { content?: string } }[] };
+        const body = (await r.json()) as Completion & { data?: Completion; error?: { code?: number } | string };
         if (body.error) {
           lastError = JSON.stringify(body.error).slice(0, 200);
-          if (Number(body.error.code) !== 429) break;
+          if (r.status !== 429 && !(typeof body.error === "object" && Number(body.error.code) === 429)) break;
           throw new Error(lastError);
         }
-        const answer = body.choices?.[0]?.message?.content;
+        const answer = (body.data ?? body).choices?.[0]?.message?.content;
         if (!answer) throw new Error("empty response");
         return answer;
       } catch (e) {
         lastError = String(e instanceof Error ? e.message : e);
-        if (!attempt) { env.log(`reader ${model} failed, retrying`); await new Promise((res) => setTimeout(res, 5_000)); }
+        if (!attempt) { env.log(`reader ${model} failed, retrying`); if (!model.startsWith("cline-pass/")) await new Promise((res) => setTimeout(res, 5_000)); }
       }
     }
     env.log(`reader ${model} failed, trying fallback`);
@@ -99,8 +108,30 @@ const img64 = (b64: string) => ({ type: "image_url", image_url: { url: `data:ima
 
 async function read(env: Env, img: Img, chunk: B, regions: Det[]): Promise<{ items: Read[]; unmarked: (Read & { bbox_2d: number[] })[] }> {
   const context = await env.jpeg(img, toBox(chunk), regions.map((d) => toBox(d.box)));
-  const crops = await Promise.all(regions.map((d) => env.jpeg(img, toBox([d.box[0] - 6, d.box[1] - 6, d.box[2] + 6, d.box[3] + 6]))));
+  // small crops are upscaled to ≥320 px on their short side: minimax-m3 misread a 50 px "큭..." bubble as "ㄹㅍ...", and
+  // a 78 px "불법 녹음 파일..." as "한번/훨씬 녹음 파일" at 2× (mostly right at 4×)
+  const crops = await Promise.all(regions.map((d) => {
+    const b = toBox([d.box[0] - 6, d.box[1] - 6, d.box[2] + 6, d.box[3] + 6]);
+    return env.jpeg(img, b, [], Math.min(4, Math.max(1, 320 / Math.min(b.x2 - b.x1, b.y2 - b.y1))));
+  }));
   const N = regions.length;
+  const readCrop = async (crop: string): Promise<Read> => {
+    const r = json(await vlm(env, [{ type: "text", text: `Read the webtoon text in this image exactly as written, keep line breaks. Stylised title logos and sound effects drawn as art are "sfx". JSON only: {"kind":"${KINDS}","src":"..."}` }, img64(crop)], 800));
+    return { kind: r.kind ?? "none", src: r.src ?? "" };
+  };
+  // ClinePass readers have no free-tier rate limit, so read every crop in its own parallel request: in one combined
+  // request minimax-m3 answered in its own reading order (stamps first), shifting every translation onto the
+  // wrong bubble while the ids still validated. Detector misses come from a separate whole-slice request.
+  if (env.settings.reader.trim().startsWith("cline-pass/")) {
+    const missed = `This is one slice of a webtoon (Korean or Spanish). Red outlines mark text that was already found.
+Return JSON only: {"unmarked":[{"bbox_2d":[x1,y1,x2,y2],"kind":"${KINDS}","src":"text exactly as written"}]}
+List real dialogue or narration NOT inside any red outline. bbox_2d normalized 0-1000, x first. Skip watermarks, site credits and sound effects. Usually empty.`;
+    const [items, unmarked] = await Promise.all([
+      Promise.all(crops.map((c) => readCrop(c).catch((e): Read => { env.log(`read crop failed: ${e}`); return { kind: "none", src: "" }; }))),
+      vlm(env, [{ type: "text", text: missed }, img64(context)], 1500).then((t) => json(t).unmarked ?? []).catch(() => []),
+    ]);
+    return { items, unmarked };
+  }
   const prompt = `You receive images from one slice of a webtoon (Korean or Spanish).
 Image 1 is the whole slice, for context. Red outlines mark text regions that are cropped for you.
 Images 2..${N + 1} are those crops: ids 1..${N}, in order. There are exactly ${N} crops.
@@ -125,10 +156,7 @@ Return JSON only:
   // ids can't be trusted for this chunk: one crop per request can't be misattributed
   env.log(`read: falling back to ${N} single-crop requests`);
   const items: Read[] = [];
-  for (const crop of crops) {
-    const r = json(await vlm(env, [{ type: "text", text: `Read the webtoon text in this image exactly as written, keep line breaks. JSON only: {"kind":"${KINDS}","src":"..."}` }, img64(crop)], 800));
-    items.push({ kind: r.kind ?? "none", src: r.src ?? "" });
-  }
+  for (const crop of crops) items.push(await readCrop(crop));
   return { items, unmarked: [] };
 }
 
@@ -138,31 +166,45 @@ async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items
 - Chat messages: one message per line (separate lines with \n). Keep usernames, @handles and emotes unchanged; translate only the message.
 - Never add chat usernames, handles, groups, sites, or credits to the glossary.
 - Narration must be especially concise so it fits the original line.
-- sfx: an English onomatopoeia.
 - Keep it short enough to fit the original space.
+- Moans, gasps and other interjections (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽…) become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized Korean syllables ("Yah-hae Aeng", "Haing" are wrong); keep ♥ and ~. A short meaningless exclamation (a few syllables, often with ♥, ~ or !) is a misread gasp: use the closest English interjection.
+- Output English only: romanize Korean names of people and places (e.g. 김민수 → Kim Min-su), nothing else; never leave Hangul.
 - Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. If such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Never use same_as on an item without "continues": true (it is somewhere else on the page).
 Input JSON: {"glossary":{...},"previous":[{"src","en"}],"items":[{"id","kind","src","continues"?}]}
 Output JSON only: {"items":[{"id":1,"en":"...","same_as":null}],"glossary_add":{"<name as written in source>":"<English spelling; gender; how others address them>"}}`;
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, kind, src, continues }) => ({ id, kind, src, ...(continues ? { continues } : {}) })) });
   const cline = !!env.settings.clineKey;
-  const r = await fetch(cline ? "https://api.cline.bot/api/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${cline ? env.settings.clineKey : env.settings.orKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: cline ? env.settings.translator : env.settings.reader.split(",")[0]!.trim(), temperature: 0.2,
-      ...(cline ? {} : { reasoning: { enabled: false } }),
-      messages: [{ role: "system", content: system }, { role: "user", content: user }],
-    }),
-  });
-  // Cline wraps the completion as {data: …}; OpenRouter returns it bare
+  // ClinePass rate-limits bursts (429 "Rate limit exceeded") and its gateway sometimes answers with an HTML error
+  // page after minutes: bound each call and retry with backoff instead of failing the whole image
   type Completion = { choices?: { message?: { content?: string } }[] };
-  const body = (await r.json()) as Completion & { data?: Completion; error?: unknown };
-  if (body.error) throw new Error(`translator: ${JSON.stringify(body.error).slice(0, 200)}`);
-  const out = json((body.data ?? body).choices?.[0]?.message?.content ?? "{}");
-  return { items: out.items ?? [], glossary_add: out.glossary_add ?? {} };
+  let lastError = "";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise((res) => setTimeout(res, 2_000 * 2 ** attempt));
+    try {
+      const r = await fetch(cline ? "https://api.cline.bot/api/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cline ? env.settings.clineKey : env.settings.orKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: cline ? env.settings.translator : env.settings.reader.split(",")[0]!.trim(), temperature: 0.2,
+          ...(cline ? {} : { reasoning: { enabled: false } }),
+          messages: [{ role: "system", content: system }, { role: "user", content: user }],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      // Cline wraps the completion as {data: …}; OpenRouter returns it bare
+      const body = (await r.json()) as Completion & { data?: Completion; error?: unknown };
+      if (body.error) throw new Error(`translator: ${JSON.stringify(body.error).slice(0, 200)}`);
+      const out = json((body.data ?? body).choices?.[0]?.message?.content ?? "{}");
+      return { items: out.items ?? [], glossary_add: out.glossary_add ?? {} };
+    } catch (e) {
+      lastError = String(e instanceof Error ? e.message : e);
+      env.log(`translate failed (${lastError.slice(0, 80)}), retrying`);
+    }
+  }
+  throw new Error(lastError);
 }
 
-/** Translate every text region of one image. `ctx` (previous lines + glossary) is read and extended. */
+/** Translate regular text regions of one image. `ctx` (previous lines + glossary) is read and extended. */
 export async function translateImage(env: Env, img: Img, ctx: Context): Promise<Unit[]> {
   const W = img.width, H = img.height;
   const cuts = planCuts(gutterRows(img.data, W, H), H);
@@ -171,49 +213,89 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
   const dets: Det[][] = [];
   for (const c of chunks) dets.push(await detectChunk(env, img, c[1], c[3]));
 
-  // Repeated narrow text is a watermark. Edge stamps need three matches; middle-page stamps need four to avoid
-  // mistaking similarly sized dialogue boxes for credits. Keep exact middle boxes and full-height edge bands.
+  // Repeated narrow text is a watermark. A tall vertical line hugging the page edge is one on its own (webtoon
+  // dialogue is horizontal; left/right stamps differ in size, so they never matched); other edge stamps need three
+  // matches; middle-page stamps need four to avoid
+  // mistaking similarly sized dialogue boxes for credits. Keep exact middle boxes; edge columns are ignored full-height
+  // (stamps cut by chunk boundaries go undetected) except on rows of detected text reaching past the column, whose
+  // glyphs can cross it. A cut stamp stays inside its column, so it never opens a gap.
   const sig = (b: B) => `${Math.round((b[0] / W) * 20)},${Math.round((b[2] / W) * 20)},${Math.round(((b[3] - b[1]) / W) * 5)}`;
   const atEdge = (b: B) => b[0] < W * 0.12 || b[2] > W * 0.88;
   const stampShape = (b: B) => b[2] - b[0] < W * (atEdge(b) ? 0.4 : 0.25);
   const sigCount: Record<string, number> = {};
   for (const d of dets.flat()) if (d.cls !== 0 && stampShape(d.box)) sigCount[sig(d.box)] = (sigCount[sig(d.box)] ?? 0) + 1;
-  const isWatermark = (d: Det) => d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (atEdge(d.box) ? 3 : 4);
+  const isWatermark = (d: Det) =>
+    d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (!atEdge(d.box) ? 4 : d.box[3] - d.box[1] > 3 * (d.box[2] - d.box[0]) ? 1 : 3);
   const wm = dets.flat().filter(isWatermark).map((d) => d.box);
   const ignore: Box[] = wm.map(toBox);
-  for (const side of [wm.filter((b) => b[0] < W * 0.12), wm.filter((b) => b[2] > W * 0.88)])
-    if (side.length) ignore.push({ x1: Math.max(0, Math.round(Math.min(...side.map((b) => b[0])) - 4)), y1: 0, x2: Math.min(W, Math.round(Math.max(...side.map((b) => b[2])) + 4)), y2: H });
+  const texts = dets.flat().filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
+  for (const side of [wm.filter((b) => b[0] < W * 0.12), wm.filter((b) => b[2] > W * 0.88)]) {
+    if (!side.length) continue;
+    const x1 = Math.max(0, Math.round(Math.min(...side.map((b) => b[0])) - 4)), x2 = Math.min(W, Math.round(Math.max(...side.map((b) => b[2])) + 4));
+    let y1 = 0;
+    // carve only rows of wide text whose own detected box enters the column; nearby text leaves the stamps alone
+    const reach = texts.filter((t) => t[2] - t[0] > x2 - x1 + 20 && t[0] < x2 && t[2] > x1);
+    for (const t of reach.sort((a, b) => a[1] - b[1])) {
+      if (t[1] - 8 > y1) ignore.push({ x1, y1, x2, y2: Math.round(t[1] - 8) });
+      y1 = Math.max(y1, Math.round(t[3] + 8));
+    }
+    if (y1 < H) ignore.push({ x1, y1, x2, y2: H });
+  }
 
   const units: Unit[] = [];
   let nextId = 1;
+  const regionsOf = (k: number) => dets[k]!.filter((d) => d.cls !== 0 && !isWatermark(d)).sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  // reading needs no story context, so ClinePass reads every chunk at once; translation below stays in order.
+  // Free OpenRouter models rate-limit, so they read one chunk at a time.
+  const reads: Promise<Awaited<ReturnType<typeof read>>>[] = [];
+  const readAt = (k: number) => (reads[k] ??= read(env, img, chunks[k]!, regionsOf(k)));
+  if (env.settings.reader.trim().startsWith("cline-pass/")) chunks.forEach((_, k) => void readAt(k).catch(() => undefined));
   for (const [k, chunk] of chunks.entries()) {
     const bubbles = dets[k]!.filter((d) => d.cls === 0);
-    const regions = dets[k]!.filter((d) => d.cls !== 0 && !isWatermark(d)).sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
-    const rd = await read(env, img, chunk, regions);
+    const regions = regionsOf(k);
+    const rd = await readAt(k);
 
     // parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as)
     const parts: Part[] = [];
     const byBubble: Record<number, Part> = {};
     const add = (text: B, r: Read) => {
-      if (r.kind === "watermark" || r.kind === "none" || !r.src?.trim() || isCredit(r.src)) return;
+      if (r.kind === "watermark" || r.kind === "none" || !r.src?.trim() || isCredit(r.src) || inEdgeStrip(text, W)) return;
       const cx = (text[0] + text[2]) / 2, cy = (text[1] + text[3]) / 2;
       const bi = bubbles.findIndex((b) => cx > b.box[0] && cx < b.box[2] && cy > b.box[1] && cy < b.box[3]);
-      if (bi >= 0 && byBubble[bi]) { const p = byBubble[bi]; p.text = union(p.text, text); p.src += "\n" + r.src; return; }
+      // lettering inside a speech bubble is dialogue ("아!", "아흣♥" were labelled sfx and left untranslated)
+      if (r.kind === "sfx" && bi < 0) return;
+      const kind = r.kind === "sfx" ? "shout" : r.kind;
+      if (bi >= 0 && byBubble[bi]) {
+        const p = byBubble[bi];
+        // the same lines reported twice (a crop and a "missed" read) must not be translated twice
+        const dup = overlap(p.text, text) >= 0.6 * Math.min(area(p.text), area(text)) || p.src.replace(/\s/g, "").includes(r.src.replace(/\s/g, ""));
+        if (!dup) p.src += "\n" + r.src;
+        else if (r.src.length > p.src.length) p.src = r.src;
+        p.text = union(p.text, text);
+        return;
+      }
       const b = bi >= 0 ? bubbles[bi]!.box : null;
       const layout: B = b ? [b[0] + (b[2] - b[0]) * 0.12, b[1] + (b[3] - b[1]) * 0.12, b[2] - (b[2] - b[0]) * 0.12, b[3] - (b[3] - b[1]) * 0.12] : text;
-      const p: Part = { id: nextId++, kind: r.kind, src: r.src, text, layout, free: !b };
+      const p: Part = { id: nextId++, kind, src: r.src, text, layout, free: !b };
       parts.push(p);
       if (bi >= 0) byBubble[bi] = p;
     };
     rd.items.forEach((r, i) => regions[i] && add(regions[i]!.box, r));
     const ch = chunk[3] - chunk[1];
+    // the whole-slice "missed text" pass often re-reports text already read from a crop, at a coarse wrong spot and
+    // with small OCR differences (seen: 끝내들 vs 끈대들, translated twice): drop anything ≥60% bigram-similar
+    const norm = (s: string) => s.replace(/[\s\p{P}]/gu, "");
+    const grams = (s: string) => Array.from({ length: Math.max(0, s.length - 1) }, (_, i) => s.slice(i, i + 2));
+    const known = rd.items.map((r) => grams(norm(r.src ?? ""))).filter((g) => g.length);
+    const similar = (a: string[], b: string[]) => a.filter((g) => b.includes(g)).length >= 0.6 * Math.min(a.length, b.length);
     for (const u of rd.unmarked) {
-      if (u.kind === "watermark" || u.kind === "none" || !Array.isArray(u.bbox_2d)) continue;
+      if (u.kind === "watermark" || u.kind === "none" || u.kind === "sfx" || !Array.isArray(u.bbox_2d)) continue;
+      const n = grams(norm(u.src ?? ""));
+      if (!n.length || known.some((k) => similar(n, k))) continue;
       const [x1, y1, x2, y2] = u.bbox_2d.map((v, j) => (v / 1000) * (j % 2 ? ch : W) + (j % 2 ? chunk[1] : 0)) as B;
       const coarse = toBox([x1, y1, x2, y2]);
       const s = snapBox(img.data, W, H, coarse, ignore);
-      if (s) add([s.x1, s.y1, s.x2, s.y2], u);
-      else if (u.kind === "sfx" && area([x1, y1, x2, y2]) < W * ch * 0.08) add([coarse.x1, coarse.y1, coarse.x2, coarse.y2], u);
+      if (s && !parts.some((p) => overlap(p.text, [s.x1, s.y1, s.x2, s.y2]) > 0)) add([s.x1, s.y1, s.x2, s.y2], u);
     }
     // overlapping boxes for one block get read twice, not always identically: same block = boxes touch and either
     // ≥60% of the smaller is covered or ≥70% of the shorter reading's words appear in the longer; keep the longer
@@ -245,7 +327,10 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
       if (!q || !q.free || !p.free) continue;
       const lineH = Math.min(q.text[3] - q.text[1], p.text[3] - p.text[1]);
       const xOverlap = Math.min(q.text[2], p.text[2]) - Math.max(q.text[0], p.text[0]);
-      p.continues = p.text[1] - q.text[3] < lineH && xOverlap > 0.3 * Math.min(q.text[2] - q.text[0], p.text[2] - p.text[0]);
+      // …and on one surface: two boxed narration captions stacked on a black page were merged and the white boxes
+      // were painted black under the joined English
+      p.continues = p.text[1] - q.text[3] < lineH && xOverlap > 0.3 * Math.min(q.text[2] - q.text[0], p.text[2] - p.text[0])
+        && ringStats(img.data, W, H, toBox(union(q.text, p.text)), ignore).flat >= 0.85;
     }
     if (!parts.length) continue;
 
@@ -275,19 +360,25 @@ export async function translateImage(env: Env, img: Img, ctx: Context): Promise<
     }
 
     for (const p of parts) {
-      if (!p.en?.trim()) continue;
+      // text that is already English (a game UI line) stays as drawn
+      if (!p.en?.trim() || p.en.trim().toLowerCase() === p.src.replace(/\s+/g, " ").trim().toLowerCase()) continue;
       const chatKind = p.kind === "chat";
       if (chatKind) p.en = p.en.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
       ctx.previous.push({ src: p.src, en: p.en });
       const box = toBox([Math.max(0, p.text[0] - 8), Math.max(0, p.text[1] - 8), Math.min(W, p.text[2] + 8), Math.min(H, p.text[3] + 8)]);
-      const { bg, flat } = ringStats(img.data, W, H, box, ignore);
-      // flat surface: erase in place and ship the cleaned pixels; otherwise a solid box in the surface color
-      const c = flat >= 0.85 ? cleanBox(img.data, W, H, box, bg, ignore) : null;
+      // colour: sampled right around the lettering; the padded box pokes past a curved bubble outline into art and its
+      // median once picked a red dress, filling a missed bubble red. Flatness: judged on the padded box, so text over
+      // busy art gets a solid box instead of a smeared "clean". Detected bubble interiors are always cleaned;
+      // cleanBox keeps ink touching the box edge (outline, art), so cleaning the padded box is safe there.
+      const { bg } = ringStats(img.data, W, H, toBox(p.text), ignore);
+      const c = !p.free || ringStats(img.data, W, H, box, ignore).flat >= 0.85 ? cleanBox(img.data, W, H, box, bg, ignore) : null;
       const patch = c ? `data:image/jpeg;base64,${await env.jpeg(img, box)}` : undefined;
       const light = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 > 128;
       const en = p.en;
       const lines = en.split("\n");
-      const chat = chatKind || lines.length >= 3 && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
+      // left-aligned message layout only for text that is actually "name: message" lines; the reader sometimes calls
+      // an ordinary bubble "chat" (seen: a gasp in a speech bubble rendered left-aligned and overflowing)
+      const chat = (chatKind ? lines.length >= 2 : lines.length >= 3) && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
       // free text on an erased flat surface may spread a little past the original (English runs longer);
       // on a solid box it stays inside so it never covers art
       const a = p.free && patch && !chat

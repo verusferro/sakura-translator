@@ -7,7 +7,7 @@ import { createDetector } from "./detector";
 import { DEFAULTS } from "./settings";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 2; // bump when the pipeline output changes
+const CACHE_VERSION = 12; // bump when the pipeline output changes
 
 let detect: Env["detect"] | null = null;
 async function detector() {
@@ -54,15 +54,20 @@ async function translateDecoded(url: string, env: Env, ctx: Context): Promise<Un
   } finally { bmp.close(); }
 }
 
-async function jpeg(img: Img, b: Box, outlines: Box[] = []): Promise<string> {
+async function jpeg(img: Img, b: Box, outlines: Box[] = [], scale = 1): Promise<string> {
   const x1 = Math.max(0, b.x1), y1 = Math.max(0, b.y1), x2 = Math.min(img.width, b.x2), y2 = Math.min(img.height, b.y2);
-  const cv = new OffscreenCanvas(Math.max(1, x2 - x1), Math.max(1, y2 - y1));
+  let cv = new OffscreenCanvas(Math.max(1, x2 - x1), Math.max(1, y2 - y1));
   const cx = cv.getContext("2d")!;
   // pipeline images are window-sized ImageData from translateDecoded(); copy only the requested region
   cx.putImageData(img as ImageData, -x1, -y1, x1, y1, x2 - x1, y2 - y1);
   cx.strokeStyle = "red";
   cx.lineWidth = 3;
   for (const o of outlines) cx.strokeRect(o.x1 - x1, o.y1 - y1, o.x2 - o.x1, o.y2 - o.y1);
+  if (scale > 1) {
+    const up = new OffscreenCanvas(Math.round(cv.width * scale), Math.round(cv.height * scale));
+    up.getContext("2d")!.drawImage(cv, 0, 0, up.width, up.height);
+    cv = up;
+  }
   const bytes = new Uint8Array(await (await cv.convertToBlob({ type: "image/jpeg", quality: 0.85 })).arrayBuffer());
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -76,7 +81,20 @@ let queue: Promise<unknown> = Promise.resolve();
 async function translate(src: string, page: string): Promise<TranslateReply> {
   const key = `tl${CACHE_VERSION}:${src}`;
   const hit = (await browser.storage.local.get(key))[key];
-  if (hit) return { units: hit as Unit[] }; // written by this function below
+  if (hit) {
+    // cached pages still belong to the story: their lines must reach the context of the pages translated after them
+    // (a name introduced after cached dialogue was mistranslated without it). Queued, so ctx writes never race.
+    queue = queue.then(async () => {
+      const ctxKey = `ctx:${series(page)}`;
+      const ctx = ((await browser.storage.local.get(ctxKey))[ctxKey] as Context | undefined) ?? { previous: [], glossary: {} };
+      const known = new Set(ctx.previous.map((p) => p.src));
+      const fresh = (hit as Unit[]).filter((u) => !known.has(u.src)).map(({ src, en }) => ({ src, en }));
+      if (!fresh.length) return;
+      ctx.previous = [...ctx.previous, ...fresh].slice(-40);
+      await browser.storage.local.set({ [ctxKey]: ctx });
+    }).catch(() => undefined);
+    return { units: hit as Unit[] };
+  }
   const run = queue.then(async () => {
     const stored = (await browser.storage.local.get("settings")).settings as Partial<Settings> | undefined;
     const settings = { ...DEFAULTS, ...stored };

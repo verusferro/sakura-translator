@@ -5,6 +5,6 @@ declare const __BAKED_KEYS__: { orKey: string; clineKey: string };
 
 export const DEFAULTS: Settings = {
   ...__BAKED_KEYS__,
-  reader: "inclusionai/ling-3.0-flash-vl:free,nex-agi/nex-n2.5-mini:free",
+  reader: "cline-pass/minimax-m3,inclusionai/ling-3.0-flash-vl:free,nex-agi/nex-n2.5-mini:free",
   translator: "cline-pass/deepseek-v4.1-flash",
 };
