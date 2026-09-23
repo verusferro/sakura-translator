@@ -138,7 +138,8 @@ async function work(img: HTMLImageElement) {
 }
 setInterval(() => {
   if (!auto || document.hidden || lastError) return;
-  for (const img of candidates().slice(0, Math.max(0, 2 - inFlight))) void work(img);
+  // pages translate in parallel in the background (context is original text), so keep several in flight
+  for (const img of candidates().slice(0, Math.max(0, 4 - inFlight))) void work(img);
 }, 1000);
 
 browser.storage.local.get([autoKey, "settings"]).then((s) => {

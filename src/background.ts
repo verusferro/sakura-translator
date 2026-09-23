@@ -4,15 +4,44 @@
 import "./ext";
 import type { Msg, TranslateReply } from "./ext";
 import { analyzeImage, type Context, type Env, type Img, type Settings, type Unit } from "./pipeline";
-import { createDetector } from "./detector";
 import { DEFAULTS } from "./settings";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 13; // bump when the pipeline output changes
-
-let detect: Promise<Env["detect"]> | null = null;
-const detector = () =>
-  (detect ??= fetch(browser.runtime.getURL("models/detector.onnx")).then((r) => r.arrayBuffer()).then((b) => createDetector(new Uint8Array(b), browser.runtime.getURL("ort/"))));
+const CACHE_VERSION = 15; // bump when the pipeline output changes
+// Worker pool for detection and OCR: a page's tiles and bubbles run in parallel (one detector took 2.4–3 s per
+// 2500 px page, one tile at a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no
+// faster on a 6-core CPU.
+const WORKERS = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
+type Slot = { worker: Worker; busy: number };
+const pending = new Map<number, [(r: any) => void, (e: Error) => void]>();
+let pool: Promise<Slot[]> | null = null, nextId = 0;
+const workers = () =>
+  (pool ??= fetch(browser.runtime.getURL("models/detector.onnx")).then((r) => r.arrayBuffer()).then((model) =>
+    Array.from({ length: WORKERS }, () => {
+      const slot: Slot = { worker: new Worker(browser.runtime.getURL("detector-worker.js"), { type: "module" }), busy: 0 };
+      slot.worker.onmessage = (e) => {
+        const p = pending.get(e.data.id);
+        pending.delete(e.data.id);
+        slot.busy--;
+        if (e.data.error) p?.[1](new Error(e.data.error)); else p?.[0](e.data);
+      };
+      // a worker that fails to load would leave every request waiting forever
+      slot.worker.onerror = (e) => { for (const [, [, reject]] of pending) reject(new Error(`detector worker: ${e.message}`)); pending.clear(); };
+      const copy = model.slice(0);
+      slot.worker.postMessage({ model: new Uint8Array(copy), wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/") }, [copy]);
+      return slot;
+    })));
+async function run<T>(msg: object, transfer: Transferable[]): Promise<T> {
+  const slot = (await workers()).reduce((a, b) => (b.busy < a.busy ? b : a));
+  slot.busy++;
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, [resolve, reject]);
+    slot.worker.postMessage({ id, ...msg }, transfer);
+  });
+}
+const detect: Env["detect"] = (chw, w, h) => run({ chw, w, h }, [chw.buffer]);
+const ocr: Env["ocr"] = (img, lang) => run<{ text: string }>({ ocr: img, lang }, [img.data.buffer]).then((r) => r.text);
 
 /** fetch with exponential backoff + jitter on network errors and 5xx (the manhwa site's Cloudflare 520s) */
 async function get(url: string, tries = 6): Promise<Response> {
@@ -28,14 +57,20 @@ async function get(url: string, tries = 6): Promise<Response> {
   }
 }
 
-const WINDOW = 4096, OVERLAP = 512;
-let detecting: Promise<unknown> = Promise.resolve(); // one detector session: analyses queue up, reads overlap freely
-/** Fetch, decode and start analysing every window now; the returned function translates them in order. */
-async function analyzeUrl(url: string, env: Env): Promise<(ctx: Context) => Promise<Unit[]>> {
+// Desktop canvases take far taller images than Android's 4096 px; one window per image means one detection pass with
+// every chunk in parallel and one translate call (a 9000 px page as three 4096 px windows took 6.6–9.8 s, in series)
+const WINDOW = 16384, OVERLAP = 512;
+let detecting: Promise<unknown> = Promise.resolve(); // analyses queue up so one image's tiles fill the worker pool
+/**
+ * Fetch, decode, analyse every window, and translate each window as soon as it is analysed. The context a window gets
+ * is the original text of everything analysed before it (analyses finish in request order), so translations run in
+ * parallel instead of waiting for the previous page's English.
+ */
+async function translateUrl(url: string, env: Env, context: Promise<Context>): Promise<Unit[]> {
   const bmp = await createImageBitmap(await (await get(url)).blob());
   const H = bmp.height; // read after close() below would be 0
   // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
-  const windows: { top: number; height: number; analysis: Promise<(ctx: Context) => Promise<Unit[]>> }[] = [];
+  const windows: { top: number; height: number; units: Promise<Unit[]> }[] = [];
   try {
     for (let top = 0; ; top += WINDOW - OVERLAP) {
       const height = Math.min(WINDOW, bmp.height - top);
@@ -44,41 +79,33 @@ async function analyzeUrl(url: string, env: Env): Promise<(ctx: Context) => Prom
       cx.drawImage(bmp, 0, top, bmp.width, height, 0, 0, bmp.width, height);
       const data = cx.getImageData(0, 0, bmp.width, height);
       cv.width = cv.height = 1;
-      const analysis = detecting.then(() => analyzeImage(env, data));
+      const analysis = detecting.then(async () => {
+        const [a, ctx] = await Promise.all([analyzeImage(env, data), context]);
+        const previous = ctx.previous.slice(-40);
+        ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
+        return () => a.translate({ previous, glossary: ctx.glossary });
+      });
       detecting = analysis.catch(() => undefined);
-      windows.push({ top, height, analysis });
+      windows.push({ top, height, units: analysis.then((translate) => translate()) });
       if (top + height >= bmp.height) break;
     }
   } finally { bmp.close(); }
-  return async (ctx) => {
-    const units: Unit[] = [];
-    for (const { top, height, analysis } of windows) {
-      const previous = ctx.previous.slice();
-      const local = await (await analysis)(ctx);
-      const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
-      const kept = local.filter((u) => (u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to);
-      ctx.previous.splice(0, ctx.previous.length, ...previous, ...kept.map(({ src, en }) => ({ src, en })));
-      ctx.previous.splice(0, Math.max(0, ctx.previous.length - 40));
-      for (const u of kept) units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top } });
-    }
-    return units;
-  };
+  const units: Unit[] = [];
+  for (const { top, height, units: local } of windows) {
+    const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
+    for (const u of await local)
+      if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to)
+        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top } });
+  }
+  return units;
 }
 
-async function jpeg(img: Img, b: Box, outlines: Box[] = [], scale = 1): Promise<string> {
+async function jpeg(img: Img, b: Box): Promise<string> {
   const x1 = Math.max(0, b.x1), y1 = Math.max(0, b.y1), x2 = Math.min(img.width, b.x2), y2 = Math.min(img.height, b.y2);
-  let cv = new OffscreenCanvas(Math.max(1, x2 - x1), Math.max(1, y2 - y1));
+  const cv = new OffscreenCanvas(Math.max(1, x2 - x1), Math.max(1, y2 - y1));
   const cx = cv.getContext("2d")!;
   // pipeline images are window-sized ImageData from translateDecoded(); copy only the requested region
   cx.putImageData(img as ImageData, -x1, -y1, x1, y1, x2 - x1, y2 - y1);
-  cx.strokeStyle = "red";
-  cx.lineWidth = 3;
-  for (const o of outlines) cx.strokeRect(o.x1 - x1, o.y1 - y1, o.x2 - o.x1, o.y2 - o.y1);
-  if (scale > 1) {
-    const up = new OffscreenCanvas(Math.round(cv.width * scale), Math.round(cv.height * scale));
-    up.getContext("2d")!.drawImage(cv, 0, 0, up.width, up.height);
-    cv = up;
-  }
   const bytes = new Uint8Array(await (await cv.convertToBlob({ type: "image/jpeg", quality: 0.85 })).arrayBuffer());
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -87,41 +114,38 @@ async function jpeg(img: Img, b: Box, outlines: Box[] = [], scale = 1): Promise<
 
 /** Series key: the page URL without its last path segment (…/webtoon/<slug>/chapter-12 → …/webtoon/<slug>). */
 const series = (page: string) => { const u = new URL(page); return u.origin + u.pathname.replace(/\/[^/]*\/?$/, ""); };
+// per-series context, loaded once and shared, so glossary entries from parallel translations land in one object
+const contexts = new Map<string, Promise<Context>>();
+const contextOf = (key: string) => {
+  let c = contexts.get(key);
+  if (!c) contexts.set(key, (c = browser.storage.local.get(key).then((r) => (r[key] as Context | undefined) ?? { previous: [], glossary: {} })));
+  return c;
+};
 
-let queue: Promise<unknown> = Promise.resolve();
 async function translate(src: string, page: string): Promise<TranslateReply> {
-  const key = `tl${CACHE_VERSION}:${src}`;
+  const key = `tl${CACHE_VERSION}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${series(page)}`;
   const hit = (await browser.storage.local.get(key))[key];
   if (hit) {
     // cached pages still belong to the story: their lines must reach the context of the pages translated after them
-    // (a name introduced after cached dialogue was mistranslated without it). Queued, so ctx writes never race.
-    queue = queue.then(async () => {
-      const ctxKey = `ctx:${series(page)}`;
-      const ctx = ((await browser.storage.local.get(ctxKey))[ctxKey] as Context | undefined) ?? { previous: [], glossary: {} };
-      const known = new Set(ctx.previous.map((p) => p.src));
-      const fresh = (hit as Unit[]).filter((u) => !known.has(u.src)).map(({ src, en }) => ({ src, en }));
-      if (!fresh.length) return;
+    // (a name introduced after cached dialogue was mistranslated without it)
+    const ctx = await contextOf(ctxKey);
+    const fresh = (hit as Unit[]).map((u) => u.src).filter((s) => !ctx.previous.includes(s));
+    if (fresh.length) {
       ctx.previous = [...ctx.previous, ...fresh].slice(-40);
       await browser.storage.local.set({ [ctxKey]: ctx });
-    }).catch(() => undefined);
+    }
     return { units: hit as Unit[] };
   }
   const stored = (await browser.storage.local.get("settings")).settings as Partial<Settings> | undefined;
   const settings = { ...DEFAULTS, ...stored };
-  if (!settings.orKey) return { error: "No OpenRouter key: open the extension's options" };
-  const env: Env = { detect: (chw, w, h) => detector().then((d) => d(chw, w, h)), jpeg, settings, log: (m) => console.log(`[translator] ${m}`) };
-  const analyzed = analyzeUrl(src, env); // starts now, ahead of the images already queued for translation
-  analyzed.catch(() => undefined);
-  const run = queue.then(async () => {
-    const ctxKey = `ctx:${series(page)}`;
-    const ctx = ((await browser.storage.local.get(ctxKey))[ctxKey] as Context | undefined) ?? { previous: [], glossary: {} };
-    const units = await (await analyzed)(ctx);
-    await browser.storage.local.set({ [key]: units, [ctxKey]: ctx });
-    return units;
-  });
-  queue = run.catch(() => undefined); // translation one image at a time, in request order; a failure doesn't block the next
+  const cline = settings.translator.startsWith("cline-pass/");
+  if (!(cline ? settings.clineKey : settings.orKey)) return { error: `No ${cline ? "Cline" : "OpenRouter"} key: open the extension's options` };
+  const env: Env = { detect, ocr, jpeg, settings, log: (m) => console.log(`[translator] ${m}`) };
+  void workers().catch(() => undefined); // model load (~1 s) overlaps the image download instead of following it
   try {
-    return { units: await run };
+    const units = await translateUrl(src, env, contextOf(ctxKey));
+    await browser.storage.local.set({ [key]: units, [ctxKey]: await contextOf(ctxKey) });
+    return { units };
   } catch (e) {
     return { error: String(e instanceof Error ? e.message : e) };
   }

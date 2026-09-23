@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { analyzeImage, type Context, type Env, type Img, type Settings } from "../src/pipeline";
 
-const settings: Settings = { orKey: "test", clineKey: "test", reader: "bad,fallback", translator: "test" };
+const settings: Settings = { orKey: "", clineKey: "test", translator: "cline-pass/test" };
 const response = (body: object) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const image = (busy = false): Img => {
   const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4);
@@ -14,55 +14,60 @@ const image = (busy = false): Img => {
   }
   return { data, width, height };
 };
+const freeText = async () => ({ labels: [2], boxes: [100, 100, 240, 160], scores: [0.9] });
+const inBubble = async () => ({ labels: [0, 1], boxes: [60, 60, 300, 200, 100, 100, 240, 160], scores: [0.9, 0.9] });
 
-// One observable-path check for provider fallback, chat layout/context, glossary filtering,
-// credit skipping, padding, and leaving sound effects in the original artwork.
-test("pipeline issue fixes", async () => {
+// One observable-path check for OCR language choice, translator labels (junk dropped, bubble sounds kept),
+// chat layout, original-text context, glossary filtering, credit skipping and padding.
+test("pipeline with on-device OCR and translator labels", async () => {
   const realFetch = globalThis.fetch;
-  let read: object, translated: object, models: string[] = [], translations = 0;
-  globalThis.fetch = async (input, init) => {
-    const body = JSON.parse(String(init?.body));
-    if (String(input).includes("openrouter")) {
-      models.push(body.model);
-      if (body.model === "bad") return response({ error: { code: 400, message: "unavailable" } });
-      return response({ choices: [{ message: { content: JSON.stringify(read) } }] });
-    }
+  let translated: object, translations = 0, sent: { where: string; src: string }[] = [], previous: string[] = [];
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
     translations++;
+    ({ items: sent, previous } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content));
     return response({ data: { choices: [{ message: { content: JSON.stringify(translated) } }] } });
-  };
+  }) as typeof fetch;
+  const env = (text: Partial<Record<string, string>>, detect = freeText): Env => ({
+    settings, detect, log() {},
+    ocr: async (_img, lang) => text[lang] ?? "",
+    jpeg: async () => "AA==",
+  });
+  const run = async (e: Env, img = image(), ctx: Context = { previous: [], glossary: {} }) => (await analyzeImage(e, img)).translate(ctx);
 
   try {
-    const ctx: Context = { previous: [], glossary: {} };
-    const env: Env = {
-      settings,
-      log() {},
-      jpeg: async () => "AA==",
-      detect: async () => ({ labels: [2], boxes: [100, 100, 240, 160], scores: [0.9] }),
-    };
-    read = { items: [{ id: 1, kind: "chat", src: "USER: hola\nUSER2: adiós" }], unmarked: [] };
-    translated = { items: [{ id: 1, en: "USER: hello USER2: bye", same_as: null }], glossary_add: { INCOMPETENTE: "not a character" } };
-    const units = await (await analyzeImage(env, image()))(ctx);
-    expect(models).toEqual(["bad", "fallback"]);
-    expect(units).toHaveLength(1);
-    expect(units[0]).toMatchObject({ chat: true, en: "USER: hello\nUSER2: bye", box: { x1: 92 } });
-    expect(ctx.previous[0]?.en).toBe("USER: hello\nUSER2: bye");
+    // chat: one message per line, handles kept out of the glossary, text box padded 8 px; the page's original text is
+    // exposed before translation and the given original-text context reaches the translator
+    const ctx: Context = { previous: ["이전 페이지"], glossary: {} };
+    translated = { items: [{ id: 1, kind: "chat", en: "USER: hello USER2: bye", same_as: null }], glossary_add: { INCOMPETENTE: "not a character" } };
+    const analysis = await analyzeImage(env({ korean: "USER: 안녕\nUSER2: 잘가" }), image());
+    expect(analysis.sources).toEqual(["USER: 안녕\nUSER2: 잘가"]);
+    const chat = await analysis.translate(ctx);
+    expect(previous).toEqual(["이전 페이지"]);
+    expect(chat).toHaveLength(1);
+    expect(chat[0]).toMatchObject({ chat: true, en: "USER: hello\nUSER2: bye", box: { x1: 92 } });
     expect(ctx.glossary).toEqual({});
 
-    models = []; translations = 0;
-    read = { items: [{ id: 1, kind: "sign", src: "Translation: Example\nwww.example.com" }], unmarked: [] };
-    translated = { items: [], glossary_add: {} };
-    expect(await (await analyzeImage(env, image()))({ previous: [], glossary: {} })).toEqual([]);
+    // Spanish: the Korean model finds no Hangul, so the Latin model's reading is what gets translated
+    translated = { items: [{ id: 1, kind: "shout", en: "Hey!", same_as: null }], glossary_add: {} };
+    await run(env({ korean: "OYE", latin: "¡OYE!" }));
+    expect(sent.map((i) => i.src)).toEqual(["¡OYE!"]);
+
+    // credits never reach the translator
+    translations = 0;
+    expect(await run(env({ korean: "Translation: Example\nwww.example.com" }))).toEqual([]);
     expect(translations).toBe(0);
 
-    read = { items: [{ id: 1, kind: "sfx", src: "툭!" }], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "탁" }] };
-    translated = { items: [{ id: 1, en: "Tap!", same_as: null }], glossary_add: {} };
-    expect(await (await analyzeImage(env, image(true)))({ previous: [], glossary: {} })).toEqual([]);
-    expect(translations).toBe(0);
+    // free text the translator labels sfx / noise / credit stays as drawn
+    for (const kind of ["sfx", "noise", "credit"]) {
+      translated = { items: [{ id: 1, kind, en: "Tap!", same_as: null }], glossary_add: {} };
+      expect(await run(env({ korean: "툭!" }), image(true))).toEqual([]);
+    }
 
-    read = { items: [{ id: 1, kind: "speech", src: "안녕" }], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "탁" }] };
-    translated = { items: [{ id: 1, en: "Hello", same_as: null }], glossary_add: {} };
-    const speech = await (await analyzeImage(env, image()))({ previous: [], glossary: {} });
-    expect(speech.map((u) => [u.kind, u.en])).toEqual([["speech", "Hello"]]);
+    // a lone sound inside a bubble is dialogue
+    translated = { items: [{ id: 1, kind: "sfx", en: "Ah!", same_as: null }], glossary_add: {} };
+    const bubble = await run(env({ korean: "아!" }, inBubble));
+    expect(sent[0]?.where).toBe("bubble");
+    expect(bubble.map((u) => [u.kind, u.en])).toEqual([["shout", "Ah!"]]);
   } finally {
     globalThis.fetch = realFetch;
   }

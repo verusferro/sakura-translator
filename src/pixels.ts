@@ -104,36 +104,7 @@ export function cleanBox(px: Pixels, w: number, h: number, b: Box, bg: Rgb, igno
 }
 
 /**
- * Snap a coarse box (e.g. a VLM's guess for text the detector missed) onto the actual ink: expand it
- * (VLM narration boxes sat about one line off), take the surface color from the expanded box's ring, and
- * return the bounding box of pixels that differ from it. Pixels inside `ignore` (known watermarks) never count as
- * ink: a stamp at the page edge otherwise stretched the box to the edge and made every row look inked.
- * Null when there's no ink or the "ink" is really art (a result far bigger than the guess).
- */
-export function snapBox(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = [], tol = 60): Box | null {
-  const bw = b.x2 - b.x1, bh = b.y2 - b.y1;
-  const e: Box = {
-    x1: Math.max(0, Math.round(b.x1 - bw * 0.15)), x2: Math.min(w, Math.round(b.x2 + bw * 0.15)),
-    y1: Math.max(0, Math.round(b.y1 - bh * 0.5)), y2: Math.min(h, Math.round(b.y2 + bh * 0.5)),
-  };
-  const { bg, flat } = ringStats(px, w, h, e, ignore);
-  // lower bar than cleaning (which re-checks its own box): the expanded search area often clips a panel edge or stamp
-  if (flat < 0.6) return null;
-  let x1 = w, y1 = h, x2 = -1, y2 = -1;
-  for (let y = e.y1; y < e.y2; y++)
-    for (let x = e.x1; x < e.x2; x++)
-      if (dist(px, (y * w + x) * 4, bg) > tol && !inAny(x, y, ignore)) {
-        if (x < x1) x1 = x;
-        if (x > x2) x2 = x;
-        if (y < y1) y1 = y;
-        if (y > y2) y2 = y;
-      }
-  if (x2 < 0 || (x2 - x1) * (y2 - y1) > bw * bh * 4) return null;
-  return { x1, y1, x2: x2 + 1, y2: y2 + 1 };
-}
-
-/**
- * Extend a free-text box over adjacent ink lines of the same block. Detector/snap boxes sometimes cover one line of
+ * Extend a free-text box over adjacent ink lines of the same block. Detector boxes sometimes cover one line of
  * a two-line narration: the other line stayed unerased and its glyphs in the sampling ring sank `flat` to ~0.8.
  * Grows up/down across gaps under 1.2× the glyph line height (narration line spacing runs ~1×; separate blocks sit
  * a panel apart), stopping at anything taller than 1.6× (art, not a line), then widens to the ink's horizontal extent.

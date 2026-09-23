@@ -11,8 +11,9 @@ const baked = process.env.BAKE_KEYS === "1" ? { orKey: process.env.OR_KEY ?? "",
 if (process.env.BAKE_KEYS === "1") console.log(`baking keys: OR ${baked.orKey ? "yes" : "MISSING"}, Cline ${baked.clineKey ? "yes" : "missing"}`);
 const define = { __BAKED_KEYS__: JSON.stringify(baked) };
 
-// background is an ES module page (onnxruntime-web loads its wasm glue with import()); content scripts must be classic
-const bg = await Bun.build({ entrypoints: ["src/background.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
+// background and the detector worker are ES modules (onnxruntime-web loads its wasm glue with import()); content
+// scripts must be classic
+const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
 const rest = await Bun.build({ entrypoints: ["src/content.ts", "src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
 for (const r of [bg, rest]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
 
@@ -25,6 +26,29 @@ if (!(await exists(model))) {
   await Bun.write(model, r);
 }
 await cp(model, `${out}/models/detector.onnx`, { recursive: true });
+
+// on-device OCR (PP-OCRv5 mobile ONNX exports from RapidOCR, Apache-2.0): fetched once into models/ocr/, pinned by hash
+const OCR = "https://raw.githubusercontent.com/403323726/PP-OCRv5/master";
+const ocrFiles: [string, string, string][] = [
+  ["det.onnx", "det/ch_PP-OCRv5_det_mobile.onnx", "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"],
+  ["rec-korean.onnx", "rec/korean_PP-OCRv5_rec_mobile.onnx", "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b"],
+  ["rec-latin.onnx", "rec/latin_PP-OCRv5_rec_mobile.onnx", "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"],
+  ["dict-korean.txt", "dict/ppocrv5_korean_dict.txt", "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7"],
+  ["dict-latin.txt", "dict/ppocrv5_latin_dict.txt", "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"],
+];
+await mkdir("models/ocr", { recursive: true });
+await mkdir(`${out}/ocr`, { recursive: true });
+for (const [name, path, sha] of ocrFiles) {
+  const local = `models/ocr/${name}`;
+  if (!(await exists(local))) {
+    const r = await fetch(`${OCR}/${path}`);
+    if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
+    await Bun.write(local, r);
+  }
+  const got = new Bun.CryptoHasher("sha256").update(await Bun.file(local).arrayBuffer()).digest("hex");
+  if (got !== sha) throw new Error(`${local}: sha256 ${got}, expected ${sha} (delete it to re-download)`);
+  await cp(local, `${out}/ocr/${name}`);
+}
 for (const f of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) await cp(`node_modules/onnxruntime-web/dist/${f}`, `${out}/ort/${f}`);
 
 await mkdir(`${out}/fonts`, { recursive: true });

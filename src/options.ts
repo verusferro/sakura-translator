@@ -1,7 +1,7 @@
 import "./ext";
 import { DEFAULTS } from "./settings";
 
-const fields = ["orKey", "clineKey", "reader", "translator"] as const;
+const fields = ["orKey", "clineKey", "translator"] as const;
 const input = (id: string) => document.getElementById(id) as HTMLInputElement;
 
 browser.storage.local.get("settings").then(({ settings }) => {

@@ -10,18 +10,13 @@
   button { margin-top: 1.2rem; padding: 0.6rem 1.2rem; font-size: 16px; }
 </style>
 <h1>Manhwa Translator</h1>
-<label for="orKey">OpenRouter key (reader, free models)</label>
-<input id="orKey" type="password" autocomplete="off" />
-<small>Use a key with a $0 credit limit so only <code>:free</code> models can run.</small>
-<label for="clineKey">Cline key (translator, ClinePass)</label>
+<label for="clineKey">Cline key (ClinePass)</label>
 <input id="clineKey" type="password" autocomplete="off" />
-<small>Empty: the reader model also translates.</small>
-<label for="reader">Reader model (OpenRouter, vision)</label>
-<input id="reader" type="text" />
-<small>Comma-separated models are tried in order when the free provider is unavailable.</small>
-<label for="translator">Translator model (Cline)</label>
+<label for="orKey">OpenRouter key (only for a non-Cline translator model)</label>
+<input id="orKey" type="password" autocomplete="off" />
+<label for="translator">Translator model</label>
 <input id="translator" type="text" />
-<small>Only <code>cline-pass/…</code> ids use the subscription; other ids bill Cline credits.</small>
+<small><code>cline-pass/…</code> ids use the ClinePass subscription; any other id is an OpenRouter model. Text is read on your device.</small>
 <label><input id="caps" type="checkbox" /> ALL CAPS with Wild Words (needs your font in the build)</label>
 <button id="save">Save</button> <span id="msg"></span>
 <script src="options.js"></script>
