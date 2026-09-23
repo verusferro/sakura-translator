@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { translateImage, type Context, type Env, type Img, type Settings } from "../src/pipeline";
+import { analyzeImage, type Context, type Env, type Img, type Settings } from "../src/pipeline";
 
 const settings: Settings = { orKey: "test", clineKey: "test", reader: "bad,fallback", translator: "test" };
 const response = (body: object) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -41,7 +41,7 @@ test("pipeline issue fixes", async () => {
     };
     read = { items: [{ id: 1, kind: "chat", src: "USER: hola\nUSER2: adiós" }], unmarked: [] };
     translated = { items: [{ id: 1, en: "USER: hello USER2: bye", same_as: null }], glossary_add: { INCOMPETENTE: "not a character" } };
-    const units = await translateImage(env, image(), ctx);
+    const units = await (await analyzeImage(env, image()))(ctx);
     expect(models).toEqual(["bad", "fallback"]);
     expect(units).toHaveLength(1);
     expect(units[0]).toMatchObject({ chat: true, en: "USER: hello\nUSER2: bye", box: { x1: 92 } });
@@ -51,17 +51,17 @@ test("pipeline issue fixes", async () => {
     models = []; translations = 0;
     read = { items: [{ id: 1, kind: "sign", src: "Translation: Example\nwww.example.com" }], unmarked: [] };
     translated = { items: [], glossary_add: {} };
-    expect(await translateImage(env, image(), { previous: [], glossary: {} })).toEqual([]);
+    expect(await (await analyzeImage(env, image()))({ previous: [], glossary: {} })).toEqual([]);
     expect(translations).toBe(0);
 
     read = { items: [{ id: 1, kind: "sfx", src: "툭!" }], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "탁" }] };
     translated = { items: [{ id: 1, en: "Tap!", same_as: null }], glossary_add: {} };
-    expect(await translateImage(env, image(true), { previous: [], glossary: {} })).toEqual([]);
+    expect(await (await analyzeImage(env, image(true)))({ previous: [], glossary: {} })).toEqual([]);
     expect(translations).toBe(0);
 
     read = { items: [{ id: 1, kind: "speech", src: "안녕" }], unmarked: [{ bbox_2d: [100, 100, 200, 200], kind: "sfx", src: "탁" }] };
     translated = { items: [{ id: 1, en: "Hello", same_as: null }], glossary_add: {} };
-    const speech = await translateImage(env, image(), { previous: [], glossary: {} });
+    const speech = await (await analyzeImage(env, image()))({ previous: [], glossary: {} });
     expect(speech.map((u) => [u.kind, u.en])).toEqual([["speech", "Hello"]]);
   } finally {
     globalThis.fetch = realFetch;
