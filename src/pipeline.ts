@@ -2,7 +2,7 @@
 // detect (on-device model) → drop watermarks → read crops with on-device OCR → translate and label with ClinePass
 // (rolling context; drops credits, watermarks, sound effects and OCR noise) → colors + cleaned patches.
 import { gutterRows, planCuts } from "./strip";
-import { ringStats, cleanBox, growBlock, type Box, type Rgb } from "./pixels";
+import { ringStats, cleanBox, growBlock, inkOf, type Box, type Rgb } from "./pixels";
 import type { Lang } from "./ocr";
 
 export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
@@ -103,8 +103,10 @@ async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items
 - Never add chat usernames, handles, groups, sites, or credits to the glossary.
 - Narration must be especially concise so it fits the original line.
 - Keep it short enough to fit the original space.
-- Moans, gasps and other interjections (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽…) become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized Korean syllables ("Yah-hae Aeng", "Haing" are wrong); keep ♥ and ~. A short meaningless exclamation (a few syllables, often with ♥, ~ or !) is a misread gasp: use the closest English interjection.
-- Output English only: romanize Korean names of people and places (e.g. 김민수 → Kim Min-su), nothing else; never leave Hangul.
+- Moans, gasps and other interjections, in any language (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽, ¡HAAANG!, ¡HNNG!…), become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized syllables ("Yah-hae Aeng", "Haing", "Ovulhign" are wrong); keep ♥ and ~. A short meaningless exclamation (a few syllables, often with ♥, ~ or !) is a misread gasp: use the closest English interjection. Real words stay words: 아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining".
+- Output English only: romanize Korean names of people and places (e.g. 김민수 → Kim Min-su), nothing else; never leave Hangul. A word is a name only if the glossary or the story uses it as one; never turn an ordinary word into a name.
+- Korean often omits the subject: for the speaker's own feelings, thoughts and reactions it is "I" (살아 있길 잘했어 → "Glad I'm alive"), not "you".
+- Don't guess a gender: Korean and Spanish often leave it out. Use he/she only when the glossary, the context or the text itself (Spanish endings like cansada/cansado) gives it; otherwise rephrase without a pronoun.
 - "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably.
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
   Text "where":"bubble" is dialogue (speech/thought/shout/whisper), even a lone sound like 아! or 쿵.
@@ -195,7 +197,15 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
 
   const units: Unit[] = [];
   let nextId = 1;
-  const regionsOf = (k: number) => dets[k]!.filter((d) => d.cls !== 0 && !isWatermark(d)).sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  // a detected bubble with no text box in it is read whole (inset past its outline): the detector missed the lettering
+  // of short shouts in jagged bubbles ("¡KYAAT...!"), which then stayed untranslated
+  const inset = (b: B): B => [b[0] + (b[2] - b[0]) * 0.1, b[1] + (b[3] - b[1]) * 0.1, b[2] - (b[2] - b[0]) * 0.1, b[3] - (b[3] - b[1]) * 0.1];
+  const inside = (t: B, b: B) => (t[0] + t[2]) / 2 > b[0] && (t[0] + t[2]) / 2 < b[2] && (t[1] + t[3]) / 2 > b[1] && (t[1] + t[3]) / 2 < b[3];
+  const regionsOf = (k: number) => {
+    const texts = dets[k]!.filter((d) => d.cls !== 0 && !isWatermark(d));
+    const empty = dets[k]!.filter((d) => d.cls === 0 && !texts.some((t) => inside(t.box, d.box))).map((d): Det => ({ box: inset(d.box), cls: 1, score: d.score }));
+    return [...texts, ...empty].sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  };
   // OCR needs no story context, so every region is read now, in parallel (the background runs it in its worker pool);
   // translation below stays in order. Language: the Korean model reads Spanish without Hangul, so the largest region
   // is read first and picks the model for the rest (a full Korean pass then a Latin re-read cost Spanish pages 1–2 s);
@@ -216,8 +226,22 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   };
   const probe = regions.flat().reduce<Det | undefined>((a, d) => (!a || area(d.box) > area(a.box) ? d : a), undefined);
   const probed = probe ? await ocr(probe, "korean") : "";
-  let read = latinLooking(probed, 3) ? await readAll("latin") : await readAll("korean", probe && [probe, probed]);
-  if (!latinLooking(probed, 3) && latinLooking(read.flat().join(""), 1)) read = await readAll("latin");
+  const lang: Lang = latinLooking(probed, 3) ? "latin" : "korean";
+  let read = lang === "latin" ? await readAll("latin") : await readAll("korean", probe && [probe, probed]);
+  const final: Lang = lang === "korean" && latinLooking(read.flat().join(""), 1) ? "latin" : lang;
+  if (final !== lang) read = await readAll("latin");
+  // a text box in a bubble that reads as fragments ("V / É -ESP E" for "¡E-ESPERA...!": the box covered half the
+  // lettering), or Korean of one or two syllables ("…아니" read as "아"), is read again as the whole bubble interior,
+  // kept if that finds more letters. Korean words are too short for the fragment test.
+  const letters = (s: string) => (s.match(/\p{L}/gu) ?? []).length;
+  const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.match(/\p{L}{3,}/gu) ?? []).join("").length <= l * 0.6; };
+  await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
+    const b = dets[k]!.find((x) => x.cls === 0 && inside(d.box, x.box));
+    const s = read[k]![i]!;
+    if (!b || !(final === "latin" ? fragmented(s) : letters(s) <= 2)) return;
+    const alt = await ocr({ box: inset(b.box), cls: 1, score: d.score }, final);
+    if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box) }; }
+  })));
   const all: Part[] = [];
   for (let k = 0; k < chunks.length; k++) {
     const bubbles = dets[k]!.filter((d) => d.cls === 0);
@@ -332,7 +356,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         // cleanBox keeps ink touching the box edge (outline, art), so cleaning the padded box is safe there.
         const { bg } = ringStats(img.data, W, H, toBox(p.text), ignore);
         const c = !p.free || ringStats(img.data, W, H, box, ignore).flat >= 0.85 ? cleanBox(img.data, W, H, box, bg, ignore) : null;
-        const patch = c ? `data:image/jpeg;base64,${await env.jpeg(img, box)}` : undefined;
+        const patch = c ? "pending" : undefined;
         const light = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 > 128;
         const en = p.en;
         const lines = en.split("\n");
@@ -344,8 +368,12 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         const a = p.free && patch && !chat
           ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
           : p.free ? box : toBox(p.layout);
-        units.push({ box, area: a, bg, fg: c?.ink ?? (light ? [0, 0, 0] : [255, 255, 255]), patch, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat });
+        // the patch covers whatever was erased, which can poke past the text box
+        units.push({ box: c?.box ?? box, area: a, bg, fg: c?.ink ?? (p.free ? inkOf(img.data, W, H, toBox(p.text), bg) : null) ?? (light ? [0, 0, 0] : [255, 255, 255]), patch, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat });
       }
+      // crop patches only after every unit is erased: patches of neighbouring bubbles overlap, and one cut before its
+      // neighbour was erased would bring the neighbour's original glyphs back on top
+      for (const u of units) if (u.patch) u.patch = `data:image/jpeg;base64,${await env.jpeg(img, u.box)}`;
       return units;
     },
   };
