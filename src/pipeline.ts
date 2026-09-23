@@ -264,9 +264,11 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout);
       parts.splice(i, 1);
     }
-    // free text: grow over the rest of its block (a box covering one line of two left the other untouched)
+    // free text: grow over the rest of its block (a box covering one line of two left the other untouched). Growth past
+    // 4× the area swallowed a whole credits list or recruiting block under one title line: keep the box then.
     for (const p of parts.filter((p) => p.free)) {
       const g = growBlock(img.data, W, H, toBox(p.text), ignore);
+      if ((g.x2 - g.x1) * (g.y2 - g.y1) > 4 * (p.text[2] - p.text[0]) * (p.text[3] - p.text[1])) continue;
       p.text = p.layout = [g.x1, g.y1, g.x2, g.y2];
     }
     parts.sort((a, b) => a.text[1] - b.text[1]);

@@ -90,7 +90,8 @@ function render(img: HTMLImageElement, units: Unit[]) {
     const hh = Math.max((u.box.y2 - u.box.y1) / 2, Math.min(cy - u.area.y1, u.area.y2 - cy));
     Object.assign(text.style, { left: pct(cx - hw, W), top: pct(cy - hh, H), width: pct(2 * hw, W), height: pct(2 * hh, H) });
     const span = document.createElement("span");
-    span.textContent = u.en;
+    // no line break inside hyphenated names and stutters ("Seo-" / "a.", "W-" / "what")
+    span.textContent = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011");
     if (u.chat) span.className = "tl-chat";
     // a soft outline in the surface color keeps text readable where it spreads past the patch
     Object.assign(span.style, { color: `rgb(${u.fg})`, textShadow: `0 0 2px rgb(${u.bg}),0 0 2px rgb(${u.bg})` });

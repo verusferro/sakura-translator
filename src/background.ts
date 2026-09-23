@@ -7,7 +7,7 @@ import { analyzeImage, type Context, type Env, type Img, type Settings, type Uni
 import { DEFAULTS } from "./settings";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 16; // bump when the pipeline output changes
+const CACHE_VERSION = 17; // bump when the pipeline output changes
 // Worker pool for detection and OCR: a page's tiles and bubbles run in parallel (one detector took 2.4–3 s per
 // 2500 px page, one tile at a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no
 // faster on a 6-core CPU.
