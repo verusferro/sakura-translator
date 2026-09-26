@@ -79,7 +79,8 @@ function render(img: HTMLImageElement, units: Unit[]) {
     patch.className = "tl-patch";
     Object.assign(patch.style, { left: pct(u.box.x1, W), top: pct(u.box.y1, H), width: pct(u.box.x2 - u.box.x1, W), height: pct(u.box.y2 - u.box.y1, H) });
     if (u.patch) patch.style.backgroundImage = `url("${u.patch}")`;
-    else Object.assign(patch.style, { background: `rgb(${u.bg})`, borderRadius: "6px" });
+    // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
+    else { patch.style.setProperty("background", `rgb(${u.bg})`, "important"); patch.style.borderRadius = "6px"; }
     const text = document.createElement("div");
     text.className = "tl-text";
     text.dataset.kind = u.kind;
@@ -94,7 +95,8 @@ function render(img: HTMLImageElement, units: Unit[]) {
     span.textContent = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011");
     if (u.chat) span.className = "tl-chat";
     // a soft outline in the surface color keeps text readable where it spreads past the patch
-    Object.assign(span.style, { color: `rgb(${u.fg})`, textShadow: `0 0 2px rgb(${u.bg}),0 0 2px rgb(${u.bg})` });
+    span.style.setProperty("color", `rgb(${u.fg})`, "important");
+    span.style.setProperty("text-shadow", `0 0 2px rgb(${u.bg}),0 0 2px rgb(${u.bg})`, "important");
     text.append(span);
     layer.append(patch, text);
   }
