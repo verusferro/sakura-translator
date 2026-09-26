@@ -369,7 +369,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
           ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
           : p.free ? box : toBox(p.layout);
         // the patch covers whatever was erased, which can poke past the text box
-        units.push({ box: c?.box ?? box, area: a, bg, fg: c?.ink ?? (p.free ? inkOf(img.data, W, H, toBox(p.text), bg) : null) ?? (light ? [0, 0, 0] : [255, 255, 255]), patch, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat });
+        units.push({ box: c?.box ?? box, area: a, bg, fg: c?.ink ?? inkOf(img.data, W, H, toBox(p.text), bg) ?? (light ? [0, 0, 0] : [255, 255, 255]), patch, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat });
       }
       // crop patches only after every unit is erased: patches of neighbouring bubbles overlap, and one cut before its
       // neighbour was erased would bring the neighbour's original glyphs back on top

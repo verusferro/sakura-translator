@@ -29,22 +29,34 @@ export function ringStats(px: Pixels, w: number, h: number, b: Box, ignore: Box[
   return { bg, flat: near / (idx.length || 1) };
 }
 
-/** Text colour in `b` without erasing: the most frequent colour (32-level buckets) among pixels unlike the surface
- * `bg`. Text on busy art, where cleanBox isn't used: the English was drawn black, and "most distinct" pixels picked
- * the art's dark outlines over pink lettering on skin. Null if no ink. */
-export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = 60): Rgb | null {
+/** Most frequent colour (32-level buckets) among the strong ink pixels `idx` (≥ 40% of the largest distance from the
+ * surface `bg`; the weaker ones are anti-aliasing and glow), as its median. Lettering is a fill plus a thinner stroke or
+ * decoration: "most distinct from the surface" picked the dark stroke and black tick marks of pink lettering. */
+function commonColor(px: Pixels, idx: number[], bg: Rgb): Rgb | null {
+  let maxD = 0;
+  for (const i of idx) maxD = Math.max(maxD, dist(px, i, bg));
   const buckets = new Map<number, number[]>();
-  for (let y = Math.max(0, b.y1); y < Math.min(h, b.y2); y++)
-    for (let x = Math.max(0, b.x1); x < Math.min(w, b.x2); x++) {
-      const i = (y * w + x) * 4;
-      if (dist(px, i, bg) <= tol) continue;
-      const k = ((px[i]! >> 5) << 6) | ((px[i + 1]! >> 5) << 3) | (px[i + 2]! >> 5);
-      (buckets.get(k) ?? buckets.set(k, []).get(k)!).push(i);
-    }
+  for (const i of idx) {
+    if (dist(px, i, bg) < maxD * 0.4) continue;
+    const k = ((px[i]! >> 5) << 6) | ((px[i + 1]! >> 5) << 3) | (px[i + 2]! >> 5);
+    (buckets.get(k) ?? buckets.set(k, []).get(k)!).push(i);
+  }
   let best: number[] = [];
   for (const v of buckets.values()) if (v.length > best.length) best = v;
   if (!best.length) return null;
   return [median(best.map((i) => px[i]!)), median(best.map((i) => px[i + 1]!)), median(best.map((i) => px[i + 2]!))];
+}
+
+/** Text colour in `b` without erasing, for text cleanBox can't erase: the common strong colour among pixels unlike
+ * the surface `bg`. Null if no ink. */
+export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = 60): Rgb | null {
+  const idx: number[] = [];
+  for (let y = Math.max(0, b.y1); y < Math.min(h, b.y2); y++)
+    for (let x = Math.max(0, b.x1); x < Math.min(w, b.x2); x++) {
+      const i = (y * w + x) * 4;
+      if (dist(px, i, bg) > tol) idx.push(i);
+    }
+  return commonColor(px, idx, bg);
 }
 
 /**
@@ -119,19 +131,20 @@ export function cleanBox(px: Pixels, w: number, h: number, b: Box, bg: Rgb, igno
     return m;
   };
   const ink = candidates((i) => dist(px, i, bg) > tol);
-  let inner = 0;
-  for (let y = ly; y < ry; y++) for (let x = lx; x < rx; x++) inner += ink[y * bw + x]!;
-  // glyphs are a minority of their padded box; mostly "ink" means `bg` came from outside a differently coloured panel
-  // (a dark game-UI box on a pink gradient: nothing was erased and the English was drawn over the original)
+  let maxIn = 0, inner = 0;
+  for (let y = ly; y < ry; y++) for (let x = lx; x < rx; x++) if (ink[y * bw + x]) maxIn = Math.max(maxIn, dist(px, at(y * bw + x), bg));
+  for (let y = ly; y < ry; y++) for (let x = lx; x < rx; x++) if (ink[y * bw + x] && dist(px, at(y * bw + x), bg) >= maxIn * 0.4) inner++;
+  // glyphs are a minority of their padded box; mostly strong "ink" means `bg` came from outside a differently coloured
+  // panel (a dark game-UI box on a pink gradient: nothing was erased and the English was drawn over the original).
+  // Strong only: the pale glow around pink lettering filled 55% of its bubble.
   if (inner > (rx - lx) * (ry - ly) * 0.5) return null;
   glyphs(ink);
-  // ink color: the most distinct ink pixels, so anti-aliased edges don't wash it out
-  let maxD = 0;
-  for (let p = 0; p < ink.length; p++) if (ink[p]) maxD = Math.max(maxD, dist(px, at(p), bg));
-  const r: number[] = [], g: number[] = [], bl: number[] = [];
-  for (let p = 0; p < ink.length; p++) if (ink[p] && dist(px, at(p), bg) >= maxD * 0.75) { const i = at(p); r.push(px[i]!); g.push(px[i + 1]!); bl.push(px[i + 2]!); }
-  if (!r.length) return null;
-  const inkC: Rgb = [median(r), median(g), median(bl)];
+  const strong: number[] = [];
+  for (let p = 0; p < ink.length; p++) if (ink[p]) strong.push(at(p));
+  const inkC = commonColor(px, strong, bg);
+  // ink barely unlike the surface: the real glyphs joined an outline or panel through their glow and were kept, only
+  // the glow would be erased (pink streaks under near-white English)
+  if (!inkC || Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < 2 * tol) return null;
   // second pass: the ink colour itself, wherever the surface behind it changes
   const more = glyphs(candidates((i) => dist(px, i, inkC) <= tol && dist(px, i, bg) > tol), true);
   for (let p = 0; p < ink.length; p++) if (more[p]) ink[p] = 1;
