@@ -3,7 +3,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "sign": "bun build.ts && npx -y web-ext@8 sign --source-dir dist --channel unlisted --artifacts-dir signed --api-key \"$JWT_issuer\" --api-secret \"$JWT_secret\""
+    "sign": "bun build.ts && set -a && . ./.env && set +a && npm exec -y -- web-ext@8 sign --source-dir dist --channel unlisted --artifacts-dir signed --api-key \"$JWT_issuer\" --api-secret \"$JWT_secret\""
   },
   "devDependencies": {
     "@types/bun": "latest"
