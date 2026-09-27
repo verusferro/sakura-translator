@@ -1,7 +1,7 @@
 {
-  "manifest_version": 3,
+  "manifest_version": 2,
   "name": "Manhwa Translator (personal)",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Translates manhwa/manga images in place: on-device text detection, free vision model reading, ClinePass translation.",
   "browser_specific_settings": {
     "gecko": {
@@ -11,11 +11,10 @@
     },
     "gecko_android": { "strict_min_version": "142.0" }
   },
-  "permissions": ["storage", "unlimitedStorage"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "scripts": ["background.js"], "type": "module" },
+  "permissions": ["storage", "unlimitedStorage", "<all_urls>"],
+  "background": { "scripts": ["background.js"], "type": "module", "persistent": true },
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }],
   "options_ui": { "page": "options.html", "open_in_tab": true },
-  "web_accessible_resources": [{ "resources": ["fonts/*"], "matches": ["<all_urls>"] }],
-  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" }
+  "web_accessible_resources": ["fonts/*"],
+  "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
 }
