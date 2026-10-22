@@ -3,20 +3,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Manhwa Translator settings</title>
 <style>
-  body { font: 16px sans-serif; max-width: 34rem; margin: 1rem auto; padding: 0 1rem; }
+  body { font: 16px sans-serif; width: 360px; min-width: 280px; max-width: calc(100vw - 2rem); margin: 1rem auto; padding: 0 1rem; box-sizing: border-box; }
   label { display: block; margin: 1rem 0 0.3rem; font-weight: 600; }
-  input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: 0.5rem; font: 14px monospace; }
+  input[type="password"], select { width: 100%; box-sizing: border-box; padding: 0.5rem; font: 14px sans-serif; }
   small { color: #666; }
   button { margin-top: 1.2rem; padding: 0.6rem 1.2rem; font-size: 16px; }
+  #error { color: #b00020; overflow-wrap: anywhere; }
 </style>
 <h1>Manhwa Translator</h1>
+<label><input id="enabled" type="checkbox" disabled /> Enable on this site</label>
+<small id="site">Open a web page to enable translation.</small>
+<p id="error" role="alert"></p>
 <label for="clineKey">Cline key (ClinePass)</label>
 <input id="clineKey" type="password" autocomplete="off" />
-<label for="orKey">OpenRouter key (only for a non-Cline translator model)</label>
+<label for="orKey">OpenRouter key (optional limit fallback)</label>
 <input id="orKey" type="password" autocomplete="off" />
-<label for="translator">Translator model</label>
-<input id="translator" type="text" />
-<small><code>cline-pass/…</code> ids use the ClinePass subscription; any other id is an OpenRouter model. Text is read on your device.</small>
+<label for="translator">Translator model (ClinePass)</label>
+<select id="translator"></select>
+<small>On-device OCR. OpenRouter fallback may charge; set a spending limit on your OpenRouter account.</small>
 <label><input id="caps" type="checkbox" /> ALL CAPS with Wild Words (needs your font in the build)</label>
 <button id="save">Save</button> <span id="msg"></span>
 <script src="options.js"></script>

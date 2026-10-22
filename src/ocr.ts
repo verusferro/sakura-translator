@@ -1,9 +1,10 @@
-// On-device OCR: PP-OCRv5 mobile (Apache-2.0) line detector + Korean or Latin (Spanish) recognizer, single-thread
-// WASM inside detector-worker.ts. Replaced the vision-model reader: same accuracy on 60 bubbles (Korean 11.7% vs
-// 12.4% character error, Spanish 11.8% vs 11.2%) in 0.15–0.25 s per bubble instead of a 1.1–3 s network round trip.
+// On-device OCR: PP-OCRv5 mobile (Apache-2.0) line detector + Korean, Latin (Spanish) or Japanese (the Chinese/Japanese
+// model) recognizer, single-thread WASM inside detector-worker.ts. Replaced the vision-model reader: same accuracy on
+// 60 bubbles (Korean 11.7% vs 12.4% character error, Spanish 11.8% vs 11.2%) in 0.15–0.25 s per bubble instead of a
+// 1.1–3 s network round trip.
 import * as ort from "onnxruntime-web/wasm";
 
-export type Lang = "korean" | "latin";
+export type Lang = "korean" | "latin" | "japanese";
 type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
 type Row = [number, number, number, number][];
 
@@ -56,7 +57,7 @@ export function createOcr(base: string) {
 
   // text lines of a crop, grouped into rows (words of one line come back as separate boxes) read left to right, plus
   // the median slant of the elongated lines (radians, y down)
-  async function lines(img: Rgba): Promise<[Row[], number]> {
+  async function lines(img: Rgba): Promise<[Row[], number, Row]> {
     const d = await (det ??= session("det.onnx"));
     // short side → 320 (small bubbles), long side ≤ 960, both multiples of 32
     const k = Math.min(960 / Math.max(img.w, img.h), Math.max(1, 320 / Math.min(img.w, img.h)));
@@ -95,7 +96,7 @@ export function createOcr(base: string) {
       if (row) row.push(b); else rows.push([b]);
     }
     slants.sort((a, c) => a - c);
-    return [rows.sort((a, c) => a[0]![1] - c[0]![1]).map((r) => r.sort((a, c) => a[0] - c[0])), slants[slants.length >> 1] ?? 0];
+    return [rows.sort((a, c) => a[0]![1] - c[0]![1]).map((r) => r.sort((a, c) => a[0] - c[0])), slants[slants.length >> 1] ?? 0, boxes];
   }
 
   /** Characters of one strip with their position across it (0–1), from the CTC timestep that emitted them. */
@@ -116,6 +117,89 @@ export function createOcr(base: string) {
     return text;
   }
 
+  /** Japanese set vertically: columns run top to bottom, right to left. Returns undefined when the crop isn't vertical.
+   * Detector boxes that stack up (a column split in two, or one box per glyph or per row of a few columns) form a
+   * block; a block much taller than wide is vertical text, and the ink splits it into columns (slivers narrower than
+   * half a glyph, like furigana, are dropped). Each column becomes a strip of glyph cells separated by blank gaps
+   * (CTC merges repeated glyphs that touch), so the horizontal recognizer sees upright glyphs in reading order. */
+  async function vertical(img: Rgba, boxes: Row): Promise<string | undefined> {
+    type B = Row[number];
+    const w = (b: B) => b[2] - b[0], h = (b: B) => b[3] - b[1];
+    const blocks = boxes.map((b) => ({ u: [...b] as B, m: [b] }));
+    for (let merged = true; merged; ) {
+      merged = false;
+      for (let i = 0; i < blocks.length && !merged; i++) for (let j = i + 1; j < blocks.length && !merged; j++) {
+        const a = blocks[i]!, c = blocks[j]!;
+        const ox = Math.min(a.u[2], c.u[2]) - Math.max(a.u[0], c.u[0]), gy = Math.max(a.u[1], c.u[1]) - Math.min(a.u[3], c.u[3]);
+        if (ox > 0.5 * Math.min(w(a.u), w(c.u)) && gy < 0.8 * Math.min(h(a.u), h(c.u), w(a.u), w(c.u))) {
+          [a.u[0], a.u[1], a.u[2], a.u[3]] = [Math.min(a.u[0], c.u[0]), Math.min(a.u[1], c.u[1]), Math.max(a.u[2], c.u[2]), Math.max(a.u[3], c.u[3])];
+          a.m.push(...c.m); blocks.splice(j, 1); merged = true;
+        }
+      }
+    }
+    const area = (b: B) => w(b) * h(b);
+    // a few short horizontal lines also stack up: their boxes are flat (≥ 3:1), a vertical block's rows are not
+    const flat = (k: (typeof blocks)[number]) => k.m.filter((b) => w(b) >= 3 * h(b)).length > k.m.length / 2;
+    const tall = blocks.filter((k) => h(k.u) >= 1.6 * w(k.u) && !flat(k));
+    if (!tall.length || tall.reduce((s, k) => s + area(k.u), 0) <= blocks.reduce((s, k) => s + area(k.u), 0) / 2) return undefined;
+    const grey = (x: number, y: number) => { const i = (y * img.w + x) * 4; return (img.d[i]! + img.d[i + 1]! + img.d[i + 2]!) / 3; };
+    // columns of every block: glyph size = median short side of its boxes; ink gaps of ≥ 0.12 glyph split the block
+    const cols: { x1: number; x2: number; y1: number; y2: number; bg: number; g: number }[] = [];
+    for (const k of tall) {
+      const sides = k.m.map((b) => Math.min(w(b), h(b))).sort((p, q) => p - q), g = Math.max(8, sides[sides.length >> 1]!);
+      const [x1, y1, x2, y2] = [Math.max(0, Math.floor(k.u[0])), Math.max(0, Math.floor(k.u[1] - 0.5 * g)), Math.min(img.w, Math.ceil(k.u[2])), Math.min(img.h, Math.ceil(k.u[3] + 0.5 * g))];
+      const edge: number[] = [];
+      for (let x = x1; x < x2; x++) edge.push(grey(x, y1), grey(x, y2 - 1));
+      for (let y = y1; y < y2; y++) edge.push(grey(x1, y), grey(x2 - 1, y));
+      const bg = edge.sort((p, q) => p - q)[edge.length >> 1] ?? 255;
+      const runs: [number, number][] = [], gapMin = Math.max(2, Math.round(0.12 * g));
+      let start = -1, end = 0, zero = 0;
+      for (let x = x1; x <= x2; x++) {
+        let ink = 0;
+        if (x < x2) for (let y = y1; y < y2; y++) if (Math.abs(grey(x, y) - bg) > 60) ink++;
+        if (ink >= 2) { if (start < 0) start = x; end = x + 1; zero = 0; }
+        else if (start >= 0 && (x === x2 || ++zero >= gapMin)) { runs.push([start, end]); start = -1; }
+      }
+      for (const [a, b] of runs) if (b - a >= 0.5 * g) cols.push({ x1: a, x2: b, y1, y2, bg, g });
+    }
+    if (!cols.length) return undefined;
+    cols.sort((p, q) => q.x1 + q.x2 - p.x1 - p.x2);
+    const gs = cols.map((c) => c.g).sort((p, q) => p - q), cw = Math.round(gs[gs.length >> 1]!);
+    // ink profile down each column
+    const infos = cols.map((c) => {
+      const prof: number[] = [];
+      for (let y = c.y1; y < c.y2; y++) {
+        let ink = 0;
+        for (let x = c.x1; x < c.x2; x++) if (Math.abs(grey(x, y) - c.bg) > 60) ink++;
+        prof.push(ink);
+      }
+      return { ...c, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= 2), last: prof.findLastIndex((p) => p >= 2) };
+    }).filter((c) => c.first >= 0);
+    // glyph pitch down the column (line spacing can exceed the glyph width): the lag where the ink profiles repeat
+    const ac = (lag: number) => infos.reduce((s, c) => s + c.prof.reduce((t, p, y) => t + p * (c.prof[y + lag] ?? 0), 0), 0);
+    const lags: number[] = [];
+    for (let lag = Math.round(0.6 * cw); lag <= Math.round(1.8 * cw); lag++) lags.push(lag);
+    const scores = lags.map(ac), best = Math.max(...scores);
+    const pitch = lags[scores.findIndex((s) => s >= 0.9 * best)] ?? cw, gap = Math.round(0.35 * pitch);
+    const out: string[] = [];
+    for (const c of infos) {
+      const n = Math.max(1, Math.round((c.last + 1 - c.first - 0.85 * pitch) / pitch) + 1);
+      const sw = n * (cw + gap) + gap, strip: Rgba = { d: new Uint8ClampedArray(sw * pitch * 4).fill(Math.round(c.bg)), w: sw, h: pitch };
+      for (let p = 3; p < strip.d.length; p += 4) strip.d[p] = 255;
+      for (let i = 0; i < n; i++) {
+        const sy = c.y1 + c.first + i * pitch - Math.round(0.05 * pitch), sx = c.cx - (cw >> 1);
+        for (let y = 0; y < pitch; y++) for (let x = 0; x < cw; x++) {
+          const px = sx + x, py = sy + y;
+          if (px < 0 || py < 0 || px >= img.w || py >= img.h) continue;
+          strip.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), (y * sw + gap + i * (cw + gap) + x) * 4);
+        }
+      }
+      const text = (await recognize(strip, "japanese")).map(([ch]) => ch).join("").trim();
+      if (text) out.push(text);
+    }
+    return out.join("\n");
+  }
+
   /** Text of one crop (RGBA), lines joined with \n. Each row is recognized as one strip (words of a row come back as
    * separate boxes; one run per word made a many-line Spanish bubble ~20 recognizer runs). The Korean model rarely
    * emits spaces in tight lettering ("나 이동운" came out "나이동운", read as a name), so a space also goes wherever the
@@ -123,8 +207,12 @@ export function createOcr(base: string) {
    * and detected again first: upright crops of slanted lines overlap their neighbours and read as nothing. */
   return async (img: Rgba, lang: Lang): Promise<string> => {
     const out: string[] = [];
-    let [rows, slant] = await lines(img);
-    if (Math.abs(slant) > 0.05) [rows] = await lines((img = level(img, slant)));
+    let [rows, slant, boxes] = await lines(img);
+    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)));
+    if (lang === "japanese") {
+      const v = await vertical(img, boxes);
+      if (v !== undefined) return v;
+    }
     for (const row of rows) {
       const [x1, y1, x2, y2] = [Math.min(...row.map((b) => b[0])), Math.min(...row.map((b) => b[1])), Math.max(...row.map((b) => b[2])), Math.max(...row.map((b) => b[3]))].map(Math.round) as [number, number, number, number];
       if (x2 - x1 < 4 || y2 - y1 < 4) continue;

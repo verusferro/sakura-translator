@@ -1,15 +1,15 @@
-// Content script: pick reading-sized images near the viewport (up to ~8 screens ahead), send them to the
-// background, and overlay each translated unit: a cleaned patch or solid box over the original text, the English
-// fitted on top. Floating bar: auto on/off (remembered per site) and show-original.
+// Content script: translate reading-sized images near the viewport on enabled sites.
 import "./ext";
 import type { TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
+import { siteKey } from "./settings";
 
 type State = "working" | "done" | "error";
-const state = new WeakMap<HTMLImageElement, State>();
-const layers = new Map<HTMLImageElement, { layer: HTMLDivElement; units: Unit[] }>();
-const autoKey = `auto:${location.hostname}`;
-let auto = false, caps = false, inFlight = 0, done = 0, lastError = "";
+let state = new WeakMap<HTMLImageElement, State>();
+const layers = new Map<HTMLImageElement, HTMLDivElement>();
+let currentPage = location.href.split("#")[0];
+let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
+let auto = false, paused = false, original = false, caps = false, inFlight = 0, done = 0, lastError = "";
 
 const style = document.createElement("style");
 style.textContent = `
@@ -23,31 +23,40 @@ style.textContent = `
 .tl-caps .tl-text span{font-family:TLWW,TLCN,sans-serif;font-weight:400;text-transform:uppercase;line-height:1.05}
 .tl-text span.tl-chat{white-space:pre-line;text-align:left;text-wrap:wrap}
 .tl-bar{position:fixed;right:10px;bottom:70px;z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
+.tl-bar[hidden]{display:none}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006}
-.tl-bar button.tl-on{background:#c2185bdd}`;
+.tl-bar button.tl-on{background:#c2185bdd}
+`;
 document.documentElement.append(style);
 
-// --- floating bar
+// Shown only after the popup enables this site. TL pauses this tab; Original hides existing overlays.
 const bar = document.createElement("div");
 bar.className = "tl-bar";
+bar.hidden = true;
 const autoBtn = document.createElement("button"), origBtn = document.createElement("button");
+autoBtn.type = origBtn.type = "button";
 origBtn.textContent = "Original";
 bar.append(origBtn, autoBtn);
 document.documentElement.append(bar);
 function paint() {
-  autoBtn.className = auto ? "tl-on" : "";
-  autoBtn.textContent = !auto ? "TL off" : lastError ? "TL ⚠" : inFlight ? `TL … ${done}` : `TL ✓ ${done}`;
-  autoBtn.title = lastError;
+  bar.hidden = !auto;
+  autoBtn.className = auto && !paused ? "tl-on" : "";
+  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : inFlight ? `TL … ${done}` : `TL ✓ ${done}`;
+  autoBtn.title = lastError || (paused ? "Resume translation on this page" : "Pause translation on this page");
+  autoBtn.setAttribute("aria-pressed", String(auto && !paused));
+  origBtn.classList.toggle("tl-on", original);
+  origBtn.setAttribute("aria-pressed", String(original));
+  for (const layer of layers.values()) layer.classList.toggle("tl-hidden", !auto || paused || original);
 }
-autoBtn.onclick = async () => {
-  if (lastError && auto) { alert(`Translator: ${lastError}`); lastError = ""; }
-  else { auto = !auto; await browser.storage.local.set({ [autoKey]: auto }); }
+autoBtn.onclick = () => {
+  if (lastError && !paused) {
+    alert(`Translator: ${lastError}`);
+    lastError = "";
+    for (const img of document.images) if (state.get(img) === "error") state.delete(img);
+  } else paused = !paused;
   paint();
 };
-origBtn.onclick = () => {
-  origBtn.classList.toggle("tl-on");
-  for (const { layer } of layers.values()) layer.classList.toggle("tl-hidden", origBtn.classList.contains("tl-on"));
-};
+origBtn.onclick = () => { original = !original; paint(); };
 
 // --- overlay
 const pct = (v: number, of: number) => `${(v / of) * 100}%`;
@@ -65,15 +74,15 @@ function fit(box: HTMLDivElement, span: HTMLSpanElement) {
 function place(img: HTMLImageElement) {
   const l = layers.get(img);
   if (!l) return;
-  Object.assign(l.layer.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.offsetWidth}px`, height: `${img.offsetHeight}px` });
-  for (const el of l.layer.querySelectorAll<HTMLDivElement>(".tl-text")) fit(el, el.firstElementChild as HTMLSpanElement);
+  Object.assign(l.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.offsetWidth}px`, height: `${img.offsetHeight}px` });
+  for (const el of l.querySelectorAll<HTMLDivElement>(".tl-text")) fit(el, el.firstElementChild as HTMLSpanElement);
 }
 const resized = new ResizeObserver((entries) => { for (const e of entries) place(e.target as HTMLImageElement); });
 
 function render(img: HTMLImageElement, units: Unit[]) {
   const W = img.naturalWidth, H = img.naturalHeight;
   const layer = document.createElement("div");
-  layer.className = `tl-layer${caps ? " tl-caps" : ""}${origBtn.classList.contains("tl-on") ? " tl-hidden" : ""}`;
+  layer.className = `tl-layer${caps ? " tl-caps" : ""}${auto && !paused && !original ? "" : " tl-hidden"}`;
   for (const u of units) {
     const patch = document.createElement("div");
     patch.className = "tl-patch";
@@ -101,12 +110,12 @@ function render(img: HTMLImageElement, units: Unit[]) {
     layer.append(patch, text);
   }
   img.after(layer);
-  layers.set(img, { layer, units });
+  layers.set(img, layer);
   resized.observe(img);
   place(img);
 }
 
-// --- queue: every second, visible/nearby images first; the background works one at a time
+// --- queue: every second, visible/nearby images first
 const srcOf = (img: HTMLImageElement) => img.currentSrc || img.src || img.dataset.src || "";
 function candidates() {
   const vw = document.documentElement.clientWidth;
@@ -120,33 +129,77 @@ function candidates() {
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 }
 async function work(img: HTMLImageElement) {
+  const page = location.href, activePage = currentPage, activeErrorKey = errorKey;
   state.set(img, "working");
-  img.loading = "eager"; // Browser lazy loading must not leave a queued translation waiting for an image forever.
+  img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
   inFlight++;
   paint();
   try {
-    const r = (await browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page: location.href })) as TranslateReply;
-    if ("error" in r) { state.set(img, "error"); lastError = r.error; return; }
+    const r = (await browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page })) as TranslateReply;
+    if (currentPage !== activePage) return;
+    if ("error" in r) {
+      state.set(img, "error"); lastError = r.error;
+      await browser.storage.local.set({ [activeErrorKey]: r.error });
+      return;
+    }
     if (!img.complete || !img.naturalWidth) await new Promise((res) => img.addEventListener("load", res, { once: true }));
+    if (currentPage !== activePage) return;
     render(img, r.units);
     state.set(img, "done");
     done++;
+    if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
   } catch (e) {
-    state.set(img, "error");
-    lastError = String(e);
+    if (currentPage !== activePage) return;
+    state.set(img, "error"); lastError = String(e);
+    await browser.storage.local.set({ [activeErrorKey]: String(e) });
   } finally {
     inFlight--;
     paint();
   }
 }
 setInterval(() => {
-  if (!auto || document.hidden || lastError) return;
-  // pages translate in parallel in the background (context is original text), so keep several in flight
+  const page = location.href.split("#")[0];
+  if (page !== currentPage) {
+    currentPage = page;
+    const key = siteKey(page), changedSite = key !== enabledKey;
+    enabledKey = key; errorKey = `error:${page}`;
+    lastError = ""; paused = false; original = false; done = 0;
+    for (const [img, layer] of layers) { resized.unobserve(img); layer.remove(); }
+    layers.clear(); state = new WeakMap();
+    if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });
+    if (changedSite) {
+      auto = false;
+      void browser.storage.local.get(key).then((s) => {
+        if (currentPage === page) { auto = s[key] === true; paint(); }
+      });
+    }
+    paint();
+    return;
+  }
+  if (!auto || paused || document.hidden || lastError) return;
+  // Pages translate in parallel in the background, with original-language context.
   for (const img of candidates().slice(0, Math.max(0, 4 - inFlight))) void work(img);
 }, 1000);
 
-browser.storage.local.get([autoKey, "settings"]).then((s) => {
-  auto = s[autoKey] === true;
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes[enabledKey]) {
+    auto = changes[enabledKey]!.newValue === true;
+    if (auto) lastError = "";
+    else { paused = false; original = false; }
+    paint();
+  }
+  if (changes.settings) {
+    caps = (changes.settings.newValue as { caps?: boolean } | undefined)?.caps === true;
+    for (const layer of layers.values()) layer.classList.toggle("tl-caps", caps);
+  }
+});
+const initialPage = currentPage, initialKey = enabledKey;
+browser.storage.local.get([initialKey, "settings"]).then((s) => {
+  if (currentPage === initialPage) {
+    auto = s[initialKey] === true;
+    if (auto) void browser.storage.local.set({ [errorKey]: "" });
+    paint();
+  }
   caps = (s.settings as { caps?: boolean } | undefined)?.caps === true;
-  paint();
 });

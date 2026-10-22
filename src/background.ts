@@ -1,13 +1,11 @@
-// Background event page: fetch + decode images, run the pipeline, cache results, keep per-series context (last
-// lines + glossary) so names and tone carry across chapters. Detection (CPU) and reading (network) run ahead for the
-// next window/image while translation, which needs the story so far, runs strictly in order.
+// Persistent background: fetch and translate images, cache results by model, and keep per-series context.
 import "./ext";
 import type { Msg, TranslateReply } from "./ext";
 import { analyzeImage, type Context, type Env, type Img, type Settings, type Unit } from "./pipeline";
-import { DEFAULTS } from "./settings";
+import { DEFAULTS, TRANSLATORS } from "./settings";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 33; // bump when the pipeline output changes
+const CACHE_VERSION = 36; // bump when the pipeline output changes
 // Worker pool for detection and OCR: a page's tiles and bubbles run in parallel (one detector took 2.4–3 s per
 // 2500 px page, one tile at a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no
 // faster on a 6-core CPU.
@@ -123,7 +121,10 @@ const contextOf = (key: string) => {
 };
 
 async function translate(src: string, page: string): Promise<TranslateReply> {
-  const key = `tl${CACHE_VERSION}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${series(page)}`;
+  const stored = (await browser.storage.local.get("settings")).settings as Partial<Settings> | undefined;
+  const settings = { ...DEFAULTS, ...stored };
+  if (!Object.hasOwn(TRANSLATORS, settings.translator)) settings.translator = DEFAULTS.translator; // old paid/custom selections use ClinePass
+  const key = `tl${CACHE_VERSION}:${settings.translator}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${settings.translator}:${series(page)}`;
   const hit = (await browser.storage.local.get(key))[key];
   if (hit) {
     // cached pages still belong to the story: their lines must reach the context of the pages translated after them
@@ -136,8 +137,6 @@ async function translate(src: string, page: string): Promise<TranslateReply> {
     }
     return { units: hit as Unit[] };
   }
-  const stored = (await browser.storage.local.get("settings")).settings as Partial<Settings> | undefined;
-  const settings = { ...DEFAULTS, ...stored };
   const cline = settings.translator.startsWith("cline-pass/");
   if (!(cline ? settings.clineKey : settings.orKey)) return { error: `No ${cline ? "Cline" : "OpenRouter"} key: open the extension's options` };
   const env: Env = { detect, ocr, jpeg, settings, log: (m) => console.log(`[translator] ${m}`) };

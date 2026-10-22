@@ -20,6 +20,8 @@ declare global {
         get(keys: string | string[] | null): Promise<Record<string, unknown>>;
         set(items: Record<string, unknown>): Promise<void>;
       };
+      onChanged: { addListener(fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void): void };
     };
+    tabs: { query(query: { active: boolean; currentWindow?: boolean }): Promise<{ url?: string }[]> };
   };
 }

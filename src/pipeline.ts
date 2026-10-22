@@ -3,6 +3,7 @@
 // (rolling context; drops credits, watermarks, sound effects and OCR noise) → colors + cleaned patches.
 import { gutterRows, planCuts } from "./strip";
 import { ringStats, cleanBox, growBlock, inkOf, type Box, type Rgb } from "./pixels";
+import { TRANSLATORS } from "./settings";
 import type { Lang } from "./ocr";
 
 export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
@@ -95,18 +96,19 @@ function hedged<T>(once: () => Promise<T>, ms: number): Promise<T> {
 }
 const errors = (e: unknown): unknown[] => (e instanceof AggregateError ? e.errors : [e]);
 const errText = (e: unknown) => errors(e).map((x) => String(x instanceof Error ? x.message : x)).join("; ");
+class ClineLimit extends Error {}
 
 async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
-  const system = `You translate webtoon text (Korean or Spanish) into natural, concise English, like a good scanlation.
-- Sentence case, never ALL CAPS. Keep honorifics (-ssi, hyung, noona, oppa, sunbae) where natural.
+  const system = `You translate webtoon text (Korean, Japanese or Spanish) into natural, concise English, like a good scanlation.
+- Sentence case, never ALL CAPS. Keep honorifics (-ssi, hyung, noona, oppa, sunbae, -san, -kun, -chan, -sama, senpai) where natural.
 - Chat messages: one message per line (separate lines with \n). Keep usernames, @handles and emotes unchanged; translate only the message.
 - Never add chat usernames, handles, groups, sites, or credits to the glossary.
 - Narration must be especially concise so it fits the original line.
 - Keep it short enough to fit the original space.
-- Moans, gasps and other interjections, in any language (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽, ¡HAAANG!, ¡HNNG!…), become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized syllables ("Yah-hae Aeng", "Haing", "Ovulhign" are wrong); keep ♥ and ~. A short meaningless exclamation (a few syllables, often with ♥, ~ or !) is a misread gasp: use the closest English interjection. Real words stay words: 아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining".
-- Output English only: romanize Korean names of people and places (e.g. 김민수 → Kim Min-su), nothing else; never leave Hangul. A word is a name only if the glossary or the story uses it as one; never turn an ordinary word into a name.
-- Korean often omits the subject: for the speaker's own feelings, thoughts and reactions it is "I" (살아 있길 잘했어 → "Glad I'm alive"), not "you".
-- Don't guess a gender: Korean and Spanish often leave it out. Use he/she only when the glossary, the context or the text itself (Spanish endings like cansada/cansado) gives it; otherwise rephrase without a pronoun.
+- Moans, gasps and other interjections, in any language (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽, あっ, んっ, はぁ, ¡HAAANG!, ¡HNNG!…), become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized syllables ("Yah-hae Aeng", "Haing", "Ovulhign" are wrong); keep ♥ and ~. A short meaningless exclamation (a few syllables, often with ♥, ~ or !) is a misread gasp: use the closest English interjection. Real words stay words: 아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining".
+- Output English only: romanize Korean and Japanese names of people and places (김민수 → Kim Min-su, 田中 → Tanaka; Japanese family name first), nothing else; never leave Hangul, kana or kanji. A word is a name only if the glossary or the story uses it as one; never turn an ordinary word into a name.
+- Korean and Japanese often omit the subject: for the speaker's own feelings, thoughts and reactions it is "I" (살아 있길 잘했어 → "Glad I'm alive"), not "you".
+- Don't guess a gender: Korean, Japanese and Spanish often leave it out. Use he/she only when the glossary, the context or the text itself (Spanish endings like cansada/cansado) gives it; otherwise rephrase without a pronoun.
 - "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably.
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
   Text "where":"bubble" is dialogue (speech/thought/shout/whisper), even a lone sound like 아! or 쿵.
@@ -117,27 +119,36 @@ async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items
 Input JSON: {"glossary":{...},"previous":["<original text of earlier pages, for context only>"],"items":[{"id","where","src","continues"?}]}
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name as written in source>":"<English spelling; gender; how others address them>"}}`;
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}) })) });
-  // `cline-pass/…` ids draw on the ClinePass subscription; anything else is an OpenRouter model
   const cline = env.settings.translator.startsWith("cline-pass/");
-  // ClinePass rate-limits bursts (429 "Rate limit exceeded") and its gateway sometimes answers with an HTML error
-  // page after minutes: bound each call and retry with backoff instead of failing the whole image
+  const fallbackModel = Object.hasOwn(TRANSLATORS, env.settings.translator)
+    ? TRANSLATORS[env.settings.translator as keyof typeof TRANSLATORS][1] : undefined;
+  // A burst may clear on the hedged request; only a confirmed limit spends OpenRouter credit.
   type Completion = { choices?: { message?: { content?: string } }[] };
   let lastError = "";
-  const once = async () => {
-    const r = await fetch(cline ? "https://api.cline.bot/api/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions", {
+  const once = async (fallback = false) => {
+    const useCline = cline && !fallback;
+    const r = await fetch(useCline ? "https://api.cline.bot/api/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
-      headers: { Authorization: `Bearer ${cline ? env.settings.clineKey : env.settings.orKey}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${useCline ? env.settings.clineKey : env.settings.orKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: env.settings.translator, temperature: 0.2,
-        // reasoning off: deepseek-v4.1-flash spent ~480 of ~560 output tokens thinking (1.7–5.2 s → 1.2–1.6 s)
+        model: fallback ? fallbackModel : env.settings.translator, temperature: 0.2,
+        // reasoning off: DeepSeek spent ~480 of ~560 output tokens thinking (1.7–5.2 s → 1.2–1.6 s)
         reasoning: { enabled: false },
         messages: [{ role: "system", content: system }, { role: "user", content: user }],
       }),
       signal: AbortSignal.timeout(60_000),
     });
+    if (!r.ok) {
+      const detail = (await r.text()).slice(0, 200);
+      const limited = useCline && (r.status === 429 || r.status === 402 || (r.status === 403 && /quota|limit/i.test(detail)));
+      throw new (limited ? ClineLimit : Error)(`translator HTTP ${r.status}: ${detail}`);
+    }
     // Cline wraps the completion as {data: …}; OpenRouter returns it bare
     const body = (await r.json()) as Completion & { data?: Completion; error?: unknown };
-    if (body.error) throw new Error(`translator: ${JSON.stringify(body.error).slice(0, 200)}`);
+    if (body.error) {
+      const detail = JSON.stringify(body.error).slice(0, 200);
+      throw new (useCline && /rate.limit|quota|limit.exceeded|"code":(?:429|402)/i.test(detail) ? ClineLimit : Error)(`translator: ${detail}`);
+    }
     const out = json((body.data ?? body).choices?.[0]?.message?.content ?? "{}");
     return { items: (out.items ?? []) as TlItem[], glossary_add: (out.glossary_add ?? {}) as Record<string, string> };
   };
@@ -147,6 +158,10 @@ Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],
       // usually 1.2–1.6 s, but one page waited 4.2 s: a duplicate after 2.5 s takes the tail off
       return await hedged(once, 2_500);
     } catch (e) {
+      if (cline && env.settings.orKey && fallbackModel && errors(e).every((x) => x instanceof ClineLimit)) {
+        env.log("ClinePass limit reached; using OpenRouter fallback");
+        return once(true);
+      }
       lastError = errText(e);
       env.log(`translate failed (${lastError.slice(0, 80)}), retrying`);
     }
@@ -209,7 +224,9 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   // OCR needs no story context, so every region is read now, in parallel (the background runs it in its worker pool);
   // translation below stays in order. Language: the Korean model reads Spanish without Hangul, so the largest region
   // is read first and picks the model for the rest (a full Korean pass then a Latin re-read cost Spanish pages 1–2 s);
-  // a probe with too few letters to tell ("...") falls back to judging the whole Korean pass.
+  // without Hangul, the three largest regions are also read with the Japanese model (kana in them means Japanese: the
+  // Korean and Spanish crops in the OCR fixtures never produce two kana); a probe with too few letters to tell
+  // ("...") falls back to judging the whole Korean pass.
   const regions = chunks.map((_, k) => regionsOf(k));
   const crop = (d: Det): Img => {
     const x1 = Math.max(0, Math.round(d.box[0]) - 6), y1 = Math.max(0, Math.round(d.box[1]) - 6);
@@ -220,14 +237,17 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   };
   const ocr = (d: Det, lang: Lang) => env.ocr(crop(d), lang).catch((e) => { env.log(`ocr failed: ${e}`); return ""; });
   const readAll = (lang: Lang, known?: [Det, string]) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => (d === known?.[0] ? known[1] : ocr(d, lang))))));
+  const hangul = (s: string) => (s.match(/\p{Script=Hangul}/gu) ?? []).length;
   const latinLooking = (s: string, min: number) => {
     const letters = s.match(/\p{L}/gu) ?? [];
-    return letters.length >= min && letters.filter((c) => /\p{Script=Hangul}/u.test(c)).length < letters.length * 0.3;
+    return letters.length >= min && hangul(s) < letters.length * 0.3;
   };
   const probe = regions.flat().reduce<Det | undefined>((a, d) => (!a || area(d.box) > area(a.box) ? d : a), undefined);
   const probed = probe ? await ocr(probe, "korean") : "";
-  const lang: Lang = latinLooking(probed, 3) ? "latin" : "korean";
-  let read = lang === "latin" ? await readAll("latin") : await readAll("korean", probe && [probe, probed]);
+  const bigThree = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, 3);
+  const kana = hangul(probed) >= 2 ? 0 : (await Promise.all(bigThree.map((d) => ocr(d, "japanese")))).join("").match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  const lang: Lang = kana >= 2 ? "japanese" : latinLooking(probed, 3) ? "latin" : "korean";
+  let read = lang === "korean" ? await readAll("korean", probe && [probe, probed]) : await readAll(lang);
   const final: Lang = lang === "korean" && latinLooking(read.flat().join(""), 1) ? "latin" : lang;
   if (final !== lang) read = await readAll("latin");
   // a text box in a bubble that reads as fragments ("V / É -ESP E" for "¡E-ESPERA...!": the box covered half the
@@ -268,7 +288,11 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       parts.push(p);
       if (bi >= 0) byBubble[bi] = p;
     };
-    regions[k]!.forEach((d, i) => add(d.box, read[k]![i]!));
+    // vertical Japanese columns read right to left; everything else top to bottom
+    const tall = (b: B) => b[3] - b[1] >= 1.6 * (b[2] - b[0]);
+    regions[k]!.map((d, i) => [d, i] as const)
+      .sort((a, b) => (final === "japanese" && tall(a[0].box) && tall(b[0].box) ? b[0].box[0] - a[0].box[0] : a[1] - b[1]))
+      .forEach(([d, i]) => add(d.box, read[k]![i]!));
     // overlapping boxes for one block get read twice, not always identically: same block = boxes touch and either
     // ≥60% of the smaller is covered or ≥70% of the shorter reading's words appear in the longer; keep the longer
     const words = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);

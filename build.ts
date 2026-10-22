@@ -35,6 +35,9 @@ const ocrFiles: [string, string, string][] = [
   ["rec-latin.onnx", "rec/latin_PP-OCRv5_rec_mobile.onnx", "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"],
   ["dict-korean.txt", "dict/ppocrv5_korean_dict.txt", "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7"],
   ["dict-latin.txt", "dict/ppocrv5_latin_dict.txt", "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"],
+  // Japanese: the PP-OCRv5 Chinese/Japanese recognizer (its dictionary holds all kana)
+  ["rec-japanese.onnx", "rec/ch_PP-OCRv5_rec_mobile.onnx", "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5"],
+  ["dict-japanese.txt", "dict/ppocrv5_ch_dict.txt", "17665d27ed39f0deb82007859992d626d3105d0ee4578c120b7c72138dc04d05"],
 ];
 await mkdir("models/ocr", { recursive: true });
 await mkdir(`${out}/ocr`, { recursive: true });
