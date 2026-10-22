@@ -1,27 +1,27 @@
 // Content script: translate reading-sized images near the viewport on enabled sites.
 import "./ext";
-import type { TranslateReply } from "./ext";
+import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { siteKey } from "./settings";
+import { ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
+import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
 
 type State = "working" | "done" | "error";
 let state = new WeakMap<HTMLImageElement, State>();
 const layers = new Map<HTMLImageElement, HTMLDivElement>();
 let currentPage = location.href.split("#")[0];
 let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
-let auto = false, paused = false, original = false, caps = false, inFlight = 0, done = 0, lastError = "";
+let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, inFlight = 0, done = 0, lastError = "";
 
+// line-height ratios (and the faces) live in FONTS, settings.ts: typeset.ts breaks lines for exactly the CSS pitch
 const style = document.createElement("style");
 style.textContent = `
-@font-face{font-family:TLCN;font-weight:700;src:url(${browser.runtime.getURL("fonts/ComicNeue-Bold.woff2")})}
-@font-face{font-family:TLWW;src:url(${browser.runtime.getURL("fonts/WildWords-Roman.ttf")})}
+${Object.keys(FACES).map((name) => faceCss(name, browser.runtime.getURL(`fonts/${FACES[name]!.file}`))).join("\n")}
 .tl-layer{position:absolute;pointer-events:none;z-index:2147483000;overflow:hidden}
 .tl-layer.tl-hidden{display:none}
 .tl-patch{position:absolute;background-size:100% 100%}
-.tl-text{position:absolute;display:flex;align-items:center;justify-content:center}
-.tl-text span{font:700 16px TLCN,'Comic Neue',sans-serif;line-height:1.12;text-align:center;text-wrap:balance;overflow-wrap:break-word}
-.tl-caps .tl-text span{font-family:TLWW,TLCN,sans-serif;font-weight:400;text-transform:uppercase;line-height:1.05}
-.tl-text span.tl-chat{white-space:pre-line;text-align:left;text-wrap:wrap}
+.tl-text{position:absolute;white-space:pre;text-align:center;transform:translate(-50%,-50%);font-family:var(--ff);font-weight:var(--fw);font-size:calc(var(--u,1px)*var(--s,16));line-height:var(--lh);-webkit-text-stroke:.035em currentColor}
+.tl-caps .tl-text{text-transform:uppercase}
+.tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:70px;z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
 .tl-bar[hidden]{display:none}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006}
@@ -60,59 +60,223 @@ origBtn.onclick = () => { original = !original; paint(); };
 
 // --- overlay
 const pct = (v: number, of: number) => `${(v / of) * 100}%`;
-function fit(box: HTMLDivElement, span: HTMLSpanElement) {
-  let lo = 6, hi = 64;
-  while (hi - lo > 0.5) {
-    const mid = (lo + hi) / 2;
-    span.style.fontSize = `${mid}px`;
-    if (span.scrollHeight <= box.clientHeight && span.scrollWidth <= box.clientWidth) lo = mid;
-    else hi = mid;
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const isBubble = (kind: string) => /^(?:speech|thought|shout|whisper)$/.test(kind);
+
+// Canvas widths stand in for the DOM's: layout is computed once per unit and only the font-size scales on resize.
+const WIDTH = new Map<FontId, Map<string, number>>();
+const canvas = document.createElement("canvas").getContext("2d")!;
+function metrics(id: FontId): Metrics {
+  const f = FONTS[id], memo = WIDTH.get(id) ?? WIDTH.set(id, new Map()).get(id)!, spec = `${f.weight} 100px ${f.stack},sans-serif`;
+  const measure = (word: string) => {
+    let w = memo.get(word);
+    if (w === undefined) { canvas.font = spec; w = canvas.measureText(f.caps ? word.toUpperCase() : word).width / 100; memo.set(word, w); }
+    return w;
+  };
+  return { measure, space: measure(" "), lh: f.lh };
+}
+function styleFont(layer: HTMLDivElement) {
+  const f = FONTS[font];
+  layer.classList.toggle("tl-caps", f.caps);
+  layer.style.setProperty("--ff", `${f.stack},sans-serif`);
+  layer.style.setProperty("--fw", String(f.weight));
+  layer.style.setProperty("--lh", String(f.lh));
+}
+// The faces load lazily (first use in the DOM); canvas measures the fallback font until they are in.
+const fontsReady = new Map<FontId, Promise<unknown>>();
+function loadFonts(id: FontId) {
+  const f = FONTS[id], timeout = Promise.withResolvers<void>();
+  setTimeout(timeout.resolve, 3000); // a missing face (AnimeAce and WildWords are optional) must not stall lettering
+  if (!fontsReady.has(id)) fontsReady.set(id, Promise.race([Promise.allSettled(f.stack.split(",").map((face) => document.fonts.load(`${f.weight} 16px ${face}`))), timeout.promise]));
+  return fontsReady.get(id)!;
+}
+
+// Centre and half-extent of where the English may go. The detected bubble box can include a tail or a neighbouring
+// bubble, so the block is centred on the original lettering and only extends as far as the area allows on each side.
+function extent(u: Unit, W: number, H: number, grow: number) {
+  const b = u.box, a = u.area, cx = (b.x1 + b.x2) / 2, cy = (b.y1 + b.y2) / 2;
+  const hw = Math.max((b.x2 - b.x1) / 2, Math.min(cx - a.x1, a.x2 - cx)) * grow, hh = Math.max((b.y2 - b.y1) / 2, Math.min(cy - a.y1, a.y2 - cy)) * grow;
+  return { cx, cy, hw: Math.min(hw, cx, W - cx), hh: Math.min(hh, cy, H - cy) };
+}
+function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): Region {
+  if (u.interior && grow === 1) {
+    const { y0, step, spans } = u.interior;
+    let sw = 0, sx = 0, sy = 0, widest = 0, rows = 0;
+    spans.forEach(([l, r], i) => {
+      if (r <= l) return;
+      sw += r - l; sx += ((r - l) * (l + r)) / 2; sy += (r - l) * (y0 + (i + 0.5) * step);
+      widest = Math.max(widest, r - l); rows++;
+    });
+    if (sw) {
+      // breathing room off the outline, a share of the bubble's smaller side
+      const air = clamp(airShare * Math.min(widest, rows * step), 6, 36);
+      let cx = sx / sw, cy = sy / sw, region = spanRegion(y0, step, spans, cx, cy, air);
+      // A concave/joined interior's centroid can lie outside its spans. Centre in its longest roomy band instead.
+      if (!region.half(cy, cy)) {
+        let start = 0, best = 0;
+        for (let i = 0; i <= spans.length; i++) {
+          if (i < spans.length && spans[i]![1] - spans[i]![0] > widest * 0.6) continue;
+          if (i - start > best) {
+            best = i - start;
+            const [l, r] = spans[(start + i - 1) >> 1]!;
+            cx = clamp(sx / sw, l + air + 1, r - air - 1); cy = y0 + (start + i) * step / 2;
+          }
+          start = i + 1;
+        }
+        region = spanRegion(y0, step, spans, cx, cy, air);
+      }
+      return region;
+    }
   }
-  // Leave breathing room like the source lettering instead of filling every usable pixel.
-  span.style.fontSize = `${lo * (box.dataset.kind === "narration" ? 0.9 : 0.8)}px`;
+  const { cx, cy, hw, hh } = extent(u, W, H, grow);
+  // a speech bubble is an oval whose outline we can't see: letter inside the ellipse inscribed in its area (bigger would
+  // leave rectangular captions, which are labelled speech too). Free text fills a rectangle, inset like the lettering
+  // in a caption box (a snug fit looks cramped and touches the border).
+  if (isBubble(u.kind) && !u.chat) return ellipseRegion(cx, cy, hw * 0.95, hh * 0.95, hw * 0.03);
+  const ax = hw * 0.08, ay = hh * 0.05;
+  return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
+}
+
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; stroke: boolean; at: (size: number) => Layout | null };
+// how far above the chapter's typical size a unit may go, by kind (default 1.5)
+const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
+function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
+  const m = metrics(id), min = Math.max(6, W * 0.011);
+  const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
+  const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
+  const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
+  const items = units.map((u, i) => {
+    const text = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011"); // no line break inside hyphenated names and stutters
+    const sourceLines = u.src.split("\n").filter((l) => l.trim());
+    const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
+    let region = regionOf(u, W, H, 1);
+    // A tall narrow bubble lettered in vertical CJK: its "glyph height" is a column's width or a fragment (6 to 149 px
+    // measured on one page), no basis for a size, and the horizontal English takes the whole interior (the official
+    // releases fill ~70% of its width). Size it from the interior alone.
+    const tall = cjk && isBubble(u.kind) && !u.chat && region.bottom - region.top > 2.6 * region.half(region.cy - 1, region.cy + 1);
+    // scanlators set English about as tall as the source: a line's ink height (glyphH) is the em for CJK but only the
+    // capital height (~0.7 em, set in capitals) for Spanish, so the Latin source gets the larger factor. Tiny readings
+    // (furigana, one-glyph lines) get a floor so they don't shrink the text to a speck.
+    const cap = tall ? W * 0.08 : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? 1.5 : 1.4), floor, W * 0.08) : W * 0.055;
+    // A unit lettered much larger than the page's usual (a shout in big type) is sized from its own glyphs: its ceiling
+    // grows with them and it gets less breathing room, instead of being held to the quiet bubbles' size.
+    const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / 1.2, 1, 1.5) : 1;
+    if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
+    else if (tall) region = regionOf(u, W, H, 1, 0.06); // width is all these have: ~70% of the balloon like the official releases
+    const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= 6;
+    const at = (r: Region) => (s: number) => {
+      const lay = u.chat ? layoutChat(text, m, r, s) : layoutAt(text, m, r, s);
+      // Long dialogue should retain the source's compact central block, not grow into a balloon-filling stack.
+      // Narration is excluded: narrow vertical Japanese captions need their full height for horizontal English.
+      const room = r.bottom - r.top;
+      const blockH = tall ? room * 0.8 : u.glyphH && sourceLines.length >= 2 ? clamp(sourceLines.length * u.glyphH * 1.5, room * 0.35, room * 0.8) : room * 0.75;
+      return longDialogue && lay && lay.h > blockH ? null : lay;
+    };
+    let stroke = !!u.stroke, fit = largest(at(region), min, Math.max(min, cap));
+    // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
+    if (!fit && !u.interior && u.patch && !u.stroke) {
+      const b = u.box;
+      if (!units.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
+        const r = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = largest(at(r), min, Math.max(min, cap));
+        if (f) { region = r; fit = f; }
+      }
+    }
+    fit ??= largest(at(region), 0.1, min)!; // impossible at readable size: keep all text inside the region
+    return { u, text, region, fit, at: at(region), stroke, loud, tall };
+  });
+  // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
+  // width-limited, so a short line in one must not blow up next to them)
+  const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
+  const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
+  const placed = items.map(({ u, region, fit, at, stroke, loud, tall }): Placed => {
+    // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
+    // and caption boxes (one lettering style) barely vary
+    const size = Math.min(fit.size, target * (tall ? 1.3 : (SPREAD[u.kind] ?? 1.5) * loud));
+    // a tall narrow bubble has height to spare but width is its limit, so a smaller size is dearer there
+    const lay = u.chat ? fit : settle(at, size, tall ? 9000 : undefined) ?? fit;
+    return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, stroke, at };
+  });
+  // cramped pages: a block never overprints an earlier one, the later one shrinks instead
+  const rect = (p: Placed) => { const x = p.u.chat ? p.cx : p.cx - p.lay.w / 2; return [x, p.cy - p.lay.h / 2, x + p.lay.w, p.cy + p.lay.h / 2] as const; };
+  const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
+  for (let i = 1; i < placed.length; i++) {
+    for (let j = 0; j < i; j++) {
+      for (let p = placed[i]!, n = 0; n < 8 && !p.u.chat && clash(p, placed[j]!); n++) p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
+    }
+  }
+  return placed;
+}
+
+// The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
+// glyphs in Firefox; shadows leave the fill untouched and look the same everywhere.
+const ring = (color: string) => Array.from({ length: 12 }, (_, i) => `${(0.09 * Math.cos((i * Math.PI) / 6)).toFixed(3)}em ${(0.09 * Math.sin((i * Math.PI) / 6)).toFixed(3)}em ${color}`).join(",");
+const layerUnits = new WeakMap<HTMLDivElement, { units: Unit[]; W: number; H: number }>();
+function lettering(layer: HTMLDivElement) {
+  const { units, W, H } = layerUnits.get(layer)!;
+  layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
+  for (const { u, lay, cx, cy, stroke } of arrange(units, W, H, font)) {
+    const el = document.createElement("div");
+    el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
+    el.textContent = lay.lines.join("\n");
+    el.style.left = pct(cx, W);
+    el.style.top = pct(cy, H);
+    el.style.setProperty("--s", String(lay.size));
+    // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
+    el.style.setProperty("color", `rgb(${u.fg})`, "important");
+    if (stroke) el.style.setProperty("text-shadow", ring(`rgb(${u.bg})`), "important");
+    layer.append(el);
+  }
 }
 function place(img: HTMLImageElement) {
   const l = layers.get(img);
   if (!l) return;
   Object.assign(l.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.offsetWidth}px`, height: `${img.offsetHeight}px` });
-  for (const el of l.querySelectorAll<HTMLDivElement>(".tl-text")) fit(el, el.firstElementChild as HTMLSpanElement);
+  l.style.setProperty("--u", `${img.offsetWidth / img.naturalWidth}px`); // layout is in image pixels: resizing only rescales
 }
 const resized = new ResizeObserver((entries) => { for (const e of entries) place(e.target as HTMLImageElement); });
 
-function render(img: HTMLImageElement, units: Unit[]) {
+/** Returns the unit patch elements (same order as `units`). A pending unit's is empty until `applyPatches` fills it:
+ * the original art shows meanwhile, under the English with its outline. */
+function render(img: HTMLImageElement, units: Unit[]): HTMLDivElement[] {
   const W = img.naturalWidth, H = img.naturalHeight;
   const layer = document.createElement("div");
-  layer.className = `tl-layer${caps ? " tl-caps" : ""}${auto && !paused && !original ? "" : " tl-hidden"}`;
-  for (const u of units) {
+  layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
+  styleFont(layer);
+  const patches = units.map((u) => {
     const patch = document.createElement("div");
     patch.className = "tl-patch";
     Object.assign(patch.style, { left: pct(u.box.x1, W), top: pct(u.box.y1, H), width: pct(u.box.x2 - u.box.x1, W), height: pct(u.box.y2 - u.box.y1, H) });
     if (u.patch) patch.style.backgroundImage = `url("${u.patch}")`;
-    // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
-    else { patch.style.setProperty("background", `rgb(${u.bg})`, "important"); patch.style.borderRadius = "6px"; }
-    const text = document.createElement("div");
-    text.className = "tl-text";
-    text.dataset.kind = u.kind;
-    // centre the English on the original lettering, which sits centred in its bubble; the detected bubble box can
-    // include a tail or a neighbouring bubble, and centring on it pushed text towards the bottom. Clip to the area.
-    const cx = (u.box.x1 + u.box.x2) / 2, cy = (u.box.y1 + u.box.y2) / 2;
-    const hw = Math.max((u.box.x2 - u.box.x1) / 2, Math.min(cx - u.area.x1, u.area.x2 - cx));
-    const hh = Math.max((u.box.y2 - u.box.y1) / 2, Math.min(cy - u.area.y1, u.area.y2 - cy));
-    Object.assign(text.style, { left: pct(cx - hw, W), top: pct(cy - hh, H), width: pct(2 * hw, W), height: pct(2 * hh, H) });
-    const span = document.createElement("span");
-    // no line break inside hyphenated names and stutters ("Seo-" / "a.", "W-" / "what")
-    span.textContent = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011");
-    if (u.chat) span.className = "tl-chat";
-    // a soft outline in the surface color keeps text readable where it spreads past the patch
-    span.style.setProperty("color", `rgb(${u.fg})`, "important");
-    span.style.setProperty("text-shadow", `0 0 2px rgb(${u.bg}),0 0 2px rgb(${u.bg})`, "important");
-    text.append(span);
-    layer.append(patch, text);
-  }
+    else if (u.pending) patch.dataset.pending = "1"; // lets scripted callers (the review harness) wait for the inpainting
+    else solidPatch(patch, u);
+    layer.append(patch);
+    return patch;
+  });
+  layerUnits.set(layer, { units, W, H });
+  lettering(layer); // after every patch: a later unit's patch must not cover an earlier unit's text
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
   place(img);
+  return patches;
+}
+function solidPatch(patch: HTMLDivElement, u: Unit) {
+  patch.style.setProperty("background", `rgb(${u.bg})`, "important");
+  patch.style.borderRadius = "6px";
+}
+/** Fill the pending patches when the background has inpainted them; where it failed, cover the lettering with a solid box. */
+async function applyPatches(img: HTMLImageElement, activePage: string, units: Unit[], patchEls: HTMLDivElement[]) {
+  try {
+    const r = (await browser.runtime.sendMessage({ type: "patches", src: srcOf(img), page: activePage })) as PatchReply;
+    for (const [i, el] of patchEls.entries()) {
+      if (!units[i]!.pending) continue;
+      const patch = r.patches[i];
+      if (patch) el.style.backgroundImage = `url("${patch}")`; else solidPatch(el, units[i]!);
+    }
+  } catch {
+    for (const [i, el] of patchEls.entries()) if (units[i]!.pending) solidPatch(el, units[i]!);
+  }
+  for (const el of patchEls) delete el.dataset.pending;
 }
 
 // --- queue: every second, visible/nearby images first
@@ -144,7 +308,10 @@ async function work(img: HTMLImageElement) {
     }
     if (!img.complete || !img.naturalWidth) await new Promise((res) => img.addEventListener("load", res, { once: true }));
     if (currentPage !== activePage) return;
-    render(img, r.units);
+    await loadFonts(font);
+    if (currentPage !== activePage) return;
+    const patchEls = render(img, r.units);
+    if (r.units.some((u) => u.pending)) void applyPatches(img, activePage, r.units, patchEls); // inpainting finishes after the text is up
     state.set(img, "done");
     done++;
     if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
@@ -190,8 +357,8 @@ browser.storage.onChanged.addListener((changes, area) => {
     paint();
   }
   if (changes.settings) {
-    caps = (changes.settings.newValue as { caps?: boolean } | undefined)?.caps === true;
-    for (const layer of layers.values()) layer.classList.toggle("tl-caps", caps);
+    font = normalize(changes.settings.newValue).font;
+    void loadFonts(font).then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
@@ -201,5 +368,5 @@ browser.storage.local.get([initialKey, "settings"]).then((s) => {
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
     paint();
   }
-  caps = (s.settings as { caps?: boolean } | undefined)?.caps === true;
+  font = normalize(s.settings).font;
 });

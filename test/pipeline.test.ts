@@ -1,8 +1,16 @@
 import { expect, test } from "bun:test";
-import { analyzeImage, type Context, type Env, type Img, type Settings } from "../src/pipeline";
-import { siteKey } from "../src/settings";
+import "fake-indexeddb/auto";
+import { accessToken, login, logout, status } from "../src/chatgpt";
+import { analyzeImage, type Context, type Env, type Img } from "../src/pipeline";
+import { complete } from "../src/providers";
+import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
-const settings: Settings = { orKey: "", clineKey: "test", translator: "cline-pass/test" };
+/** Settings with only the given providers set up (keys); the others have no key. */
+const config = (provider: ProviderId, keys: Partial<Record<ProviderId, string>>, fallback = false): Settings => ({
+  ...DEFAULTS, provider, fallback,
+  providers: Object.fromEntries(PROVIDER_IDS.map((id) => [id, { key: keys[id] ?? "", model: PROVIDERS[id].model }])) as Settings["providers"],
+});
+const settings = config("clinepass", { clinepass: "test" });
 const response = (body: object) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const image = (busy = false): Img => {
   const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4);
@@ -36,7 +44,7 @@ test("pipeline with on-device OCR and translator labels", async () => {
   const run = async (e: Env, img = image(), ctx: Context = { previous: [], glossary: {} }) => (await analyzeImage(e, img)).translate(ctx);
 
   try {
-    // chat: one message per line, handles kept out of the glossary, text box padded 8 px; the page's original text is
+    // chat: one message per line, handles kept out of the glossary; the page's original text is
     // exposed before translation and the given original-text context reaches the translator
     const ctx: Context = { previous: ["이전 페이지"], glossary: {} };
     translated = { items: [{ id: 1, kind: "chat", en: "USER: hello USER2: bye", same_as: null }], glossary_add: { INCOMPETENTE: "not a character" } };
@@ -45,7 +53,7 @@ test("pipeline with on-device OCR and translator labels", async () => {
     const chat = await analysis.translate(ctx);
     expect(previous).toEqual(["이전 페이지"]);
     expect(chat).toHaveLength(1);
-    expect(chat[0]).toMatchObject({ chat: true, en: "USER: hello\nUSER2: bye", box: { x1: 92 } });
+    expect(chat[0]).toMatchObject({ chat: true, en: "USER: hello\nUSER2: bye" });
     expect(ctx.glossary).toEqual({});
 
     // Spanish: the Korean model finds no Hangul, so the Latin model's reading is what gets translated
@@ -53,10 +61,13 @@ test("pipeline with on-device OCR and translator labels", async () => {
     await run(env({ korean: "OYE", latin: "¡OYE!" }));
     expect(sent.map((i) => i.src)).toEqual(["¡OYE!"]);
 
-    // Japanese: no Hangul, and the Japanese model finds kana, so its reading is what gets translated
+    // Japanese: the confidence probe picks the CJK recognizer and kana identify Japanese
     translated = { items: [{ id: 1, kind: "speech", en: "What are you doing?", same_as: null }], glossary_add: {} };
-    await run(env({ korean: "L130?", japanese: "何をしているの？" }));
+    await run(env({ auto: "japanese", korean: "L130?", japanese: "何をしているの？" }));
     expect(sent.map((i) => i.src)).toEqual(["何をしているの？"]);
+    translated = { items: [{ id: 1, kind: "speech", en: "So hot!", same_as: null }], glossary_add: {} };
+    await run(env({ auto: "chinese", korean: "한", chinese: "好热……" }));
+    expect(sent.map((i) => i.src)).toEqual(["好热……"]);
 
     // credits never reach the translator
     translations = 0;
@@ -79,7 +90,7 @@ test("pipeline with on-device OCR and translator labels", async () => {
   }
 });
 
-test("ClinePass limit uses the selected model through OpenRouter only with its key", async () => {
+test("pipeline translates through the default provider and its fallback", async () => {
   const realFetch = globalThis.fetch, realTimeout = globalThis.setTimeout;
   const calls: { url: string; model: string; auth: string }[] = [];
   let status = 429, orKey = "or-key";
@@ -93,20 +104,240 @@ test("ClinePass limit uses the selected model through OpenRouter only with its k
       : new Response(JSON.stringify({ error: { code: status, message: status === 429 ? "Rate limit exceeded" : "Invalid API key" } }), { status });
     return response({ choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "speech", en: "OpenRouter", same_as: null }] }) } }] });
   }) as typeof fetch;
-  const run = async () => (await analyzeImage({ settings: { clineKey: "cline-key", orKey, translator: "cline-pass/deepseek-v4.1-flash" }, detect: freeText, ocr: async () => "안녕", jpeg: async () => "AA==", log() {} }, image())).translate({ previous: [], glossary: {} });
+  const run = async () => (await analyzeImage({ settings: config("clinepass", { clinepass: "cline-key", openrouter: orKey }, orKey !== ""), detect: freeText, ocr: async () => "안녕", jpeg: async () => "AA==", log() {} }, image())).translate({ previous: [], glossary: {} });
+  const viaCline = () => calls.every((c) => c.url.includes("api.cline.bot"));
   try {
-    expect((await run())[0]?.en).toBe("OpenRouter");
-    expect(calls.filter((c) => c.url.includes("openrouter.ai"))).toEqual([{ url: "https://openrouter.ai/api/v1/chat/completions", model: "deepseek/deepseek-v4.1-flash", auth: "Bearer or-key" }]);
+    expect((await run())[0]?.en).toBe("OpenRouter"); // limit → the fallback, with its own model and key
+    expect(calls.filter((c) => c.url.includes("openrouter.ai")).every((c) => c.model === "deepseek/deepseek-v4.1-flash" && c.auth === "Bearer or-key")).toBe(true);
     calls.length = 0; status = 200;
     expect((await run())[0]?.en).toBe("Cline");
-    expect(calls.every((c) => c.url.includes("api.cline.bot"))).toBe(true);
-    calls.length = 0; status = 401;
+    expect(viaCline()).toBe(true);
+    calls.length = 0; status = 401; // a rejected key falls back too
+    expect((await run())[0]?.en).toBe("OpenRouter");
+    calls.length = 0; status = 401; orKey = ""; // nothing to fall back to
     await expect(run()).rejects.toThrow("Invalid API key");
-    expect(calls.every((c) => c.url.includes("api.cline.bot"))).toBe(true);
-    calls.length = 0; status = 429; orKey = "";
+    expect(viaCline()).toBe(true);
+    calls.length = 0; status = 429;
     await expect(run()).rejects.toThrow("Rate limit exceeded");
-    expect(calls.every((c) => c.url.includes("api.cline.bot"))).toBe(true);
+    expect(viaCline()).toBe(true);
   } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout; }
+});
+
+// --- providers: mocked network, no real calls
+type Call = { host: string; path: string; headers: Record<string, string>; body: Record<string, any> };
+const store: Record<string, unknown> = {}; // browser.storage.local (content-script readable: must never keep OAuth tokens)
+let captureUrl: ((d: { url: string; tabId: number }) => { cancel?: boolean }) | undefined, createdTab = 0, openedUrl = "";
+let tabOpened = Promise.withResolvers<void>();
+Object.assign(globalThis, { browser: {
+  storage: { local: {
+    get: async (k: string) => ({ [k]: store[k] }),
+    set: async (items: Record<string, unknown>) => { Object.assign(store, items); },
+    remove: async (k: string | string[]) => { for (const key of [k].flat()) delete store[key]; },
+  } },
+  webRequest: { onBeforeRequest: { addListener: (fn: typeof captureUrl) => { captureUrl = fn; } } },
+  tabs: {
+    create: async (p: { url: string }) => { openedUrl = p.url; queueMicrotask(tabOpened.resolve); return { id: ++createdTab }; },
+    remove: async () => {}, onRemoved: { addListener() {}, removeListener() {} },
+  },
+} });
+async function authDb(value?: object) {
+  const open = Promise.withResolvers<IDBDatabase>();
+  const r = indexedDB.open("translator-auth", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("auth");
+  r.onsuccess = () => open.resolve(r.result);
+  r.onerror = () => open.reject(r.error);
+  const db = await open.promise;
+  const done = Promise.withResolvers<any>();
+  const tx = db.transaction("auth", value ? "readwrite" : "readonly");
+  const req = value ? tx.objectStore("auth").put(value, "chatgpt") : tx.objectStore("auth").get("chatgpt");
+  tx.oncomplete = () => done.resolve(req.result);
+  tx.onabort = () => done.reject(tx.error);
+  return done.promise;
+}
+const completion = (text: string) => response({ choices: [{ message: { content: text } }] });
+const failure = (status: number, message: string) => new Response(JSON.stringify({ error: { message } }), { status });
+const stream = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+
+/** Replaces fetch (and makes backoff instant). Routes answer by host; a request to an unlisted host fails the test. */
+async function withNetwork(routes: Record<string, (call: Call) => Response | Promise<Response>>, run: (calls: Call[]) => Promise<void>) {
+  const realFetch = globalThis.fetch, realTimeout = globalThis.setTimeout, calls: Call[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => realTimeout(fn, (ms ?? 0) >= 60_000 ? ms : 0)) as typeof setTimeout;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(String(url)), raw = init?.body;
+    const call: Call = {
+      host: u.host, path: u.pathname, headers: (init?.headers ?? {}) as Record<string, string>,
+      body: typeof raw === "string" ? JSON.parse(raw) : Object.fromEntries(raw as URLSearchParams),
+    };
+    calls.push(call);
+    const route = routes[u.host];
+    if (!route) throw new Error(`unexpected request to ${u.host}`);
+    return route(call);
+  }) as typeof fetch;
+  try { await run(calls); } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout; }
+}
+const hosts = (calls: Call[]) => [...new Set(calls.map((c) => c.host))]; // in order of first use
+
+test("every provider gets its own endpoint, credentials and request shape", async () => {
+  await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "tok", refresh: "r", expiresAt: Date.now() + 3_600_000 });
+  const keys = { clinepass: "k-cline", openrouter: "k-or" };
+  await withNetwork({
+    "api.cline.bot": () => response({ data: { choices: [{ message: { content: "hello" } }] } }),
+    "openrouter.ai": () => completion("hello"),
+    "api.openai.com": () => stream({ type: "response.output_text.delta", delta: "hel" }, { type: "response.output_text.delta", delta: "lo" }, { type: "response.completed" }),
+  }, async (calls) => {
+    const request = async (id: ProviderId) => {
+      calls.length = 0;
+      expect(await complete(config(id, keys), "sys", "usr", (t) => t)).toBe("hello");
+      expect(hosts(calls)).toHaveLength(1); // the default provider only, even with other keys set
+      return calls[0]!;
+    };
+    expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: "cline-pass/deepseek-v4.1-flash", reasoning: { enabled: false } } });
+    expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash", messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
+    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "openrouter"]); // API-key-only Gemini and Claude are gone
+    expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
+  });
+});
+
+test("a request field the model refuses is dropped and the call still succeeds", async () => {
+  const bodies: Record<string, any>[] = [];
+  await withNetwork({
+    "openrouter.ai": (c) => { bodies.push(c.body); return c.body.reasoning ? failure(400, "Reasoning is mandatory for this model") : completion("ok"); },
+  }, async () => {
+    expect(await complete(config("openrouter", { openrouter: "k" }), "s", "u", (t) => t)).toBe("ok");
+    expect(bodies.some((b) => b.reasoning)).toBe(true);
+    expect(bodies.at(-1)!.reasoning).toBeUndefined();
+  });
+});
+
+test("fallback off fails with the default's error; on tries the other configured providers in order", async () => {
+  await authDb({ hostId: "urn:uuid:x" }); // not signed in: skipped
+  const setUp = { clinepass: "c", openrouter: "o" };
+  const ok = () => completion("OpenRouter says hi");
+  const limited = () => failure(429, "Rate limit exceeded");
+  await withNetwork({ "api.cline.bot": limited, "openrouter.ai": ok }, async (calls) => {
+    await expect(complete(config("clinepass", setUp, false), "s", "u", (t) => t)).rejects.toThrow("Rate limit exceeded");
+    expect(hosts(calls)).toEqual(["api.cline.bot"]);
+    calls.length = 0;
+    // a limit moves on at once; OpenRouter answers
+    expect(await complete(config("clinepass", setUp, true), "s", "u", (t) => t)).toBe("OpenRouter says hi");
+    expect(hosts(calls)).toEqual(["api.cline.bot", "openrouter.ai"]);
+  });
+  await withNetwork({ "api.cline.bot": () => failure(401, "Invalid API key"), "openrouter.ai": ok }, async (calls) => {
+    expect(await complete(config("clinepass", { clinepass: "c", openrouter: "o" }, true), "s", "u", (t) => t)).toBe("OpenRouter says hi"); // rejected key
+    expect(hosts(calls)).toEqual(["api.cline.bot", "openrouter.ai"]);
+  });
+  await withNetwork({ "api.cline.bot": () => failure(400, "model not found"), "openrouter.ai": ok }, async (calls) => {
+    await expect(complete(config("clinepass", { clinepass: "c", openrouter: "o" }, true), "s", "u", (t) => t)).rejects.toThrow("model not found"); // a wrong model id is a bug, not a reason to fall back
+    expect(hosts(calls)).toEqual(["api.cline.bot"]);
+  });
+  await withNetwork({ "api.cline.bot": limited, "openrouter.ai": () => failure(401, "bad or key") }, async () => {
+    await expect(complete(config("clinepass", { clinepass: "c", openrouter: "o" }, true), "s", "u", (t) => t)).rejects.toThrow(/Rate limit exceeded.*bad or key/);
+  });
+  await withNetwork({}, async (calls) => {
+    await expect(complete(config("openrouter", {}, true), "s", "u", (t) => t)).rejects.toThrow("OpenRouter isn't set up");
+    expect(calls).toHaveLength(0);
+  });
+});
+
+test("ChatGPT tokens live in IndexedDB, refresh safely across logout, and guard concurrent login", async () => {
+  const refreshes: string[] = [];
+  let valid = "new";
+  const refreshReached = Promise.withResolvers<void>(), releaseRefresh = Promise.withResolvers<void>();
+  const ask = () => complete(config("chatgpt", {}), "s", "u", (t) => t);
+  await withNetwork({
+    "auth.openai.com": async (c) => {
+      if (c.path.endsWith("/revoke")) return new Response("", { status: 200 });
+      if (c.body.refresh_token === "slow") { refreshReached.resolve(); await releaseRefresh.promise; }
+      if (c.body.refresh_token === "dead") return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+      refreshes.push(c.body.refresh_token);
+      return response({ access_token: valid, refresh_token: `r${refreshes.length + 1}`, expires_in: 3600 });
+    },
+    "api.openai.com": (c) => c.headers.Authorization === `Bearer ${valid}`
+      ? stream({ type: "response.output_text.delta", delta: "hi" }, { type: "response.completed" }) : failure(401, "invalid_jwt"),
+  }, async () => {
+    await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "old", refresh: "r1", expiresAt: Date.now() - 1 });
+    expect(store.chatgpt).toBeUndefined();
+    expect(await ask()).toBe("hi");
+    expect(refreshes).toEqual(["r1"]);
+    expect(await authDb()).toMatchObject({ access: "new", refresh: "r2" }); // stored in IndexedDB, never storage.local
+    expect(store.chatgpt).toBeUndefined();
+    expect(store.chatgptSignedIn).toBe(true);
+    expect(await ask()).toBe("hi"); // still valid: no refresh
+    expect(refreshes).toHaveLength(1);
+    valid = "newer"; // the server dropped the token early: one forced refresh, then the call is retried
+    expect(await ask()).toBe("hi");
+    expect(refreshes).toEqual(["r1", "r2"]);
+
+    // Stale refresh in flight when logout runs must not restore the signed-out session.
+    await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "old", refresh: "slow", expiresAt: Date.now() - 1 });
+    const stale = accessToken(true);
+    await refreshReached.promise;
+    await logout();
+    releaseRefresh.resolve();
+    await expect(stale).rejects.toThrow("session changed");
+    expect((await status()).signedIn).toBe(false);
+
+    await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "old", refresh: "dead", expiresAt: Date.now() - 1 });
+    await expect(ask()).rejects.toThrow("sign in again");
+    expect(await authDb()).toEqual({ hostId: "urn:uuid:x", clientId: "oaiapp_x" });
+    await expect(ask()).rejects.toThrow("isn't set up"); // signed out until the next sign-in
+
+    // Concurrent login() is rejected synchronously before opening a second tab.
+    tabOpened = Promise.withResolvers<void>();
+    const firstLogin = login().catch((e: Error) => e.message);
+    await expect(login()).rejects.toThrow("already open");
+    await tabOpened.promise;
+    const redirectUri = new URL(openedUrl).searchParams.get("redirect_uri")!;
+    captureUrl!({ url: `${redirectUri}?error=access_denied`, tabId: createdTab });
+    expect(await firstLogin).toBe("Sign-in was cancelled");
+  });
+});
+
+test("refusal-only or empty completions fail instead of caching an empty translation", async () => {
+  await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "tok", refresh: "r", expiresAt: Date.now() + 3_600_000 });
+  await withNetwork({
+    "api.openai.com": () => stream({ type: "response.refusal.delta", delta: "I cannot translate that." }, { type: "response.completed" }),
+    "openrouter.ai": () => completion('{"items":[{"id":1,"kind":"speech","en":"Recovered","same_as":null}]}'),
+  }, async () => {
+    const env = (fallback: boolean): Env => ({
+      settings: config("chatgpt", { openrouter: "or-key" }, fallback),
+      detect: freeText, ocr: async () => "안녕", jpeg: async () => "AA==", log() {},
+    });
+    await expect((await analyzeImage(env(false), image())).translate({ previous: [], glossary: {} })).rejects.toThrow("I cannot translate that.");
+    const units = await (await analyzeImage(env(true), image())).translate({ previous: [], glossary: {} });
+    expect(units[0]?.en).toBe("Recovered");
+  });
+});
+
+test("old settings migrate to ClinePass with OpenRouter as fallback; the cache tag follows provider and model", () => {
+  const old = normalize({ orKey: "or", clineKey: "cl", translator: "cline-pass/deepseek-v4.1-flash", caps: true });
+  expect(old).toMatchObject({
+    provider: "clinepass", fallback: true, font: "scanlation",
+    providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" }, openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } },
+  });
+  expect(normalize({ orKey: "", clineKey: "cl", translator: "whatever" })).toMatchObject({ provider: "clinepass", fallback: false });
+  expect(normalize(old)).toEqual(old); // the new shape is stable
+  expect(normalize("junk")).toEqual(DEFAULTS);
+  expect(DEFAULTS.font).toBe("scanlation"); // no __WILD_WORDS__ define under bun test: a PERSONAL_BUILD=1 build defaults to "wildwords"
+  // the old `caps` boolean → a font; false was only the old default, so it takes the new one; a stored font wins over it
+  expect(normalize({ provider: "chatgpt", caps: false }).font).toBe("scanlation");
+  expect(normalize({ provider: "chatgpt", caps: true }).font).toBe("scanlation");
+  expect(normalize({ font: "wildwords" }).font).toBe("scanlation"); // this build doesn't bundle Wild Words
+  expect(normalize({ font: "boogaloo", caps: true }).font).toBe("boogaloo");
+  expect(normalize({ font: "nope" }).font).toBe("scanlation");
+  // removed API-key-only providers: the saved default falls back to the build's default and their configs are dropped
+  const dropped = normalize({ provider: "gemini", providers: { gemini: { key: "g", model: "m" }, claude: { key: "k", model: "m" }, openrouter: { key: "or", model: "" } } });
+  expect(dropped.provider).toBe(DEFAULTS.provider);
+  expect(Object.keys(dropped.providers)).toEqual([...PROVIDER_IDS]);
+  expect(dropped.providers.openrouter).toEqual({ key: "or", model: "deepseek/deepseek-v4.1-flash" });
+  const withFallback = config("chatgpt", { openrouter: "secret-a" }, true);
+  const renamedFallback = { ...withFallback, providers: { ...withFallback.providers, openrouter: { key: "secret-a", model: "google/gemini-3.5-flash-lite" } } };
+  const rekeyedFallback = { ...withFallback, providers: { ...withFallback.providers, openrouter: { key: "secret-b", model: withFallback.providers.openrouter.model } } };
+  expect(modelTag(withFallback)).not.toBe(modelTag(renamedFallback)); // fallback model participates in cache identity
+  expect(modelTag(withFallback)).toBe(modelTag(rekeyedFallback)); // API keys never enter cache keys
+  expect(modelTag(withFallback)).not.toContain("secret");
+  const tags = [old, config("openrouter", {}), { ...old, providers: { ...old.providers, clinepass: { key: "cl", model: "cline-pass/other" } } }].map(modelTag);
+  expect(new Set(tags).size).toBe(3);
 });
 
 

@@ -1,0 +1,35 @@
+AOT inpainting model
+
+Original checkpoint: inpainting.ckpt, provided by zyddnys
+https://github.com/zyddnys/manga-image-translator/releases/tag/beta-0.3
+SHA-256: 878d541c68648969bc1b042a6e997f3a58e49b6c07c5636ad55130736977149f
+ONNX conversion by ogkalu: https://huggingface.co/ogkalu/aot-inpainting
+Upstream aot.onnx SHA-256: ffd39ed8e2a275869d3b49180d030f0d8b8b9c2c20ed0e099ecd207201f0eada
+The bundled version stores weights in FP16 with casts to FP32 for inference.
+
+Author's explicit grant for inpainting.ckpt (2023-08-28):
+https://github.com/zyddnys/manga-image-translator/issues/444#issuecomment-1694864040
+This application uses models provided by zyddnys.
+
+Modified MIT License
+
+Software Copyright (c) 2019 zyddnys
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+The above copyright notice and this permission notice need not be included
+with content created by the Software.
+Any software that uses models governed under this license must state that it uses models provided by zyddnys.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.

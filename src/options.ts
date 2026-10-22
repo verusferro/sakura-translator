@@ -1,44 +1,160 @@
+// Options page and (on Android) the browser-action popup. Every change saves itself; the background page owns
+// ChatGPT sign-in and the Test call, so tokens never reach this page.
 import "./ext";
-import { DEFAULTS, TRANSLATORS, siteKey } from "./settings";
+import type { Msg, OptionsReply } from "./ext";
+import { FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
 
-const input = (id: string) => document.getElementById(id) as HTMLInputElement;
-const model = document.getElementById("translator") as HTMLSelectElement;
-for (const [id, [label]] of Object.entries(TRANSLATORS)) model.add(new Option(label, id));
-const enabled = input("enabled");
-const error = document.getElementById("error")!;
-let enabledKey: string | undefined;
-let errorKey: string | undefined;
+const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
+const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $("model"), enabled = $("enabled");
+const ask = (msg: Msg) => browser.runtime.sendMessage(msg) as Promise<OptionsReply>;
+const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error ? e.message : e) });
+
+for (const id of PROVIDER_IDS) provider.add(new Option(PROVIDERS[id].label, id));
+
+let s: Settings = normalize(undefined);
+let signedIn = false, liveModels: string[] = [];
+let enabledKey: string | undefined, errorKey: string | undefined;
+
+// --- saving: every edit persists immediately so closing the popup cannot drop a pending change
+let shown = 0;
+async function save() {
+  await browser.storage.local.set({ settings: s });
+  $("saved").classList.add("on");
+  const mine = ++shown;
+  setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
+}
+const commit = () => { void save(); };
+
+// --- translator card
+function render() {
+  const id = s.provider, info = PROVIDERS[id];
+  provider.value = id;
+  $("chatgpt").hidden = id !== "chatgpt";
+  $("keyed").hidden = id === "chatgpt";
+  key.value = s.providers[id].key;
+  model.value = s.providers[id].model;
+  model.placeholder = info.model;
+  $("key-label").textContent = `${info.label} key`;
+  const link = document.createElement("a");
+  if (info.keyUrl) { link.href = info.keyUrl; link.target = "_blank"; link.rel = "noopener"; link.textContent = new URL(info.keyUrl).hostname; }
+  $("key-hint").replaceChildren("Get a key at ", link);
+  $("key-hint").hidden = !info.keyUrl;
+  $("models").replaceChildren(...(id === "chatgpt" && liveModels.length ? liveModels : info.models).map((m) => new Option(m)));
+  $("result").textContent = "";
+  hint();
+}
+function hint() {
+  const others = PROVIDER_IDS.filter((id) => id !== s.provider && (id === "chatgpt" ? signedIn : s.providers[id].key !== ""));
+  const label = PROVIDERS[s.provider].label;
+  $("fallback-hint").textContent = others.length
+    ? `If ${label} hits a limit or fails, it tries ${others.map((id) => PROVIDERS[id].label).join(", then ")}.`
+    : `If ${label} hits a limit or fails, it tries your other providers. None is set up yet: pick one above and add its key.`;
+}
+
+async function refreshChatgpt() {
+  const r = await ask({ type: "chatgpt", op: "status" }).catch(failed);
+  signedIn = r.signedIn === true;
+  $("who").textContent = signedIn ? `Signed in${r.email ? ` as ${r.email}` : ""}` : "Not signed in";
+  $("who").classList.toggle("in", signedIn);
+  $("login").hidden = signedIn;
+  $("logout").hidden = !signedIn;
+  hint();
+  if (signedIn && s.provider === "chatgpt") {
+    const m = await ask({ type: "chatgpt", op: "models" }).catch(failed);
+    if (m.models?.length) { liveModels = m.models; render(); }
+  }
+}
+function message(el: HTMLElement, text: string, kind?: "ok" | "bad") {
+  el.textContent = text;
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("bad", kind === "bad");
+}
+
+provider.onchange = () => { s.provider = provider.value as ProviderId; render(); commit(); if (s.provider === "chatgpt") void refreshChatgpt(); };
+key.oninput = () => { s.providers[s.provider].key = key.value.trim(); hint(); commit(); };
+model.oninput = () => { s.providers[s.provider].model = model.value.trim(); commit(); }; // empty → the default (see normalize)
+$("show").onclick = () => { key.type = key.type === "password" ? "text" : "password"; $("show").textContent = key.type === "password" ? "Show" : "Hide"; };
+$("fallback").onchange = () => { s.fallback = $("fallback").checked; commit(); };
+$("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
+
+// --- display: one radio per font, each previewed in its own face (a <select> can't style its options on Android)
+document.head.append(Object.assign(document.createElement("style"), {
+  textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
+}));
+async function renderFonts() {
+  // Anime Ace ships only in a personal build with your own copy; Wild Words is in FONT_IDS only when the build bundles it (see settings.ts)
+  const animeAce = await fetch(`fonts/${FACES.TLAA!.file}`).then((r) => r.ok, () => false);
+  $("fonts").replaceChildren(...FONT_IDS.map((id) => {
+    const f = FONTS[id];
+    const label = document.createElement("label"), input = document.createElement("input"), text = document.createElement("span");
+    const name = document.createElement("b"), sample = document.createElement("span");
+    label.className = "font";
+    Object.assign(input, { type: "radio", name: "font", value: id, checked: id === s.font });
+    name.textContent = id === "scanlation" ? `Official look (${animeAce ? "Anime Ace" : "Bubblegum Sans"})` : f.label;
+    sample.className = "sample";
+    sample.textContent = "Wait a sec? A huge rock monster…";
+    sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
+    text.append(name, sample);
+    label.append(input, text);
+    return label;
+  }));
+}
+
+$("login").onclick = async () => {
+  $("login").disabled = true;
+  message($("login-msg"), "Finish signing in in the tab that just opened. This page updates when you're done.");
+  const r = await ask({ type: "chatgpt", op: "login" }).catch(failed);
+  $("login").disabled = false;
+  message($("login-msg"), r.error ?? "", r.error ? "bad" : undefined);
+  await refreshChatgpt();
+};
+$("logout").onclick = async () => {
+  const r = await ask({ type: "chatgpt", op: "logout" }).catch(failed);
+  message($("login-msg"), r.error ?? "", r.error ? "bad" : undefined);
+  await refreshChatgpt();
+};
+$("test").onclick = async () => {
+  $("test").disabled = true;
+  message($("result"), "Testing…");
+  await save();
+  const r = await ask({ type: "test", provider: s.provider }).catch(failed);
+  message($("result"), r.error ?? `Works: ${((r.ms ?? 0) / 1000).toFixed(1)} s, "${r.text}"`, r.error ? "bad" : "ok");
+  $("test").disabled = false;
+};
+
+// --- this site (the permission is per host; the last error is the one the content script stored for this page)
+const error = $("error");
+const showError = (text: string) => { error.textContent = text; error.hidden = !text; };
 
 async function load() {
   // Android may not return a currentWindow. The tabs permission lets its popup read the active URL.
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   const tab = tabs[0]?.url ? tabs[0] : (await browser.tabs.query({ active: true }))[0];
   if (tab?.url && /^https?:/.test(tab.url)) {
-    const url = new URL(tab.url);
     enabledKey = siteKey(tab.url);
-    errorKey = `error:${tab.url.split('#')[0]}`;
-    document.getElementById("site")!.textContent = `On ${url.hostname} (all pages)`;
+    errorKey = `error:${tab.url.split("#")[0]}`;
+    $("site").textContent = `On ${new URL(tab.url).hostname}`;
+    $("site-hint").textContent = "Translate manhwa on every page of this site.";
     enabled.disabled = false;
   }
-  const data = await browser.storage.local.get(enabledKey ? ['settings', enabledKey, errorKey!] : ['settings']);
-  const s = { ...DEFAULTS, caps: false, ...(data.settings as object | undefined) };
-  input("orKey").value = s.orKey;
-  input("clineKey").value = s.clineKey;
-  model.value = Object.hasOwn(TRANSLATORS, s.translator) ? s.translator : DEFAULTS.translator;
-  input("caps").checked = s.caps;
-  if (enabledKey) { enabled.checked = data[enabledKey] === true; error.textContent = String(data[errorKey!] || ''); }
+  const data = await browser.storage.local.get(enabledKey ? ["settings", enabledKey, errorKey!] : ["settings"]);
+  s = normalize(data.settings);
+  $("fallback").checked = s.fallback;
+  await renderFonts();
+  render();
+  if (enabledKey) { enabled.checked = data[enabledKey] === true; showError(String(data[errorKey!] || "")); }
+  await refreshChatgpt();
 }
-void load().catch((e) => { error.textContent = String(e); });
+void load().catch((e) => showError(String(e)));
+
 enabled.onchange = async () => {
   if (!enabledKey) return;
-  await browser.storage.local.set({ [enabledKey]: enabled.checked, [errorKey!]: '' });
-  error.textContent = "";
+  await browser.storage.local.set({ [enabledKey]: enabled.checked, [errorKey!]: "" });
+  showError("");
 };
 browser.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey].newValue === true;
-  if (area === 'local' && errorKey && changes[errorKey]) error.textContent = String(changes[errorKey]?.newValue || '');
+  if (area !== "local") return;
+  if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
+  if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
+  if (changes.chatgpt || changes.chatgptSignedIn) void refreshChatgpt();
 });
-document.getElementById("save")!.onclick = async () => {
-  await browser.storage.local.set({ settings: { caps: input("caps").checked, orKey: input("orKey").value.trim(), clineKey: input("clineKey").value.trim(), translator: model.value } });
-  document.getElementById("msg")!.textContent = "Saved. Reload the reader page to use the new model.";
-};

@@ -10,6 +10,7 @@ models/
 
 # commercial fonts (personal copy) and spike artifacts
 fonts/WildWords-*
+fonts/AnimeAce-*
 spike/out
 
 # code coverage
@@ -41,3 +42,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 translated/
 spike/ocr/
 signed/
+
+# local test corpus (copyrighted pages, never commit)
+fixtures/

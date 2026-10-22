@@ -1,18 +1,107 @@
-import type { Settings } from "./pipeline";
-
-// Build-time constant: your .env keys when built with BAKE_KEYS=1 (personal builds only), else empty strings.
+// Build-time constants: your .env keys when built with BAKE_KEYS=1 (personal builds only), else empty strings; and whether
+// this build bundles Wild Words (PERSONAL_BUILD=1 with your own fonts/WildWords-Roman.ttf), decided in build.ts.
 declare const __BAKED_KEYS__: { orKey: string; clineKey: string };
+declare const __WILD_WORDS__: boolean;
+const baked = typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" } : __BAKED_KEYS__;
+const wildWords = typeof __WILD_WORDS__ !== "undefined" && __WILD_WORDS__;
 
-export const DEFAULTS: Settings = {
-  ...(typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" } : __BAKED_KEYS__),
-  translator: "cline-pass/deepseek-v4.1-flash",
+/** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. */
+export const PROVIDER_IDS = ["chatgpt", "clinepass", "openrouter"] as const;
+export type ProviderId = (typeof PROVIDER_IDS)[number];
+/** @font-face names → file under fonts/. AnimeAce and WildWords are commercial: only a PERSONAL_BUILD=1 build with your own copy has them (see build.ts). */
+// Bubblegum Sans draws "~" as a hyphen-like dash, so its range stops short of it and "~" comes from the next face in the stack.
+export const FACES: Record<string, { file: string; weight: number; range?: string }> = {
+  TLCN: { file: "ComicNeue-Bold.woff2", weight: 700 }, TLBG: { file: "BubblegumSans-Regular.woff2", weight: 400, range: "U+0-7D,U+7F-10FFFF" },
+  TLBO: { file: "Boogaloo-Regular.woff2", weight: 400 }, TLPH: { file: "PatrickHand-Regular.woff2", weight: 400 },
+  TLAA: { file: "AnimeAce-Regular.ttf", weight: 400 }, TLWW: { file: "WildWords-Roman.ttf", weight: 400 },
+};
+export const faceCss = (name: string, url: string) => `@font-face{font-family:${name};font-weight:${FACES[name]!.weight};src:url(${url});${FACES[name]!.range ? `unicode-range:${FACES[name]!.range}` : ""}}`;
+/**
+ * Lettering fonts. `stack` is tried in order, so the personal-only faces fall back to a bundled one. `lh` is the line-height ratio
+ * the layout breaks lines for. scanlation = the look of the official English release (Blambot Anime Ace, ALL CAPS); its fallback
+ * is Bubblegum Sans, the closest free (OFL) face we tested. Wild Words' lowercase letters are alternate capital glyphs, so
+ * `caps` is false for it: the translation is set as written, never forced to uppercase.
+ */
+export const FONTS = {
+  scanlation: { label: "Official look", stack: "TLAA,TLBG,TLPH", caps: true, weight: 400, lh: 1.05 },
+  boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 1.05 },
+  patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 1.05 },
+  comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 1.1 },
+  wildwords: { label: "Wild Words", stack: "TLWW", caps: false, weight: 400, lh: 1.05 },
+} as const;
+export type FontId = keyof typeof FONTS;
+/** The fonts this build offers: Wild Words only when it is bundled (its stack has no fallback, so it can never render as lowercase Bubblegum Sans). */
+export const FONT_IDS = (Object.keys(FONTS) as FontId[]).filter((id) => id !== "wildwords" || wildWords);
+
+export type ProviderConfig = { key: string; model: string };
+export type Settings = {
+  /** the provider every translation starts with */
+  provider: ProviderId;
+  /** when the default fails (limit, quota, auth, network), try the other configured providers in PROVIDER_IDS order */
+  fallback: boolean;
+  /** lettering font (read by the content script) */
+  font: FontId;
+  /** `key` is unused for chatgpt: its tokens come from "Sign in with ChatGPT" and live under the `chatgpt` storage key */
+  providers: Record<ProviderId, ProviderConfig>;
 };
 
-// ClinePass model → [popup label, equivalent OpenRouter model for quota fallback].
-// Bench (60 OCR lines + traps): the other ClinePass models were slower, pricier, or refused reasoning-off. DeepSeek stays.
-export const TRANSLATORS = {
-  "cline-pass/deepseek-v4.1-flash": ["DeepSeek V4.1 Flash", "deepseek/deepseek-v4.1-flash"],
-} as const;
+type Info = { label: string; model: string; models: string[]; keyUrl?: string };
+/** Display names, default (fast) models, a few suggestions for the model field, and where to get a key. */
+export const PROVIDERS: Record<ProviderId, Info> = {
+  chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: ["gpt-6-luna", "gpt-6-luna-fast", "gpt-6.1-sol"] },
+  // The other ClinePass models were slower, pricier, or refused reasoning-off (60 OCR lines + traps bench). DeepSeek stays.
+  clinepass: { label: "ClinePass", model: "cline-pass/deepseek-v4.1-flash", models: ["cline-pass/deepseek-v4.1-flash"], keyUrl: "https://cline.bot" },
+  openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash", models: ["deepseek/deepseek-v4.1-flash", "google/gemini-3.5-flash-lite", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna"], keyUrl: "https://openrouter.ai/keys" },
+};
+
+const model = (id: ProviderId) => PROVIDERS[id].model;
+export const DEFAULTS: Settings = {
+  // a personal build with a baked ClinePass key keeps working out of the box
+  provider: baked.clineKey ? "clinepass" : "chatgpt",
+  fallback: baked.orKey !== "",
+  font: wildWords ? "wildwords" : "scanlation",
+  providers: {
+    chatgpt: { key: "", model: model("chatgpt") },
+    clinepass: { key: baked.clineKey, model: model("clinepass") },
+    openrouter: { key: baked.orKey, model: model("openrouter") },
+  },
+};
+
+type Stored = Partial<{ [K in keyof Settings]: unknown }> & { caps?: unknown; orKey?: unknown; clineKey?: unknown; translator?: unknown };
+const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback);
+
+/**
+ * Saved settings → a complete Settings: fills gaps with DEFAULTS and migrates the pre-providers shape
+ * ({orKey, clineKey, translator}) — ClinePass stays the default, OpenRouter becomes the fallback if it had a key.
+ */
+export function normalize(saved: unknown): Settings {
+  const s = (saved && typeof saved === "object" ? saved : {}) as Stored;
+  if (!("providers" in s) && ("orKey" in s || "clineKey" in s || "translator" in s)) {
+    return normalize({
+      provider: "clinepass", fallback: text(s.orKey, "") !== "", caps: s.caps,
+      providers: { clinepass: { key: s.clineKey }, openrouter: { key: s.orKey } },
+    });
+  }
+  const given = (s.providers && typeof s.providers === "object" ? s.providers : {}) as Record<string, Partial<ProviderConfig> | undefined>;
+  const providers = Object.fromEntries(PROVIDER_IDS.map((id) => [id, {
+    key: typeof given[id]?.key === "string" ? given[id]!.key!.trim() : DEFAULTS.providers[id].key,
+    model: text(given[id]?.model, model(id)),
+  }])) as Settings["providers"];
+  return {
+    provider: PROVIDER_IDS.find((id) => id === s.provider) ?? DEFAULTS.provider,
+    fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
+    // a saved font this build doesn't have (Wild Words in a public build) → the default. The old `caps` boolean: true was Wild Words
+    // ALL CAPS (Official look without it); false was just the old default, so it takes the new one
+    font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
+    providers,
+  };
+}
+
+/** Cache identity includes every enabled fallback model, never credentials. */
+export const modelTag = (s: Settings) => JSON.stringify([
+  s.provider, s.providers[s.provider].model, s.fallback,
+  ...(s.fallback ? PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => [id, s.providers[id].model]) : []),
+]);
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.
 export const siteKey = (url: string) => `site:${new URL(url).hostname.replace(/^www\./, '')}`;

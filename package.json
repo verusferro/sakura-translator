@@ -6,7 +6,9 @@
     "sign": "bun build.ts && set -a && . ./.env && set +a && npm exec -y -- web-ext@8 sign --source-dir dist --channel unlisted --artifacts-dir signed --api-key \"$JWT_issuer\" --api-secret \"$JWT_secret\""
   },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "latest",
+    "fake-indexeddb": "^6.2.6",
+    "puppeteer-core": "^25.16.0"
   },
   "peerDependencies": {
     "typescript": "^5"

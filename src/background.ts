@@ -1,45 +1,68 @@
 // Persistent background: fetch and translate images, cache results by model, and keep per-series context.
 import "./ext";
-import type { Msg, TranslateReply } from "./ext";
-import { analyzeImage, type Context, type Env, type Img, type Settings, type Unit } from "./pipeline";
-import { DEFAULTS, TRANSLATORS } from "./settings";
+import type { Msg, OptionsReply, PatchReply, TranslateReply } from "./ext";
+import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
+import { login, logout, models, status } from "./chatgpt";
+import { ping, usable } from "./providers";
+import { modelTag, normalize, PROVIDERS } from "./settings";
+import { series } from "./series";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 36; // bump when the pipeline output changes
-// Worker pool for detection and OCR: a page's tiles and bubbles run in parallel (one detector took 2.4–3 s per
-// 2500 px page, one tile at a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no
-// faster on a 6-core CPU.
-const WORKERS = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
-type Slot = { worker: Worker; busy: number };
-const pending = new Map<number, [(r: any) => void, (e: Error) => void]>();
-let pool: Promise<Slot[]> | null = null, nextId = 0;
-const workers = () =>
-  (pool ??= fetch(browser.runtime.getURL("models/detector.onnx")).then((r) => r.arrayBuffer()).then((model) =>
-    Array.from({ length: WORKERS }, () => {
-      const slot: Slot = { worker: new Worker(browser.runtime.getURL("detector-worker.js"), { type: "module" }), busy: 0 };
-      slot.worker.onmessage = (e) => {
-        const p = pending.get(e.data.id);
-        pending.delete(e.data.id);
-        slot.busy--;
-        if (e.data.error) p?.[1](new Error(e.data.error)); else p?.[0](e.data);
-      };
-      // a worker that fails to load would leave every request waiting forever
-      slot.worker.onerror = (e) => { for (const [, [, reject]] of pending) reject(new Error(`detector worker: ${e.message}`)); pending.clear(); };
-      const copy = model.slice(0);
-      slot.worker.postMessage({ model: new Uint8Array(copy), wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/") }, [copy]);
-      return slot;
-    })));
-async function run<T>(msg: object, transfer: Transferable[]): Promise<T> {
-  const slot = (await workers()).reduce((a, b) => (b.busy < a.busy ? b : a));
-  slot.busy++;
-  const id = nextId++;
-  return new Promise((resolve, reject) => {
-    pending.set(id, [resolve, reject]);
+const CACHE_VERSION = 38; // bump when the pipeline output changes
+// Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
+// SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
+// starts `eager` workers up front and grows to `size` only while every worker is busy.
+type Slot = { worker: Worker; busy: number; pending: Map<number, { resolve(r: never): void; reject(e: Error): void }> };
+function pool(script: string, modelFile: string, size: number, init: object, eager = size) {
+  let model: Promise<ArrayBuffer> | null = null, nextId = 0;
+  const slots: Slot[] = [];
+  const load = () => (model ??= fetch(browser.runtime.getURL(modelFile)).then((r) => r.arrayBuffer()));
+  const spawn = (bytes: ArrayBuffer): Slot => {
+    const slot: Slot = { worker: new Worker(browser.runtime.getURL(script), { type: "module" }), busy: 0, pending: new Map() };
+    slot.worker.onmessage = (e: MessageEvent<{ id: number; error?: string }>) => {
+      const p = slot.pending.get(e.data.id);
+      slot.pending.delete(e.data.id);
+      slot.busy--;
+      if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data as never);
+    };
+    // a worker that fails to load would leave every request waiting forever
+    slot.worker.onerror = (e) => { for (const p of slot.pending.values()) p.reject(new Error(`${script}: ${e.message}`)); slot.pending.clear(); };
+    const copy = bytes.slice(0);
+    slot.worker.postMessage({ model: new Uint8Array(copy), ...init }, [copy]);
+    slots.push(slot);
+    return slot;
+  };
+  const start = async (n = eager) => {
+    const bytes = await load();
+    while (slots.length < Math.max(1, n)) spawn(bytes);
+  };
+  const run = async <T>(msg: object, transfer: Transferable[]): Promise<T> => {
+    await start();
+    let slot = slots.reduce((a, b) => (b.busy < a.busy ? b : a));
+    if (slot.busy > 0 && slots.length < size) {
+      const bytes = await load();
+      if (slots.length < size) slot = spawn(bytes);
+    }
+    slot.busy++;
+    const id = nextId++, { promise, resolve, reject } = Promise.withResolvers<T>();
+    slot.pending.set(id, { resolve, reject });
     slot.worker.postMessage({ id, ...msg }, transfer);
-  });
+    return promise;
+  };
+  return { start, run };
 }
-const detect: Env["detect"] = (chw, w, h) => run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => run<{ text: string }>({ ocr: img, lang }, [img.data.buffer]).then((r) => r.text);
+// Detection and OCR: a page's tiles and bubbles run in parallel (one detector took 2.4–3 s per 2500 px page, one tile at
+// a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no faster on a 6-core CPU.
+const WORKERS = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
+const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, { wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/") });
+const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
+const ocr: Env["ocr"] = (img, lang) => detectors.run<{ text: string }>({ ocr: img, lang }, [img.data.buffer]).then((r) => r.text);
+// Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
+// a phone. One is started when a site is enabled or its first image arrives (the model load overlaps detection); the
+// second only while both would be busy.
+const android = /Android/i.test(navigator.userAgent);
+const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", android ? 1 : 2, { wasmPaths: browser.runtime.getURL("ort/") }, 0);
+const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
 
 /** fetch with exponential backoff + jitter on network errors and 5xx (the manhwa site's Cloudflare 520s) */
 async function get(url: string, tries = 6): Promise<Response> {
@@ -64,11 +87,12 @@ let detecting: Promise<unknown> = Promise.resolve(); // analyses queue up so one
  * is the original text of everything analysed before it (analyses finish in request order), so translations run in
  * parallel instead of waiting for the previous page's English.
  */
-async function translateUrl(url: string, env: Env, context: Promise<Context>): Promise<Unit[]> {
+/** `patches`: once the units are returned, the inpainted patch of each `pending` unit by index (null = it failed). */
+async function translateUrl(url: string, env: Env, context: Promise<Context>): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
   const bmp = await createImageBitmap(await (await get(url)).blob());
   const H = bmp.height; // read after close() below would be 0
   // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
-  const windows: { top: number; height: number; units: Promise<Unit[]> }[] = [];
+  const windows: { top: number; height: number; units: Promise<Unit[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
   try {
     for (let top = 0; ; top += WINDOW - OVERLAP) {
       const height = Math.min(WINDOW, bmp.height - top);
@@ -78,24 +102,33 @@ async function translateUrl(url: string, env: Env, context: Promise<Context>): P
       const data = cx.getImageData(0, 0, bmp.width, height);
       cv.width = cv.height = 1;
       const analysis = detecting.then(async () => {
-        const [a, ctx] = await Promise.all([analyzeImage(env, data), context]);
+        const ctx = await context;
+        const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
+        ctx.lang = a.lang;
         const previous = ctx.previous.slice(-40);
         ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
-        return () => a.translate({ previous, glossary: ctx.glossary });
+        return { translate: () => a.translate({ previous, glossary: ctx.glossary }), patches: () => a.patches() };
       });
       detecting = analysis.catch(() => undefined);
-      windows.push({ top, height, units: analysis.then((translate) => translate()) });
+      windows.push({ top, height, units: analysis.then((a) => a.translate()), patches: () => analysis.then((a) => a.patches()) });
       if (top + height >= bmp.height) break;
     }
   } finally { bmp.close(); }
-  const units: Unit[] = [];
-  for (const { top, height, units: local } of windows) {
+  const units: Unit[] = [], owners: [number, number][] = []; // owners: window index and index in its own units
+  for (const [w, { top, height, units: local }] of windows.entries()) {
     const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
-    for (const u of await local)
-      if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to)
-        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top } });
+    for (const [i, u] of (await local).entries())
+      if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to) {
+        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top } });
+        owners.push([w, i]);
+      }
   }
-  return units;
+  const patches = Promise.all(windows.map((w) => w.patches())).then((byWindow) => {
+    const out: Record<number, string | null> = {};
+    for (const [c, [w, i]] of owners.entries()) if (units[c]!.pending) out[c] = byWindow[w]![i] ?? null;
+    return out;
+  });
+  return { units, patches };
 }
 
 async function jpeg(img: Img, b: Box): Promise<string> {
@@ -110,8 +143,6 @@ async function jpeg(img: Img, b: Box): Promise<string> {
   return btoa(s);
 }
 
-/** Series key: the page URL without its last path segment (…/webtoon/<slug>/chapter-12 → …/webtoon/<slug>). */
-const series = (page: string) => { const u = new URL(page); return u.origin + u.pathname.replace(/\/[^/]*\/?$/, ""); };
 // per-series context, loaded once and shared, so glossary entries from parallel translations land in one object
 const contexts = new Map<string, Promise<Context>>();
 const contextOf = (key: string) => {
@@ -120,11 +151,12 @@ const contextOf = (key: string) => {
   return c;
 };
 
+const loadSettings = async () => normalize((await browser.storage.local.get("settings")).settings);
+
+const patchJobs = new Map<string, Promise<Record<number, string | null>>>(); // images whose pending patches are still being inpainted
 async function translate(src: string, page: string): Promise<TranslateReply> {
-  const stored = (await browser.storage.local.get("settings")).settings as Partial<Settings> | undefined;
-  const settings = { ...DEFAULTS, ...stored };
-  if (!Object.hasOwn(TRANSLATORS, settings.translator)) settings.translator = DEFAULTS.translator; // old paid/custom selections use ClinePass
-  const key = `tl${CACHE_VERSION}:${settings.translator}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${settings.translator}:${series(page)}`;
+  const settings = await loadSettings();
+  const key = `tl${CACHE_VERSION}:${modelTag(settings)}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${modelTag(settings)}:${series(page)}`;
   const hit = (await browser.storage.local.get(key))[key];
   if (hit) {
     // cached pages still belong to the story: their lines must reach the context of the pages translated after them
@@ -137,17 +169,57 @@ async function translate(src: string, page: string): Promise<TranslateReply> {
     }
     return { units: hit as Unit[] };
   }
-  const cline = settings.translator.startsWith("cline-pass/");
-  if (!(cline ? settings.clineKey : settings.orKey)) return { error: `No ${cline ? "Cline" : "OpenRouter"} key: open the extension's options` };
-  const env: Env = { detect, ocr, jpeg, settings, log: (m) => console.log(`[translator] ${m}`) };
-  void workers().catch(() => undefined); // model load (~1 s) overlaps the image download instead of following it
+  if (!(await usable(settings)).length)
+    return { error: settings.provider === "chatgpt" ? "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
+  const env: Env = { detect, ocr, jpeg, inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
+  void detectors.start().catch(() => undefined); // model load (~1 s) overlaps the image download instead of following it
+  void inpainters.start(1).catch(() => undefined);
   try {
-    const units = await translateUrl(src, env, contextOf(ctxKey));
-    await browser.storage.local.set({ [key]: units, [ctxKey]: await contextOf(ctxKey) });
+    const { units, patches } = await translateUrl(src, env, contextOf(ctxKey));
+    await browser.storage.local.set({ [ctxKey]: await contextOf(ctxKey) });
+    if (units.some((u) => u.pending)) {
+      // units go out now; the inpainted patches follow (`patches` message), and the cache gets the finished units
+      patchJobs.set(src, patches);
+      void patches.then(async (done) => {
+        await browser.storage.local.set({ [key]: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: done[i] ?? undefined } : u; }) });
+      }).finally(() => patchJobs.delete(src));
+    } else await browser.storage.local.set({ [key]: units });
     return { units };
   } catch (e) {
     return { error: String(e instanceof Error ? e.message : e) };
   }
 }
 
-browser.runtime.onMessage.addListener((msg: Msg) => (msg.type === "translate" ? translate(msg.src, msg.page) : undefined));
+/** Everything the options page asks of the background: ChatGPT sign-in (needs webRequest and the tokens) and the Test button. */
+async function options(msg: Msg & { type: "chatgpt" | "test" }): Promise<OptionsReply> {
+  try {
+    if (msg.type === "test") return await ping(await loadSettings(), msg.provider);
+    if (msg.op === "login") await login();
+    else if (msg.op === "logout") await logout();
+    else if (msg.op === "models") return { models: await models() };
+    return await status();
+  } catch (e) {
+    return { error: String(e instanceof Error ? e.message : e) };
+  }
+}
+
+/** The inpainted patches of an image's pending units: waits for the running job, else reads the finished units from the cache. */
+async function patchesOf(src: string): Promise<PatchReply> {
+  const job = patchJobs.get(src);
+  if (job) return { patches: await job };
+  const settings = await loadSettings(), key = `tl${CACHE_VERSION}:${modelTag(settings)}:${src}`;
+  const units = ((await browser.storage.local.get(key))[key] ?? []) as Unit[];
+  return { patches: Object.fromEntries(units.map((u, i) => [i, u.patch ?? null])) };
+}
+
+// the first inpainter loads when a site is enabled (~0.5 s, ~400 MB), so the first page that needs it doesn't wait for it
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && Object.entries(changes).some(([k, c]) => k.startsWith("site:") && c.newValue === true)) void inpainters.start(1).catch(() => undefined);
+});
+
+browser.runtime.onMessage.addListener((msg: Msg) => {
+  if (msg.type === "translate") return translate(msg.src, msg.page);
+  if (msg.type === "patches") return patchesOf(msg.src);
+  if (msg.type === "chatgpt" || msg.type === "test") return options(msg);
+  return undefined;
+});

@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "name": "Manhwa Translator (personal)",
-  "version": "0.2.13",
-  "description": "Translates manhwa/manga images in place: on-device text detection, free vision model reading, ClinePass translation.",
+  "name": "Manhwa Translator",
+  "version": "0.3.0",
+  "description": "Translates manhwa/manga images in place: on-device text detection and OCR, translation with your ChatGPT plan, OpenRouter or ClinePass.",
   "browser_specific_settings": {
     "gecko": {
       "id": "manhwa-translator@kerem.local",
@@ -11,7 +11,7 @@
     },
     "gecko_android": { "strict_min_version": "142.0" }
   },
-  "permissions": ["storage", "unlimitedStorage", "tabs", "<all_urls>"],
+  "permissions": ["storage", "unlimitedStorage", "tabs", "webRequest", "webRequestBlocking", "<all_urls>"],
   "background": { "scripts": ["background.js"], "type": "module", "persistent": true },
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }],
   "browser_action": { "default_title": "Manhwa Translator", "default_popup": "options.html" },

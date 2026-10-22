@@ -1,9 +1,11 @@
-// Per-box pixel pass: sample the surface under the text, erase the text in place, report the ink color.
+// Per-box pixel work: sample the surface under the text, trace its glyphs, find a speech bubble's flat interior.
 // Works on RGBA (ImageData.data). Boxes are pixel coords, x2/y2 exclusive.
 
 type Pixels = Uint8Array | Uint8ClampedArray;
 export type Rgb = [number, number, number];
 export type Box = { x1: number; y1: number; x2: number; y2: number };
+/** Pixels of the image rectangle at (x, y), w × h: m[(py - y) * w + px - x] is 1 where set. */
+export type Mask = { x: number; y: number; w: number; h: number; m: Uint8Array };
 
 const dist = (p: Pixels, i: number, c: Rgb) => Math.abs(p[i]! - c[0]) + Math.abs(p[i + 1]! - c[1]) + Math.abs(p[i + 2]! - c[2]);
 const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1] ?? 0;
@@ -17,24 +19,26 @@ const inAny = (x: number, y: number, boxes: Box[]) => boxes.some((g) => x >= g.x
  * full-width narration boxes touch the edge stamps, which otherwise sank `flat` to ~0.8.
  */
 export function ringStats(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = [], ring = 4, tol = 40): { bg: Rgb; flat: number } {
-  const r: number[] = [], g: number[] = [], bl: number[] = [], idx: number[] = [];
+  const idx: number[] = [];
   for (let y = Math.max(0, b.y1 - ring); y < Math.min(h, b.y2 + ring); y++)
-    for (let x = Math.max(0, b.x1 - ring); x < Math.min(w, b.x2 + ring); x++) {
-      if ((x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2) || inAny(x, y, ignore)) continue;
-      const i = (y * w + x) * 4;
-      r.push(px[i]!); g.push(px[i + 1]!); bl.push(px[i + 2]!); idx.push(i);
-    }
-  const bg: Rgb = [median(r), median(g), median(bl)];
-  const near = idx.filter((i) => dist(px, i, bg) <= tol).length;
-  return { bg, flat: near / (idx.length || 1) };
+    for (let x = Math.max(0, b.x1 - ring); x < Math.min(w, b.x2 + ring); x++)
+      if (!(x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2) && !inAny(x, y, ignore)) idx.push((y * w + x) * 4);
+  return surface(px, idx, tol);
+}
+
+/** Median colour of the pixels at `idx` (RGBA offsets), and the share of them within `tol` of it. */
+function surface(px: Pixels, idx: number[], tol: number): { bg: Rgb; flat: number } {
+  const bg: Rgb = [median(idx.map((i) => px[i]!)), median(idx.map((i) => px[i + 1]!)), median(idx.map((i) => px[i + 2]!))];
+  return { bg, flat: idx.filter((i) => dist(px, i, bg) <= tol).length / (idx.length || 1) };
 }
 
 /** Most frequent colour (32-level buckets) among the strong ink pixels `idx` (≥ 40% of the largest distance from the
  * surface `bg`; the weaker ones are anti-aliasing and glow), as its median. Lettering is a fill plus a thinner stroke or
  * decoration: "most distinct from the surface" picked the dark stroke and black tick marks of pink lettering. */
 function commonColor(px: Pixels, idx: number[], bg: Rgb): Rgb | null {
-  let maxD = 0;
-  for (const i of idx) maxD = Math.max(maxD, dist(px, i, bg));
+  // the 90th-percentile distance, not the maximum: a few near-black outline/art pixels in the box otherwise set the
+  // bar so high that pink lettering counts as "glow" and the English came out black
+  const ds = idx.map((i) => dist(px, i, bg)).sort((a, b) => a - b), maxD = ds[Math.floor((ds.length - 1) * 0.9)] ?? 0;
   const buckets = new Map<number, number[]>();
   for (const i of idx) {
     if (dist(px, i, bg) < maxD * 0.4) continue;
@@ -60,18 +64,17 @@ export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = 6
 }
 
 /**
- * Erase text inside `b`. Only valid on flat surfaces (high ring `flat` share); the caller decides.
+ * Trace the lettering inside `b` on the surface `bg` without painting anything. Returns the ink colour, `lineH`
+ * (median height of the text's ink rows ≈ glyph height) and the glyph `mask`, or null if there's no ink or most of
+ * `b` isn't `bg`.
  * Candidates are traced in `b` grown by `margin`: a component reaching that outer edge is an outline or art and stays;
  * one leaving `b` on two opposite sides is a small bubble's whole outline (it fits inside the margin; a glyph crosses at
- * most one side of a box that is merely offset); the rest is erased if it touches `b`, even where it pokes out of
+ * most one side of a box that is merely offset); the rest is lettering if it touches `b`, even where it pokes out of
  * `b` (detector boxes sat ~20 px off the glyphs of a 26k px page: "BIEN" counted as outline and stayed).
  * Two candidate masks: pixels far from `bg`, then pixels close to the found ink colour, for the part of a bubble drawn
  * over a panel edge (grey behind "TE?" of "¿LO VISTE?": the grey reached the panel border, so its glyphs stayed).
- * Erased pixels (dilated by `grow`) take the surface colour on either side of them in their row, so a two-tone
- * surface stays two-tone. Returns the ink colour, `lineH` (median height of the text's ink rows ≈ glyph height) and
- * `box`, `b` grown over what was erased; or null (nothing painted) if there's no ink or most of `b` isn't `bg`.
  */
-export function cleanBox(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60, grow = 3, margin = 24): { ink: Rgb; lineH: number; box: Box } | null {
+export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60, margin = 24): { ink: Rgb; lineH: number; mask: Mask } | null {
   const ix1 = Math.max(0, b.x1), iy1 = Math.max(0, b.y1), ix2 = Math.min(w, b.x2), iy2 = Math.min(h, b.y2);
   if (ix2 <= ix1 || iy2 <= iy1) return null;
   const x1 = Math.max(0, ix1 - margin), y1 = Math.max(0, iy1 - margin), x2 = Math.min(w, ix2 + margin), y2 = Math.min(h, iy2 + margin);
@@ -148,50 +151,398 @@ export function cleanBox(px: Pixels, w: number, h: number, b: Box, bg: Rgb, igno
   // second pass: the ink colour itself, wherever the surface behind it changes
   const more = glyphs(candidates((i) => dist(px, i, inkC) <= tol && dist(px, i, bg) > tol), true);
   for (let p = 0; p < ink.length; p++) if (more[p]) ink[p] = 1;
-  let ex1 = w, ey1 = h, ex2 = 0, ey2 = 0; // bbox of the erased glyphs
-  for (let p = 0; p < ink.length; p++)
-    if (ink[p]) { const x = x1 + (p % bw), y = y1 + ((p / bw) | 0); ex1 = Math.min(ex1, x); ex2 = Math.max(ex2, x + 1); ey1 = Math.min(ey1, y); ey2 = Math.max(ey2, y + 1); }
-  // line height from the row projection: each run of inked rows is one text line. A row counts as a gap when its
-  // ink is under 15% of the busiest row's, not a fixed share of the width: dense chat lines touch (ascenders,
-  // descenders, JPEG noise), and with a fixed threshold the whole block read as one giant line.
-  const rowInk = new Array<number>(bh).fill(0);
-  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) rowInk[y]! += ink[y * bw + x]!;
-  const rowMin = Math.max(2, Math.max(...rowInk) * 0.15);
-  const runs: number[] = [];
+  return { ink: inkC, lineH: lineHeight(ink, bw, bh) || iy2 - iy1, mask: { x: x1, y: y1, w: bw, h: bh, m: ink } };
+}
+
+/** Line height from the row projection of a w × h mask: each run of inked rows is one text line. A row counts as a
+ * gap when its ink is under 15% of the busiest row's, not a fixed share of the width: dense chat lines touch
+ * (ascenders, descenders, JPEG noise), and with a fixed threshold the whole block read as one giant line. 0 if none. */
+function lineHeight(m: Uint8Array, w: number, h: number): number {
+  const rowInk = new Array<number>(h).fill(0);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) rowInk[y]! += m[y * w + x]!;
+  const rowMin = Math.max(2, Math.max(...rowInk) * 0.15), runs: number[] = [];
   let run = 0;
-  for (let y = 0; y <= bh; y++) {
-    if (y < bh && rowInk[y]! >= rowMin) run++;
+  for (let y = 0; y <= h; y++) {
+    if (y < h && rowInk[y]! >= rowMin) run++;
     else { if (run >= 3) runs.push(run); run = 0; }
   }
-  // separable max-filter dilation
-  const tmp = new Uint8Array(bw * bh), mask = new Uint8Array(bw * bh);
-  for (let y = 0; y < bh; y++)
-    for (let x = 0; x < bw; x++)
-      for (let k = -grow; k <= grow; k++) if (ink[y * bw + Math.min(bw - 1, Math.max(0, x + k))]) { tmp[y * bw + x] = 1; break; }
-  for (let y = 0; y < bh; y++)
-    for (let x = 0; x < bw; x++)
-      for (let k = -grow; k <= grow; k++) if (tmp[Math.min(bh - 1, Math.max(0, y + k)) * bw + x]) { mask[y * bw + x] = 1; break; }
-  // paint each masked run of a row from the surface pixels just left and right of it (`bg` where that is ink, an
-  // outline, or the box edge), blended across the run
-  const side = (x: number, y: number): Rgb => {
-    if (x < 0 || x >= bw) return bg;
-    const i = ((y1 + y) * w + x1 + x) * 4;
-    return dist(px, i, inkC) <= tol ? bg : [px[i]!, px[i + 1]!, px[i + 2]!];
-  };
-  for (let y = 0; y < bh; y++)
-    for (let x = 0; x < bw; x++) {
-      if (!mask[y * bw + x]) continue;
-      let e = x;
-      while (e < bw && mask[y * bw + e]) e++;
-      const L = side(x - 1, y), R = side(e, y);
-      for (let k = x; k < e; k++) {
-        const t = (k - x + 1) / (e - x + 1), i = ((y1 + y) * w + x1 + k) * 4;
-        px[i] = L[0] + (R[0] - L[0]) * t; px[i + 1] = L[1] + (R[1] - L[1]) * t; px[i + 2] = L[2] + (R[2] - L[2]) * t;
+  return median(runs);
+}
+
+/** `m` (w × h) plus every unset pixel the border can't reach through unset pixels (4-connected): counters, enclosed gaps. */
+function holes(m: Uint8Array, w: number, h: number): Uint8Array {
+  const n = w * h, out = new Uint8Array(n), stack = new Int32Array(n);
+  let sp = 0;
+  const add = (p: number) => { if (!m[p] && !out[p]) { out[p] = 1; stack[sp++] = p; } };
+  for (let x = 0; x < w; x++) { add(x); add(n - w + x); }
+  for (let y = 0; y < h; y++) { add(y * w); add(y * w + w - 1); }
+  while (sp) {
+    const p = stack[--sp]!, x = p % w;
+    if (x > 0) add(p - 1);
+    if (x < w - 1) add(p + 1);
+    if (p >= w) add(p - w);
+    if (p < n - w) add(p + w);
+  }
+  return out.map((v) => 1 - v);
+}
+
+/**
+ * Lettering over art, where there's no surface colour to compare with: pixels of `b` (grown 3 px) that differ by more
+ * than `tol` from the per-channel median of the window around them. Strokes are thinner than the window, so the
+ * median is the art behind them; art edges and lines inside the box come along (the inpainter rebuilds them). Enclosed
+ * gaps (counters, the middle of thick strokes) are filled. Null if nothing, or most of the box, differs.
+ * `bg`: the surface colour around the box, to pick the lettering's own colour out of the mask.
+ */
+export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60): { ink: Rgb; lineH: number; mask: Mask } | null {
+  const x1 = Math.max(0, b.x1 - 8), y1 = Math.max(0, b.y1 - 8), x2 = Math.min(w, b.x2 + 8), y2 = Math.min(h, b.y2 + 8), bw = x2 - x1, bh = y2 - y1;
+  if (bw < 4 || bh < 4) return null;
+  const r = Math.max(5, Math.min(20, Math.round(Math.min(bw, bh) * 0.3)));
+  const rgb = [0, 1, 2].map(() => new Uint8Array(bw * bh));
+  // Huang's running median: one 256-bin histogram per row start, slid one column at a time
+  for (let c = 0; c < 3; c++) {
+    const at = (x: number, y: number) => px[(Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))) * 4 + c]!;
+    const half = ((2 * r + 1) ** 2) >> 1;
+    for (let y = 0; y < bh; y++) {
+      const hist = new Int32Array(256);
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) hist[at(x1 + dx, y1 + y + dy)]!++;
+      let m = 0, below = 0;
+      for (let x = 0; x < bw; x++) {
+        while (below > half) below -= hist[--m]!;
+        while (below + hist[m]! <= half) below += hist[m++]!;
+        rgb[c]![y * bw + x] = m;
+        for (let dy = -r; dy <= r; dy++) {
+          const out = at(x1 + x - r, y1 + y + dy), inn = at(x1 + x + r + 1, y1 + y + dy);
+          hist[out]!--; if (out < m) below--;
+          hist[inn]!++; if (inn < m) below++;
+        }
       }
+    }
+  }
+  const cand = new Uint8Array(bw * bh), strong: number[] = [];
+  for (let p = 0; p < cand.length; p++) {
+    const x = p % bw, y = (p - x) / bw, i = ((y1 + y) * w + x1 + x) * 4;
+    if (inAny(x1 + x, y1 + y, ignore)) continue;
+    const here = lab([px[i]!, px[i + 1]!, px[i + 2]!]), around = lab([rgb[0]![p]!, rgb[1]![p]!, rgb[2]![p]!]);
+    const d = Math.hypot(here[0] - around[0], here[1] - around[1], here[2] - around[2]);
+    if (d <= 6) continue;
+    cand[p] = 1;
+    // the lettering's colour comes from inside its own box: the rectangle's margin holds bubble outline and neighbouring art
+    if (d >= 15 && x1 + x >= b.x1 && x1 + x < b.x2 && y1 + y >= b.y1 && y1 + y < b.y2) strong.push(i);
+  }
+  // Enclosed gaps (letter counters, the middle of thick strokes) join the mask only when small: an outline or hatching
+  // that closes a whole balloon must not turn its interior, and the outline with it, into "lettering".
+  const m = dilate({ x: x1, y: y1, w: bw, h: bh, m: cand }, 1).m, closed = holes(m, bw, bh), seen = new Uint8Array(bw * bh), maxHole = Math.max(150, bw * bh * 0.02);
+  for (let p0 = 0; p0 < m.length; p0++) {
+    if (!closed[p0] || m[p0] || seen[p0]) continue;
+    const comp = [p0], stack = [p0];
+    seen[p0] = 1;
+    while (stack.length) {
+      const p = stack.pop()!, x = p % bw;
+      for (const q of [x > 0 ? p - 1 : -1, x < bw - 1 ? p + 1 : -1, p - bw, p + bw]) if (q >= 0 && q < m.length && closed[q] && !m[q] && !seen[q]) { seen[q] = 1; comp.push(q); stack.push(q); }
+    }
+    if (comp.length <= maxHole) for (const q of comp) m[q] = 1;
+  }
+  const n = m.reduce((a, v) => a + v, 0);
+  const ink = commonColor(px, strong, bg);
+  if (!ink || n < 12 || n > bw * bh * 0.7) return null;
+  return { ink, lineH: lineHeight(m, bw, bh) || b.y2 - b.y1, mask: { x: x1, y: y1, w: bw, h: bh, m } };
+}
+
+/** `s` grown by `r` px in every direction (square element), within its own rectangle. */
+export function dilate(s: Mask, r: number): Mask {
+  const { w, h } = s, t = new Uint8Array(w * h), m = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++)
+      if (s.m[y * w + x]) for (let k = Math.max(0, x - r); k <= Math.min(w - 1, x + r); k++) t[y * w + k] = 1;
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++)
+      if (t[y * w + x]) for (let k = Math.max(0, y - r); k <= Math.min(h - 1, y + r); k++) m[k * w + x] = 1;
+  return { ...s, m };
+}
+
+/** Tight image rectangle of the set pixels of `s`, or null if there are none. */
+export function bounds(s: Mask): Box | null {
+  let x1 = s.w, y1 = s.h, x2 = -1, y2 = -1;
+  for (let p = 0; p < s.m.length; p++)
+    if (s.m[p]) { const x = p % s.w, y = (p - x) / s.w; x1 = Math.min(x1, x); x2 = Math.max(x2, x); y1 = Math.min(y1, y); y2 = Math.max(y2, y); }
+  return x2 < 0 ? null : { x1: s.x + x1, y1: s.y + y1, x2: s.x + x2 + 1, y2: s.y + y2 + 1 };
+}
+
+/** Paint the set pixels of `s` with `c`. */
+export function paint(px: Pixels, w: number, s: Mask, c: Rgb) {
+  for (let p = 0; p < s.m.length; p++) {
+    if (!s.m[p]) continue;
+    const i = ((s.y + ((p / s.w) | 0)) * w + s.x + (p % s.w)) * 4;
+    px[i] = c[0]; px[i + 1] = c[1]; px[i + 2] = c[2];
+  }
+}
+
+const linear = Float64Array.from({ length: 256 }, (_, i) => i / 255 <= 0.04045 ? i / 3294.6 : ((i / 255 + 0.055) / 1.055) ** 2.4);
+function lab(c: Rgb): Rgb {
+  const r = linear[c[0]]!, g = linear[c[1]]!, b = linear[c[2]]!;
+  const f = (v: number) => v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116;
+  const x = f((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
+  const y = f(0.2126729 * r + 0.7151522 * g + 0.072175 * b);
+  const z = f((0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+
+/** Constant fill needs distributed evidence, not just a majority colour. Samples must agree globally (p95 ΔE≤2,
+ * p99≤4), and every occupied spatial tile's median must agree (ΔE≤2); gradients/translucent art go to inpainting. */
+function flatSurface(px: Pixels, w: number, idx: number[], b: Box): Rgb | null {
+  if (idx.length < 32) return null;
+  const medianColor = (is: number[]): Rgb => [median(is.map((i) => px[i]!)), median(is.map((i) => px[i + 1]!)), median(is.map((i) => px[i + 2]!))];
+  const color = medianColor(idx), base = lab(color);
+  const delta = (c: Rgb) => { const l = lab(c); return Math.hypot(l[0] - base[0], l[1] - base[1], l[2] - base[2]); };
+  const errors: number[] = [], tiles = Array.from({ length: 9 }, () => [] as number[]);
+  for (const i of idx) {
+    errors.push(delta([px[i]!, px[i + 1]!, px[i + 2]!]));
+    const p = i / 4, x = p % w, y = Math.floor(p / w);
+    const tx = Math.min(2, Math.max(0, Math.floor((x - b.x1) * 3 / Math.max(1, b.x2 - b.x1))));
+    const ty = Math.min(2, Math.max(0, Math.floor((y - b.y1) * 3 / Math.max(1, b.y2 - b.y1))));
+    tiles[ty * 3 + tx]!.push(i);
+  }
+  errors.sort((a, b) => a - b);
+  const occupied = tiles.filter((t) => t.length >= 4);
+  if (occupied.length < 2 || errors[Math.floor(errors.length * 0.95)]! > 2 || errors[Math.floor(errors.length * 0.99)]! > 4) return null;
+  return occupied.some((t) => delta(medianColor(t)) > 2) ? null : color;
+}
+
+/** Smooth RGB surface in mask-local normalised (u, v): coefficients of 1, u, v, uv, u², v² per channel. */
+export type Plane = Rgb[];
+const basis = (u: number, v: number) => [1, u, v, u * v, u * u, v * v];
+const evalSurface = (plane: Plane, u: number, v: number): Rgb => {
+  const f = basis(u, v), out: Rgb = [0, 0, 0];
+  for (let c = 0; c < 3; c++) out[c] = Math.max(0, Math.min(255, Math.round(f.reduce((a, x, k) => a + x * plane[k]![c]!, 0))));
+  return out;
+};
+
+/**
+ * Smooth background behind a glyph mask: a quadratic RGB surface fitted to the unmasked pixels within 9 px (the 3 px
+ * next to the mask, where lettering glow sits, and near-black outline pixels are not samples). Alternate pixels are held
+ * out, and the fit may trim at most a fifth of its training samples but never a held-out one: in every occupied 3×3
+ * tile of the mask the held-out ΔE76 must stay p95 ≤ 2.5 and p99 ≤ 5, so lines, texture and art edges fail and go to the
+ * inpainter. `ignore` pixels (watermarks) are skipped.
+ */
+export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Plane | null {
+  const inner = dilate(s, 3).m, around = dilate(s, 9).m, K = 6, n = s.w * s.h;
+  // outlines and panel lines (near-black, plus their antialiasing) bound the surface: pixels beyond them belong to other art
+  const dark = new Uint8Array(n);
+  for (let p = 0; p < n; p++) { const i = ((s.y + Math.floor(p / s.w)) * w + s.x + (p % s.w)) * 4; dark[p] = +(px[i]! + px[i + 1]! + px[i + 2]! < 150); }
+  const wall = dilate({ ...s, m: dark }, 2).m;
+  // the connected part of the ring that touches the mask's neighbourhood
+  const reach = new Uint8Array(n), stack: number[] = [];
+  const ok = (p: number) => around[p] && !inner[p] && !wall[p] && !inAny(s.x + (p % s.w), s.y + Math.floor(p / s.w), ignore);
+  const seed = dilate(s, 4).m;
+  for (let p = 0; p < n; p++) if (seed[p] && ok(p)) { reach[p] = 1; stack.push(p); }
+  while (stack.length) {
+    const p = stack.pop()!, x = p % s.w;
+    for (const q of [x > 0 ? p - 1 : -1, x < s.w - 1 ? p + 1 : -1, p - s.w, p + s.w]) if (q >= 0 && q < n && !reach[q] && ok(q)) { reach[q] = 1; stack.push(q); }
+  }
+  const samples: { u: number; v: number; color: Rgb; tile: number }[] = [], train: number[] = [], held: number[] = [];
+  for (let y = 0; y < s.h; y++) for (let x = 0; x < s.w; x++) {
+    if (!reach[y * s.w + x]) continue;
+    const i = ((s.y + y) * w + s.x + x) * 4;
+    const tile = Math.min(2, Math.floor(y * 3 / s.h)) * 3 + Math.min(2, Math.floor(x * 3 / s.w));
+    ((x + y) % 2 ? train : held).push(samples.length);
+    samples.push({ u: x / s.w, v: y / s.h, color: [px[i]!, px[i + 1]!, px[i + 2]!], tile });
+  }
+  if (train.length < 64 || held.length < 64) return null;
+  const fit = (indices: number[]): Plane | null => {
+    const a = Array.from({ length: K }, () => new Float64Array(K + 3));
+    for (const i of indices) {
+      const q = samples[i]!, f = basis(q.u, q.v);
+      for (let r = 0; r < K; r++) {
+        for (let c = 0; c < K; c++) a[r]![c]! += f[r]! * f[c]!;
+        for (let c = 0; c < 3; c++) a[r]![K + c]! += f[r]! * q.color[c]!;
+      }
+    }
+    for (let col = 0; col < K; col++) {
+      let pivot = col;
+      for (let r = col + 1; r < K; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[pivot]![col]!)) pivot = r;
+      [a[col], a[pivot]] = [a[pivot]!, a[col]!];
+      const d = a[col]![col]!;
+      if (Math.abs(d) < 1e-9) return null;
+      for (let k = col; k < K + 3; k++) a[col]![k]! /= d;
+      for (let r = 0; r < K; r++) {
+        if (r === col) continue;
+        const f = a[r]![col]!;
+        for (let k = col; k < K + 3; k++) a[r]![k]! -= f * a[col]![k]!;
+      }
+    }
+    return a.map((row) => [row[K]!, row[K + 1]!, row[K + 2]!] as Rgb);
+  };
+  const error = (plane: Plane, i: number) => {
+    const q = samples[i]!, a = lab(evalSurface(plane, q.u, q.v)), b = lab(q.color);
+    return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  };
+  let plane = fit(train);
+  if (!plane) return null;
+  const ranked = train.map((i) => ({ i, e: error(plane!, i) })).sort((a, b) => a.e - b.e);
+  plane = fit(ranked.slice(0, Math.ceil(ranked.length * 0.8)).map((q) => q.i));
+  if (!plane) return null;
+  const tiles = Array.from({ length: 9 }, () => [] as number[]);
+  for (const i of held) tiles[samples[i]!.tile]!.push(error(plane, i));
+  const occupied = tiles.filter((t) => t.length >= 8);
+  if (occupied.length < 4) return null;
+  for (const es of occupied) {
+    es.sort((a, b) => a - b);
+    if (es[Math.floor(es.length * 0.95)]! > 2.5 || es[Math.floor(es.length * 0.99)]! > 5) return null;
+  }
+  return plane;
+}
+
+export function paintPlane(px: Pixels, w: number, s: Mask, plane: Plane) {
+  for (let y = 0; y < s.h; y++) for (let x = 0; x < s.w; x++) {
+    if (!s.m[y * s.w + x]) continue;
+    const i = ((s.y + y) * w + s.x + x) * 4, c = evalSurface(plane, x / s.w, y / s.h);
+    px[i] = c[0]; px[i + 1] = c[1]; px[i + 2] = c[2];
+  }
+}
+
+/** Flat surface colour in the 4 px ring around `s` (minus `ignore`), or null when spatial samples show structure. */
+export function maskRing(px: Pixels, w: number, s: Mask, ignore: Box[] = [], ring = 4): Rgb | null {
+  const around = dilate(s, ring).m, idx: number[] = [];
+  for (let p = 0; p < around.length; p++) {
+    if (!around[p] || s.m[p] || inAny(s.x + (p % s.w), s.y + ((p / s.w) | 0), ignore)) continue;
+    idx.push(((s.y + ((p / s.w) | 0)) * w + s.x + (p % s.w)) * 4);
+  }
+  const b = bounds(s);
+  return b ? flatSurface(px, w, idx, b) : null;
+}
+
+/** `s` plus the pixels within 8 px of it that are within `tol` per channel of the surface colour `c`: the noise and faint
+ * halo around lettering on a flat surface, which a plain fill of just the glyphs leaves as ghosts. */
+export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = 24): Mask {
+  const m = dilate(s, 8).m;
+  for (let p = 0; p < m.length; p++) {
+    if (!m[p] || s.m[p]) continue;
+    const i = ((s.y + ((p / s.w) | 0)) * w + s.x + (p % s.w)) * 4;
+    if (Math.abs(px[i]! - c[0]) > tol || Math.abs(px[i + 1]! - c[1]) > tol || Math.abs(px[i + 2]! - c[2]) > tol) m[p] = 0;
+  }
+  for (let p = 0; p < m.length; p++) if (s.m[p]) m[p] = 1;
+  return { ...s, m };
+}
+
+/**
+ * The flat interior of a speech bubble, to be painted over in one colour: the bubble's colour is the commonest in
+ * its lettering boxes `texts` (glyphs are the minority), flooded 4-connected from them within `tol` per channel and
+ * bounded by the outline (a crop 24 px wider than the detector box; the page edge is a wall too, so a bubble cut by
+ * it still closes). Whatever the flood can't reach but the outside can't either (glyphs, counters) is interior
+ * too; glyphs touching the outline stay (they're joined to the outside), and so does the outline. Null, and the
+ * caller inpaints the glyphs instead, unless the interior is plainly one flat colour in a closed outline:
+ * - the flood leaks far past the box (outline gap) or fills a sliver of it;
+ * - a much looser flood (±70) finds a lot more: a gradient, screentone or soft edge, not a crisp outline;
+ * - glyph pixels are over 35% of it, or the box barely lies inside it;
+ * - channel std-dev of the flood away from edges is ≥ 10 (7 when the channels disagree): shading.
+ * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
+ */
+export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = 25): { mask: Mask; color: Rgb } | null {
+  const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
+  const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
+  if (cw < 16 || ch < 16) return null;
+  const rgb = new Uint8Array(n * 3);
+  for (let y = 0; y < ch; y++)
+    for (let x = 0; x < cw; x++) { const i = ((y1 + y) * w + x1 + x) * 4, o = (y * cw + x) * 3; rgb[o] = px[i]!; rgb[o + 1] = px[i + 1]!; rgb[o + 2] = px[i + 2]!; }
+  const inCrop = (b: Box): Box => ({ x1: Math.max(0, b.x1 - x1), y1: Math.max(0, b.y1 - y1), x2: Math.min(cw, b.x2 - x1), y2: Math.min(ch, b.y2 - y1) });
+  const ts = texts.map(inCrop).filter((t) => t.x2 > t.x1 && t.y2 > t.y1);
+  if (!ts.length) return null;
+  const buckets = new Map<number, number[]>();
+  for (const t of ts)
+    for (let y = t.y1; y < t.y2; y++)
+      for (let x = t.x1; x < t.x2; x++) {
+        const o = (y * cw + x) * 3, k = ((rgb[o]! >> 4) << 8) | ((rgb[o + 1]! >> 4) << 4) | (rgb[o + 2]! >> 4);
+        (buckets.get(k) ?? buckets.set(k, []).get(k)!).push(o);
+      }
+  let top: number[] = [];
+  for (const v of buckets.values()) if (v.length > top.length) top = v;
+  const bg: Rgb = [median(top.map((o) => rgb[o]!)), median(top.map((o) => rgb[o + 1]!)), median(top.map((o) => rgb[o + 2]!))];
+  // beyond the crop: `outside`, else set along the page edge (the bubble is cut there) and unset elsewhere
+  const erode = (m: Uint8Array, r: number, outside?: 0 | 1) => {
+    const get = (a: Uint8Array, x: number, y: number) => x < 0 ? outside ?? +(x1 === 0) : x >= cw ? outside ?? +(x2 === w) : y < 0 ? outside ?? +(y1 === 0) : y >= ch ? outside ?? +(y2 === h) : a[y * cw + x]!;
+    const t = new Uint8Array(n), o = new Uint8Array(n);
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { let v = 1; for (let k = -r; k <= r && v; k++) v = get(m, x + k, y); t[y * cw + x] = v; }
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { let v = 1; for (let k = -r; k <= r && v; k++) v = get(t, x, y + k); o[y * cw + x] = v; }
+    return o;
+  };
+  // within `t` of the bubble colour, and not touching a pixel beyond it: a 1 px gap in the outline stays shut
+  const flood = (t: number) => {
+    const m = new Uint8Array(n), stack = new Int32Array(n), near = new Uint8Array(n);
+    for (let p = 0; p < n; p++) near[p] = +(Math.abs(rgb[p * 3]! - bg[0]) <= t && Math.abs(rgb[p * 3 + 1]! - bg[1]) <= t && Math.abs(rgb[p * 3 + 2]! - bg[2]) <= t);
+    const ok = erode(near, 1, 1);
+    let sp = 0;
+    const add = (p: number) => { if (!m[p] && ok[p]) { m[p] = 1; stack[sp++] = p; } };
+    // seeds from the middle of each box: a box poking past a curved outline must not seed the panel outside
+    for (const b of ts) {
+      const mx = (b.x2 - b.x1) * 0.15, my = (b.y2 - b.y1) * 0.15;
+      for (let y = Math.ceil(b.y1 + my); y < b.y2 - my; y += 3) for (let x = Math.ceil(b.x1 + mx); x < b.x2 - mx; x += 3) add(y * cw + x);
+    }
+    while (sp) {
+      const p = stack[--sp]!, x = p % cw;
+      if (x > 0) add(p - 1);
+      if (x < cw - 1) add(p + 1);
+      if (p >= cw) add(p - cw);
+      if (p < n - cw) add(p + cw);
+    }
+    return m;
+  };
+  const count = (m: Uint8Array) => m.reduce((a, v) => a + v, 0);
+  const reach = flood(tol), shut = holes(reach, cw, ch);
+  const loose = count(holes(flood(70), cw, ch)), area = count(shut);
+  if (loose > area * 1.2) return null;
+  // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
+  // is a gap in the outline, and the panel outside would be painted (with the outline's faint stretches, closed in
+  // between, painted over too)
+  const bx = inCrop({ x1: bubble.x1 - 2, y1: bubble.y1 - 2, x2: bubble.x2 + 2, y2: bubble.y2 + 2 }), os = others.map((o) => inCrop({ x1: o.x1 - 2, y1: o.y1 - 2, x2: o.x2 + 2, y2: o.y2 + 2 }));
+  const hit = (b: Box, x: number, y: number) => x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2;
+  let beyond = 0, left = 0;
+  for (let p = 0; p < n; p++) {
+    if (!shut[p]) continue;
+    const x = p % cw, y = (p - x) / cw;
+    if (hit(bx, x, y)) left++; else if (!os.some((o) => hit(o, x, y))) beyond++;
+  }
+  const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
+  let inkPixels = 0;
+  for (let p = 0; p < n; p++) if (inner[p] && Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol) inkPixels++;
+  if (beyond > box * 0.12 || left < box * 0.25 || left > box * 1.1 || inkPixels > area * 0.35) return null;
+  // Every lettering box must lie inside the flooded interior, including its centre: ink joined to an outline/panel line
+  // or a half-covered box leaves source characters behind and gives typesetting no room.
+  for (const t of ts) {
+    let covered = 0, lettering = 0;
+    for (let y = t.y1; y < t.y2; y++) for (let x = t.x1; x < t.x2; x++) { lettering++; covered += inner[y * cw + x]!; }
+    const cx = Math.floor((t.x1 + t.x2) / 2), cy = Math.floor((t.y1 + t.y2) / 2);
+    if (covered < lettering * 0.6 || !inner[cy * cw + cx]) return null;
+  }
+  // text-free evidence only: lettering and its glow (pink/black halos pass the flood tolerance) are not the background
+  const sample = erode(reach, 2), idx: number[] = [];
+  const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - 6 && x < t.x2 + 6 && y >= t.y1 - 6 && y < t.y2 + 6);
+  for (let p = 0; p < n; p++) if (sample[p] && !nearText(p % cw, Math.floor(p / cw))) idx.push(((y1 + Math.floor(p / cw)) * w + x1 + p % cw) * 4);
+  const color = flatSurface(px, w, idx, bubble);
+  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : null;
+}
+
+/**
+ * Where lettering may go in a flat bubble: every `step` px from the interior's first row, the horizontal run
+ * [x1, x2) of `s` that holds column `cx` (else the nearest run), clipped to `clip` (a joined bubble's other lobe lies
+ * outside it); [0, 0) for rows with none. Null if the interior is empty.
+ */
+export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4): { y0: number; step: number; spans: [number, number][] } | null {
+  const lo = Math.max(s.x, clip.x1) - s.x, hi = Math.min(s.x + s.w, clip.x2) - s.x;
+  const rows: [number, number][] = [];
+  for (let y = Math.max(s.y, clip.y1); y < Math.min(s.y + s.h, clip.y2); y += step) {
+    let best: [number, number] = [0, 0], gap = Infinity;
+    for (let x = lo; x < hi; x++) {
+      if (!s.m[(y - s.y) * s.w + x]) continue;
+      let e = x;
+      while (e < hi && s.m[(y - s.y) * s.w + e]) e++;
+      const d = cx >= s.x + x && cx < s.x + e ? 0 : Math.min(Math.abs(cx - (s.x + x)), Math.abs(cx - (s.x + e)));
+      if (d < gap) { gap = d; best = [s.x + x, s.x + e]; }
       x = e;
     }
-  const box = { x1: Math.max(0, Math.min(ix1, ex1 - grow)), y1: Math.max(0, Math.min(iy1, ey1 - grow)), x2: Math.min(w, Math.max(ix2, ex2 + grow)), y2: Math.min(h, Math.max(iy2, ey2 + grow)) };
-  return { ink: inkC, lineH: median(runs) || iy2 - iy1, box };
+    rows.push(best);
+  }
+  const first = rows.findIndex((r) => r[1] > r[0]), last = rows.findLastIndex((r) => r[1] > r[0]);
+  return first < 0 ? null : { y0: Math.max(s.y, clip.y1) + first * step, step, spans: rows.slice(first, last + 1) };
 }
 
 /**

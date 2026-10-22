@@ -1,26 +1,114 @@
 <!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
 <title>Manhwa Translator settings</title>
 <style>
-  body { font: 16px sans-serif; width: 360px; min-width: 280px; max-width: calc(100vw - 2rem); margin: 1rem auto; padding: 0 1rem; box-sizing: border-box; }
-  label { display: block; margin: 1rem 0 0.3rem; font-weight: 600; }
-  input[type="password"], select { width: 100%; box-sizing: border-box; padding: 0.5rem; font: 14px sans-serif; }
-  small { color: #666; }
-  button { margin-top: 1.2rem; padding: 0.6rem 1.2rem; font-size: 16px; }
-  #error { color: #b00020; overflow-wrap: anywhere; }
+  :root {
+    --bg: #f3f4f7; --card: #fff; --text: #1a1d21; --muted: #5b6573; --line: #dde1e7; --field: #fff;
+    --accent: #4f46e5; --on-accent: #fff; --danger: #c62828; --ok: #1b7f3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121418; --card: #1c1f25; --text: #e9ebee; --muted: #9ba5b1; --line: #2e343c; --field: #14171b;
+      --accent: #8c8ef7; --on-accent: #10111c; --danger: #ff8f86; --ok: #72d28f;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 520px; margin: 0 auto; padding: 14px 12px 28px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; margin: 2px 2px 12px; }
+  h1 { margin: 0; font-size: 19px; }
+  #saved { font-size: 13px; color: var(--ok); opacity: 0; transition: opacity 0.3s; }
+  #saved.on { opacity: 1; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  h2 { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+  label.field { display: block; margin: 12px 0 5px; font-weight: 600; }
+  label.field:first-of-type { margin-top: 0; }
+  input[type="text"], input[type="password"], select {
+    width: 100%; min-height: 40px; padding: 8px 10px; font: inherit; color: inherit; background: var(--field);
+    border: 1px solid var(--line); border-radius: 8px;
+  }
+  input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button { min-height: 40px; padding: 8px 14px; font: inherit; font-weight: 600; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row > input { flex: 1; min-width: 0; }
+  .wrap { flex-wrap: wrap; }
+  .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; }
+  .switch + .switch, .sep { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .switch b { display: block; font-weight: 600; }
+  small, .hint { color: var(--muted); font-size: 13px; }
+  .hint { margin: 6px 0 0; overflow-wrap: anywhere; }
+  .hint a, small a { color: var(--accent); }
+  input[type="checkbox"][role="switch"] {
+    appearance: none; flex: none; position: relative; width: 42px; height: 24px; margin: 0; border-radius: 12px;
+    background: var(--line); cursor: pointer; transition: background 0.15s;
+  }
+  input[type="checkbox"][role="switch"]::before {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
+  input[type="checkbox"][role="switch"]:checked { background: var(--accent); }
+  input[type="checkbox"][role="switch"]:checked::before { transform: translateX(18px); }
+  input[type="checkbox"][role="switch"]:disabled { opacity: 0.4; cursor: default; }
+  #error { margin: 10px 0 0; padding: 8px 10px; border-radius: 8px; color: var(--danger); overflow-wrap: anywhere;
+    background: color-mix(in srgb, var(--danger) 12%, transparent); }
+  #who { margin: 0 0 10px; }
+  #who::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 7px; border-radius: 50%; background: var(--line); }
+  #who.in::before { background: var(--ok); }
+  .result { flex: 1; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+  .result.ok { color: var(--ok); }
+  .result.bad, .hint.bad { color: var(--danger); }
+  .font { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; cursor: pointer; }
+  .font + .font { border-top: 1px solid var(--line); }
+  .font:first-child { padding-top: 0; }
+  .font input { flex: none; margin: 3px 0 0; accent-color: var(--accent); }
+  .font b { display: block; font-weight: 600; font-size: 14px; }
+  .font .sample { display: block; margin-top: 2px; font-size: 20px; line-height: 1.15; overflow-wrap: anywhere; }
 </style>
-<h1>Manhwa Translator</h1>
-<label><input id="enabled" type="checkbox" disabled /> Enable on this site</label>
-<small id="site">Open a web page to enable translation.</small>
-<p id="error" role="alert"></p>
-<label for="clineKey">Cline key (ClinePass)</label>
-<input id="clineKey" type="password" autocomplete="off" />
-<label for="orKey">OpenRouter key (optional limit fallback)</label>
-<input id="orKey" type="password" autocomplete="off" />
-<label for="translator">Translator model (ClinePass)</label>
-<select id="translator"></select>
-<small>On-device OCR. OpenRouter fallback may charge; set a spending limit on your OpenRouter account.</small>
-<label><input id="caps" type="checkbox" /> ALL CAPS with Wild Words (needs your font in the build)</label>
-<button id="save">Save</button> <span id="msg"></span>
+<main>
+  <header><h1>Manhwa Translator</h1><span id="saved" role="status" aria-live="polite">Saved</span></header>
+
+  <section class="card">
+    <h2>This site</h2>
+    <label class="switch"><span><b id="site">No page open</b><small id="site-hint">Open a web page to translate it.</small></span><input id="enabled" type="checkbox" role="switch" disabled /></label>
+    <p id="error" role="alert" hidden></p>
+  </section>
+
+  <section class="card">
+    <h2>Translator</h2>
+    <label class="field" for="provider">Default provider</label>
+    <select id="provider"></select>
+
+    <div id="chatgpt" class="sep" hidden>
+      <p id="who">Checking sign-in…</p>
+      <div class="row wrap"><button id="login" class="primary">Continue with ChatGPT</button><button id="logout" hidden>Sign out</button></div>
+      <p class="hint" id="login-msg" role="status"></p>
+      <p class="hint">Uses your ChatGPT plan, shared with your other ChatGPT use. <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener">Manage usage</a></p>
+    </div>
+
+    <div id="keyed" class="sep" hidden>
+      <label class="field" for="key" id="key-label">API key</label>
+      <div class="row"><input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" /><button id="show" type="button" aria-controls="key">Show</button></div>
+      <p class="hint" id="key-hint"></p>
+    </div>
+
+    <label class="field" for="model">Model</label>
+    <input id="model" type="text" list="models" autocomplete="off" autocapitalize="off" spellcheck="false" />
+    <datalist id="models"></datalist>
+
+    <div class="row" style="margin-top: 12px"><button id="test">Test</button><span id="result" class="result" role="status"></span></div>
+
+    <label class="switch sep"><span><b>Fall back to other providers</b><small id="fallback-hint"></small></span><input id="fallback" type="checkbox" role="switch" /></label>
+  </section>
+
+  <section class="card">
+    <h2>Display</h2>
+    <div id="fonts" role="radiogroup" aria-label="Lettering font"></div>
+  </section>
+  <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
+</main>
 <script src="options.js"></script>

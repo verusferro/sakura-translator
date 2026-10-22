@@ -1,12 +1,21 @@
 // The slice of the WebExtension API this extension uses (Firefox `browser.*`, promise-based).
 import type { Unit } from "./pipeline";
+import type { ProviderId } from "./settings";
 
 export type Msg =
   | { type: "translate"; src: string; page: string }
-  | { type: "status" };
+  | { type: "patches"; src: string; page: string }
+  | { type: "status" }
+  | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
+  | { type: "test"; provider: ProviderId };
 export type TranslateReply = { units: Unit[] } | { error: string };
+/** Inpainted patches (data URLs) of the `pending` units of a translated image, by unit index; null where inpainting failed. */
+export type PatchReply = { patches: Record<number, string | null> };
+/** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */
+export type OptionsReply = { error?: string; signedIn?: boolean; email?: string; models?: string[]; ms?: number; text?: string };
 
 type Listener = (msg: Msg, sender: unknown) => Promise<unknown> | undefined;
+type Event<F> = { addListener(fn: F): void; removeListener(fn: F): void };
 declare global {
   const browser: {
     runtime: {
@@ -19,9 +28,20 @@ declare global {
       local: {
         get(keys: string | string[] | null): Promise<Record<string, unknown>>;
         set(items: Record<string, unknown>): Promise<void>;
+        remove(keys: string | string[]): Promise<void>;
       };
       onChanged: { addListener(fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void): void };
     };
-    tabs: { query(query: { active: boolean; currentWindow?: boolean }): Promise<{ url?: string }[]> };
+    tabs: {
+      query(query: { active: boolean; currentWindow?: boolean }): Promise<{ url?: string }[]>;
+      create(props: { url: string }): Promise<{ id: number }>;
+      remove(id: number): Promise<void>;
+      onRemoved: Event<(id: number) => void>;
+    };
+    webRequest: {
+      onBeforeRequest: {
+        addListener(fn: (d: { url: string; tabId: number }) => { cancel?: boolean }, filter: { urls: string[]; types: string[] }, extra: string[]): void;
+      };
+    };
   };
 }
