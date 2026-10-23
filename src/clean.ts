@@ -16,7 +16,7 @@ export type Job = { text: Box; free: boolean };
  */
 export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; stroke?: boolean; pending?: boolean; style?: LetterStyle };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
-type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask };
+export type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask };
 
 const area = (b: Box) => (b.x2 - b.x1) * (b.y2 - b.y1);
 const centre = (b: Box): [number, number] => [(b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2];
@@ -36,13 +36,16 @@ const fringe = (a: Mask, b: Mask, r: number): Mask => {
 };
 
 /**
- * Erase `jobs` from `img` in place. `bubbles`/`texts` are the detector's boxes (to find each job's bubble and the other
- * lettering in it), `ignore` the watermark stamps. Without `net`, text over art is left for a solid box. `trace` receives
- * every mask that gets painted (tests check that no pixel outside them changes).
+ * Erases lettering from `img` in place, a job at a time. `plan` analyses a job on the page as it is now, so plan every
+ * job that may be painted before painting the first (neighbouring bubbles overlap); `paint` paints plans (fills and
+ * smooth surfaces); `finish` inpaints the art of the plans given, once everything else is painted. `bubbles`/`texts` are
+ * the detector's boxes (to find each job's bubble and the other lettering in it), `ignore` the watermark stamps.
+ * Without `net`, text over art is left for a solid box. `trace` receives every mask that gets painted (tests check that
+ * no pixel outside them changes).
  */
-export async function clean(img: Page, jobs: Job[], { bubbles, texts, ignore, net, log, trace }: { bubbles: Box[]; texts: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }): Promise<{ cleaned: Cleaned[]; finished: Promise<boolean[]> }> {
+export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace, source }: { bubbles: Box[]; texts: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[]; source?: Page["data"] }) {
   const { data, width: W, height: H } = img;
-  const t0 = performance.now();
+  let spent = 0;
   // detector duplicates of one balloon must describe one flood boundary, including its joined lobes
   bubbles = bubbles.slice();
   for (let i = 0; i < bubbles.length; i++)
@@ -58,7 +61,8 @@ export async function clean(img: Page, jobs: Job[], { bubbles, texts, ignore, ne
   // Match each text box to the bubble covering the largest share of it (ties: smaller bubble), so a joined lobe's text
   // whose centre barely enters the smaller neighbour lobe still belongs to its own lobe.
   const matchBubble = (t: Box) => bubbles.filter((b) => within(t, b)).sort((a, b) => overlap(t, b) - overlap(t, a) || area(a) - area(b))[0];
-  const plan = (job: Job): Plan => {
+  const analyse = (job: Job): Plan => {
+    const data = source ?? img.data;
     const text = job.text;
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : matchBubble(text);
@@ -120,25 +124,39 @@ export async function clean(img: Page, jobs: Job[], { bubbles, texts, ignore, ne
     if (art) out.pending = true;
     return { out, padded, fills, planes, art };
   };
-  const plans = jobs.map(plan);
-  const t1 = performance.now();
-  for (const p of plans) for (const [m, c] of p.fills) paint(data, W, m, c);
-  for (const p of plans) for (const [m, surface] of p.planes) paintPlane(data, W, m, surface);
-  const arts = plans.flatMap((p) => p.art ?? []);
-  trace?.push(...plans.flatMap((p) => [...p.fills.map((f) => f[0]), ...p.planes.map((f) => f[0]), ...(p.art ? [p.art] : [])]));
-  log(`clean: ${jobs.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => !p.out.erased).length} solid; analyse+paint ${Math.round(performance.now() - t0)} ms`);
-  // Inpainting is the slow part (~20 µs per crop pixel per worker), so it runs on after the units are returned. `finished`
-  // never rejects: per job, false = the net failed (the unit then gets a solid box instead of a patch).
-  const finished = (async () => {
+  const plan = (job: Job): Plan => {
+    const t = performance.now();
+    try { return analyse(job); } finally { spent += performance.now() - t; }
+  };
+  const paintAll = (plans: Plan[]) => {
+    const t = performance.now();
+    for (const p of plans) for (const [m, c] of p.fills) paint(data, W, m, c);
+    for (const p of plans) for (const [m, surface] of p.planes) paintPlane(data, W, m, surface);
+    trace?.push(...plans.flatMap((p) => [...p.fills.map((f) => f[0]), ...p.planes.map((f) => f[0]), ...(p.art ? [p.art] : [])]));
+    spent += performance.now() - t;
+  };
+  // Inpainting is the slow part (~20 µs per crop pixel per worker), so callers return their units first and await this
+  // later. It never rejects: per plan, false = the net failed (the unit then gets a solid box instead of a patch).
+  const finish = async (plans: Plan[]): Promise<boolean[]> => {
+    const arts = plans.flatMap((p) => p.art ?? []);
+    log(`clean: ${plans.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => !p.out.erased).length} solid; analyse+paint ${Math.round(spent)} ms`);
     if (!arts.length || !net) return plans.map(() => true);
+    const t = performance.now();
     try {
       const crops = await inpaint(data, W, H, arts, net);
-      log(`inpainted ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t1)} ms`);
+      log(`inpainted ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
       return plans.map(() => true);
     } catch (e) {
       log(`inpaint failed: ${e}`);
       return plans.map((p) => !p.art);
     }
-  })();
-  return { cleaned: plans.map((p) => p.out), finished };
+  };
+  return { plan, paint: paintAll, finish };
+}
+
+/** Erase `jobs` from `img` in place, all at once (see `cleaner`). */
+export async function clean(img: Page, jobs: Job[], opts: Parameters<typeof cleaner>[1]): Promise<{ cleaned: Cleaned[]; finished: Promise<boolean[]> }> {
+  const c = cleaner(img, opts), plans = jobs.map(c.plan);
+  c.paint(plans);
+  return { cleaned: plans.map((p) => p.out), finished: c.finish(plans) };
 }

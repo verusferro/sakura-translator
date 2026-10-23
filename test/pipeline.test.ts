@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { accessToken, login, logout, status } from "../src/chatgpt";
-import { analyzeImage, type Context, type Env, type Img } from "../src/pipeline";
+import { analyzeImage, itemScanner, json, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete } from "../src/providers";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
@@ -345,4 +345,182 @@ test("site enablement survives chapter changes without leaking to another host",
   const first = siteKey("https://manhwa.example/webtoon/story/chapter-116");
   expect(siteKey("https://www.manhwa.example/webtoon/story/chapter-117#reader")).toBe(first);
   expect(siteKey("https://different.cc/webtoon/story/chapter-117")).not.toBe(first);
+});
+
+// --- streaming: items are lettered as the reply's text arrives
+const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+const delta = (content: string) => ({ choices: [{ delta: { content }, finish_reason: null }] });
+const stop = { choices: [{ delta: {}, finish_reason: "stop" }] };
+const pieces = (text: string, n: number) => Array.from({ length: Math.ceil(text.length / n) }, (_, i) => text.slice(i * n, (i + 1) * n));
+/** Lets a test await a condition on state that callbacks of the code under test change (no sleeping): call `poke` from them. */
+function watcher() {
+  const waiting: { ok: () => boolean; res: () => void }[] = [];
+  return {
+    poke: () => { for (const w of waiting.splice(0)) if (w.ok()) w.res(); else waiting.push(w); },
+    until: (ok: () => boolean) => {
+      if (ok()) return Promise.resolve();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      waiting.push({ ok, res: resolve });
+      return promise;
+    },
+  };
+}
+/** No hedged duplicate request (its 2.5 s timer never fires): the number and order of calls is then the test's. */
+const noHedge = () => {
+  const timer = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => (ms === 2_500 ? 0 : timer(fn, ms))) as unknown as typeof setTimeout;
+};
+
+test("the incremental reply parser finds the same items as the full parse, however the text is cut", () => {
+  const replies = [
+    // escapes, braces and brackets inside strings, <br/>, a surrogate pair, same_as, extra nested fields, trailing prose
+    `{"items":[{"id":1,"kind":"speech","en":"He said \\"go {now}\\" \\\\ [ok]","same_as":null},{"id":2,"kind":"chat","en":"A<br/>B 😀 ♥ 안녕","same_as":1},{"id":3,"kind":"sfx","en":"","same_as":null,"extra":{"n":[1,{"x":"}"}]}}],"glossary_add":{"김":"Kim {x}"}}\n trailing {prose}`,
+    "Here you go:\n```json\n" + `{"glossary_add":{"a":"b"},"items":[{"id":1,"en":"x"},{"id":2,"en":"y"}]}` + "\n```",
+    `{"items":[]}`,
+  ];
+  for (const text of replies) {
+    const want = json(text).items as unknown[];
+    const bytes = new TextEncoder().encode(text);
+    for (let k = 0; k <= bytes.length; k++) { // cut at every byte: the decoder holds back half a character, as the provider layer's does
+      const decoder = new TextDecoder(), head = decoder.decode(bytes.subarray(0, k), { stream: true }), scan = itemScanner();
+      expect([...scan(head), ...scan(head + decoder.decode(bytes.subarray(k)))]).toEqual(want);
+    }
+    const scan = itemScanner(), got: unknown[] = [];
+    for (let k = 1; k <= text.length; k++) got.push(...scan(text.slice(0, k))); // one character at a time
+    expect(got).toEqual(want);
+    const again = itemScanner();
+    again(text);
+    again(text.slice(0, 3)); // a retried request streams the reply from its start...
+    expect(again(text)).toEqual(want); // ...so everything is found again
+  }
+});
+
+// three free-text lines: ids 1 and 2 stack into one block (2 continues 1), id 3 is far below
+const stacked = (): Img => {
+  const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4).fill(255);
+  for (const [y1, y2] of [[100, 130], [134, 164], [400, 430]]) for (let y = y1!; y < y2!; y++) for (let x = 100; x < 240; x++) {
+    const i = (y * width + x) * 4; data[i] = data[i + 1] = data[i + 2] = 0;
+  }
+  return { data, width, height };
+};
+const threeLines = async () => ({ labels: [2, 2, 2], boxes: [100, 100, 240, 130, 100, 134, 240, 164, 100, 400, 240, 430], scores: [0.9, 0.9, 0.9] });
+const page = (settings: Settings) => analyzeImage({ settings, detect: threeLines, ocr: async () => "안녕하세요", jpeg: async () => "AA==", log() {} }, stacked());
+const fresh = (): Context => ({ previous: [], glossary: {} });
+const items = (en: [string, string]) => [
+  { id: 1, kind: "speech", en: en[0], same_as: null }, { id: 2, kind: "speech", en: "", same_as: 1 }, { id: 3, kind: "speech", en: en[1], same_as: null },
+].map((i) => JSON.stringify(i));
+const reply = (en: [string, string]) => `{"items":[${items(en).join(",")}],"glossary_add":{"김민수":"Kim Min-su"}}`;
+
+test("a streamed reply gives the same units as the whole reply; a merged block waits for its continuation", async () => {
+  const text = reply(["Hello there, friend", "Bye"]), set = config("clinepass", { clinepass: "k" });
+  await withNetwork({ "api.cline.bot": (c) => c.body.stream ? sse(...pieces(text, 7).map(delta), stop) : completion(text) }, async (calls) => {
+    noHedge();
+    const whole = await (await page(set)).translate(fresh());
+    expect(calls.map((c) => c.body.stream)).toEqual([undefined]); // no consumer: the reply is requested whole
+    expect(whole.map((u) => [u.id, u.en])).toEqual([[1, "Hello there, friend"], [3, "Bye"]]);
+    const batches: number[][] = [];
+    const streamed = await (await page(set)).translate(fresh(), { plan() {}, units: (us) => batches.push(us.map((u) => u.id!)) });
+    expect(calls.at(-1)!.body.stream).toBe(true);
+    expect(streamed).toEqual(whole);
+    expect(batches.flat().sort()).toEqual([1, 3]); // every unit delivered once, however the text was cut
+  });
+
+  // gated stream, items out of order: item 3 is lettered the moment its object closes; the merged block (1 + 2) waits for item 2
+  const gate = { push: (_: string) => {}, end: () => {} };
+  const body = new ReadableStream<Uint8Array>({ start(c) {
+    const enc = new TextEncoder();
+    gate.push = (t) => c.enqueue(enc.encode(`data: ${JSON.stringify(delta(t))}\n\n`));
+    gate.end = () => { c.enqueue(enc.encode(`data: ${JSON.stringify(stop)}\n\n`)); c.close(); };
+  } });
+  await withNetwork({ "api.cline.bot": () => new Response(body, { headers: { "content-type": "text/event-stream" } }) }, async () => {
+    noHedge();
+    const w = watcher(), planned: number[] = [], got: Unit[] = [], [one, two, three] = items(["Hello there, friend", "Bye"]);
+    const done = (await page(set)).translate(fresh(), { plan: (us) => { planned.push(...us.map((u) => u.id!)); w.poke(); }, units: (us) => { got.push(...us); w.poke(); } });
+    gate.push(`{"items":[${one},${three}`);
+    await w.until(() => got.length === 1);
+    expect(planned).toEqual([1, 2, 3]); // the plan comes before any English is lettered
+    expect(got.map((u) => u.id)).toEqual([3]); // item 1 is in too, but item 2 may still merge into it
+    gate.push(`,${two}`);
+    await w.until(() => got.length === 2);
+    expect(got[1]!.id).toBe(1);
+    expect(got[1]!.box.y2).toBeGreaterThan(160); // the block covers both lines
+    gate.push(`],"glossary_add":{"김민수":"Kim Min-su"}}`);
+    gate.end();
+    expect((await done).map((u) => u.id)).toEqual([1, 3]);
+  });
+});
+
+test("a stream that dies half way keeps what was lettered; the retry fills only the missing ids", async () => {
+  const first = reply(["First try one", "First try three"]), second = reply(["Second try one", "Second try three"]);
+  const cut = first.slice(0, first.indexOf('"id":3') + 12); // items 1 and 2 are complete, 3 is not
+  let calls = 0;
+  await withNetwork({ "api.cline.bot": () => ++calls === 1 ? sse(...pieces(cut, 9).map(delta)) : sse(...pieces(second, 9).map(delta), stop) }, async () => {
+    noHedge();
+    const batches: number[][] = [];
+    const units = await (await page(config("clinepass", { clinepass: "k" }))).translate(fresh(), { plan() {}, units: (us) => batches.push(us.map((u) => u.id!)) });
+    expect(calls).toBe(2); // the truncated stream is a failure, not a short reply
+    expect(batches.flat().sort()).toEqual([1, 3]); // each id once
+    expect(units.map((u) => [u.id, u.en])).toEqual([[1, "First try one"], [3, "Second try three"]]); // id 1 kept from the dead stream, id 3 from the retry
+  });
+  // with nothing to retry on, the error surfaces
+  await withNetwork({ "api.cline.bot": () => sse(delta('{"items":[')) }, async () => {
+    noHedge();
+    const seen: string[] = [];
+    await expect(complete(config("clinepass", { clinepass: "k" }), "s", "u", (t) => t, () => {}, (t) => seen.push(t))).rejects.toThrow("stream ended before the response completed");
+    expect(seen.at(-1)).toBe('{"items":[');
+  });
+});
+
+test("a retry replaces uncommitted continuation items but keeps already emitted units", async () => {
+  for (const pending of [
+    { id: 1, kind: "speech", en: "First line only", same_as: null },
+    { id: 2, kind: "speech", en: "", same_as: 1 },
+  ]) {
+    let close = () => {};
+    const body = new ReadableStream<Uint8Array>({ start(c) {
+      const three = { id: 3, kind: "speech", en: "Already emitted", same_as: null };
+      c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(delta(`{"items":[${JSON.stringify(pending)},${JSON.stringify(three)}`))}\n\n`));
+      close = () => c.close();
+    } });
+    let calls = 0;
+    await withNetwork({ "api.cline.bot": () => ++calls === 1
+      ? new Response(body, { headers: { "content-type": "text/event-stream" } })
+      : sse(delta(reply(["Combined first and second", "Replacement three"])), stop),
+    }, async () => {
+      noHedge();
+      const w = watcher(), got: Unit[] = [];
+      const done = (await page(config("clinepass", { clinepass: "k" }))).translate(fresh(), {
+        plan() {},
+        units: (us) => { got.push(...us); w.poke(); },
+      });
+      await w.until(() => got.length === 1);
+      expect(got.map((u) => u.id)).toEqual([3]);
+      close(); // fail only after the pending item and the independent unit have both been processed
+      const units = await done;
+      expect(calls).toBe(2);
+      expect(got.map((u) => u.id)).toEqual([3, 1]);
+      expect(units.map((u) => [u.id, u.en])).toEqual([[1, "Combined first and second"], [3, "Already emitted"]]);
+      expect(units[0]!.box.y2).toBeGreaterThan(160);
+    });
+  }
+});
+
+test("a server that ignores stream still answers; the text arrives at once", async () => {
+  await withNetwork({ "openrouter.ai": (c) => { expect(c.body.stream).toBe(true); return completion("whole"); } }, async () => {
+    noHedge();
+    const seen: string[] = [];
+    expect(await complete(config("openrouter", { openrouter: "k" }), "s", "u", (t) => t, () => {}, (t) => seen.push(t))).toBe("whole");
+    expect(seen).toEqual(["whole"]);
+  });
+});
+
+test("hedging a slow start: the attempt that streams first is the only one heard, and the other is dropped", async () => {
+  let calls = 0;
+  const silent = () => new Response(new ReadableStream<Uint8Array>(), { headers: { "content-type": "text/event-stream" } }); // connected, never speaks
+  await withNetwork({ "api.cline.bot": () => ++calls === 1 ? silent() : sse(delta("ab"), delta("cd"), stop) }, async () => {
+    const seen: string[] = [];
+    expect(await complete(config("clinepass", { clinepass: "k" }), "s", "u", (t) => t, () => {}, (t) => seen.push(t))).toBe("abcd");
+    expect(calls).toBe(2); // the duplicate started because the first said nothing in time
+    expect(seen).toEqual(["ab", "abcd"]);
+  });
 });

@@ -1,14 +1,14 @@
 // Persistent background: fetch and translate images, cache results by model, and keep per-series context.
 import "./ext";
-import type { Msg, OptionsReply, PatchReply, TranslateReply } from "./ext";
-import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
+import type { Msg, OptionsReply, PatchReply, TranslateMsg, TranslateRequest } from "./ext";
+import { analyzeImage, type Context, type Env, type Img, type Progress, type Unit } from "./pipeline";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS } from "./settings";
 import { series } from "./series";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 40; // bump when the pipeline output changes (40: name/address-term preservation in the prompt)
+const CACHE_VERSION = 41; // CJK OCR input fix and streamed unit IDs; invalidate page results and rolling context.
 // Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
 // SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
 // starts `eager` workers up front and grows to `size` only while every worker is busy.
@@ -85,17 +85,32 @@ let detecting: Promise<unknown> = Promise.resolve(); // analyses queue up so one
 /**
  * Fetch, decode, analyse every window, and translate each window as soon as it is analysed. The context a window gets
  * is the original text of everything analysed before it (analyses finish in request order), so translations run in
- * parallel instead of waiting for the previous page's English.
+ * parallel instead of waiting for the previous page's English. `emit` gets the units of every window in whole-image
+ * coordinates while they stream in (see TranslateMsg); the result is the final list.
  */
-/** `patches`: once the units are returned, the inpainted patch of each `pending` unit by index (null = it failed). */
-async function translateUrl(url: string, env: Env, context: Promise<Context>): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
+/** `patches`: once the units are returned, the inpainted patch of each `pending` unit by its id (null = it failed). */
+async function translateUrl(url: string, env: Env, context: Promise<Context>, emit: (m: TranslateMsg) => void): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
   const bmp = await createImageBitmap(await (await get(url)).blob());
   const H = bmp.height; // read after close() below would be 0
   // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
   const windows: { top: number; height: number; units: Promise<Unit[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
+  // A unit belongs to the window whose middle part (not the overlap with its neighbours) holds its centre. Ids are
+  // unique across the image: the window's number × 100000 + the window's own.
+  const place = (w: number, top: number, height: number, u: Unit): Unit | undefined => {
+    const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height, mid = (u.box.y1 + u.box.y2) / 2;
+    if (mid < from || mid >= to) return undefined;
+    return { ...u, id: w * 100_000 + (u.id ?? 0), box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top } };
+  };
+  const stream = (w: number, top: number, height: number): Progress => {
+    const send = (type: "plan" | "units") => (us: Unit[]) => {
+      const units = us.flatMap((u) => place(w, top, height, u) ?? []);
+      if (units.length) emit({ type, units });
+    };
+    return { plan: send("plan"), units: send("units") };
+  };
   try {
     for (let top = 0; ; top += WINDOW - OVERLAP) {
-      const height = Math.min(WINDOW, bmp.height - top);
+      const height = Math.min(WINDOW, bmp.height - top), w = windows.length;
       const cv = new OffscreenCanvas(bmp.width, height);
       const cx = cv.getContext("2d")!;
       cx.drawImage(bmp, 0, top, bmp.width, height, 0, 0, bmp.width, height);
@@ -107,7 +122,7 @@ async function translateUrl(url: string, env: Env, context: Promise<Context>): P
         ctx.lang = a.lang;
         const previous = ctx.previous.slice(-40);
         ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
-        return { translate: () => a.translate({ previous, glossary: ctx.glossary }), patches: () => a.patches() };
+        return { translate: () => a.translate({ previous, glossary: ctx.glossary }, stream(w, top, height)), patches: () => a.patches() };
       });
       detecting = analysis.catch(() => undefined);
       windows.push({ top, height, units: analysis.then((a) => a.translate()), patches: () => analysis.then((a) => a.patches()) });
@@ -116,16 +131,16 @@ async function translateUrl(url: string, env: Env, context: Promise<Context>): P
   } finally { bmp.close(); }
   const units: Unit[] = [], owners: [number, number][] = []; // owners: window index and index in its own units
   for (const [w, { top, height, units: local }] of windows.entries()) {
-    const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
-    for (const [i, u] of (await local).entries())
-      if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to) {
-        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top } });
-        owners.push([w, i]);
-      }
+    for (const [i, u] of (await local).entries()) {
+      const placed = place(w, top, height, u);
+      if (!placed) continue;
+      units.push(placed);
+      owners.push([w, i]);
+    }
   }
   const patches = Promise.all(windows.map((w) => w.patches())).then((byWindow) => {
     const out: Record<number, string | null> = {};
-    for (const [c, [w, i]] of owners.entries()) if (units[c]!.pending) out[c] = byWindow[w]![i] ?? null;
+    for (const [c, [w, i]] of owners.entries()) if (units[c]!.pending) out[units[c]!.id!] = byWindow[w]![i] ?? null;
     return out;
   });
   return { units, patches };
@@ -154,7 +169,7 @@ const contextOf = (key: string) => {
 const loadSettings = async () => normalize((await browser.storage.local.get("settings")).settings);
 
 const patchJobs = new Map<string, Promise<Record<number, string | null>>>(); // images whose pending patches are still being inpainted
-async function translate(src: string, page: string): Promise<TranslateReply> {
+async function translate(src: string, page: string, emit: (m: TranslateMsg) => void): Promise<void> {
   const settings = await loadSettings();
   const key = `tl${CACHE_VERSION}:${modelTag(settings)}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${modelTag(settings)}:${series(page)}`;
   const hit = (await browser.storage.local.get(key))[key];
@@ -167,26 +182,29 @@ async function translate(src: string, page: string): Promise<TranslateReply> {
       ctx.previous = [...ctx.previous, ...fresh].slice(-40);
       await browser.storage.local.set({ [ctxKey]: ctx });
     }
-    return { units: hit as Unit[] };
+    emit({ type: "done", units: hit as Unit[] });
+    return;
   }
-  if (!(await usable(settings)).length)
-    return { error: settings.provider === "chatgpt" ? "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
+  if (!(await usable(settings)).length) {
+    emit({ type: "error", error: settings.provider === "chatgpt" ? "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` });
+    return;
+  }
   const env: Env = { detect, ocr, jpeg, inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
   void detectors.start().catch(() => undefined); // model load (~1 s) overlaps the image download instead of following it
   void inpainters.start(1).catch(() => undefined);
   try {
-    const { units, patches } = await translateUrl(src, env, contextOf(ctxKey));
+    const { units, patches } = await translateUrl(src, env, contextOf(ctxKey), emit);
     await browser.storage.local.set({ [ctxKey]: await contextOf(ctxKey) });
     if (units.some((u) => u.pending)) {
       // units go out now; the inpainted patches follow (`patches` message), and the cache gets the finished units
       patchJobs.set(src, patches);
       void patches.then(async (done) => {
-        await browser.storage.local.set({ [key]: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: done[i] ?? undefined } : u; }) });
+        await browser.storage.local.set({ [key]: units.map((u) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: done[u.id!] ?? undefined } : u; }) });
       }).finally(() => patchJobs.delete(src));
     } else await browser.storage.local.set({ [key]: units });
-    return { units };
+    emit({ type: "done", units });
   } catch (e) {
-    return { error: String(e instanceof Error ? e.message : e) };
+    emit({ type: "error", error: String(e instanceof Error ? e.message : e) });
   }
 }
 
@@ -209,7 +227,7 @@ async function patchesOf(src: string): Promise<PatchReply> {
   if (job) return { patches: await job };
   const settings = await loadSettings(), key = `tl${CACHE_VERSION}:${modelTag(settings)}:${src}`;
   const units = ((await browser.storage.local.get(key))[key] ?? []) as Unit[];
-  return { patches: Object.fromEntries(units.map((u, i) => [i, u.patch ?? null])) };
+  return { patches: Object.fromEntries(units.map((u, i) => [u.id ?? i, u.patch ?? null])) };
 }
 
 // the first inpainter loads when a site is enabled (~0.5 s, ~400 MB), so the first page that needs it doesn't wait for it
@@ -217,8 +235,16 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && Object.entries(changes).some(([k, c]) => k.startsWith("site:") && c.newValue === true)) void inpainters.start(1).catch(() => undefined);
 });
 
+browser.runtime.onConnect.addListener((port) => {
+  if (port.name !== "translate") return;
+  port.onMessage.addListener((msg) => {
+    const { src, page } = msg as TranslateRequest;
+    // a tab that went away stops listening; the translation still finishes into the cache
+    const emit = (m: TranslateMsg) => { try { port.postMessage(m); } catch { /* disconnected */ } };
+    void translate(src, page, emit).catch((e) => emit({ type: "error", error: String(e instanceof Error ? e.message : e) }));
+  });
+});
 browser.runtime.onMessage.addListener((msg: Msg) => {
-  if (msg.type === "translate") return translate(msg.src, msg.page);
   if (msg.type === "patches") return patchesOf(msg.src);
   if (msg.type === "chatgpt" || msg.type === "test") return options(msg);
   return undefined;

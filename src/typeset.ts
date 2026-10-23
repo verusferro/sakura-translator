@@ -67,27 +67,27 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
   };
 }
 
-/** Where a tall narrow bubble's block goes. Candidates sit at fixed offsets from the middle of the usable height (up to
- * 15% of it either way) and, on a measured interior, are centred horizontally on its midline over the rows each one
- * covers (a tail or occluding art skews the centroid axis). The size grows steadily as the block moves into the roomy
- * upper body of an egg-shaped bubble, so the candidate nearest the middle whose size is within `slack` of the best
- * wins: visibly off-centre text reads worse than text a fifth smaller. `fit` is the largest layout for a region
- * (null: none fits). */
-export function centred(r: Region, fit: (r: Region) => Layout | null, slack = 0.2): { region: Region; fit: Layout } | null {
-  const middle = (r.top + r.bottom) / 2, room = r.bottom - r.top;
-  const tries = [0, -0.05, 0.05, -0.1, 0.1, -0.15, 0.15].flatMap((shift) => {
+/** Where a tall narrow bubble's block goes. Candidates sit at fixed steps within `reach` of the middle of the usable
+ * height (5% of it either way: the block still reads as centred) and, on a measured interior, are centred horizontally
+ * on its midline over the rows each one covers (a tail or occluding art skews the centroid axis). Art over a bubble's
+ * lower right pinches the rows there, so the size climbs steeply as the block rises: the largest candidate wins, and
+ * of those within `tie` of its size the one nearest the middle. `fit` is the largest layout for a region (null: none
+ * fits). */
+export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.05, tie = 0.03): { region: Region; fit: Layout } | null {
+  const middle = (r.top + r.bottom) / 2, room = r.bottom - r.top, steps = 5;
+  // 0, -1, +1, -2, +2 ... steps: nearest the middle first
+  const tries = Array.from({ length: 2 * steps + 1 }, (_, i) => (((i + 1) >> 1) * (i % 2 ? -1 : 1) * reach) / steps).flatMap((shift) => {
     const cy = middle + shift * room;
     let region: Region = { ...r, cy }, lay = fit(region);
-    // the axis follows the block: two passes settle it (its height depends on the axis; a skewed first axis may not fit at all)
-    for (let pass = 0, h = lay?.h ?? room / 2; r.mid && r.axis && pass < 2; pass++) {
+    // the axis follows the block: three passes settle it (its height depends on the axis; a skewed first axis may not fit at all)
+    for (let pass = 0, h = lay?.h ?? room * 0.4; r.mid && r.axis && pass < 3; pass++) {
       const next: Region = { ...r.axis(r.mid(cy - h / 2, cy + h / 2)), cy }, l = fit(next);
-      if (!l) break;
-      region = next; lay = l; h = l.h;
+      if (l) { region = next; lay = l; h = l.h; } else h *= 0.8;
     }
     return lay ? [{ region, fit: lay }] : [];
   });
   const best = Math.max(0, ...tries.map((t) => t.fit.size));
-  return tries.find((t) => t.fit.size >= best * (1 - slack)) ?? null;
+  return tries.find((t) => t.fit.size >= best * (1 - tie)) ?? null;
 }
 
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;

@@ -9,7 +9,8 @@ export type Kind = "limit" | "auth" | "transient" | "bad";
 export class ProviderError extends Error {
   constructor(message: string, readonly kind: Kind, readonly status = 0) { super(message); }
 }
-export interface Provider { chat(system: string, user: string, opts?: { signal?: AbortSignal }): Promise<string> }
+/** `onText` (optional) receives the reply's text so far, again and again as it streams in; without it the reply is requested whole. */
+export interface Provider { chat(system: string, user: string, opts?: { signal?: AbortSignal; onText?: (text: string) => void }): Promise<string> }
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
 function kindOf(status: number, detail: string): Kind {
@@ -43,19 +44,43 @@ async function post(label: string, url: string, headers: Record<string, string>,
   return r;
 }
 
-type Completion = { choices?: { message?: { content?: string; refusal?: string } }[] };
-/** OpenAI-style chat completions (ClinePass, OpenRouter). */
-async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, signal?: AbortSignal): Promise<string> {
-  const r = await post(label, url, { Authorization: `Bearer ${c.key}` }, { model: c.model, temperature: 0.2, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }] }, signal);
-  // Cline wraps the completion as {data: …}; the others return it bare. Errors may arrive inside a 200.
-  const body = await r.json() as Completion & { data?: Completion; error?: { code?: number | string; message?: string } };
-  if (body.error) {
-    const code = Number(body.error.code);
-    throw httpError(label, code >= 400 ? code : 502, JSON.stringify({ error: body.error }));
-  }
+type Completion = { choices?: { message?: { content?: string; refusal?: string }; delta?: { content?: string | null; refusal?: string | null }; finish_reason?: string | null }[] };
+type InBody = { data?: Completion; error?: { code?: number | string; message?: string } };
+/** Errors may arrive inside a 200 (or as a stream event). */
+function bodyError(label: string, error: NonNullable<InBody["error"]>): ProviderError {
+  const code = Number(error.code);
+  return httpError(label, code >= 400 ? code : 502, JSON.stringify({ error }));
+}
+const emptyReply = (label: string, why?: string | null) => new ProviderError(`${label}: ${why || "empty response"}`, "transient");
+
+/** Chat-completions stream events → the reply, complete at `finish_reason` or `[DONE]`. */
+function chunks(label: string, onText: (text: string) => void): (e: unknown) => string | undefined {
+  let text = "", refusal = "";
+  const finish = () => { if (!text.trim()) throw emptyReply(label, refusal); return text.trim(); };
+  return (data) => {
+    if (data === "[DONE]") return finish();
+    const e = data as Completion & InBody;
+    if (e.error) throw bodyError(label, e.error);
+    const choice = (e.data ?? e).choices?.[0];
+    if (choice?.delta?.content) { text += choice.delta.content; onText(text); }
+    if (choice?.delta?.refusal) refusal += choice.delta.refusal;
+    if (choice?.finish_reason === "error") throw new ProviderError(`${label}: the model stopped with an error`, "transient");
+    return choice?.finish_reason ? finish() : undefined;
+  };
+}
+
+/** OpenAI-style chat completions (ClinePass, OpenRouter). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). */
+async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: { signal?: AbortSignal; onText?: (text: string) => void }): Promise<string> {
+  const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}) },
+    { model: c.model, temperature: 0.2, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o.signal);
+  if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
+  // Cline wraps the completion as {data: …}; the others return it bare.
+  const body = await r.json() as Completion & InBody;
+  if (body.error) throw bodyError(label, body.error);
   const msg = (body.data ?? body).choices?.[0]?.message;
   const text = (msg?.content ?? "").trim();
-  if (!text) throw new ProviderError(`${label}: ${msg?.refusal || "empty response"}`, "transient");
+  if (!text) throw emptyReply(label, msg?.refusal);
+  o.onText?.(text);
   return text;
 }
 
@@ -74,51 +99,64 @@ async function lenient(id: string, steps: object[], send: (extra: object) => Pro
   }
 }
 
-/** Responses API stream: success only after `response.completed`; a stream that ends any other way is a failure. */
-async function collect(body: ReadableStream<Uint8Array>): Promise<string> {
+/** Server-sent events: `on` gets each event's JSON data (`[DONE]` as that string) and returns the reply once it is
+ * complete. A stream that ends before that is a failure. */
+async function events(body: ReadableStream<Uint8Array>, on: (data: unknown) => string | undefined, label: string): Promise<string> {
   const reader = body.getReader(), decoder = new TextDecoder();
-  let buffer = "", text = "", refusal = "";
-  const fail = (detail: string) => new ProviderError(`ChatGPT: ${detail}`, LIMIT.test(detail) ? "limit" : "transient");
+  let buffer = "";
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) throw fail("stream ended before the response completed");
+      if (done) throw new ProviderError(`${label}: stream ended before the response completed`, "transient");
       buffer += decoder.decode(value, { stream: true });
       for (let i = buffer.search(/\r?\n\r?\n/); i >= 0; i = buffer.search(/\r?\n\r?\n/)) {
         const block = buffer.slice(0, i);
         buffer = buffer.slice(i).replace(/^\r?\n\r?\n/, "");
         const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
-        if (!data || data === "[DONE]") continue;
-        const e = JSON.parse(data) as { type: string; delta?: string; refusal?: string; code?: string; message?: string; response?: { error?: { code?: string; message?: string } } };
-        if (e.type === "response.output_text.delta") text += e.delta ?? "";
-        else if (e.type === "response.refusal.delta") refusal += e.delta ?? "";
-        else if (e.type === "response.refusal.done" && e.refusal) refusal ||= e.refusal;
-        else if (e.type === "response.completed") {
-          if (!text.trim()) throw fail(refusal.trim() || "empty response");
-          return text;
-        }
-        else if (e.type === "response.failed") throw fail(`${e.response?.error?.code ?? "response failed"} ${e.response?.error?.message ?? ""}`.trim());
-        else if (e.type === "error") throw fail(`${e.code ?? "error"} ${e.message ?? ""}`.trim());
-        else if (e.type === "response.incomplete") throw fail("response incomplete");
+        if (!data) continue;
+        const text = on(data === "[DONE]" ? data : JSON.parse(data));
+        if (text !== undefined) return text;
       }
     }
   } finally { void reader.cancel().catch(() => undefined); }
 }
 
+/** Responses API stream: success only after `response.completed`; a stream that ends any other way is a failure. */
+function responses(onText?: (text: string) => void): (e: unknown) => string | undefined {
+  let text = "", refusal = "";
+  const fail = (detail: string) => new ProviderError(`ChatGPT: ${detail}`, LIMIT.test(detail) ? "limit" : "transient");
+  return (data) => {
+    if (data === "[DONE]") return undefined;
+    const e = data as { type: string; delta?: string; refusal?: string; code?: string; message?: string; response?: { error?: { code?: string; message?: string } } };
+    if (e.type === "response.output_text.delta") { text += e.delta ?? ""; onText?.(text); }
+    else if (e.type === "response.refusal.delta") refusal += e.delta ?? "";
+    else if (e.type === "response.refusal.done" && e.refusal) refusal ||= e.refusal;
+    else if (e.type === "response.completed") {
+      if (!text.trim()) throw fail(refusal.trim() || "empty response");
+      return text;
+    }
+    else if (e.type === "response.failed") throw fail(`${e.response?.error?.code ?? "response failed"} ${e.response?.error?.message ?? ""}`.trim());
+    else if (e.type === "error") throw fail(`${e.code ?? "error"} ${e.message ?? ""}`.trim());
+    else if (e.type === "response.incomplete") throw fail("response incomplete");
+    return undefined;
+  };
+}
+
 const signedIn = (force: boolean) => accessToken(force).catch((e) => { throw e instanceof SignedOut ? new ProviderError(e.message, "auth") : e; });
 
-type Chat = (c: ProviderConfig, system: string, user: string, signal?: AbortSignal) => Promise<string>;
+type Opts = { signal?: AbortSignal; onText?: (text: string) => void };
+type Chat = (c: ProviderConfig, system: string, user: string, o: Opts) => Promise<string>;
 const CHAT: Record<ProviderId, Chat> = {
   // reasoning off: DeepSeek spent ~480 of ~560 output tokens thinking (1.7–5.2 s → 1.2–1.6 s)
-  clinepass: (c, system, user, signal) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, signal),
-  openrouter: (c, system, user, signal) => lenient(`openrouter:${c.model}`, [{ reasoning: { enabled: false } }, {}],
-    (x) => completions("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", c, system, user, x, signal)),
+  clinepass: (c, system, user, o) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, o),
+  openrouter: (c, system, user, o) => lenient(`openrouter:${c.model}`, [{ reasoning: { enabled: false } }, {}],
+    (x) => completions("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", c, system, user, x, o)),
   // ChatGPT plan route (preview): store:false and stream:true are required; effort `none` may be refused → minimal → default
-  chatgpt: (c, system, user, signal) => lenient(`chatgpt:${c.model}`, [{ reasoning: { effort: "none" } }, { reasoning: { effort: "minimal" } }, {}], async (x) => {
+  chatgpt: (c, system, user, o) => lenient(`chatgpt:${c.model}`, [{ reasoning: { effort: "none" } }, { reasoning: { effort: "minimal" } }, {}], async (x) => {
     const call = async (force: boolean) => {
       const r = await post("ChatGPT", "https://api.openai.com/v1/responses", { Authorization: `Bearer ${await signedIn(force)}`, Accept: "text/event-stream" },
-        { model: c.model, instructions: system, input: [{ role: "user", content: user }], store: false, stream: true, ...x }, signal);
-      return collect(r.body!);
+        { model: c.model, instructions: system, input: [{ role: "user", content: user }], store: false, stream: true, ...x }, o.signal);
+      return events(r.body!, responses(o.onText), "ChatGPT");
     };
     try { return await call(false); } catch (e) {
       if (e instanceof ProviderError && e.status === 401) return call(true); // the token was revoked or rotated: refresh once
@@ -127,7 +165,7 @@ const CHAT: Record<ProviderId, Chat> = {
   }),
 };
 
-export const provider = (id: ProviderId, c: ProviderConfig): Provider => ({ chat: (system, user, opts) => CHAT[id](c, system, user, opts?.signal) });
+export const provider = (id: ProviderId, c: ProviderConfig): Provider => ({ chat: (system, user, opts = {}) => CHAT[id](c, system, user, opts) });
 
 /** Providers a translation may use, in order: the default if set up, then (fallback on) the other set-up ones. */
 export async function usable(s: Settings): Promise<ProviderId[]> {
@@ -136,34 +174,50 @@ export async function usable(s: Settings): Promise<ProviderId[]> {
   return ids.filter((id) => (id === "chatgpt" ? signedInChatgpt : s.providers[id].key !== ""));
 }
 
-/** Run `once`; if it hasn't answered after `ms` (or failed sooner), run it again and take the first answer; the loser is aborted. */
-function hedged<T>(once: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
-  const a = new AbortController(), b = new AbortController();
-  let answered = false;
-  const first = once(a.signal).then((x) => { answered = true; return x; });
-  const second = Promise.race([new Promise((res) => setTimeout(res, ms)), first.catch(() => undefined)]).then(() => (answered ? first : once(b.signal)));
-  return Promise.any([first, second]).finally(() => { a.abort(); b.abort(); });
+/**
+ * Run `once`; if it hasn't produced text after `ms` (or failed sooner), run it again and take the first answer; the loser
+ * is aborted. Streaming: the attempt that produces text first is the only one whose text goes to `onText`, and the others
+ * are aborted at once; if it then fails, the next attempt starts immediately.
+ */
+function hedged<T>(once: (signal: AbortSignal, onText: (text: string) => void) => Promise<T>, ms: number, onText?: (text: string) => void, onStart?: () => void): Promise<T> {
+  const ctl: AbortController[] = [];
+  let leader = -1, settled = false;
+  const start = () => {
+    const me = ctl.push(new AbortController()) - 1;
+    return once(ctl[me]!.signal, (text) => {
+      if (leader < 0) { leader = me; ctl.forEach((c, i) => i !== me && c.abort()); onStart?.(); }
+      if (leader === me) onText?.(text);
+    });
+  };
+  const restart = () => { leader = -1; return start(); };
+  const first = start();
+  void first.then(() => { settled = true; }, () => { settled = true; });
+  const second = Promise.race([new Promise((res) => setTimeout(res, ms)), first.catch(() => undefined)])
+    .then(() => (leader < 0 && !settled ? start() : first.catch(restart)));
+  return Promise.any([first, second]).finally(() => ctl.forEach((c) => c.abort()));
 }
 
 /**
  * One translation call with the default provider, then the others if `fallback` is on. `parse` turns the reply into the
  * result and runs inside the retry, so an unusable reply is retried like a network error. Throws a ProviderError whose
- * message names every provider that failed.
+ * message names every provider that failed. `onText` receives the reply so far while it streams; it starts over from
+ * the beginning whenever an attempt is retried or falls back, so a consumer that acts on partial text must tolerate the
+ * same text again. `onStart` runs before the first text of each winning attempt, so consumers can discard uncommitted items.
  */
-export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}): Promise<T> {
+export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, onText?: (text: string) => void, onStart?: () => void): Promise<T> {
   const ids = await usable(s);
   if (!ids.length) throw new ProviderError(`${PROVIDERS[s.provider].label} isn't set up: open the extension's options`, "auth");
   const failures: string[] = [];
   let kind: Kind = "bad";
   for (const [i, id] of ids.entries()) {
     const label = PROVIDERS[id].label, next = ids[i + 1];
-    // usually 1.2–1.6 s, but one page waited 4.2 s: a duplicate takes the tail off. A ChatGPT duplicate spends plan usage: wait longer.
+    // Usually 1.2–1.6 s to answer, but one page waited 4.2 s: a duplicate takes the tail off. A ChatGPT duplicate spends plan usage: wait longer.
     const hedge = id === "chatgpt" ? 6_000 : 2_500;
-    const once = (signal: AbortSignal) => provider(id, s.providers[id]).chat(system, user, { signal }).then(parse).catch((e) => { throw asProviderError(e, label); });
+    const once = (signal: AbortSignal, text: (t: string) => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText: onText && text }).then(parse).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0; ; attempt++) {
         if (attempt) await new Promise((res) => setTimeout(res, 2_000 * 2 ** attempt));
-        try { return await hedged(once, hedge); } catch (e) {
+        try { return await hedged(once, hedge, onText, onStart); } catch (e) {
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind);
           // a rejected key or request won't improve; a confirmed limit only waits when there is nowhere else to go

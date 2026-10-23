@@ -1,6 +1,6 @@
 // Content script: translate reading-sized images near the viewport on enabled sites.
 import "./ext";
-import type { PatchReply, TranslateReply } from "./ext";
+import type { PatchReply, TranslateMsg, TranslateRequest } from "./ext";
 import type { Unit } from "./pipeline";
 import { centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
 import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
@@ -142,10 +142,13 @@ type Placed = { u: Unit; lay: Layout; cx: number; cy: number; stroke: boolean; a
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom.
 const effectShare = (u: Unit) => Math.max(u.style?.outline?.width ?? 0, u.style?.glow?.radius ?? 0) / Math.max(1, (u.glyphH ?? 24) * 1.4);
-function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
+// What a streamed page fixes before its first bubble (see `provisional`) and the bubbles already placed: shown bubbles
+// keep their size and place, so a new one only yields where it would overprint one.
+type Pin = { target: number; medianGlyph: number; before: Placed[] };
+function arrange(units: Unit[], W: number, H: number, id: FontId, pin?: Pin): { placed: Placed[]; target: number; medianGlyph: number } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
-  const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
+  const medianGlyph = pin?.medianGlyph ?? heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
   const items = units.map((u, i) => {
     let text = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011"); // no line break inside hyphenated names and stutters
@@ -163,10 +166,11 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // A unit lettered much larger than the page's usual (a shout in big type) is sized from its own glyphs: its ceiling
     // grows with them and it gets less breathing room, instead of being held to the quiet bubbles' size.
     const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / 1.2, 1, 1.5) : 1;
-    if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
-    else if (tall) region = regionOf(u, W, H, 1, 0.06); // width is all these have: ~70% of the balloon like the official releases
     const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= 6;
     const narrowDialogue = tall && longDialogue;
+    if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
+    // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%
+    else if (tall) region = regionOf(u, W, H, 1, narrowDialogue ? 0.04 : 0.06);
     if (narrowDialogue) text = englishBreaks(text);
     const at = (r: Region) => (s: number) => {
       const pad = effectShare(u) * s;
@@ -199,7 +203,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
   const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
-  const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
+  const target = pin?.target ?? sizes[(sizes.length - 1) >> 1] ?? Infinity;
   const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue }): Placed => {
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
     // and caption boxes (one lettering style) barely vary
@@ -214,42 +218,68 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     return [x - pad, p.cy - p.lay.h / 2 - pad, x + p.lay.w + pad, p.cy + p.lay.h / 2 + pad] as const;
   };
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
-  for (let i = 1; i < placed.length; i++) {
-    for (let j = 0; j < i; j++) {
-      for (let p = placed[i]!, n = 0; n < 8 && !p.u.chat && clash(p, placed[j]!); n++) p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
+  for (let i = 0; i < placed.length; i++) {
+    for (const other of [...(pin?.before ?? []), ...placed.slice(0, i)]) {
+      for (let p = placed[i]!, n = 0; n < 8 && !p.u.chat && clash(p, other); n++) p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
     }
   }
-  return placed;
+  return { placed, target, medianGlyph };
 }
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
 // glyphs in Firefox; shadows leave the fill untouched and look the same everywhere.
 const ring = (color: string, width = 0.09) => Array.from({ length: 16 }, (_, i) => `${(width * Math.cos((i * Math.PI) / 8)).toFixed(4)}em ${(width * Math.sin((i * Math.PI) / 8)).toFixed(4)}em ${color}`).join(",");
-const layerUnits = new WeakMap<HTMLDivElement, { units: Unit[]; W: number; H: number }>();
-function lettering(layer: HTMLDivElement) {
-  const { units, W, H } = layerUnits.get(layer)!;
-  layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
-  for (const { u, lay, cx, cy, stroke } of arrange(units, W, H, font)) {
-    const el = document.createElement("div");
-    el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
-    el.textContent = lay.lines.join("\n");
-    el.style.left = pct(cx, W);
-    el.style.top = pct(cy, H);
-    el.style.setProperty("--s", String(lay.size));
-    // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
-    el.style.setProperty("color", `rgb(${u.fg})`, "important");
-    // Foreground thickening can swallow a thin measured outline, especially a pale rim around coloured lettering.
-    if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
-    const shadows: string[] = [], sourceEm = Math.max(1, (u.glyphH ?? 24) * 1.4);
-    if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, u.style.outline.width / sourceEm));
-    else if (stroke) shadows.push(ring(`rgb(${u.bg})`));
-    if (u.style?.glow) {
-      const g = u.style.glow, radius = g.radius / sourceEm;
-      shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`, `0 0 ${radius * 0.5}em rgba(${g.color},${g.strength})`);
-    }
-    if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
-    layer.append(el);
+// per image overlay: `units`/`placed` are what is lettered so far; `sketch` the plan (units without English) and `pin` the
+// sizing fixed from it; `patches` the patch element of each unit by id (or its index, for units cached before ids)
+type Layer = { units: Unit[]; W: number; H: number; placed: Placed[]; sketch: Unit[]; pin?: { target: number; medianGlyph: number }; patches: Map<number, { el: HTMLDivElement; u: Unit }> };
+const layerUnits = new WeakMap<HTMLDivElement, Layer>();
+function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
+  const el = document.createElement("div");
+  el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
+  el.textContent = lay.lines.join("\n");
+  el.style.left = pct(cx, W);
+  el.style.top = pct(cy, H);
+  el.style.setProperty("--s", String(lay.size));
+  // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
+  el.style.setProperty("color", `rgb(${u.fg})`, "important");
+  // Foreground thickening can swallow a thin measured outline, especially a pale rim around coloured lettering.
+  if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
+  const shadows: string[] = [], sourceEm = Math.max(1, (u.glyphH ?? 24) * 1.4);
+  if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, u.style.outline.width / sourceEm));
+  else if (stroke) shadows.push(ring(`rgb(${u.bg})`));
+  if (u.style?.glow) {
+    const g = u.style.glow, radius = g.radius / sourceEm;
+    shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`, `0 0 ${radius * 0.5}em rgba(${g.color},${g.strength})`);
   }
+  if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
+  return el;
+}
+/** Letter every unit afresh (a font change): the page's sizing is chosen again from all of them. */
+function lettering(layer: HTMLDivElement) {
+  const s = layerUnits.get(layer)!;
+  layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
+  const r = arrange(s.units, s.W, s.H, font);
+  s.placed = r.placed;
+  s.pin = { target: r.target, medianGlyph: r.medianGlyph };
+  for (const p of r.placed) layer.append(textEl(p, s.W, s.H));
+}
+// The English isn't known when a streamed page's sizes are chosen, so stand in text of about the length it will take:
+// letters of English (spaces included) per letter of the source script. Measured on the reference pages: Japanese (ja-b1
+// p11 and p13: 134 kana and kanji → 343 characters, 2.4 per kana once kanji count 3.5), Chinese (zh-b1 p13: 55 Han → 192),
+// Spanish (es-120 p2: 259 letters → 296). Hangul is an assumption (like kana).
+const EN_PER_LETTER: [RegExp, number][] = [[/\p{Script=Han}/u, 3.5], [/[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u, 2.5], [/\p{L}/u, 1.1]];
+const WORDS = "just wait a second I can't believe you would say that to me right now".split(" ");
+function placeholder(u: Unit) {
+  let want = 0;
+  for (const ch of u.src) want += EN_PER_LETTER.find(([re]) => re.test(ch))?.[1] ?? 0;
+  let text = "";
+  for (let i = 0; text.length < want; i++) text += (text ? " " : "") + WORDS[i % WORDS.length];
+  return text || "x";
+}
+/** The page's typical size and glyph height as they will come out once every unit is lettered, estimated from the plan. */
+function provisional(sketch: Unit[], W: number, H: number) {
+  const { target, medianGlyph } = arrange(sketch.map((u) => ({ ...u, en: placeholder(u) })), W, H, font);
+  return { target, medianGlyph };
 }
 function place(img: HTMLImageElement) {
   const l = layers.get(img);
@@ -259,48 +289,94 @@ function place(img: HTMLImageElement) {
 }
 const resized = new ResizeObserver((entries) => { for (const e of entries) place(e.target as HTMLImageElement); });
 
-/** Returns the unit patch elements (same order as `units`). A pending unit's is empty until `applyPatches` fills it:
- * the original art shows meanwhile, under the English with its outline. */
-function render(img: HTMLImageElement, units: Unit[]): HTMLDivElement[] {
-  const W = img.naturalWidth, H = img.naturalHeight;
+/** The overlay of an image, created with its first unit (or plan). */
+function newLayer(img: HTMLImageElement): HTMLDivElement {
   const layer = document.createElement("div");
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
   styleFont(layer);
-  const patches = units.map((u) => {
-    const patch = document.createElement("div");
-    patch.className = "tl-patch";
-    Object.assign(patch.style, { left: pct(u.box.x1, W), top: pct(u.box.y1, H), width: pct(u.box.x2 - u.box.x1, W), height: pct(u.box.y2 - u.box.y1, H) });
-    if (u.patch) patch.style.backgroundImage = `url("${u.patch}")`;
-    else if (u.pending) patch.dataset.pending = "1"; // lets scripted callers (the review harness) wait for the inpainting
-    else solidPatch(patch, u);
-    layer.append(patch);
-    return patch;
-  });
-  layerUnits.set(layer, { units, W, H });
-  lettering(layer); // after every patch: a later unit's patch must not cover an earlier unit's text
+  layerUnits.set(layer, { units: [], W: img.naturalWidth, H: img.naturalHeight, placed: [], sketch: [], patches: new Map() });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
   place(img);
-  return patches;
+  return layer;
+}
+/**
+ * Add units to an overlay and return nothing: each gets its patch (a pending unit's is empty until `applyPatches` fills
+ * it: the original art shows meanwhile, under the English with its outline) and its lettering. Patches go in front of
+ * every text: a later unit's patch must not cover an earlier unit's text. Sizes come from the plan if there was one
+ * (`provisional`), else from these units; earlier bubbles are not touched.
+ */
+function addUnits(layer: HTMLDivElement, fresh: Unit[]) {
+  const s = layerUnits.get(layer)!, firstText = layer.querySelector(".tl-text");
+  if (!s.pin && s.sketch.length) s.pin = provisional(s.sketch, s.W, s.H);
+  for (const [k, u] of fresh.entries()) {
+    const patch = document.createElement("div");
+    patch.className = "tl-patch";
+    Object.assign(patch.style, { left: pct(u.box.x1, s.W), top: pct(u.box.y1, s.H), width: pct(u.box.x2 - u.box.x1, s.W), height: pct(u.box.y2 - u.box.y1, s.H) });
+    if (u.patch) patch.style.backgroundImage = `url("${u.patch}")`;
+    else if (u.pending) patch.dataset.pending = "1"; // lets scripted callers (the review harness) wait for the inpainting
+    else solidPatch(patch, u);
+    layer.insertBefore(patch, firstText);
+    s.patches.set(u.id ?? s.units.length + k, { el: patch, u });
+  }
+  const r = arrange(fresh, s.W, s.H, font, s.pin && { ...s.pin, before: s.placed });
+  s.pin ??= { target: r.target, medianGlyph: r.medianGlyph };
+  s.units.push(...fresh);
+  s.placed.push(...r.placed);
+  for (const p of r.placed) layer.append(textEl(p, s.W, s.H));
+}
+/** The end of an image's stream: add any unit that wasn't sent before (a cached image sends only these), then start the patches. */
+function finish(img: HTMLImageElement, activePage: string, layer: HTMLDivElement, final: Unit[]) {
+  const s = layerUnits.get(layer)!, missing = final.filter((u, i) => !s.patches.has(u.id ?? i));
+  if (missing.length) addUnits(layer, missing);
+  // Final cutouts include all painted neighbours; replace early JPEGs and restore canonical stacking, not lettering.
+  const firstText = layer.querySelector(".tl-text");
+  for (const [i, u] of final.entries()) {
+    const patch = s.patches.get(u.id ?? i);
+    if (!patch) continue;
+    patch.u = u;
+    patch.el.style.removeProperty("background");
+    patch.el.style.removeProperty("border-radius");
+    if (u.patch) patch.el.style.backgroundImage = `url("${u.patch}")`;
+    else if (u.pending) patch.el.dataset.pending = "1";
+    else solidPatch(patch.el, u);
+    if (!u.pending) delete patch.el.dataset.pending;
+    layer.insertBefore(patch.el, firstText);
+  }
+  layer.dataset.done = "1";
+  if (final.some((u) => u.pending)) void applyPatches(img, activePage, layer);
 }
 function solidPatch(patch: HTMLDivElement, u: Unit) {
   patch.style.setProperty("background", `rgb(${u.bg})`, "important");
   patch.style.borderRadius = "6px";
 }
 /** Fill the pending patches when the background has inpainted them; where it failed, cover the lettering with a solid box. */
-async function applyPatches(img: HTMLImageElement, activePage: string, units: Unit[], patchEls: HTMLDivElement[]) {
+async function applyPatches(img: HTMLImageElement, activePage: string, layer: HTMLDivElement) {
+  const { patches } = layerUnits.get(layer)!;
   try {
     const r = (await browser.runtime.sendMessage({ type: "patches", src: srcOf(img), page: activePage })) as PatchReply;
-    for (const [i, el] of patchEls.entries()) {
-      if (!units[i]!.pending) continue;
-      const patch = r.patches[i];
-      if (patch) el.style.backgroundImage = `url("${patch}")`; else solidPatch(el, units[i]!);
+    for (const [id, { el, u }] of patches) {
+      const patch = r.patches[id];
+      if (patch) el.style.backgroundImage = `url("${patch}")`; else if (u.pending) solidPatch(el, u);
     }
   } catch {
-    for (const [i, el] of patchEls.entries()) if (units[i]!.pending) solidPatch(el, units[i]!);
+    for (const { el, u } of patches.values()) if (u.pending) solidPatch(el, u);
   }
-  for (const el of patchEls) delete el.dataset.pending;
+  for (const { el } of patches.values()) delete el.dataset.pending;
+}
+
+/** Ask the background to translate an image. `on` gets every message (partial results first, then `done`); resolves with the error text, or null once done. */
+function request(src: string, page: string, on: (m: TranslateMsg) => void): Promise<string | null> {
+  const port = browser.runtime.connect({ name: "translate" }), end = Promise.withResolvers<string | null>();
+  port.onMessage.addListener((msg) => {
+    const m = msg as TranslateMsg;
+    on(m);
+    if (m.type === "done" || m.type === "error") { end.resolve(m.type === "error" ? m.error : null); port.disconnect(); }
+  });
+  port.onDisconnect.addListener(() => end.resolve("The translator's background page stopped answering"));
+  port.postMessage({ src, page } satisfies TranslateRequest);
+  return end.promise;
 }
 
 // --- queue: every second, visible/nearby images first
@@ -318,24 +394,48 @@ function candidates() {
 }
 async function work(img: HTMLImageElement) {
   const page = location.href, activePage = currentPage, activeErrorKey = errorKey;
+  // A user retry starts a fresh overlay; a failed stream may have left some units visible.
+  resized.unobserve(img);
+  layers.get(img)?.remove();
+  layers.delete(img);
   state.set(img, "working");
   img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
   inFlight++;
   paint();
   try {
-    const r = (await browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page })) as TranslateReply;
+    const ready = (async () => {
+      if (!img.complete) {
+        const loaded = Promise.withResolvers<void>();
+        img.addEventListener("load", () => loaded.resolve(), { once: true });
+        img.addEventListener("error", () => loaded.reject(new Error("Reading image failed")), { once: true });
+        await loaded.promise;
+      }
+      if (!img.naturalWidth) throw new Error("Reading image failed");
+      await loadFonts(font);
+    })();
+    void ready.catch(() => undefined); // a terminal provider error need not wait for image readiness
+    // messages are lettered in order as the image and fonts allow: bubbles appear while the translation is still coming in
+    let queue = Promise.resolve(), failed = false;
+    const error = await request(srcOf(img), page, (m) => {
+      if (m.type === "error") { failed = true; return; }
+      queue = queue.then(async () => {
+        await ready;
+        if (currentPage !== activePage || failed) return;
+        const layer = layers.get(img) ?? newLayer(img);
+        if (m.type === "plan") layerUnits.get(layer)!.sketch.push(...m.units);
+        else if (m.type === "units") addUnits(layer, m.units);
+        else finish(img, activePage, layer, m.units);
+      });
+      void queue.catch(() => undefined); // surface a rendering failure at `await queue`, not as an unhandled rejection between stream messages
+    });
+    failed = !!error;
+    if (!error) await queue;
     if (currentPage !== activePage) return;
-    if ("error" in r) {
-      state.set(img, "error"); lastError = r.error;
-      await browser.storage.local.set({ [activeErrorKey]: r.error });
+    if (error) {
+      state.set(img, "error"); lastError = error;
+      await browser.storage.local.set({ [activeErrorKey]: error });
       return;
     }
-    if (!img.complete || !img.naturalWidth) await new Promise((res) => img.addEventListener("load", res, { once: true }));
-    if (currentPage !== activePage) return;
-    await loadFonts(font);
-    if (currentPage !== activePage) return;
-    const patchEls = render(img, r.units);
-    if (r.units.some((u) => u.pending)) void applyPatches(img, activePage, r.units, patchEls); // inpainting finishes after the text is up
     state.set(img, "done");
     done++;
     if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
