@@ -54,16 +54,25 @@ export type Settings = {
   rev: number;
 };
 
-type Info = { label: string; model: string; models: string[]; keyUrl?: string };
-/** Display names, default (fast) models, a few suggestions for the model field, and where to get a key. */
+type Info = { label: string; model: string; models: [id: string, label: string][]; keyUrl?: string };
+/** Display names, default (fast) models, the choices the model list offers (id, label), and where to get a key. */
 export const PROVIDERS: Record<ProviderId, Info> = {
-  chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: ["gpt-6-luna", "gpt-6-luna-fast", "gpt-6.1-sol"] },
+  chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: [["gpt-6-luna", "GPT-6 Luna (default)"], ["gpt-6-luna-fast", "GPT-6 Luna Fast"], ["gpt-6.1-sol", "GPT-6.1 Sol"]] },
   // qwen3.7-plus is the only ClinePass model found that answers without hidden reasoning (0 reasoning tokens, first text 1.6-2.5 s on a
   // 7-bubble page). deepseek-v4.1-flash ignores every reasoning-off switch tried and thinks 7-25 s (up to 77 s) before its first text;
   // glm-5.3-flash and muse-spark refuse reasoning-off. DeepSeek stays selectable, and so does deepseek-v4-pro (reasoning-off honoured, ~1.3 s
   // first text when warm, but 5.8-10.9 s to the first byte in 2 of 2 tries after 17 s or more of idle).
-  clinepass: { label: "ClinePass", model: "cline-pass/qwen3.7-plus", models: ["cline-pass/qwen3.7-plus", "cline-pass/deepseek-v4-pro", "cline-pass/deepseek-v4.1-flash"], keyUrl: "https://cline.bot" },
-  openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash", models: ["deepseek/deepseek-v4.1-flash", "google/gemini-3.5-flash-lite", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna"], keyUrl: "https://openrouter.ai/keys" },
+  clinepass: { label: "ClinePass", model: "cline-pass/qwen3.7-plus", keyUrl: "https://cline.bot", models: [
+    ["cline-pass/qwen3.7-plus", "Qwen 3.7 Plus (default, fast)"],
+    ["cline-pass/deepseek-v4-pro", "DeepSeek V4 Pro (more accurate, slow to start after idle)"],
+    ["cline-pass/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (slow: hidden reasoning)"],
+  ] },
+  openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash", keyUrl: "https://openrouter.ai/keys", models: [
+    ["deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (default)"],
+    ["google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"],
+    ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
+    ["openai/gpt-6-luna", "GPT-6 Luna"],
+  ] },
 };
 
 const model = (id: ProviderId) => PROVIDERS[id].model;

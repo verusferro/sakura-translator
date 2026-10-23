@@ -5,7 +5,7 @@ import type { Msg, OptionsReply } from "./ext";
 import { FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
-const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $("model"), enabled = $("enabled");
+const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
 const ask = (msg: Msg) => browser.runtime.sendMessage(msg) as Promise<OptionsReply>;
 const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error ? e.message : e) });
 
@@ -32,14 +32,19 @@ function render() {
   $("chatgpt").hidden = id !== "chatgpt";
   $("keyed").hidden = id === "chatgpt";
   key.value = s.providers[id].key;
-  model.value = s.providers[id].model;
-  model.placeholder = info.model;
+  // the select lists the known ids plus "" = a typed one; a saved id outside the list shows up pre-filled in the text box
+  const list: [string, string][] = id === "chatgpt" && liveModels.length ? liveModels.map((m) => [m, m]) : info.models;
+  model.replaceChildren(...[...list, ["", "Custom model id…"]].map(([v, l]) => new Option(l, v)));
+  const saved = s.providers[id].model, known = list.some(([m]) => m === saved);
+  model.value = known ? saved : "";
+  custom.hidden = known;
+  custom.value = known ? "" : saved;
+  custom.placeholder = info.model;
   $("key-label").textContent = `${info.label} key`;
   const link = document.createElement("a");
   if (info.keyUrl) { link.href = info.keyUrl; link.target = "_blank"; link.rel = "noopener"; link.textContent = new URL(info.keyUrl).hostname; }
   $("key-hint").replaceChildren("Get a key at ", link);
   $("key-hint").hidden = !info.keyUrl;
-  $("models").replaceChildren(...(id === "chatgpt" && liveModels.length ? liveModels : info.models).map((m) => new Option(m)));
   $("result").textContent = "";
   hint();
 }
@@ -72,7 +77,11 @@ function message(el: HTMLElement, text: string, kind?: "ok" | "bad") {
 
 provider.onchange = () => { s.provider = provider.value as ProviderId; render(); commit(); if (s.provider === "chatgpt") void refreshChatgpt(); };
 key.oninput = () => { s.providers[s.provider].key = key.value.trim(); hint(); commit(); };
-model.oninput = () => { s.providers[s.provider].model = model.value.trim(); commit(); }; // empty → the default (see normalize)
+model.onchange = () => {
+  custom.hidden = model.value !== "";
+  if (model.value) { s.providers[s.provider].model = model.value; commit(); } else custom.focus();
+};
+custom.oninput = () => { s.providers[s.provider].model = custom.value.trim(); commit(); }; // empty → the default (see normalize)
 $("show").onclick = () => { key.type = key.type === "password" ? "text" : "password"; $("show").textContent = key.type === "password" ? "Show" : "Hide"; };
 $("fallback").onchange = () => { s.fallback = $("fallback").checked; commit(); };
 $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };

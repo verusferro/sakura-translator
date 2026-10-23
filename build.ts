@@ -79,6 +79,7 @@ await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 for (const f of ["AOT-MODIFIED-MIT.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("src/options.html", `${out}/options.html`);
+await cp("icons", `${out}/icons`, { recursive: true });
 
 // .xpi is a plain zip with manifest.json at the root (python's zipfile: no `zip` binary here)
 const entries = (await Array.fromAsync(new Bun.Glob("*").scan({ cwd: out, onlyFiles: false }))).sort();
