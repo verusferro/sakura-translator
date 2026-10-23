@@ -41,7 +41,8 @@ export interface Env {
   detect: DetectFn;
   /** Language of the previous pages of this series: used when a page has nothing readable to tell from */
   lang?: Lang;
-  /** text of a crop (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable). The
+  /** text of a crop (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
+   * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). The
    * image's pixels may be transferred away */
   ocr(img: Img, lang: Lang | "auto"): Promise<string>;
   /** base64 JPEG (no data: prefix) of `box` of `img` */
@@ -255,7 +256,9 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     return { data, width: w, height: h };
   };
   const ocr = (d: Det, lang: Lang | "auto") => env.ocr(crop(d), lang).catch((e) => { env.log(`ocr failed: ${e}`); return ""; });
-  const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => ocr(d, lang)))));
+  // a big region whose own language is the page's was read by its probe: it isn't read again
+  const probed = new Map<Det, string>();
+  const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => probed.get(d) ?? ocr(d, lang)))));
   const hangul = (s: string) => (s.match(/\p{Script=Hangul}/gu) ?? []).length;
   const latinLooking = (s: string, min: number) => {
     const letters = s.match(/\p{L}/gu) ?? [];
@@ -263,9 +266,11 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   };
   const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, 3);
   const votes: Partial<Record<Lang, number>> = {};
-  for (const [i, v] of (await Promise.all(big.map((d) => ocr(d, "auto")))).entries())
-    if (LANGS.includes(v as Lang)) votes[v as Lang] = (votes[v as Lang] ?? 0) + area(big[i]!.box);
+  const probes = (await Promise.all(big.map((d) => ocr(d, "auto")))).map((v) => v.split("\n"));
+  for (const [i, [l]] of probes.entries())
+    if (LANGS.includes(l!)) votes[l as Lang] = (votes[l as Lang] ?? 0) + area(big[i]!.box);
   let lang = (Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? env.lang) as Lang | undefined;
+  for (const [i, [l, ...text]] of probes.entries()) if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
   let read = await readAll(lang ?? "korean");
   if (!lang && latinLooking(read.flat().join(""), 1)) { lang = "latin"; read = await readAll("latin"); }
   const final: Lang = lang ?? "korean";

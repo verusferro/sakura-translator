@@ -353,8 +353,11 @@ export function createOcr(base: string) {
   /** Which language a crop is in: all three recognizers read it (the line detector runs once) and the one whose
    * characters are read most confidently wins. A recognizer that doesn't know the script emits little, at low
    * confidence: on the fixtures a Korean crop scores 25 from the Korean model against 0.4 (CJK) and 1.3 (Latin), a
-   * Chinese or Japanese one 20 against under 1, while Spanish is read well by all three (the Latin one best). */
-  async function script(img: Rgba): Promise<Lang | ""> {
+   * Chinese or Japanese one 20 against under 1, while Spanish is read well by all three (the Latin one best). The winner's
+   * reading is the text `read` would return for that language, so it comes back with the id (`<lang>\n<text>`) and the
+   * caller needn't read the crop again. Chinese is read with the Japanese settings here (the vertical-bar mark differs),
+   * so it comes back as its bare id. */
+  async function script(img: Rgba): Promise<string> {
     let [rows, slant, boxes] = await lines(img);
     if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)));
     const reads = {} as Record<"korean" | "latin" | "cjk", Reading>;
@@ -362,10 +365,11 @@ export function createOcr(base: string) {
       const stat = { sum: 0, n: 0 };
       reads[model] = { text: await readRows(img, rows, boxes, lang, stat), score: stat.sum };
     }
-    return pickLang(reads);
+    const lang = pickLang(reads);
+    return lang === "" || lang === "chinese" ? lang : `${lang}\n${reads[lang === "japanese" ? "cjk" : lang].text}`;
   }
 
-  /** `lang: "auto"` returns the language id of the crop's text (or "") instead of its text, see `script`. */
+  /** `lang: "auto"` returns the language id of the crop's text (or "") with its reading, instead of just its text, see `script`. */
   return (img: Rgba, lang: Lang | "auto"): Promise<string> => (lang === "auto" ? script(img) : read(img, lang));
 }
 

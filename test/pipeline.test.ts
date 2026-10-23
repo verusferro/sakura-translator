@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { accessToken, login, logout, status } from "../src/chatgpt";
 import { analyzeImage, itemScanner, json, type Context, type Env, type Img, type Unit } from "../src/pipeline";
-import { complete } from "../src/providers";
+import { complete, FIRST_TEXT, STREAM_GAP } from "../src/providers";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
 /** Settings with only the given providers set up (keys); the others have no key. */
@@ -161,7 +161,7 @@ const stream = (...events: object[]) => new Response(events.map((e) => `data: ${
 /** Replaces fetch (and makes backoff instant). Routes answer by host; a request to an unlisted host fails the test. */
 async function withNetwork(routes: Record<string, (call: Call) => Response | Promise<Response>>, run: (calls: Call[]) => Promise<void>) {
   const realFetch = globalThis.fetch, realTimeout = globalThis.setTimeout, calls: Call[] = [];
-  globalThis.setTimeout = ((fn: () => void, ms?: number) => realTimeout(fn, (ms ?? 0) >= 60_000 ? ms : 0)) as typeof setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => realTimeout(fn, (ms ?? 0) >= 60_000 || ms === STREAM_GAP || ms === FIRST_TEXT ? ms : 0)) as typeof setTimeout; // hedge and backoff are instant; the request and silence limits are not
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(url)), raw = init?.body;
     const call: Call = {
@@ -191,7 +191,7 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
       expect(hosts(calls)).toHaveLength(1); // the default provider only, even with other keys set
       return calls[0]!;
     };
-    expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: "cline-pass/deepseek-v4.1-flash", reasoning: { enabled: false } } });
+    expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
     expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash", messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
     expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "openrouter"]); // API-key-only Gemini and Claude are gone
     expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
@@ -313,10 +313,17 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   const old = normalize({ orKey: "or", clineKey: "cl", translator: "cline-pass/deepseek-v4.1-flash", caps: true });
   expect(old).toMatchObject({
     provider: "clinepass", fallback: true, font: "scanlation",
-    providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" }, openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } },
+    providers: { clinepass: { key: "cl", model: PROVIDERS.clinepass.model }, openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } },
   });
   expect(normalize({ orKey: "", clineKey: "cl", translator: "whatever" })).toMatchObject({ provider: "clinepass", fallback: false });
   expect(normalize(old)).toEqual(old); // the new shape is stable
+  // the old ClinePass default (DeepSeek, which thinks for 7-25 s) moves to the new one once; DeepSeek chosen since (the rev is stored) or any other model stays
+  const saved = { provider: "clinepass", providers: { clinepass: { key: "cl", model: " cline-pass/deepseek-v4.1-flash " } } };
+  expect(normalize(saved).providers.clinepass.model).toBe(PROVIDERS.clinepass.model);
+  expect(normalize(normalize(saved)).providers.clinepass.model).toBe(PROVIDERS.clinepass.model);
+  const chosen = { ...saved, rev: normalize(saved).rev, providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" } } };
+  expect(normalize(chosen).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
+  expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);
   expect(DEFAULTS.font).toBe("scanlation"); // no __WILD_WORDS__ define under bun test: a PERSONAL_BUILD=1 build defaults to "wildwords"
   // the old `caps` boolean → a font; false was only the old default, so it takes the new one; a stored font wins over it
@@ -365,11 +372,6 @@ function watcher() {
     },
   };
 }
-/** No hedged duplicate request (its 2.5 s timer never fires): the number and order of calls is then the test's. */
-const noHedge = () => {
-  const timer = globalThis.setTimeout;
-  globalThis.setTimeout = ((fn: () => void, ms?: number) => (ms === 2_500 ? 0 : timer(fn, ms))) as unknown as typeof setTimeout;
-};
 
 test("the incremental reply parser finds the same items as the full parse, however the text is cut", () => {
   const replies = [
@@ -414,7 +416,6 @@ const reply = (en: [string, string]) => `{"items":[${items(en).join(",")}],"glos
 test("a streamed reply gives the same units as the whole reply; a merged block waits for its continuation", async () => {
   const text = reply(["Hello there, friend", "Bye"]), set = config("clinepass", { clinepass: "k" });
   await withNetwork({ "api.cline.bot": (c) => c.body.stream ? sse(...pieces(text, 7).map(delta), stop) : completion(text) }, async (calls) => {
-    noHedge();
     const whole = await (await page(set)).translate(fresh());
     expect(calls.map((c) => c.body.stream)).toEqual([undefined]); // no consumer: the reply is requested whole
     expect(whole.map((u) => [u.id, u.en])).toEqual([[1, "Hello there, friend"], [3, "Bye"]]);
@@ -433,7 +434,6 @@ test("a streamed reply gives the same units as the whole reply; a merged block w
     gate.end = () => { c.enqueue(enc.encode(`data: ${JSON.stringify(stop)}\n\n`)); c.close(); };
   } });
   await withNetwork({ "api.cline.bot": () => new Response(body, { headers: { "content-type": "text/event-stream" } }) }, async () => {
-    noHedge();
     const w = watcher(), planned: number[] = [], got: Unit[] = [], [one, two, three] = items(["Hello there, friend", "Bye"]);
     const done = (await page(set)).translate(fresh(), { plan: (us) => { planned.push(...us.map((u) => u.id!)); w.poke(); }, units: (us) => { got.push(...us); w.poke(); } });
     gate.push(`{"items":[${one},${three}`);
@@ -455,7 +455,6 @@ test("a stream that dies half way keeps what was lettered; the retry fills only 
   const cut = first.slice(0, first.indexOf('"id":3') + 12); // items 1 and 2 are complete, 3 is not
   let calls = 0;
   await withNetwork({ "api.cline.bot": () => ++calls === 1 ? sse(...pieces(cut, 9).map(delta)) : sse(...pieces(second, 9).map(delta), stop) }, async () => {
-    noHedge();
     const batches: number[][] = [];
     const units = await (await page(config("clinepass", { clinepass: "k" }))).translate(fresh(), { plan() {}, units: (us) => batches.push(us.map((u) => u.id!)) });
     expect(calls).toBe(2); // the truncated stream is a failure, not a short reply
@@ -464,7 +463,6 @@ test("a stream that dies half way keeps what was lettered; the retry fills only 
   });
   // with nothing to retry on, the error surfaces
   await withNetwork({ "api.cline.bot": () => sse(delta('{"items":[')) }, async () => {
-    noHedge();
     const seen: string[] = [];
     await expect(complete(config("clinepass", { clinepass: "k" }), "s", "u", (t) => t, () => {}, (t) => seen.push(t))).rejects.toThrow("stream ended before the response completed");
     expect(seen.at(-1)).toBe('{"items":[');
@@ -487,7 +485,6 @@ test("a retry replaces uncommitted continuation items but keeps already emitted 
       ? new Response(body, { headers: { "content-type": "text/event-stream" } })
       : sse(delta(reply(["Combined first and second", "Replacement three"])), stop),
     }, async () => {
-      noHedge();
       const w = watcher(), got: Unit[] = [];
       const done = (await page(config("clinepass", { clinepass: "k" }))).translate(fresh(), {
         plan() {},
@@ -507,7 +504,6 @@ test("a retry replaces uncommitted continuation items but keeps already emitted 
 
 test("a server that ignores stream still answers; the text arrives at once", async () => {
   await withNetwork({ "openrouter.ai": (c) => { expect(c.body.stream).toBe(true); return completion("whole"); } }, async () => {
-    noHedge();
     const seen: string[] = [];
     expect(await complete(config("openrouter", { openrouter: "k" }), "s", "u", (t) => t, () => {}, (t) => seen.push(t))).toBe("whole");
     expect(seen).toEqual(["whole"]);
@@ -516,11 +512,11 @@ test("a server that ignores stream still answers; the text arrives at once", asy
 
 test("hedging a slow start: the attempt that streams first is the only one heard, and the other is dropped", async () => {
   let calls = 0;
-  const silent = () => new Response(new ReadableStream<Uint8Array>(), { headers: { "content-type": "text/event-stream" } }); // connected, never speaks
-  await withNetwork({ "api.cline.bot": () => ++calls === 1 ? silent() : sse(delta("ab"), delta("cd"), stop) }, async () => {
+  const unanswered = () => new Promise<Response>(() => {}); // no response headers at all (a connected but silent stream is not duplicated: it is thinking)
+  await withNetwork({ "api.cline.bot": () => ++calls === 1 ? unanswered() : sse(delta("ab"), delta("cd"), stop) }, async () => {
     const seen: string[] = [];
     expect(await complete(config("clinepass", { clinepass: "k" }), "s", "u", (t) => t, () => {}, (t) => seen.push(t))).toBe("abcd");
-    expect(calls).toBe(2); // the duplicate started because the first said nothing in time
+    expect(calls).toBe(2); // the duplicate started because nothing answered in time
     expect(seen).toEqual(["ab", "abcd"]);
   });
 });

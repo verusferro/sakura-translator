@@ -4,7 +4,7 @@ import type { Msg, OptionsReply, PatchReply, TranslateMsg, TranslateRequest } fr
 import { analyzeImage, type Context, type Env, type Img, type Progress, type Unit } from "./pipeline";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
-import { modelTag, normalize, PROVIDERS } from "./settings";
+import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
 import { series } from "./series";
 import type { Box } from "./pixels";
 
@@ -58,8 +58,8 @@ const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, { 
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
 const ocr: Env["ocr"] = (img, lang) => detectors.run<{ text: string }>({ ocr: img, lang }, [img.data.buffer]).then((r) => r.text);
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
-// a phone. One is started when a site is enabled or its first image arrives (the model load overlaps detection); the
-// second only while both would be busy.
+// a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
+// not while the detectors boot); the second only while both would be busy.
 const android = /Android/i.test(navigator.userAgent);
 const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", android ? 1 : 2, { wasmPaths: browser.runtime.getURL("ort/") }, 0);
 const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
@@ -119,6 +119,7 @@ async function translateUrl(url: string, env: Env, context: Promise<Context>, em
       const analysis = detecting.then(async () => {
         const ctx = await context;
         const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
+        void inpainters.start(1).catch(() => undefined);
         ctx.lang = a.lang;
         const previous = ctx.previous.slice(-40);
         ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
@@ -191,7 +192,6 @@ async function translate(src: string, page: string, emit: (m: TranslateMsg) => v
   }
   const env: Env = { detect, ocr, jpeg, inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
   void detectors.start().catch(() => undefined); // model load (~1 s) overlaps the image download instead of following it
-  void inpainters.start(1).catch(() => undefined);
   try {
     const { units, patches } = await translateUrl(src, env, contextOf(ctxKey), emit);
     await browser.storage.local.set({ [ctxKey]: await contextOf(ctxKey) });
@@ -233,6 +233,14 @@ async function patchesOf(src: string): Promise<PatchReply> {
 // the first inpainter loads when a site is enabled (~0.5 s, ~400 MB), so the first page that needs it doesn't wait for it
 browser.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && Object.entries(changes).some(([k, c]) => k.startsWith("site:") && c.newValue === true)) void inpainters.start(1).catch(() => undefined);
+});
+// the detector workers boot (~1 s wasm instantiate each, 4 s on slow cores) while an enabled site's tab is still loading,
+// not when its first image is picked up a second later
+browser.tabs.onUpdated.addListener((_id, info, tab) => {
+  const url = info.url ?? tab.url;
+  if (info.status !== "loading" || !url || !/^https?:/.test(url)) return;
+  const key = siteKey(url);
+  void browser.storage.local.get(key).then((s) => { if (s[key] === true) void detectors.start().catch(() => undefined); });
 });
 
 browser.runtime.onConnect.addListener((port) => {

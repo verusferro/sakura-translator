@@ -1,5 +1,5 @@
 // Translation providers. Each answers `chat(system, user) → text`; `complete()` adds what every provider needs: a
-// hedged duplicate for slow answers, retries with backoff, and (when enabled) fallback to the other configured providers.
+// hedged duplicate for answers slow to start, retries with backoff (only when nothing else can answer), and (when enabled) fallback to the other configured providers.
 // Environment-agnostic (fetch only), except chatgpt, which reads its tokens through ./chatgpt.
 import { accessToken, SignedOut, status as chatgptStatus } from "./chatgpt";
 import { PROVIDER_IDS, PROVIDERS, type ProviderConfig, type ProviderId, type Settings } from "./settings";
@@ -9,8 +9,9 @@ export type Kind = "limit" | "auth" | "transient" | "bad";
 export class ProviderError extends Error {
   constructor(message: string, readonly kind: Kind, readonly status = 0) { super(message); }
 }
-/** `onText` (optional) receives the reply's text so far, again and again as it streams in; without it the reply is requested whole. */
-export interface Provider { chat(system: string, user: string, opts?: { signal?: AbortSignal; onText?: (text: string) => void }): Promise<string> }
+/** `onText` (optional) receives the reply's text so far, again and again as it streams in; without it the reply is requested whole. `onOpen` runs when the server starts answering (response headers), before any text. */
+export type Opts = { signal?: AbortSignal; onText?: (text: string) => void; onOpen?: () => void };
+export interface Provider { chat(system: string, user: string, opts?: Opts): Promise<string> }
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
 function kindOf(status: number, detail: string): Kind {
@@ -34,13 +35,14 @@ function httpError(label: string, status: number, body: string): ProviderError {
 }
 const asProviderError = (e: unknown, label: string) => e instanceof ProviderError ? e : new ProviderError(`${label}: ${e instanceof Error ? e.message : e}`, "transient");
 
-async function post(label: string, url: string, headers: Record<string, string>, body: object, signal?: AbortSignal): Promise<Response> {
+async function post(label: string, url: string, headers: Record<string, string>, body: object, o: Opts): Promise<Response> {
   const timeout = AbortSignal.timeout(60_000);
   let r: Response;
   try {
-    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: o.signal ? AbortSignal.any([o.signal, timeout]) : timeout });
   } catch (e) { throw asProviderError(e, label); }
   if (!r.ok) throw httpError(label, r.status, await r.text().catch(() => ""));
+  o.onOpen?.();
   return r;
 }
 
@@ -70,9 +72,9 @@ function chunks(label: string, onText: (text: string) => void): (e: unknown) => 
 }
 
 /** OpenAI-style chat completions (ClinePass, OpenRouter). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). */
-async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: { signal?: AbortSignal; onText?: (text: string) => void }): Promise<string> {
+async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts): Promise<string> {
   const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}) },
-    { model: c.model, temperature: 0.2, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o.signal);
+    { model: c.model, temperature: 0.2, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
   if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
   // Cline wraps the completion as {data: …}; the others return it bare.
   const body = await r.json() as Completion & InBody;
@@ -144,10 +146,10 @@ function responses(onText?: (text: string) => void): (e: unknown) => string | un
 
 const signedIn = (force: boolean) => accessToken(force).catch((e) => { throw e instanceof SignedOut ? new ProviderError(e.message, "auth") : e; });
 
-type Opts = { signal?: AbortSignal; onText?: (text: string) => void };
 type Chat = (c: ProviderConfig, system: string, user: string, o: Opts) => Promise<string>;
 const CHAT: Record<ProviderId, Chat> = {
-  // reasoning off: DeepSeek spent ~480 of ~560 output tokens thinking (1.7–5.2 s → 1.2–1.6 s)
+  // `reasoning.enabled:false` only hides the thinking text on deepseek-v4.1-flash (751 of 931 output tokens were reasoning, 7 s before the first
+  // text); qwen3.7-plus accepts it and does not reason at all. Kept for models that honour it.
   clinepass: (c, system, user, o) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, o),
   openrouter: (c, system, user, o) => lenient(`openrouter:${c.model}`, [{ reasoning: { enabled: false } }, {}],
     (x) => completions("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", c, system, user, x, o)),
@@ -155,7 +157,7 @@ const CHAT: Record<ProviderId, Chat> = {
   chatgpt: (c, system, user, o) => lenient(`chatgpt:${c.model}`, [{ reasoning: { effort: "none" } }, { reasoning: { effort: "minimal" } }, {}], async (x) => {
     const call = async (force: boolean) => {
       const r = await post("ChatGPT", "https://api.openai.com/v1/responses", { Authorization: `Bearer ${await signedIn(force)}`, Accept: "text/event-stream" },
-        { model: c.model, instructions: system, input: [{ role: "user", content: user }], store: false, stream: true, ...x }, o.signal);
+        { model: c.model, instructions: system, input: [{ role: "user", content: user }], store: false, stream: true, ...x }, o);
       return events(r.body!, responses(o.onText), "ChatGPT");
     };
     try { return await call(false); } catch (e) {
@@ -174,26 +176,48 @@ export async function usable(s: Settings): Promise<ProviderId[]> {
   return ids.filter((id) => (id === "chatgpt" ? signedInChatgpt : s.providers[id].key !== ""));
 }
 
+const sleep = (ms: number) => { const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, ms); return promise; };
+/** Longest silence tolerated once a reply has started streaming (healthy streams pause for well under a second). */
+export const STREAM_GAP = 15_000;
+/** Longest silence before the first text when another provider can take over. Only reasoning models are ever this slow (qwen3.7-plus
+ * starts in under 3 s): ClinePass DeepSeek's hidden reasoning takes 7-25 s typically, 30 s+ for a few percent of pages (97 cached replies)
+ * and for some inputs never ends; retrying the same provider would only repeat it. */
+export const FIRST_TEXT = 30_000;
+
 /**
- * Run `once`; if it hasn't produced text after `ms` (or failed sooner), run it again and take the first answer; the loser
- * is aborted. Streaming: the attempt that produces text first is the only one whose text goes to `onText`, and the others
- * are aborted at once; if it then fails, the next attempt starts immediately.
+ * Run `once`; if the server hasn't started answering (no response headers, no text) after `ms`, run it again and take the
+ * first answer; the loser is aborted. An attempt that fails before it ever produced text (HTTP error, network, timeout)
+ * fails the round at once, without a duplicate: whether to retry or move on is the caller's. Streaming: the attempt that
+ * produces text first is the only one whose text goes to `onText`, and the others are aborted at once; if it then fails,
+ * the next attempt starts immediately (it has proven the provider alive; `onStart` tells the consumer to discard what it had).
+ * Streaming attempts are also cut when silent: for `firstText` ms before their first text (if given), then for STREAM_GAP
+ * between texts; the request's own 60 s limit still bounds the whole reply.
  */
-function hedged<T>(once: (signal: AbortSignal, onText: (text: string) => void) => Promise<T>, ms: number, onText?: (text: string) => void, onStart?: () => void): Promise<T> {
+function hedged<T>(once: (signal: AbortSignal, onText: (text: string) => void, onOpen: () => void) => Promise<T>, ms: number, onText?: (text: string) => void, onStart?: () => void, firstText?: number): Promise<T> {
   const ctl: AbortController[] = [];
-  let leader = -1, settled = false;
+  let leader = -1, settled = false, open = false;
   const start = () => {
     const me = ctl.push(new AbortController()) - 1;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const watch = (quiet?: number) => {
+      clearTimeout(timer);
+      if (onText && quiet) timer = setTimeout(() => ctl[me]!.abort(new Error(`no text for ${quiet / 1000} s`)), quiet);
+    };
+    watch(firstText);
     return once(ctl[me]!.signal, (text) => {
+      watch(STREAM_GAP);
+      open = true;
       if (leader < 0) { leader = me; ctl.forEach((c, i) => i !== me && c.abort()); onStart?.(); }
       if (leader === me) onText?.(text);
-    });
+    }, () => { open = true; }).finally(() => clearTimeout(timer));
   };
-  const restart = () => { leader = -1; return start(); };
-  const first = start();
+  const run = (): Promise<T> => {
+    const me = ctl.length;
+    return start().catch((e) => { if (leader !== me) throw e; leader = -1; return start(); });
+  };
+  const first = run();
   void first.then(() => { settled = true; }, () => { settled = true; });
-  const second = Promise.race([new Promise((res) => setTimeout(res, ms)), first.catch(() => undefined)])
-    .then(() => (leader < 0 && !settled ? start() : first.catch(restart)));
+  const second = Promise.race([sleep(ms), first.catch(() => undefined)]).then(() => (open || settled ? first : run()));
   return Promise.any([first, second]).finally(() => ctl.forEach((c) => c.abort()));
 }
 
@@ -211,17 +235,19 @@ export async function complete<T>(s: Settings, system: string, user: string, par
   let kind: Kind = "bad";
   for (const [i, id] of ids.entries()) {
     const label = PROVIDERS[id].label, next = ids[i + 1];
-    // Usually 1.2–1.6 s to answer, but one page waited 4.2 s: a duplicate takes the tail off. A ChatGPT duplicate spends plan usage: wait longer.
-    const hedge = id === "chatgpt" ? 6_000 : 2_500;
-    const once = (signal: AbortSignal, text: (t: string) => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText: onText && text }).then(parse).catch((e) => { throw asProviderError(e, label); });
+    // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
+    // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone. A ChatGPT duplicate spends plan usage: wait longer.
+    const hedge = id === "chatgpt" ? 6_000 : 4_000;
+    const once = (signal: AbortSignal, text: (t: string) => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText: onText && text, onOpen }).then(parse).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0; ; attempt++) {
-        if (attempt) await new Promise((res) => setTimeout(res, 2_000 * 2 ** attempt));
-        try { return await hedged(once, hedge, onText, onStart); } catch (e) {
+        if (attempt) await sleep(2_000 * 2 ** attempt);
+        try { return await hedged(once, hedge, onText, onStart, next ? FIRST_TEXT : undefined); } catch (e) {
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind);
-          // a rejected key or request won't improve; a confirmed limit only waits when there is nowhere else to go
-          if (attempt >= 3 || error.kind === "auth" || error.kind === "bad" || (error.kind === "limit" && next)) throw error;
+          // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled
+          // one already cost up to a minute) and the backoff rounds are only for a provider that has no alternative
+          if (attempt >= 3 || next || error.kind === "auth" || error.kind === "bad") throw error;
           log(`${label} failed (${error.message.slice(0, 80)}), retrying`);
         }
       }

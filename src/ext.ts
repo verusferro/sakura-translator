@@ -54,6 +54,7 @@ declare global {
       create(props: { url: string }): Promise<{ id: number }>;
       remove(id: number): Promise<void>;
       onRemoved: Event<(id: number) => void>;
+      onUpdated: Event<(id: number, info: { status?: string; url?: string }, tab: { url?: string }) => void>;
     };
     webRequest: {
       onBeforeRequest: {

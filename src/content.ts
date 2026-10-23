@@ -22,7 +22,7 @@ ${Object.keys(FACES).map((name) => faceCss(name, browser.runtime.getURL(`fonts/$
 .tl-text{position:absolute;white-space:pre;text-align:center;transform:translate(-50%,-50%);font-family:var(--ff);font-weight:var(--fw);font-size:calc(var(--u,1px)*var(--s,16));line-height:var(--lh);-webkit-text-stroke:.035em currentColor}
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
-.tl-bar{position:fixed;right:10px;bottom:70px;z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
+.tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
 .tl-bar[hidden]{display:none}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006}
 .tl-bar button.tl-on{background:#c2185bdd}
@@ -448,7 +448,7 @@ async function work(img: HTMLImageElement) {
     paint();
   }
 }
-setInterval(() => {
+function tick() {
   const page = location.href.split("#")[0];
   if (page !== currentPage) {
     currentPage = page;
@@ -470,7 +470,8 @@ setInterval(() => {
   if (!auto || paused || document.hidden || lastError) return;
   // Pages translate in parallel in the background, with original-language context.
   for (const img of candidates().slice(0, Math.max(0, 4 - inFlight))) void work(img);
-}, 1000);
+}
+setInterval(tick, 1000);
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
@@ -479,6 +480,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (auto) lastError = "";
     else { paused = false; original = false; }
     paint();
+    if (auto) tick();
   }
   if (changes.settings) {
     font = normalize(changes.settings.newValue).font;
@@ -493,4 +495,5 @@ browser.storage.local.get([initialKey, "settings"]).then((s) => {
     paint();
   }
   font = normalize(s.settings).font;
+  tick();
 });

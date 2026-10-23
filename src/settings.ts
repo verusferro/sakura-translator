@@ -34,6 +34,13 @@ export type FontId = keyof typeof FONTS;
 export const FONT_IDS = (Object.keys(FONTS) as FontId[]).filter((id) => id !== "wildwords" || wildWords);
 
 export type ProviderConfig = { key: string; model: string };
+/**
+ * Bumped whenever a provider's default model changes. Settings saved under an older REV that still hold a model in REPLACED move to
+ * the current default; a model chosen under the current REV stays. Swapping a default: put the old one in REPLACED, bump REV, change
+ * `PROVIDERS[id].model`.
+ */
+const REV = 2;
+const REPLACED: Partial<Record<ProviderId, string[]>> = { clinepass: ["cline-pass/deepseek-v4.1-flash"] };
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
@@ -43,14 +50,19 @@ export type Settings = {
   font: FontId;
   /** `key` is unused for chatgpt: its tokens come from "Sign in with ChatGPT" and live under the `chatgpt` storage key */
   providers: Record<ProviderId, ProviderConfig>;
+  /** the REV these settings were normalized under */
+  rev: number;
 };
 
 type Info = { label: string; model: string; models: string[]; keyUrl?: string };
 /** Display names, default (fast) models, a few suggestions for the model field, and where to get a key. */
 export const PROVIDERS: Record<ProviderId, Info> = {
   chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: ["gpt-6-luna", "gpt-6-luna-fast", "gpt-6.1-sol"] },
-  // The other ClinePass models were slower, pricier, or refused reasoning-off (60 OCR lines + traps bench). DeepSeek stays.
-  clinepass: { label: "ClinePass", model: "cline-pass/deepseek-v4.1-flash", models: ["cline-pass/deepseek-v4.1-flash"], keyUrl: "https://cline.bot" },
+  // qwen3.7-plus is the only ClinePass model found that answers without hidden reasoning (0 reasoning tokens, first text 1.6-2.5 s on a
+  // 7-bubble page). deepseek-v4.1-flash ignores every reasoning-off switch tried and thinks 7-25 s (up to 77 s) before its first text;
+  // glm-5.3-flash and muse-spark refuse reasoning-off. DeepSeek stays selectable, and so does deepseek-v4-pro (reasoning-off honoured, ~1.3 s
+  // first text when warm, but 5.8-10.9 s to the first byte in 2 of 2 tries after 17 s or more of idle).
+  clinepass: { label: "ClinePass", model: "cline-pass/qwen3.7-plus", models: ["cline-pass/qwen3.7-plus", "cline-pass/deepseek-v4-pro", "cline-pass/deepseek-v4.1-flash"], keyUrl: "https://cline.bot" },
   openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash", models: ["deepseek/deepseek-v4.1-flash", "google/gemini-3.5-flash-lite", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna"], keyUrl: "https://openrouter.ai/keys" },
 };
 
@@ -65,6 +77,7 @@ export const DEFAULTS: Settings = {
     clinepass: { key: baked.clineKey, model: model("clinepass") },
     openrouter: { key: baked.orKey, model: model("openrouter") },
   },
+  rev: REV,
 };
 
 type Stored = Partial<{ [K in keyof Settings]: unknown }> & { caps?: unknown; orKey?: unknown; clineKey?: unknown; translator?: unknown };
@@ -72,7 +85,8 @@ const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim(
 
 /**
  * Saved settings → a complete Settings: fills gaps with DEFAULTS and migrates the pre-providers shape
- * ({orKey, clineKey, translator}) — ClinePass stays the default, OpenRouter becomes the fallback if it had a key.
+ * ({orKey, clineKey, translator}) — ClinePass stays the default, OpenRouter becomes the fallback if it had a key — and a replaced
+ * default model (see REV) to the current one.
  */
 export function normalize(saved: unknown): Settings {
   const s = (saved && typeof saved === "object" ? saved : {}) as Stored;
@@ -83,10 +97,13 @@ export function normalize(saved: unknown): Settings {
     });
   }
   const given = (s.providers && typeof s.providers === "object" ? s.providers : {}) as Record<string, Partial<ProviderConfig> | undefined>;
-  const providers = Object.fromEntries(PROVIDER_IDS.map((id) => [id, {
-    key: typeof given[id]?.key === "string" ? given[id]!.key!.trim() : DEFAULTS.providers[id].key,
-    model: text(given[id]?.model, model(id)),
-  }])) as Settings["providers"];
+  const providers = Object.fromEntries(PROVIDER_IDS.map((id) => {
+    const chosen = text(given[id]?.model, model(id));
+    return [id, {
+      key: typeof given[id]?.key === "string" ? given[id]!.key!.trim() : DEFAULTS.providers[id].key,
+      model: !(Number(s.rev) >= REV) && REPLACED[id]?.includes(chosen) ? model(id) : chosen,
+    }];
+  })) as Settings["providers"];
   return {
     provider: PROVIDER_IDS.find((id) => id === s.provider) ?? DEFAULTS.provider,
     fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
@@ -94,6 +111,7 @@ export function normalize(saved: unknown): Settings {
     // ALL CAPS (Official look without it); false was just the old default, so it takes the new one
     font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
     providers,
+    rev: REV,
   };
 }
 
