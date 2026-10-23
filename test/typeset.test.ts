@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion } from "../src/typeset";
+import { centred, ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -52,4 +52,33 @@ test("chat messages stay on their own lines", () => {
   const lay = layoutChat("alice: hi\nbob: how are you doing today my friend", m, rectRegion(0, 0, 140, 200), 20)!;
   expect(lay.lines[0]).toBe("alice: hi");
   expect(lay.lines.length).toBeGreaterThan(2);
+});
+
+test("a tall bubble's block is centred on its midline at the block's rows, near the middle of its height", () => {
+  // 100 px wide rows from y 0 to 300, leaning right at the top (x 60..160) and left at the bottom (x 0..100). A tail has
+  // pulled the starting axis to x 50, 30 px off the midline (80) at the middle.
+  const spans: [number, number][] = Array.from({ length: 30 }, (_, i) => [60 - 2 * i, 160 - 2 * i]);
+  const r = spanRegion(0, 10, spans, 50, 150, 0);
+  const text = "Please stop pushing me around like this every single day";
+  const fit = (reg: typeof r) => largest((s) => layoutAt(text, m, reg, s), 6, 60);
+  const c = centred(r, fit)!;
+  expect(c).not.toBeNull();
+  expect(Math.abs(c.region.cy - 150)).toBeLessThanOrEqual(0.15 * 300);
+  // the midline at row y is 110 - y/5: the axis is its mean over the rows the block covers, not the 50 px start
+  expect(Math.abs(c.region.cx - (110 - c.region.cy / 5))).toBeLessThan(2);
+  // every line stays inside the interior at its own rows
+  const top = c.region.cy - c.fit.h / 2, line = c.fit.h / c.fit.lines.length;
+  c.fit.lines.forEach((l, k) => expect(width(l, c.fit.size) / 2).toBeLessThanOrEqual(c.region.half(top + k * line, top + (k + 1) * line)));
+});
+
+test("centred() prefers the middle unless it costs more than a fifth of the size, and gives up when nothing fits", () => {
+  const oval = ellipseRegion(100, 150, 100, 150, 0);
+  const text = "Please stop pushing me around like this every single day";
+  const fit = (reg: typeof oval) => largest((s) => layoutAt(text, m, reg, s), 6, 60);
+  expect(centred(oval, fit)!.region.cy).toBe(150); // symmetric: the middle is as good as any
+  expect(centred(oval, () => null)).toBeNull();
+  // size falls 0.4 per px downward (40 at the top candidate, 22 at the middle): the first candidate within 20% of the
+  // best (32) is the one 10% of the height above the middle
+  const lopsided = (reg: typeof oval) => ({ size: 40 - 0.4 * (reg.cy - 105), lines: ["x"], w: 1, h: 10, cost: 0 });
+  expect(centred(oval, lopsided)!.region.cy).toBe(150 - 0.1 * 300);
 });

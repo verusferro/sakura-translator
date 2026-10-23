@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
+import { centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
 import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
 
 type State = "working" | "done" | "error";
@@ -180,14 +180,10 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     };
     let stroke = !!u.stroke, fit = largest(at(region), min, Math.max(min, cap));
     if (narrowDialogue) {
-      // A tail or occluding art can pull the interior centroid below its roomy band. Move only within that same
-      // measured shape; every candidate still pays the air/effect padding and the dialogue height ceiling.
-      const centred = region;
-      for (const shift of [-0.15, -0.075, 0.075, 0.15]) {
-        const r = { ...centred, cy: centred.cy + shift * (centred.bottom - centred.top) };
-        const f = largest(at(r), min, Math.max(min, cap));
-        if (f && (!fit || f.size > fit.size + 0.25)) { region = r; fit = f; }
-      }
+      // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
+      // interior, on its midline at the block's rows (typeset.ts `centred`).
+      const c = centred(region, (r) => largest(at(r), min, Math.max(min, cap)));
+      if (c) { region = c.region; fit = c.fit; }
     }
     // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
     if (!fit && !u.interior && u.patch && !u.stroke) {
