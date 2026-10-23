@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
+import { ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
 import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
 
 type State = "working" | "done" | "error";
@@ -140,13 +140,15 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): 
 type Placed = { u: Unit; lay: Layout; cx: number; cy: number; stroke: boolean; at: (size: number) => Layout | null };
 // how far above the chapter's typical size a unit may go, by kind (default 1.5)
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
+// Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom.
+const effectShare = (u: Unit) => Math.max(u.style?.outline?.width ?? 0, u.style?.glow?.radius ?? 0) / Math.max(1, (u.glyphH ?? 24) * 1.4);
 function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const m = metrics(id), min = Math.max(6, W * 0.011);
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
   const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
   const items = units.map((u, i) => {
-    const text = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011"); // no line break inside hyphenated names and stutters
+    let text = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011"); // no line break inside hyphenated names and stutters
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
     let region = regionOf(u, W, H, 1);
@@ -164,8 +166,12 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
     else if (tall) region = regionOf(u, W, H, 1, 0.06); // width is all these have: ~70% of the balloon like the official releases
     const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= 6;
+    const narrowDialogue = tall && longDialogue;
+    if (narrowDialogue) text = englishBreaks(text);
     const at = (r: Region) => (s: number) => {
-      const lay = u.chat ? layoutChat(text, m, r, s) : layoutAt(text, m, r, s);
+      const pad = effectShare(u) * s;
+      const inkRegion: Region = pad ? { ...r, top: r.top + pad, bottom: r.bottom - pad, half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) } : r;
+      const lay = u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
       // Long dialogue should retain the source's compact central block, not grow into a balloon-filling stack.
       // Narration is excluded: narrow vertical Japanese captions need their full height for horizontal English.
       const room = r.bottom - r.top;
@@ -173,6 +179,16 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       return longDialogue && lay && lay.h > blockH ? null : lay;
     };
     let stroke = !!u.stroke, fit = largest(at(region), min, Math.max(min, cap));
+    if (narrowDialogue) {
+      // A tail or occluding art can pull the interior centroid below its roomy band. Move only within that same
+      // measured shape; every candidate still pays the air/effect padding and the dialogue height ceiling.
+      const centred = region;
+      for (const shift of [-0.15, -0.075, 0.075, 0.15]) {
+        const r = { ...centred, cy: centred.cy + shift * (centred.bottom - centred.top) };
+        const f = largest(at(r), min, Math.max(min, cap));
+        if (f && (!fit || f.size > fit.size + 0.25)) { region = r; fit = f; }
+      }
+    }
     // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
     if (!fit && !u.interior && u.patch && !u.stroke) {
       const b = u.box;
@@ -182,22 +198,25 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       }
     }
     fit ??= largest(at(region), 0.1, min)!; // impossible at readable size: keep all text inside the region
-    return { u, text, region, fit, at: at(region), stroke, loud, tall };
+    return { u, text, region, fit, at: at(region), stroke, loud, tall, narrowDialogue };
   });
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
   const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
   const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
-  const placed = items.map(({ u, region, fit, at, stroke, loud, tall }): Placed => {
+  const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue }): Placed => {
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
     // and caption boxes (one lettering style) barely vary
-    const size = Math.min(fit.size, target * (tall ? 1.3 : (SPREAD[u.kind] ?? 1.5) * loud));
-    // a tall narrow bubble has height to spare but width is its limit, so a smaller size is dearer there
-    const lay = u.chat ? fit : settle(at, size, tall ? 9000 : undefined) ?? fit;
+    const size = narrowDialogue ? fit.size : Math.min(fit.size, target * (tall ? 1.3 : (SPREAD[u.kind] ?? 1.5) * loud));
+    // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
+    const lay = u.chat || narrowDialogue ? fit : settle(at, size, tall ? 9000 : undefined) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, stroke, at };
   });
   // cramped pages: a block never overprints an earlier one, the later one shrinks instead
-  const rect = (p: Placed) => { const x = p.u.chat ? p.cx : p.cx - p.lay.w / 2; return [x, p.cy - p.lay.h / 2, x + p.lay.w, p.cy + p.lay.h / 2] as const; };
+  const rect = (p: Placed) => {
+    const pad = effectShare(p.u) * p.lay.size, x = p.u.chat ? p.cx : p.cx - p.lay.w / 2;
+    return [x - pad, p.cy - p.lay.h / 2 - pad, x + p.lay.w + pad, p.cy + p.lay.h / 2 + pad] as const;
+  };
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
   for (let i = 1; i < placed.length; i++) {
     for (let j = 0; j < i; j++) {
@@ -209,7 +228,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): Placed[] {
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
 // glyphs in Firefox; shadows leave the fill untouched and look the same everywhere.
-const ring = (color: string) => Array.from({ length: 12 }, (_, i) => `${(0.09 * Math.cos((i * Math.PI) / 6)).toFixed(3)}em ${(0.09 * Math.sin((i * Math.PI) / 6)).toFixed(3)}em ${color}`).join(",");
+const ring = (color: string, width = 0.09) => Array.from({ length: 16 }, (_, i) => `${(width * Math.cos((i * Math.PI) / 8)).toFixed(4)}em ${(width * Math.sin((i * Math.PI) / 8)).toFixed(4)}em ${color}`).join(",");
 const layerUnits = new WeakMap<HTMLDivElement, { units: Unit[]; W: number; H: number }>();
 function lettering(layer: HTMLDivElement) {
   const { units, W, H } = layerUnits.get(layer)!;
@@ -223,7 +242,16 @@ function lettering(layer: HTMLDivElement) {
     el.style.setProperty("--s", String(lay.size));
     // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
     el.style.setProperty("color", `rgb(${u.fg})`, "important");
-    if (stroke) el.style.setProperty("text-shadow", ring(`rgb(${u.bg})`), "important");
+    // Foreground thickening can swallow a thin measured outline, especially a pale rim around coloured lettering.
+    if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
+    const shadows: string[] = [], sourceEm = Math.max(1, (u.glyphH ?? 24) * 1.4);
+    if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, u.style.outline.width / sourceEm));
+    else if (stroke) shadows.push(ring(`rgb(${u.bg})`));
+    if (u.style?.glow) {
+      const g = u.style.glow, radius = g.radius / sourceEm;
+      shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`, `0 0 ${radius * 0.5}em rgba(${g.color},${g.strength})`);
+    }
+    if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
     layer.append(el);
   }
 }

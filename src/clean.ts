@@ -3,6 +3,7 @@
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter } from "./inpaint";
 import { artMask, bounds, bubbleInterior, dilate, glyphMask, inkOf, interiorSpans, maskRing, paint, paintPlane, ringStats, smoothSurface, soak, type Box, type Mask, type Plane, type Rgb } from "./pixels";
+import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. */
 export type Interior = { y0: number; step: number; spans: [number, number][] };
@@ -13,7 +14,7 @@ export type Job = { text: Box; free: boolean };
  * (`erased` false: the caller draws a solid `bg` box). `bg`: the surface colour; `fg`: the lettering's.
  * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`.
  */
-export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; stroke?: boolean; pending?: boolean };
+export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; stroke?: boolean; pending?: boolean; style?: LetterStyle };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask };
 
@@ -82,6 +83,10 @@ export async function clean(img: Page, jobs: Job[], { bubbles, texts, ignore, ne
     } else if (!g && !interior) g = artMask(data, W, H, text, bg, ignore);
     const light = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 > 128;
     const out: Cleaned = { box: padded, erased: false, bg, fg: g?.ink ?? inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]), glyphH: g?.lineH };
+    if (g) {
+      out.style = measureStyle(data, W, g.mask, bg, g.ink, g.lineH);
+      if (out.style) out.fg = out.style.fill;
+    }
     const fills: [Mask, Rgb][] = [], planes: [Mask, Plane][] = [];
     let art: Mask | undefined, painted: Box | null = null, rest = g?.mask;
     if (interior) {

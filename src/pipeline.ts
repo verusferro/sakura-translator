@@ -5,6 +5,7 @@ import { gutterRows, planCuts } from "./strip";
 import { clean, type Interior } from "./clean";
 import { growBlock, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
+import type { LetterStyle } from "./style";
 import { complete } from "./providers";
 import type { Settings } from "./settings";
 import type { Lang } from "./ocr";
@@ -29,7 +30,7 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean };
+export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean; style?: LetterStyle };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
   detect: DetectFn;
@@ -117,16 +118,16 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
 
 async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
   const system = `You translate manga and webtoon text (Korean, Japanese, Chinese including simplified/traditional, or Spanish) into natural, concise English, like a good scanlation.
-- Sentence case, never ALL CAPS. Keep honorifics (-ssi, hyung, noona, oppa, sunbae, -san, -kun, -chan, -sama, senpai) where natural.
+- Sentence case, never ALL CAPS. Preserve names and address terms, including unnie/eonni, hyung/hyeong, noona/nuna, oppa, sunbae, senpai and honorific suffixes (-ssi, -san, -kun, -chan, -sama). Never replace an uncertain address term with a guessed name, referent or exclamation. Keep its source spelling when the story does not establish a referent; genuine exclamations still translate normally.
 - Japanese manga/book dialogue: preserve each speaker's register (rough, teasing, hesitant, formal) consistently. Sentence-final particles express attitude, not extra literal words; avoid stiff literal syntax and invented subjects. Translate meaningful onomatopoeia spoken inside bubbles naturally; drawn sound effects outside bubbles remain sfx. Read vertical columns top-to-bottom, right-to-left (OCR has already ordered them).
 - Chinese names normally use pinyin, surname first, unless the glossary or a Japanese work's established names indicate otherwise. Chinese book scanlations may retain Japanese names/honorifics: preserve that setting, not an invented Chinese relocation. Do not invent explanatory translation notes or missing story details.
 - Chat messages: one message per line (separate lines with \n). Keep usernames, @handles and emotes unchanged; translate only the message.
 - Never add chat usernames, handles, groups, sites, or credits to the glossary.
 - Narration must be especially concise so it fits the original line.
 - Keep it short enough to fit the original space.
-- Moans, gasps and other interjections, in any language (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽, あっ, んっ, はぁ, ¡HAAANG!, ¡HNNG!…), become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized syllables ("Yah-hae Aeng", "Haing", "Ovulhign" are wrong); keep ♥ and ~. A short meaningless exclamation (a few syllables, often with ♥, ~ or !) is a misread gasp: use the closest English interjection. Real words stay words: 아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining".
+- Moans, gasps and other interjections, in any language (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽, あっ, んっ, はぁ, ¡HAAANG!, ¡HNNG!…), become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized syllables ("Yah-hae Aeng", "Haing", "Ovulhign" are wrong); keep ♥ and ~. Only meaningless sounds are gasps: short names and address terms are not exclamations just because they have a few syllables or punctuation. Real words stay words: 아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining".
 - Laughs and giggles in any language (JUJU, JAJA, JEJE, JIJI, ㅋㅋ, ㅎㅎ, ふふ, ははは, ひひ) become English ("JUJU ♥" → "Hehe ♥", "JAJA" → "Haha", ㅋㅋ → "Heh heh"), never the original letters, and inside a bubble they are speech, never noise; keep ♥ and ~.
-- Output English only: romanize Korean and Japanese names of people and places (김민수 → Kim Min-su, 田中 → Tanaka; Japanese family name first), nothing else; never leave Hangul, kana or kanji. A word is a name only if the glossary or the story uses it as one; never turn an ordinary word into a name.
+- Output English, romanizing Korean and Japanese names of people and places when their reading is supported by the source or glossary (김민수 → Kim Min-su, 田中 → Tanaka; Japanese family name first). If a name's reading is uncertain, preserve its original source lettering rather than inventing a spelling. A word is a name only if the glossary or the story uses it as one; never turn an ordinary word into a name. Do not treat an OCR-corrupted name as an ordinary phrase or silently assign a plausible different name.
 - Korean and Japanese often omit the subject: for the speaker's own feelings, thoughts and reactions it is "I" (살아 있길 잘했어 → "Glad I'm alive"), not "you".
 - Don't guess a gender: Korean, Japanese and Spanish often leave it out. Use he/she only when the glossary, the context or the text itself (Spanish endings like cansada/cansado) gives it; otherwise rephrase without a pronoun.
 - "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably.
@@ -136,7 +137,7 @@ async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items
   site ads, series promos. watermark: a site name or URL stamped on the page. noise: OCR garbage with no meaning (a laugh such as JUJU, JAJA or ㅋㅋ is dialogue, never noise).
   sfx, credit, watermark and noise get "en": "".
 - Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. If such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Never use same_as on an item without "continues": true (it is somewhere else on the page).
-Input JSON: {"glossary":{...},"previous":["<original text of earlier pages, for context only>"],"items":[{"id","where","src","continues"?}]}
+Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?}]}
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name as written in source>":"<English spelling; gender; how others address them>"}}`;
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}) })) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
@@ -375,7 +376,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
           ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
           : p.free ? c.box : toBox(p.layout);
         // the patch covers whatever was painted, which can poke past the text box
-        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke });
+        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke, style: c.style });
       }
       // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's
       // original glyphs back on top. Units whose box touches a pending one wait for the inpainting too; the rest are cut now.

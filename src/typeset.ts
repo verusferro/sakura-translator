@@ -1,6 +1,22 @@
 // Scanlator-style lettering for one text unit: where lines may go (the bubble's shape) and where they break.
 // Pure geometry + dynamic programming, no DOM: the caller supplies text widths, so the content script and `bun test`
 // share it. All lengths are image pixels; text widths are per 1 px of font size (layout scales linearly).
+import { hyphenateSync } from "hyphen/en-us";
+
+/** Discretionary English breaks, never names, stutters or existing compounds. Keep at least three letters at either end. */
+export function englishBreaks(text: string): string {
+  return text.split(/(\s+)/).map((token) => {
+    const match = /^([a-z]{8,})([.,!?…]*)$/.exec(token);
+    if (!match) return token;
+    const word = match[1]!;
+    let result = "", letters = 0;
+    for (const ch of hyphenateSync(word)) {
+      if (ch !== "\u00ad") { result += ch; letters++; }
+      else if (letters >= 3 && word.length - letters >= 3) result += ch;
+    }
+    return result + match[2];
+  }).join("");
+}
 
 /** The room a block of text has, centred on (cx, cy). `half(y0, y1)` = the largest half-width available to a line whose
  * ink covers image rows y0..y1 (0 when the shape has no room there). */
@@ -57,9 +73,9 @@ function breakCost(words: string[], i: number): number {
 
 /** Exact DP: break `n` words into exactly `limits.length` lines, line k at most limits[k] wide, minimising squared
  * slack (relative to its limit) plus break penalties and a charge for one-short-word lines. null: doesn't fit. */
-function breakLines(w: number[], sp: number, limits: number[], words: string[]): { ends: number[]; cost: number } | null {
+function breakLines(w: number[], sp: number, limits: number[], words: string[], joined: boolean[], hyphen: number): { ends: number[]; cost: number } | null {
   const n = w.length, L = limits.length, pre = [0];
-  for (const x of w) pre.push(pre.at(-1)! + x);
+  for (let i = 0; i < n; i++) pre.push(pre.at(-1)! + w[i]! + (i && !joined[i] ? sp : 0));
   const INF = Infinity;
   let prev = new Array<number>(n + 1).fill(INF);
   prev[0] = 0;
@@ -68,11 +84,12 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[]):
     const cur = new Array<number>(n + 1).fill(INF), back = new Array<number>(n + 1).fill(-1), lim = limits[k]!;
     for (let j = k + 1; j <= n - (L - 1 - k); j++) {
       for (let i = j - 1; i >= k; i--) {
-        const width = pre[j]! - pre[i]! + sp * (j - i - 1);
-        if (width > lim) break; // only gets wider
+        const width = pre[j]! - pre[i]! - (i && !joined[i] ? sp : 0) + (joined[j] ? hyphen : 0);
+        if (width > lim) continue; // ending a discretionary fragment adds a hyphen; the next fragment can be narrower
         if (prev[i] === INF) continue;
         const slack = (lim - width) / lim;
         let c = prev[i]! + 1000 * slack * slack + (j < n ? breakCost(words, j - 1) : 0);
+        if (joined[j]) c += 900; // prefer whole words whenever they fit at the same size
         // a lone short word on a line ("time", "to") reads as an orphan unless the whole text is that short
         if (j - i === 1 && n > 1 && words[i]!.replace(/\W/g, "").length < 5) c += 400;
         else if (j - i === 1 && n > 2 && k === L - 1) c += 150;
@@ -91,9 +108,12 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[]):
 
 /** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. */
 export function layoutAt(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  const words = text.trim().split(/\s+/).filter(Boolean);
+  const words: string[] = [], joined: boolean[] = [];
+  for (const word of text.trim().split(/\s+/).filter(Boolean)) {
+    word.split("\u00ad").forEach((part, i) => { words.push(part); joined.push(i > 0); });
+  }
   if (!words.length) return null;
-  const w = words.map((x) => m.measure(x) * size), sp = m.space * size, line = m.lh * size;
+  const w = words.map((x) => m.measure(x) * size), sp = m.space * size, line = m.lh * size, hyphen = m.measure("-") * size;
   const room = r.bottom - r.top, roomAspect = (2 * r.half(r.cy - line / 2, r.cy + line / 2)) / room;
   let best: (Layout & { cost: number }) | null = null;
   for (let L = 1; L <= words.length && L * line <= room; L++) {
@@ -102,13 +122,16 @@ export function layoutAt(text: string, m: Metrics, r: Region, size: number): Lay
       const yc = top + (k + 0.5) * line;
       limits.push(2 * r.half(yc - line * 0.47, yc + line * 0.47));
     }
-    const res = breakLines(w, sp, limits, words);
+    const res = breakLines(w, sp, limits, words, joined, hyphen);
     if (!res) continue;
     const lines: string[] = [];
     let width = 0;
     for (let k = 0, i = 0; k < L; k++) {
-      lines.push(words.slice(i, res.ends[k]).join(" "));
-      width = Math.max(width, w.slice(i, res.ends[k]).reduce((a, b) => a + b, 0) + sp * (res.ends[k]! - i - 1));
+      let text = words[i]!;
+      for (let j = i + 1; j < res.ends[k]!; j++) text += (joined[j] ? "" : " ") + words[j]!;
+      if (joined[res.ends[k]!]) text += "-";
+      lines.push(text);
+      width = Math.max(width, w.slice(i, res.ends[k]).reduce((a, b) => a + b, 0) + sp * joined.slice(i + 1, res.ends[k]).filter((v) => !v).length + (joined[res.ends[k]!] ? hyphen : 0));
       i = res.ends[k]!;
     }
     // a line costs a little (a one-word-per-line stack isn't free); a block shaped like the room (a wide oval takes a

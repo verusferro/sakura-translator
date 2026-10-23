@@ -8,7 +8,7 @@ import { modelTag, normalize, PROVIDERS } from "./settings";
 import { series } from "./series";
 import type { Box } from "./pixels";
 
-const CACHE_VERSION = 38; // bump when the pipeline output changes
+const CACHE_VERSION = 40; // bump when the pipeline output changes (40: name/address-term preservation in the prompt)
 // Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
 // SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
 // starts `eager` workers up front and grows to `size` only while every worker is busy.
