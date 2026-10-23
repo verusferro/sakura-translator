@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { pickLang, type Reading } from "../src/ocr";
+import { cjkLine, pickLang, type Reading } from "../src/ocr";
 import { series } from "../src/series";
 
 test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
@@ -20,4 +20,14 @@ test("single-page readers share context without mixing works", () => {
   ]) expect(series(a!)).toBe(series(b!));
   expect(series("https://gallery.example/g/1001/")).not.toBe(series("https://gallery.example/g/1002/"));
   expect(series("https://mangadex.org/chapter/a")).not.toBe(series("https://mangadex.org/chapter/b"));
+});
+
+test("CJK line resize keeps a 1 px stroke dark when enlarging (bilinear leaves ~160) and flat paper flat both ways", () => {
+  const flat = (n: number, v: number) => ({ d: new Uint8ClampedArray(n * n * 4).fill(v), w: n, h: n });
+  const s = flat(20, 255);
+  for (let y = 0; y < 20; y++) s.d[(y * 20 + 10) * 4] = s.d[(y * 20 + 10) * 4 + 1] = s.d[(y * 20 + 10) * 4 + 2] = 128;
+  const big = cjkLine(s, 38, 38);
+  expect(Math.min(...Array.from({ length: 38 }, (_, x) => big.d[(19 * 38 + x) * 4]!))).toBeLessThan(140);
+  expect(big.d[0]).toBe(255);
+  for (const n of [20, 96]) expect(new Set(cjkLine(flat(n, 200), 48, 48).d.filter((_, i) => i % 4 < 3))).toEqual(new Set([200]));
 });

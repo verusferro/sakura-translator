@@ -24,6 +24,45 @@ function resize(s: Rgba, w: number, h: number): Rgba {
   }
   return { d, w, h };
 }
+// Separable resampling: `taps(n, m)` gives, for each of m outputs along an axis of n inputs, the first input and the weights
+type Tap = { i: number; t: number[] };
+function sample(s: Rgba, w: number, h: number, taps: (n: number, m: number) => Tap[]): Rgba {
+  const tx = taps(s.w, w), ty = taps(s.h, h), mid = new Float32Array(w * s.h * 3), d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < s.h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
+    const { i, t } = tx[x]!;
+    let v = 0;
+    for (let j = 0; j < t.length; j++) v += t[j]! * s.d[(y * s.w + i + j) * 4 + c]!;
+    mid[(y * w + x) * 3 + c] = v;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const { i, t } = ty[y]!;
+    for (let c = 0; c < 3; c++) {
+      let v = 0;
+      for (let j = 0; j < t.length; j++) v += t[j]! * mid[((i + j) * w + x) * 3 + c]!;
+      d[(y * w + x) * 4 + c] = v;
+    }
+    d[(y * w + x) * 4 + 3] = 255;
+  }
+  return { d, w, h };
+}
+// weights f((input − centre) / scale) within ±radius·scale of each output's centre; the kernel widens by the shrink factor
+const kernel = (radius: number, f: (x: number) => number) => (n: number, m: number): Tap[] => Array.from({ length: m }, (_, o) => {
+  const scale = Math.max(1, n / m), c = ((o + 0.5) * n) / m - 0.5, i = Math.max(0, Math.floor(c - radius * scale)), end = Math.min(n - 1, Math.ceil(c + radius * scale));
+  const t = Array.from({ length: end - i + 1 }, (_, j) => f((i + j - c) / scale)), sum = t.reduce((a, b) => a + b, 0);
+  return { i, t: t.map((v) => v / sum) };
+});
+const lanczos = kernel(3, (x) => (x === 0 ? 1 : Math.abs(x) >= 3 ? 0 : (3 * Math.sin(Math.PI * x) * Math.sin((Math.PI * x) / 3)) / (Math.PI * x) ** 2));
+const gauss = kernel(4.5, (x) => Math.exp(-(x * x) / 4.5)); // σ = 1.5 px
+/** A line for the CJK recognizer. Small lettering (a vertical column's cells are ~25 px against the model's 48) is
+ * enlarged; bilinear blurs away the hairline strokes of mincho type that tell 岩 from 台. Lanczos plus a light unsharp
+ * mask (only when enlarging; amounts 0.3–1 read 岩, from 0.7 つ starts reading っ and from 1 己 reads 已) keeps them. */
+export function cjkLine(s: Rgba, w: number, h: number): Rgba {
+  const r = sample(s, w, h, lanczos);
+  if (h <= s.h) return r;
+  const b = sample(r, w, h, gauss);
+  for (let p = 0; p < r.d.length; p++) if (p % 4 < 3) r.d[p] = r.d[p]! + 0.5 * (r.d[p]! - b.d[p]!);
+  return r;
+}
 const cut = (s: Rgba, x1: number, y1: number, x2: number, y2: number): Rgba => {
   const w = x2 - x1, h = y2 - y1, d = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) d.set(s.d.subarray(((y1 + y) * s.w + x1) * 4, ((y1 + y) * s.w + x2) * 4), y * w * 4);
@@ -107,7 +146,7 @@ export function createOcr(base: string) {
   async function recognize(img: Rgba, lang: Lang, stat?: Stat): Promise<[string, number][]> {
     const [s, chars] = await recOf(lang);
     const W = Math.min(3200, Math.max(16, Math.round((48 * img.w) / img.h)));
-    const out = await s.run({ [s.inputNames[0]!]: tensor(resize(img, W, 48), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) });
+    const out = await s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, 48), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) });
     const o = out[s.outputNames[0]!]!, [, T, C] = o.dims as number[], p = o.data as Float32Array;
     // CTC greedy decode: index 0 is blank, the last extra index is a space
     const text: [string, number][] = [];
