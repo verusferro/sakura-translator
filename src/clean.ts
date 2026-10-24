@@ -16,7 +16,59 @@ export type Job = { text: Box; free: boolean };
  */
 export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; stroke?: boolean; pending?: boolean; style?: LetterStyle };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
-export type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask };
+type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb };
+
+/** Pixels a patch extends past what was painted, copied unchanged: the browser smooths the page image when it scales it,
+ * which bleeds the hidden 253s under a patch edge into the visible pixels beside it as a faint outline of its rectangle. */
+const SEAM = 2;
+
+/** Lossless patch pixels: opaque on what was painted and a SEAM-px copy of the page around it; the rest of the box (the
+ * corners of a bubble's rectangular bounds) stays transparent. */
+export function patchPixels(img: Page, box: Box, masks: Mask[]): { data: Uint8ClampedArray; width: number; height: number } {
+  const width = box.x2 - box.x1, height = box.y2 - box.y1, data = new Uint8ClampedArray(width * height * 4), set = new Uint8Array(width * height);
+  for (const m of masks) {
+    const x1 = Math.max(box.x1, m.x), y1 = Math.max(box.y1, m.y);
+    const x2 = Math.min(box.x2, m.x + m.w), y2 = Math.min(box.y2, m.y + m.h);
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) if (m.m[(y - m.y) * m.w + x - m.x]) set[(y - box.y1) * width + x - box.x1] = 1;
+  }
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    let near = false;
+    for (let dy = -SEAM; dy <= SEAM && !near; dy++) for (let dx = -SEAM; dx <= SEAM && !near; dx++) {
+      const u = x + dx, v = y + dy;
+      near = u >= 0 && v >= 0 && u < width && v < height && set[v * width + u] === 1;
+    }
+    if (!near) continue;
+    const i = ((box.y1 + y) * img.width + box.x1 + x) * 4, o = (y * width + x) * 4;
+    data[o] = img.data[i]!; data[o + 1] = img.data[i + 1]!; data[o + 2] = img.data[i + 2]!; data[o + 3] = 255;
+  }
+  return { data, width, height };
+}
+
+/**
+ * `s` plus the faint halo of its lettering on a flat surface `bg`: pixels inside `box` that are slightly off the surface
+ * (every channel within `tol`, at least one by 1: JPEG ringing) and chained to `s` through gaps of up to 3 px. Dark
+ * strokes (the outline) are further off and never join. Unchanged unless the pixels of `box` away from the lettering are 90% flat.
+ */
+export function haloMask(px: Page["data"], w: number, s: Mask, bg: Rgb, box: Box, tol = 30): Mask {
+  const x1 = Math.max(s.x, box.x1), y1 = Math.max(s.y, box.y1), x2 = Math.min(s.x + s.w, box.x2), y2 = Math.min(s.y + s.h, box.y2);
+  const off = (x: number, y: number) => { const i = (y * w + x) * 4; return Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])); };
+  const near = dilate(s, 8).m;
+  let away = 0, flat = 0;
+  for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) if (!near[(y - s.y) * s.w + x - s.x]) { away++; if (off(x, y) <= 12) flat++; }
+  if (!away || flat < away * 0.9) return s;
+  const m = s.m.slice(), stack: number[] = [];
+  for (let p = 0; p < m.length; p++) if (m[p]) stack.push(p);
+  while (stack.length) {
+    const p = stack.pop()!, px0 = p % s.w, py0 = (p - px0) / s.w;
+    for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+      const x = s.x + px0 + dx, y = s.y + py0 + dy, q = (y - s.y) * s.w + x - s.x;
+      if (x < x1 || x >= x2 || y < y1 || y >= y2 || m[q]) continue;
+      const o = off(x, y);
+      if (o >= 1 && o <= tol) { m[q] = 1; stack.push(q); }
+    }
+  }
+  return { ...s, m };
+}
 
 const area = (b: Box) => (b.x2 - b.x1) * (b.y2 - b.y1);
 const centre = (b: Box): [number, number] => [(b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2];
@@ -43,7 +95,7 @@ const fringe = (a: Mask, b: Mask, r: number): Mask => {
  * Without `net`, text over art is left for a solid box. `trace` receives every mask that gets painted (tests check that
  * no pixel outside them changes).
  */
-export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace, source }: { bubbles: Box[]; texts: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[]; source?: Page["data"] }) {
+export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: { bubbles: Box[]; texts: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
   const { data, width: W, height: H } = img;
   let spent = 0;
   // detector duplicates of one balloon must describe one flood boundary, including its joined lobes
@@ -62,7 +114,6 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace, so
   // whose centre barely enters the smaller neighbour lobe still belongs to its own lobe.
   const matchBubble = (t: Box) => bubbles.filter((b) => within(t, b)).sort((a, b) => overlap(t, b) - overlap(t, a) || area(a) - area(b))[0];
   const analyse = (job: Job): Plan => {
-    const data = source ?? img.data;
     const text = job.text;
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : matchBubble(text);
@@ -92,7 +143,7 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace, so
       if (out.style) out.fg = out.style.fill;
     }
     const fills: [Mask, Rgb][] = [], planes: [Mask, Plane][] = [];
-    let art: Mask | undefined, painted: Box | null = null, rest = g?.mask;
+    let art: Mask | undefined, snap: Rgb | undefined, painted: Box | null = null, rest = g?.mask;
     if (interior) {
       fills.push([interior.mask, interior.color]);
       painted = bounds(interior.mask);
@@ -111,18 +162,28 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace, so
           return v && x >= bubble.x1 + 3 && x < bubble.x2 - 3 && y >= bubble.y1 + 3 && y < bubble.y2 - 3 ? 1 : 0;
         }) }
         : raw;
-      const ring = maskRing(data, W, mask, ignore);
+      // faint halo/JPEG ringing of the lettering, on a flat surface only, bounded to the text's own region (+12 px)
+      const grown = bubble && !interior ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + 3), y1: Math.max(text.y1 - 12, bubble.y1 + 3), x2: Math.min(text.x2 + 12, bubble.x2 - 3), y2: Math.min(text.y2 + 12, bubble.y2 - 3) }) : mask;
+      const ring = maskRing(data, W, grown, ignore);
+      // The halo is on a flat surface by construction, so it takes a plain fill even where the lettering itself needs a
+      // net or plane (a net leaves faint 1-level ghosts in what it repaints).
+      const halo = grown === mask ? null : { ...grown, m: grown.m.map((v, p) => (v && !mask.m[p] ? 1 : 0)) };
+      const addHalo = () => { if (halo) { fills.push([halo, bg]); painted = hull(painted, bounds(halo)); } };
       // a spatially uniform ring takes a plain fill (a net leaves ghosts there); a smooth gradient takes its plane
-      if (ring) { const flat = soak(data, W, mask, ring); fills.push([flat, ring]); painted = hull(painted, bounds(flat)); }
+      if (ring) { const flat = soak(data, W, grown, ring); fills.push([flat, ring]); painted = hull(painted, bounds(flat)); }
       else {
         const surface = smoothSurface(data, W, mask, ignore);
-        if (surface) { planes.push([mask, surface]); painted = hull(painted, bounds(mask)); out.stroke = true; }
-        else if (net) { art = mask; painted = hull(painted, bounds(mask)); out.stroke = true; }
+        if (surface) { planes.push([mask, surface]); painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); }
+        else if (net) { art = mask; painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); if (halo) snap = bg; }
       }
     }
-    if (painted) { out.erased = true; out.box = art ? hull(painted, padded)! : painted; }
+    if (painted) {
+      const b = art ? hull(painted, padded)! : painted;
+      out.erased = true;
+      out.box = { x1: Math.max(0, b.x1 - SEAM), y1: Math.max(0, b.y1 - SEAM), x2: Math.min(W, b.x2 + SEAM), y2: Math.min(H, b.y2 + SEAM) };
+    }
     if (art) out.pending = true;
-    return { out, padded, fills, planes, art };
+    return { out, padded, fills, planes, art, snap };
   };
   const plan = (job: Job): Plan => {
     const t = performance.now();
@@ -144,6 +205,15 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace, so
     const t = performance.now();
     try {
       const crops = await inpaint(data, W, H, arts, net);
+      // The net returns the flat surface it repaints as 252-254 instead of 255: pixels within 3 levels of that surface go back to it
+      for (const p of plans) if (p.art && p.snap) {
+        const { x, y, w, m } = p.art, c = p.snap;
+        for (let q = 0; q < m.length; q++) {
+          if (!m[q]) continue;
+          const i = ((y + ((q / w) | 0)) * W + x + (q % w)) * 4;
+          if (Math.abs(data[i]! - c[0]) <= 3 && Math.abs(data[i + 1]! - c[1]) <= 3 && Math.abs(data[i + 2]! - c[2]) <= 3) { data[i] = c[0]; data[i + 1] = c[1]; data[i + 2] = c[2]; }
+        }
+      }
       log(`inpainted ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
       return plans.map(() => true);
     } catch (e) {

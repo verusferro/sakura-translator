@@ -21,8 +21,8 @@ type Step = { at: number; text?: string; end?: true; reset?: true };
 type Plan = "hang" | { after: number; status: number } | { after: number; steps: Step[] };
 type Host = "cline" | "openrouter";
 type Send = { host: Host; at: number; aborted?: number };
-/** What a call did: its result at virtual time `end`, every request it sent, what its consumer heard. */
-type Run = { ok: boolean; text: string; end: number; sends: Send[]; texts: string[]; starts: number[]; sentAt(host: Host): number[] };
+/** What a call did: its result at virtual time `end`, every request it sent. */
+type Run = { ok: boolean; text: string; end: number; sends: Send[]; sentAt(host: Host): number[] };
 
 const enc = new TextEncoder();
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise<void>((res) => setImmediate(res)); };
@@ -30,8 +30,7 @@ const flush = async () => { for (let i = 0; i < 8; i++) await new Promise<void>(
 async function go(settings: Settings, script: (host: Host, n: number) => Plan): Promise<Run> {
   const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, fetch: globalThis.fetch, timeout: AbortSignal.timeout };
   const timers = new Map<number, { at: number; fn: () => void }>(), sends: Send[] = [], counts = { cline: 0, openrouter: 0 };
-  const texts: string[] = [], starts: number[] = [];
-  let now = 0, seq = 0;
+  let now = 0, seq = 0, done = false;
   globalThis.setTimeout = ((fn: () => void, ms = 0) => { timers.set(++seq, { at: now + ms, fn }); return seq; }) as unknown as typeof setTimeout;
   globalThis.clearTimeout = ((id: number) => { timers.delete(id); }) as typeof clearTimeout;
   AbortSignal.timeout = (ms: number) => { const c = new AbortController(); setTimeout(() => c.abort(new DOMException("The operation timed out.", "TimeoutError")), ms); return c.signal; };
@@ -64,8 +63,7 @@ async function go(settings: Settings, script: (host: Host, n: number) => Plan): 
   }) as typeof fetch;
   try {
     const out = { ok: false, text: "", end: -1 };
-    let done = false;
-    void complete(settings, "s", "u", (t) => t, () => {}, (t) => texts.push(t), () => starts.push(now))
+    void complete(settings, "s", "u", (t) => t, () => {})
       .then((v) => { out.ok = true; out.text = v; }, (e: Error) => { out.text = e.message; })
       .finally(() => { out.end = now; done = true; });
     await flush();
@@ -75,7 +73,7 @@ async function go(settings: Settings, script: (host: Host, n: number) => Plan): 
       idle = 0; timers.delete(next[0]); now = Math.max(now, next[1].at); next[1].fn(); await flush();
     }
     await flush(); // the winner's cleanup aborts the losers
-    return { ...out, sends, texts, starts, sentAt: (host) => sends.filter((s) => s.host === host).map((s) => s.at) };
+    return { ...out, sends, sentAt: (host) => sends.filter((s) => s.host === host).map((s) => s.at) };
   } finally {
     Object.assign(globalThis, { setTimeout: real.setTimeout, clearTimeout: real.clearTimeout, fetch: real.fetch });
     AbortSignal.timeout = real.timeout;
@@ -104,7 +102,6 @@ test("a healthy answer that starts at once and then reasons silently is sent onc
   expect(r.text).toBe("abcd");
   expect(r.end).toBe(8_750);
   expect(r.sends).toHaveLength(1); // the duplicate used to go out at 2.5 s on every page
-  expect(r.texts).toEqual(["ab", "abcd"]);
 });
 
 test("nobody answers at all: one duplicate after 4 s, the first to stream wins, the other is dropped", async () => {
@@ -114,7 +111,6 @@ test("nobody answers at all: one duplicate after 4 s, the first to stream wins, 
   expect(r.sentAt("cline")).toEqual([0, 4_000]);
   expect(r.end).toBe(5_250);
   expect(r.sends[0]!.aborted).toBe(5_000); // dropped the moment the duplicate spoke
-  expect(r.texts).toEqual(["ab", "abcd"]);
 });
 
 test("(a) a silent request with a fallback configured is given up after 30 s without text, with no second try", async () => {
@@ -164,7 +160,7 @@ test("(c) without a fallback the backoff rounds stay: 4 tries, 4 s / 8 s / 16 s 
   expect(stall.end).toBe(268_000);
 });
 
-test("(d) a leader that dies mid-stream is restarted at once and the consumer is told to start over", async () => {
+test("(d) a leader that dies mid-stream is restarted at once", async () => {
   const dies: Plan = { after: 300, steps: [{ at: 1_000, text: "ab" }, { at: 3_000, reset: true }] };
   const once = await go(both, cline((n) => (n === 1 ? dies : answer())));
   note("(d) leader dies at 3 s, restart is healthy", once);
@@ -172,8 +168,6 @@ test("(d) a leader that dies mid-stream is restarted at once and the consumer is
   expect(once.sentAt("cline")).toEqual([0, 3_000]); // no backoff, no fallback
   expect(once.sentAt("openrouter")).toEqual([]);
   expect(once.end).toBe(4_250);
-  expect(once.starts).toEqual([1_000, 4_000]); // once per winning attempt: the pipeline drops what the dead one lettered
-  expect(once.texts).toEqual(["ab", "ab", "abcd"]);
 
   const always = await go(both, cline(dies));
   note("(d) leader dies every time, fallback on", always);
@@ -197,7 +191,6 @@ test("(e) a stream that goes silent after its first text is cut after 15 s and r
   note("(e) stream stalls after 'ab', restart healthy", once);
   expect(once.text).toBe("abcd");
   expect(once.sentAt("cline")).toEqual([0, 16_000]);
-  expect(once.starts).toEqual([1_000, 17_000]);
   expect(once.end).toBe(17_250);
 
   const always = await go(both, cline(stalls));

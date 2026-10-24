@@ -1,6 +1,7 @@
 // On-device AOT-GAN inpainting (manga-trained, zyddnys; weights stored as fp16, 11.7 MB). Single-thread WASM inside
 // inpaint-worker.ts; one session is ~330–490 MB, so only a couple of dedicated workers load it.
 import * as ort from "onnxruntime-web/wasm";
+import { configureOrt } from "./ort-wasm";
 
 /** A crop to repaint: RGB bytes (3 per pixel) and a mask (1 = repaint). Sides are multiples of 8 and at least 72
  * (the net's reflection padding fails below that; inpaint.ts plans crops of 128+). */
@@ -8,10 +9,8 @@ export type InpaintJob = { rgb: Uint8Array; mask: Uint8Array; width: number; hei
 export type InpaintFn = (job: InpaintJob) => Promise<Uint8Array>;
 
 /** `wasmPaths`: where ort-wasm-simd-threaded.{mjs,wasm} live (the extension's ort/ dir). */
-export async function createInpainter(model: Uint8Array, wasmPaths?: string): Promise<InpaintFn> {
-  ort.env.wasm.numThreads = 1;
-  ort.env.wasm.proxy = false;
-  if (wasmPaths) ort.env.wasm.wasmPaths = wasmPaths;
+export async function createInpainter(model: Uint8Array, wasmPaths?: string, module?: WebAssembly.Module): Promise<InpaintFn> {
+  configureOrt(wasmPaths, module);
   const session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
   return async ({ rgb, mask, width: w, height: h }) => {
     const n = w * h, image = new Float32Array(3 * n);

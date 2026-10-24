@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { centred, ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion } from "../src/typeset";
+import { balloons, centred, ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -83,4 +83,50 @@ test("centred() maximises size inside a 5% window, prefers the middle on near ti
   expect(centred(oval, lopsided)!.region.cy).toBe(135);
   const nearlyFlat = (reg: typeof oval) => ({ ...lopsided(reg), size: 40 - 0.01 * (reg.cy - 135) });
   expect(centred(oval, nearlyFlat)!.region.cy).toBe(150);
+});
+
+test("shared balloon lobes group transitively, but neighbouring interiors stay separate", () => {
+  const rows = (l: number, r: number): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 20 }, () => [l, r]) });
+  expect(balloons([rows(0, 100), rows(70, 170), rows(140, 240), rows(245, 345), undefined])).toEqual([[0, 1, 2], [3], [4]]);
+  expect(balloons([rows(0, 0), rows(0, 100), rows(100, 200)])).toEqual([[0], [1], [2]]);
+});
+
+test("lobes of one balloon split their shared pixels at the midline between their centres, and keep what is their own", () => {
+  const rows = (l: number, r: number, y0 = 0): Rows => ({ y0, step: 4, spans: Array.from({ length: 5 }, () => [l, r]) });
+  const a = rows(0, 100), b = rows(70, 170), before = JSON.stringify([a, b]);
+  const [pa, pb] = splitRows([a, b]);
+  expect(pa!.spans.every(([l, r]) => l === 0 && r === 85)).toBe(true); // centres 50 and 120: the cut is at 85
+  expect(pb!.spans.every(([l, r]) => l === 85 && r === 170)).toBe(true);
+  expect(JSON.stringify([a, b])).toBe(before);
+  // interiors that do not touch are left as they are
+  expect(splitRows([a, rows(200, 300)]).map((r) => r.spans[0])).toEqual([[0, 100], [200, 300]]);
+});
+
+test("split parts never share a pixel, also when the lobes' rows are offset, and a unit with nothing left keeps its interior", () => {
+  // a leans left and down, b right and up, their rows 3 px out of step
+  const lean = (y0: number, from: number): Rows => ({ y0, step: 4, spans: Array.from({ length: 30 }, (_, i): [number, number] => [from + 3 * i, from + 120 + 3 * i]) });
+  const parts = splitRows([lean(0, 0), { y0: 3, step: 4, spans: lean(3, 40).spans.reverse() }]);
+  const at = (r: Rows, y: number) => r.spans[Math.floor((y - r.y0) / r.step)];
+  for (const [i, [l, r]] of parts[0]!.spans.entries()) {
+    const y = parts[0]!.y0 + (i + 0.5) * 4, s = at(parts[1]!, y);
+    if (s && r > l && s[1] > s[0]) expect(Math.min(r, s[1]) - Math.max(l, s[0])).toBeLessThanOrEqual(0);
+  }
+  const inner: Rows = { y0: 0, step: 4, spans: [[40, 60], [40, 60]] };
+  expect(splitRows([{ y0: 0, step: 4, spans: [[0, 100], [0, 100]] }, inner])[1]).toBe(inner);
+});
+
+test("the air margin cannot consume narrow partitioned lobes", () => {
+  const parts = splitRows([0, 1].map((x): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 20 }, () => [x, x + 16]) })));
+  expect(parts.map((r) => r.spans[0]![1] - r.spans[0]![0])).toEqual([9, 8]);
+  for (const [i, p] of parts.entries()) {
+    const [l, r] = p.spans[0]!, region = spanRegion(p.y0, p.step, p.spans, (l + r) / 2, 40, 6);
+    expect(region.half(38, 42)).toBeGreaterThan(0);
+    const text = i ? "Second lobe." : "First lobe.";
+    const fit = largest((s) => layoutAt(text, m, region, s), 0.1, 11)!;
+    expect(fit).not.toBeNull();
+    expect(fit.lines.join(" ")).toBe(text);
+    expect(fit.w).toBeLessThanOrEqual(r - l);
+  }
+  // An ordinary bubble's padding is unchanged.
+  expect(spanRegion(0, 4, [[0, 100], [0, 100]], 50, 4, 6).half(1, 5)).toBe(44);
 });

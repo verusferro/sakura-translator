@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { Mask, Rgb } from "../src/pixels";
+import { glyphMask, type Mask, type Rgb } from "../src/pixels";
 import { measureStyle } from "../src/style";
 
 const W = 160, H = 100;
@@ -98,4 +98,32 @@ test("coherent soft halos retain their fill and optional pale core border, indep
 test("a one-sided colour shadow is not reported as a coherent glow", () => {
   const fill: Rgb = [30, 125, 210], f = glowing(fill, 0, true);
   expect(measureStyle(f.px, W, f.mask, [255, 255, 255], fill, 40)).toBeUndefined();
+});
+
+// Black strokes (5 px, blurred like a screenshot) inside a 5 px white halo on mid grey: the halo is the commonest ink
+// colour, but the English must be black with a white outline, like the source (narration boxes of a book page).
+test("thin strokes in a wider white halo on grey: black face, white outline", () => {
+  const bg: Rgb = [156, 156, 156], f = image(bg), stroke = new Uint8Array(W * H);
+  for (const left of [45, 105]) for (let y = 28; y < 72; y++) for (let x = left; x < left + 5; x++) stroke[y * W + x] = 1;
+  const grey = (v: number) => [v, v, v] as Rgb;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let near = 99;
+    for (let dy = -9; dy <= 9; dy++) for (let dx = -9; dx <= 9; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx >= 0 && yy >= 0 && xx < W && yy < H && stroke[yy * W + xx]) near = Math.min(near, Math.hypot(dx, dy));
+    }
+    // 0 px from a stroke: black; up to 5 px: white halo; 5 to 7 px: antialiasing back to the surface (passes through the surface grey)
+    const v = near < 1 ? 20 : near < 3 ? 20 + (near - 1) * 120 : near < 5.5 ? 252 : near < 7.5 ? 252 - (near - 5.5) * 48 : 156;
+    f.put(x, y, grey(Math.round(v)));
+  }
+  const g = glyphMask(f.px, W, H, { x1: 30, y1: 10, x2: 130, y2: 90 }, bg);
+  expect(g).not.toBeNull();
+  expect(g!.ink[0]).toBeLessThan(80);
+  const style = measureStyle(f.px, W, g!.mask, bg, g!.ink, g!.lineH);
+  expect(style?.fill[0]).toBeLessThan(80);
+  expect(style?.outline?.color[0]).toBeGreaterThan(215);
+  expect(style?.outline?.width).toBeGreaterThanOrEqual(3);
+  // A merged vertical column's line height is not the glyph size. It must not shrink the recovered halo.
+  const column = measureStyle(f.px, W, g!.mask, bg, g!.ink, 1000);
+  expect(column?.outline?.width).toBe(style?.outline?.width);
 });

@@ -193,11 +193,14 @@ export function createOcr(base: string) {
     // ink touching the edge of a block is the bubble outline or art, not lettering (the blocks carry a margin of blank
     // paper): flood it from the border so it neither shifts the glyph grid nor ends up inside a glyph cell
     const dead = new Uint8Array(img.w * img.h);
-    const isInk = (x: number, y: number, bg: number) => Math.abs(grey(x, y) - bg) > 60;
+    // `sign`: which side of the surface the lettering is on (-1 darker, 1 lighter, 0 either). Black lettering with a thick
+    // white halo on grey (narration boxes, free text over art) has both sides far from the surface; the halo merged the
+    // glyphs of a column (no blank rows to fit the pitch on) and read as garbage, so the stronger side alone is the ink.
+    const isInk = (x: number, y: number, bg: number, sign: number) => { const v = (grey(x, y) - bg) * (sign || 1); return sign ? v > 60 : Math.abs(v) > 60; };
     // columns of every block. The detector's boxes are inflated by the DB unclip (≈ ½ glyph on each side), so glyph
     // size comes from the ink itself: the x-projection of the block splits into runs at blank columns; the glyph size
     // is the median width of the wide runs (slivers under half of it, like furigana, are dropped)
-    const cols: { x1: number; x2: number; y1: number; y2: number; bg: number; g: number }[] = [];
+    const cols: { x1: number; x2: number; y1: number; y2: number; bg: number; sign: number; g: number }[] = [];
     // once the region is vertical, its short columns (a two-glyph column's box is nearly square) count too
     for (const k of blocks.filter((k) => h(k.u) >= w(k.u) && !flat(k))) {
       const [x1, y1, x2, y2] = [Math.max(0, Math.floor(k.u[0])), Math.max(0, Math.floor(k.u[1])), Math.min(img.w, Math.ceil(k.u[2])), Math.min(img.h, Math.ceil(k.u[3]))];
@@ -205,28 +208,35 @@ export function createOcr(base: string) {
       for (let x = x1; x < x2; x++) edge.push(grey(x, y1), grey(x, y2 - 1));
       for (let y = y1; y < y2; y++) edge.push(grey(x1, y), grey(x2 - 1, y));
       const bg = edge.sort((p, q) => p - q)[edge.length >> 1] ?? 255;
+      let dark = 0, light = 0;
+      for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) { const v = grey(x, y) - bg; dark = Math.max(dark, -v); light = Math.max(light, v); }
+      const sign = dark > 60 && light > 60 ? (dark >= light ? -1 : 1) : 0;
       const seeds: number[] = [];
       for (let x = x1; x < x2; x++) seeds.push(y1 * img.w + x, (y2 - 1) * img.w + x);
       for (let y = y1; y < y2; y++) seeds.push(y * img.w + x1, y * img.w + x2 - 1);
       while (seeds.length) {
         const p = seeds.pop()!, x = p % img.w, y = (p - x) / img.w;
-        if (x < x1 || x >= x2 || y < y1 || y >= y2 || dead[p] || !isInk(x, y, bg)) continue;
+        if (x < x1 || x >= x2 || y < y1 || y >= y2 || dead[p] || !isInk(x, y, bg, sign)) continue;
         dead[p] = 1;
-        seeds.push(p - 1, p + 1, p - img.w, p + img.w);
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) seeds.push((y + dy) * img.w + x + dx); // 5×5: JPEG leaves 1 px gaps in thin outline strokes
       }
       const runs: [number, number][] = [];
       let start = -1, end = 0, zero = 0;
       for (let x = x1; x <= x2; x++) {
         let ink = 0;
-        if (x < x2) for (let y = y1; y < y2; y++) if (!dead[y * img.w + x] && isInk(x, y, bg)) ink++;
+        if (x < x2) for (let y = y1; y < y2; y++) if (!dead[y * img.w + x] && isInk(x, y, bg, sign)) ink++;
         if (ink >= 2) { if (start < 0) start = x; end = x + 1; zero = 0; }
         else if (start >= 0 && (x === x2 || ++zero >= 2)) { runs.push([start, end]); start = -1; }
       }
       const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), wide = runs.map(([a, b]) => b - a).filter((r) => r >= 0.5 * widest).sort((p, q) => p - q);
       const g = Math.max(8, wide[wide.length >> 1] ?? 8);
-      for (const [a, b] of runs) if (b - a >= 0.5 * g) cols.push({ x1: a, x2: b, y1, y2, bg, g });
+      for (const [a, b] of runs) if (b - a >= 0.5 * g) cols.push({ x1: a, x2: b, y1, y2, bg, sign, g });
     }
     if (!cols.length) return undefined;
+    // Polarity filtering may expose little isolated art/furigana blocks beside the actual lettering. Such slivers must
+    // not outvote the glyph width when fitting the crop's common pitch (as within each DB block above).
+    const widest = Math.max(...cols.map((c) => c.g));
+    for (let i = cols.length - 1; i >= 0; i--) if (cols[i]!.sign && cols[i]!.g < 0.5 * widest) cols.splice(i, 1);
     cols.sort((p, q) => q.x1 + q.x2 - p.x1 - p.x2);
     const gs = cols.map((c) => c.g).sort((p, q) => p - q), cw = Math.round(gs[gs.length >> 1]!);
     // ink profile down each column
@@ -234,7 +244,7 @@ export function createOcr(base: string) {
       const prof: number[] = [];
       for (let y = c.y1; y < c.y2; y++) {
         let ink = 0;
-        for (let x = c.x1; x < c.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, c.bg)) ink++;
+        for (let x = c.x1; x < c.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, c.bg, c.sign)) ink++;
         prof.push(ink);
       }
       return { ...c, sm: [] as number[], med: 1, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= 2), last: prof.findLastIndex((p) => p >= 2) };
@@ -279,8 +289,9 @@ export function createOcr(base: string) {
           for (let x = 0; x < cellW; x++) {
             const px = sx + x, py = top + y;
             if (px < 0 || py < 0 || px >= img.w || py >= img.h || dead[py * img.w + px]) continue;
-            cell.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + dy) * cellW + x) * 4);
-            if (isInk(px, py, c.bg)) { any = true; ink++; ix1 = Math.min(ix1, x); ix2 = Math.max(ix2, x); iy1 = Math.min(iy1, y); iy2 = Math.max(iy2, y); }
+            // the other side of the surface (the halo round the lettering) stays blank: the recognizer reads plain glyphs better
+            if (!c.sign || (grey(px, py) - c.bg) * c.sign >= 0) cell.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + dy) * cellW + x) * 4);
+            if (isInk(px, py, c.bg, c.sign)) { any = true; ink++; ix1 = Math.min(ix1, x); ix2 = Math.max(ix2, x); iy1 = Math.min(iy1, y); iy2 = Math.max(iy2, y); }
           }
           run = any ? run + 1 : 0;
           longest = Math.max(longest, run);
@@ -369,8 +380,15 @@ export function createOcr(base: string) {
     return lang === "" || lang === "chinese" ? lang : `${lang}\n${reads[lang === "japanese" ? "cjk" : lang].text}`;
   }
 
+  /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.
+   * A session that fails to build is dropped from the caches, so the first real read builds it again instead of replaying
+   * the boot-time failure. */
+  const warm = (lang?: Lang) => Promise.all([
+    (det ??= session("det.onnx")).catch((e) => { det = undefined; throw e; }),
+    ...(lang ? [recOf(lang).catch((e) => { delete rec[cjk(lang) ? "cjk" : lang]; throw e; })] : []),
+  ]).then(() => undefined);
   /** `lang: "auto"` returns the language id of the crop's text (or "") with its reading, instead of just its text, see `script`. */
-  return (img: Rgba, lang: Lang | "auto"): Promise<string> => (lang === "auto" ? script(img) : read(img, lang));
+  return Object.assign((img: Rgba, lang: Lang | "auto"): Promise<string> => (lang === "auto" ? script(img) : read(img, lang)), { warm });
 }
 
 export type Reading = { text: string; score: number };

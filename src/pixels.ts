@@ -1,5 +1,6 @@
 // Per-box pixel work: sample the surface under the text, trace its glyphs, find a speech bubble's flat interior.
 // Works on RGBA (ImageData.data). Boxes are pixel coords, x2/y2 exclusive.
+import { distance } from "./style";
 
 type Pixels = Uint8Array | Uint8ClampedArray;
 export type Rgb = [number, number, number];
@@ -61,6 +62,51 @@ export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = 6
       if (dist(px, i, bg) > tol) idx.push(i);
     }
   return commonColor(px, idx, bg);
+}
+
+/**
+ * Colour of the lettering's face among the strong ink pixels `ps` (indices into a w × h grid, `at(p)` the RGBA offset of
+ * grid pixel p). Normally the commonest strong colour (`commonColor`). Lettering that is thin strokes inside a halo
+ * wider than they are (black lettering in a 5 px white halo) has the halo as its commonest colour, and the English came
+ * out in the halo's colour. A halo is the outermost layer of the ink and the strokes lie inside it, so a substantial
+ * strong colour far from the commonest, thin, and on average 2 px deeper than it is the face. Depth is measured from
+ * outside the ink grown by 3 px (blur leaves surface-coloured pixels between a stroke and its halo). Never the face: a
+ * colour shallower than the commonest (the antialiasing round plain lettering, the outline of lettering whose face is
+ * the commonest colour) or a solid patch of art (not thin).
+ */
+function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: number) => number, bg: Rgb): Rgb | null {
+  const offsets = ps.map(at), common = commonColor(px, offsets, bg);
+  if (!common) return null;
+  const set = new Uint8Array(w * h);
+  for (const p of ps) set[p] = 1;
+  const inside = distance(dilate({ x: 0, y: 0, w, h, m: set }, 3).m, w, h, 0);
+  let strongest = 0;
+  for (const i of offsets) strongest = Math.max(strongest, dist(px, i, bg));
+  // 64-level buckets: blurred strokes spread over several 32-level ones
+  const bucket = (i: number) => ((px[i]! >> 6) << 4) | ((px[i + 1]! >> 6) << 2) | (px[i + 2]! >> 6);
+  const groups = new Map<number, number[]>();
+  for (const [k, i] of offsets.entries()) {
+    if (dist(px, i, bg) < strongest * 0.4) continue;
+    (groups.get(bucket(i)) ?? groups.set(bucket(i), []).get(bucket(i))!).push(ps[k]!);
+  }
+  const mainKey = ((common[0] >> 6) << 4) | ((common[1] >> 6) << 2) | (common[2] >> 6);
+  const mean = (g: number[]) => g.reduce((s, p) => s + inside[p]!, 0) / g.length;
+  const main = groups.get(mainKey);
+  if (!main) return common;
+  let face = common, deepest = mean(main) + 2;
+  for (const [key, group] of groups) {
+    if (key === mainKey || group.length < offsets.length * 0.08 || mean(group) < deepest) continue;
+    const c: Rgb = [median(group.map((p) => px[at(p)]!)), median(group.map((p) => px[at(p) + 1]!)), median(group.map((p) => px[at(p) + 2]!))];
+    if (Math.abs(c[0] - common[0]) + Math.abs(c[1] - common[1]) + Math.abs(c[2] - common[2]) <= 150) continue;
+    // a halo is lighter than the surface when the strokes are darker than it, or the reverse: the surface lies between
+    if ((c[0] + c[1] + c[2] - (bg[0] + bg[1] + bg[2])) * (common[0] + common[1] + common[2] - (bg[0] + bg[1] + bg[2])) >= 0) continue;
+    const own = new Uint8Array(w * h);
+    for (const p of group) own[p] = 1;
+    const thick = distance(own, w, h, 0);
+    if (group.filter((p) => thick[p]! > 6).length > group.length * 0.1) continue;
+    face = c; deepest = mean(group);
+  }
+  return face;
 }
 
 /**
@@ -143,8 +189,8 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
   if (inner > (rx - lx) * (ry - ly) * 0.5) return null;
   glyphs(ink);
   const strong: number[] = [];
-  for (let p = 0; p < ink.length; p++) if (ink[p]) strong.push(at(p));
-  const inkC = commonColor(px, strong, bg);
+  for (let p = 0; p < ink.length; p++) if (ink[p]) strong.push(p);
+  const inkC = faceColor(px, bw, bh, strong, at, bg);
   // ink barely unlike the surface: the real glyphs joined an outline or panel through their glow and were kept, only
   // the glow would be erased (pink streaks under near-white English)
   if (!inkC || Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < 2 * tol) return null;
@@ -227,7 +273,7 @@ export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignor
     if (d <= 6) continue;
     cand[p] = 1;
     // the lettering's colour comes from inside its own box: the rectangle's margin holds bubble outline and neighbouring art
-    if (d >= 15 && x1 + x >= b.x1 && x1 + x < b.x2 && y1 + y >= b.y1 && y1 + y < b.y2) strong.push(i);
+    if (d >= 15 && x1 + x >= b.x1 && x1 + x < b.x2 && y1 + y >= b.y1 && y1 + y < b.y2) strong.push(p);
   }
   // Enclosed gaps (letter counters, the middle of thick strokes) join the mask only when small: an outline or hatching
   // that closes a whole balloon must not turn its interior, and the outline with it, into "lettering".
@@ -243,7 +289,7 @@ export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignor
     if (comp.length <= maxHole) for (const q of comp) m[q] = 1;
   }
   const n = m.reduce((a, v) => a + v, 0);
-  const ink = commonColor(px, strong, bg);
+  const ink = faceColor(px, bw, bh, strong, (p) => ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4, bg);
   if (!ink || n < 12 || n > bw * bh * 0.7) return null;
   return { ink, lineH: lineHeight(m, bw, bh) || b.y2 - b.y1, mask: { x: x1, y: y1, w: bw, h: bh, m } };
 }

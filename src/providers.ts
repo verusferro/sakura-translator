@@ -9,8 +9,8 @@ export type Kind = "limit" | "auth" | "transient" | "bad";
 export class ProviderError extends Error {
   constructor(message: string, readonly kind: Kind, readonly status = 0) { super(message); }
 }
-/** `onText` (optional) receives the reply's text so far, again and again as it streams in; without it the reply is requested whole. `onOpen` runs when the server starts answering (response headers), before any text. */
-export type Opts = { signal?: AbortSignal; onText?: (text: string) => void; onOpen?: () => void };
+/** `onText` (optional) runs whenever reply text arrives and asks the server to stream the reply, so `complete()` can tell a slow reply from a dead one; without it the reply is requested whole. `onOpen` runs when the server starts answering (response headers), before any text. */
+export type Opts = { signal?: AbortSignal; onText?: () => void; onOpen?: () => void };
 export interface Provider { chat(system: string, user: string, opts?: Opts): Promise<string> }
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
@@ -56,7 +56,7 @@ function bodyError(label: string, error: NonNullable<InBody["error"]>): Provider
 const emptyReply = (label: string, why?: string | null) => new ProviderError(`${label}: ${why || "empty response"}`, "transient");
 
 /** Chat-completions stream events → the reply, complete at `finish_reason` or `[DONE]`. */
-function chunks(label: string, onText: (text: string) => void): (e: unknown) => string | undefined {
+function chunks(label: string, onText: () => void): (e: unknown) => string | undefined {
   let text = "", refusal = "";
   const finish = () => { if (!text.trim()) throw emptyReply(label, refusal); return text.trim(); };
   return (data) => {
@@ -64,7 +64,7 @@ function chunks(label: string, onText: (text: string) => void): (e: unknown) => 
     const e = data as Completion & InBody;
     if (e.error) throw bodyError(label, e.error);
     const choice = (e.data ?? e).choices?.[0];
-    if (choice?.delta?.content) { text += choice.delta.content; onText(text); }
+    if (choice?.delta?.content) { text += choice.delta.content; onText(); }
     if (choice?.delta?.refusal) refusal += choice.delta.refusal;
     if (choice?.finish_reason === "error") throw new ProviderError(`${label}: the model stopped with an error`, "transient");
     return choice?.finish_reason ? finish() : undefined;
@@ -82,7 +82,7 @@ async function completions(label: string, url: string, c: ProviderConfig, system
   const msg = (body.data ?? body).choices?.[0]?.message;
   const text = (msg?.content ?? "").trim();
   if (!text) throw emptyReply(label, msg?.refusal);
-  o.onText?.(text);
+  o.onText?.();
   return text;
 }
 
@@ -124,13 +124,13 @@ async function events(body: ReadableStream<Uint8Array>, on: (data: unknown) => s
 }
 
 /** Responses API stream: success only after `response.completed`; a stream that ends any other way is a failure. */
-function responses(onText?: (text: string) => void): (e: unknown) => string | undefined {
+function responses(onText?: () => void): (e: unknown) => string | undefined {
   let text = "", refusal = "";
   const fail = (detail: string) => new ProviderError(`ChatGPT: ${detail}`, LIMIT.test(detail) ? "limit" : "transient");
   return (data) => {
     if (data === "[DONE]") return undefined;
     const e = data as { type: string; delta?: string; refusal?: string; code?: string; message?: string; response?: { error?: { code?: string; message?: string } } };
-    if (e.type === "response.output_text.delta") { text += e.delta ?? ""; onText?.(text); }
+    if (e.type === "response.output_text.delta") { text += e.delta ?? ""; onText?.(); }
     else if (e.type === "response.refusal.delta") refusal += e.delta ?? "";
     else if (e.type === "response.refusal.done" && e.refusal) refusal ||= e.refusal;
     else if (e.type === "response.completed") {
@@ -187,13 +187,12 @@ export const FIRST_TEXT = 30_000;
 /**
  * Run `once`; if the server hasn't started answering (no response headers, no text) after `ms`, run it again and take the
  * first answer; the loser is aborted. An attempt that fails before it ever produced text (HTTP error, network, timeout)
- * fails the round at once, without a duplicate: whether to retry or move on is the caller's. Streaming: the attempt that
- * produces text first is the only one whose text goes to `onText`, and the others are aborted at once; if it then fails,
- * the next attempt starts immediately (it has proven the provider alive; `onStart` tells the consumer to discard what it had).
- * Streaming attempts are also cut when silent: for `firstText` ms before their first text (if given), then for STREAM_GAP
- * between texts; the request's own 60 s limit still bounds the whole reply.
+ * fails the round at once, without a duplicate: whether to retry or move on is the caller's. The attempt that produces
+ * text first is the leader and the others are aborted at once; if it then fails, the next attempt starts immediately (it
+ * has proven the provider alive). Attempts are also cut when silent: for `firstText` ms before their first text (if
+ * given), then for STREAM_GAP between texts; the request's own 60 s limit still bounds the whole reply.
  */
-function hedged<T>(once: (signal: AbortSignal, onText: (text: string) => void, onOpen: () => void) => Promise<T>, ms: number, onText?: (text: string) => void, onStart?: () => void, firstText?: number): Promise<T> {
+function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () => void) => Promise<T>, ms: number, firstText?: number): Promise<T> {
   const ctl: AbortController[] = [];
   let leader = -1, settled = false, open = false;
   const start = () => {
@@ -201,14 +200,13 @@ function hedged<T>(once: (signal: AbortSignal, onText: (text: string) => void, o
     let timer: ReturnType<typeof setTimeout> | undefined;
     const watch = (quiet?: number) => {
       clearTimeout(timer);
-      if (onText && quiet) timer = setTimeout(() => ctl[me]!.abort(new Error(`no text for ${quiet / 1000} s`)), quiet);
+      if (quiet) timer = setTimeout(() => ctl[me]!.abort(new Error(`no text for ${quiet / 1000} s`)), quiet);
     };
     watch(firstText);
-    return once(ctl[me]!.signal, (text) => {
+    return once(ctl[me]!.signal, () => {
       watch(STREAM_GAP);
       open = true;
-      if (leader < 0) { leader = me; ctl.forEach((c, i) => i !== me && c.abort()); onStart?.(); }
-      if (leader === me) onText?.(text);
+      if (leader < 0) { leader = me; ctl.forEach((c, i) => i !== me && c.abort()); }
     }, () => { open = true; }).finally(() => clearTimeout(timer));
   };
   const run = (): Promise<T> => {
@@ -224,11 +222,9 @@ function hedged<T>(once: (signal: AbortSignal, onText: (text: string) => void, o
 /**
  * One translation call with the default provider, then the others if `fallback` is on. `parse` turns the reply into the
  * result and runs inside the retry, so an unusable reply is retried like a network error. Throws a ProviderError whose
- * message names every provider that failed. `onText` receives the reply so far while it streams; it starts over from
- * the beginning whenever an attempt is retried or falls back, so a consumer that acts on partial text must tolerate the
- * same text again. `onStart` runs before the first text of each winning attempt, so consumers can discard uncommitted items.
+ * message names every provider that failed.
  */
-export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, onText?: (text: string) => void, onStart?: () => void): Promise<T> {
+export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}): Promise<T> {
   const ids = await usable(s);
   if (!ids.length) throw new ProviderError(`${PROVIDERS[s.provider].label} isn't set up: open the extension's options`, "auth");
   const failures: string[] = [];
@@ -238,11 +234,11 @@ export async function complete<T>(s: Settings, system: string, user: string, par
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
     // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone. A ChatGPT duplicate spends plan usage: wait longer.
     const hedge = id === "chatgpt" ? 6_000 : 4_000;
-    const once = (signal: AbortSignal, text: (t: string) => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText: onText && text, onOpen }).then(parse).catch((e) => { throw asProviderError(e, label); });
+    const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen }).then(parse).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0; ; attempt++) {
         if (attempt) await sleep(2_000 * 2 ** attempt);
-        try { return await hedged(once, hedge, onText, onStart, next ? FIRST_TEXT : undefined); } catch (e) {
+        try { return await hedged(once, hedge, next ? FIRST_TEXT : undefined); } catch (e) {
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind);
           // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled

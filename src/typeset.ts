@@ -48,6 +48,11 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
   let first = 0, last = rows - 1;
   while (first < rows && spans[first]![1] <= spans[first]![0]) first++;
   while (last > first && spans[last]![1] <= spans[last]![0]) last--;
+  // A partition may be narrower than the usual minimum air margin. Bound that margin by its actual available
+  // half-width, retaining at least half of the roomiest row for lettering. Ordinary interiors keep their padding.
+  let room = 0;
+  for (const [l, r] of spans) if (r > l) room = Math.max(room, Math.min(cx - l, r - cx));
+  air = Math.min(air, room / 2);
   return {
     cx, cy, top: y0 + first * step, bottom: y0 + (last + 1) * step,
     half(a, b) {
@@ -88,6 +93,66 @@ export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.
   });
   const best = Math.max(0, ...tries.map((t) => t.fit.size));
   return tries.find((t) => t.fit.size >= best * (1 - tie)) ?? null;
+}
+
+/** A measured interior, as `spanRegion` takes it: see `Interior` in clean.ts. */
+export type Rows = { y0: number; step: number; spans: [number, number][] };
+const spanAt = (r: Rows, y: number): [number, number] | null => { const s = r.spans[Math.floor((y - r.y0) / r.step)]; return s && s[1] > s[0] ? s : null; };
+const flatArea = (r: Rows) => r.spans.reduce((n, [l, x]) => n + Math.max(0, x - l), 0) * r.step;
+
+/**
+ * Which interiors are one balloon, as index groups (each ascending, ordered by first member). A cloud balloon's lobes
+ * are detected as separate bubbles and each interior is cut at its own detector box, so lobes of one balloon share the
+ * pixels where their boxes overlap; two balloons never share any (an outline lies between). Interiors sharing at least
+ * `share` of the smaller one's area are joined, transitively.
+ */
+export function balloons(rows: (Rows | undefined)[], share = 0.1): number[][] {
+  const parent = rows.map((_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
+  const common = (a: Rows, b: Rows) => {
+    let n = 0;
+    for (const [i, [l, r]] of a.spans.entries()) {
+      const t = r > l ? spanAt(b, a.y0 + i * a.step) : null;
+      if (t) n += Math.max(0, Math.min(r, t[1]) - Math.max(l, t[0])) * a.step;
+    }
+    return n;
+  };
+  const areas = rows.map((r) => r ? flatArea(r) : 0);
+  rows.forEach((a, i) => rows.forEach((b, j) => {
+    if (j > i && a && b && areas[i]! > 0 && areas[j]! > 0 && common(a, b) >= share * Math.min(areas[i]!, areas[j]!)) parent[root(j)] = root(i);
+  }));
+  const groups = new Map<number, number[]>();
+  rows.forEach((_, i) => {
+    const key = root(i), group = groups.get(key);
+    if (group) group.push(i); else groups.set(key, [i]);
+  });
+  return [...groups.values()].sort((a, b) => a[0]! - b[0]!);
+}
+
+/**
+ * The units of one balloon (see `balloons`) each lay their English out in their own interior, and those overlap where the
+ * detector boxes of the lobes do. Every shared pixel goes to the interior whose centroid is nearest, so the parts are
+ * disjoint (no line of one unit can touch a line of another) and each unit keeps the lobe its own lettering sits in. A
+ * span is one run: a row keeps the longest run its unit owns, and a unit that would keep nothing keeps its whole interior.
+ */
+export function splitRows(list: Rows[]): Rows[] {
+  const seeds = list.map((r) => {
+    let w = 0, sx = 0, sy = 0;
+    r.spans.forEach(([l, x], i) => { if (x > l) { w += x - l; sx += ((x - l) * (l + x)) / 2; sy += (x - l) * (r.y0 + (i + 0.5) * r.step); } });
+    return [sx / w, sy / w] as const;
+  });
+  const dist = (j: number, x: number, y: number) => (x + 0.5 - seeds[j]![0]) ** 2 + (y - seeds[j]![1]) ** 2;
+  return list.map((r, k) => {
+    const spans = r.spans.map(([l, x], i): [number, number] => {
+      const y = r.y0 + (i + 0.5) * r.step, rivals = list.flatMap((o, j) => { const s = j === k ? null : spanAt(o, y); return s ? [{ j, s }] : []; });
+      let best: [number, number] = [0, 0], from = -1;
+      for (let px = l; px <= x && x > l; px++) {
+        const own = px < x && rivals.every(({ j, s }) => px < s[0] || px >= s[1] || dist(k, px, y) < dist(j, px, y) || (dist(k, px, y) === dist(j, px, y) && k < j));
+        if (own) { if (from < 0) from = px; } else if (from >= 0) { if (px - from > best[1] - best[0]) best = [from, px]; from = -1; }
+      }
+      return best;
+    });
+    return flatArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
+  });
 }
 
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;

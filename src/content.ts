@@ -1,8 +1,8 @@
 // Content script: translate reading-sized images near the viewport on enabled sites.
 import "./ext";
-import type { PatchReply, TranslateMsg, TranslateRequest } from "./ext";
+import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, type Layout, type Metrics, type Region } from "./typeset";
+import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
 import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
 
 type State = "working" | "done" | "error";
@@ -140,17 +140,28 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): 
 type Placed = { u: Unit; lay: Layout; cx: number; cy: number; stroke: boolean; at: (size: number) => Layout | null };
 // how far above the chapter's typical size a unit may go, by kind (default 1.5)
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
-// Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom.
-const effectShare = (u: Unit) => Math.max(u.style?.outline?.width ?? 0, u.style?.glow?.radius ?? 0) / Math.max(1, (u.glyphH ?? 24) * 1.4);
-// What a streamed page fixes before its first bubble (see `provisional`) and the bubbles already placed: shown bubbles
-// keep their size and place, so a new one only yields where it would overprint one.
-type Pin = { target: number; medianGlyph: number; before: Placed[] };
-function arrange(units: Unit[], W: number, H: number, id: FontId, pin?: Pin): { placed: Placed[]; target: number; medianGlyph: number } {
+// Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
+// mask itself (`style.em`) carries the source glyph size, because the unit's line height is no guide where the halo joins
+// a column's glyphs into one run; it is never thinner than 0.15 em, as the pale rim is what keeps dark lettering readable
+// over art, nor thicker than 0.25 em.
+const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
+const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
+const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u));
+function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
+  // The lobes of a cloud balloon are separate units (each is erased on its own) of one speaker. Each keeps its own English,
+  // in its own part of the balloon: the interiors overlap where the lobes' detector boxes do, so the shared pixels are
+  // split between them (a unit's lines can then never meet another's), and the lobes of a balloon share one size.
+  const groups = balloons(units.map((u) => (u.chat ? undefined : u.interior))).filter((g) => g.length > 1);
+  const own = units.slice(), group = new Map<number, number[]>();
+  for (const g of groups) {
+    const parts = splitRows(g.map((i) => units[i]!.interior!));
+    for (const [k, i] of g.entries()) { own[i] = { ...units[i]!, interior: parts[k] }; group.set(i, g); }
+  }
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
-  const medianGlyph = pin?.medianGlyph ?? heights[(heights.length - 1) >> 1] ?? 0;
+  const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
-  const items = units.map((u, i) => {
+  const items = own.map((u, i) => {
     let text = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011"); // no line break inside hyphenated names and stutters
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
@@ -183,7 +194,8 @@ function arrange(units: Unit[], W: number, H: number, id: FontId, pin?: Pin): { 
       return longDialogue && lay && lay.h > blockH ? null : lay;
     };
     let stroke = !!u.stroke, fit = largest(at(region), min, Math.max(min, cap));
-    if (narrowDialogue) {
+    // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
+    if (narrowDialogue || (tall && group.has(i))) {
       // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
       // interior, on its midline at the block's rows (typeset.ts `centred`).
       const c = centred(region, (r) => largest(at(r), min, Math.max(min, cap)));
@@ -192,7 +204,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId, pin?: Pin): { 
     // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
     if (!fit && !u.interior && u.patch && !u.stroke) {
       const b = u.box;
-      if (!units.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
+      if (!own.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
         const r = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = largest(at(r), min, Math.max(min, cap));
         if (f) { region = r; fit = f; }
       }
@@ -203,13 +215,13 @@ function arrange(units: Unit[], W: number, H: number, id: FontId, pin?: Pin): { 
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
   const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
-  const target = pin?.target ?? sizes[(sizes.length - 1) >> 1] ?? Infinity;
-  const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue }): Placed => {
+  const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
+  const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue }, i): Placed => {
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
-    // and caption boxes (one lettering style) barely vary
-    const size = narrowDialogue ? fit.size : Math.min(fit.size, target * (tall ? 1.3 : (SPREAD[u.kind] ?? 1.5) * loud));
+    // and caption boxes (one lettering style) barely vary. The lobes of a balloon take the size of the one that fits least.
+    const size = Math.min(...(group.get(i) ?? [i]).map((j) => { const o = items[j]!; return o.narrowDialogue ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }));
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat || narrowDialogue ? fit : settle(at, size, tall ? 9000 : undefined) ?? fit;
+    const lay = u.chat ? fit : narrowDialogue ? (size < fit.size ? at(size) ?? fit : fit) : settle(at, size, tall ? 9000 : undefined) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, stroke, at };
   });
   // cramped pages: a block never overprints an earlier one, the later one shrinks instead
@@ -219,19 +231,24 @@ function arrange(units: Unit[], W: number, H: number, id: FontId, pin?: Pin): { 
   };
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
   for (let i = 0; i < placed.length; i++) {
-    for (const other of [...(pin?.before ?? []), ...placed.slice(0, i)]) {
+    for (const [j, other] of placed.slice(0, i).entries()) {
+      if (group.get(i)?.includes(j)) continue; // parts of one balloon are disjoint
       for (let p = placed[i]!, n = 0; n < 8 && !p.u.chat && clash(p, other); n++) p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
     }
   }
-  return { placed, target, medianGlyph };
+  return { placed };
 }
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
-// glyphs in Firefox; shadows leave the fill untouched and look the same everywhere.
-const ring = (color: string, width = 0.09) => Array.from({ length: 16 }, (_, i) => `${(width * Math.cos((i * Math.PI) / 8)).toFixed(4)}em ${(width * Math.sin((i * Math.PI) / 8)).toFixed(4)}em ${color}`).join(",");
-// per image overlay: `units`/`placed` are what is lettered so far; `sketch` the plan (units without English) and `pin` the
-// sizing fixed from it; `patches` the patch element of each unit by id (or its index, for units cached before ids)
-type Layer = { units: Unit[]; W: number; H: number; placed: Placed[]; sketch: Unit[]; pin?: { target: number; medianGlyph: number }; patches: Map<number, { el: HTMLDivElement; u: Unit }> };
+// glyphs in Firefox; shadows leave the fill untouched and look the same everywhere. A thick ring (from 0.08 em) has 24
+// directions plus a second ring at half the radius: the offset copies of thin strokes would otherwise leave scallops.
+const ring = (color: string, width = 0.09) => {
+  const round = (r: number, n: number) => Array.from({ length: n }, (_, i) => `${(r * Math.cos((2 * Math.PI * i) / n)).toFixed(4)}em ${(r * Math.sin((2 * Math.PI * i) / n)).toFixed(4)}em ${color}`);
+  return (width < 0.08 ? round(width, 16) : [...round(width, 24), ...round(width / 2, 12)]).join(",");
+};
+// per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
+// first view matches a cache replay); `shown` the indices on screen: a unit appears with its erase (patch or solid box), never before
+type Layer = { units: Unit[]; W: number; H: number; placed: Placed[]; shown: Set<number> };
 const layerUnits = new WeakMap<HTMLDivElement, Layer>();
 function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   const el = document.createElement("div");
@@ -244,11 +261,11 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   el.style.setProperty("color", `rgb(${u.fg})`, "important");
   // Foreground thickening can swallow a thin measured outline, especially a pale rim around coloured lettering.
   if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
-  const shadows: string[] = [], sourceEm = Math.max(1, (u.glyphH ?? 24) * 1.4);
-  if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, u.style.outline.width / sourceEm));
+  const shadows: string[] = [];
+  if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, outlineEm(u)));
   else if (stroke) shadows.push(ring(`rgb(${u.bg})`));
   if (u.style?.glow) {
-    const g = u.style.glow, radius = g.radius / sourceEm;
+    const g = u.style.glow, radius = g.radius / sourceEm(u);
     shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`, `0 0 ${radius * 0.5}em rgba(${g.color},${g.strength})`);
   }
   if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
@@ -258,28 +275,8 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
 function lettering(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!;
   layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
-  const r = arrange(s.units, s.W, s.H, font);
-  s.placed = r.placed;
-  s.pin = { target: r.target, medianGlyph: r.medianGlyph };
-  for (const p of r.placed) layer.append(textEl(p, s.W, s.H));
-}
-// The English isn't known when a streamed page's sizes are chosen, so stand in text of about the length it will take:
-// letters of English (spaces included) per letter of the source script. Measured on the reference pages: Japanese (ja-b1
-// p11 and p13: 134 kana and kanji → 343 characters, 2.4 per kana once kanji count 3.5), Chinese (zh-b1 p13: 55 Han → 192),
-// Spanish (es-120 p2: 259 letters → 296). Hangul is an assumption (like kana).
-const EN_PER_LETTER: [RegExp, number][] = [[/\p{Script=Han}/u, 3.5], [/[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u, 2.5], [/\p{L}/u, 1.1]];
-const WORDS = "just wait a second I can't believe you would say that to me right now".split(" ");
-function placeholder(u: Unit) {
-  let want = 0;
-  for (const ch of u.src) want += EN_PER_LETTER.find(([re]) => re.test(ch))?.[1] ?? 0;
-  let text = "";
-  for (let i = 0; text.length < want; i++) text += (text ? " " : "") + WORDS[i % WORDS.length];
-  return text || "x";
-}
-/** The page's typical size and glyph height as they will come out once every unit is lettered, estimated from the plan. */
-function provisional(sketch: Unit[], W: number, H: number) {
-  const { target, medianGlyph } = arrange(sketch.map((u) => ({ ...u, en: placeholder(u) })), W, H, font);
-  return { target, medianGlyph };
+  s.placed = arrange(s.units, s.W, s.H, font).placed;
+  for (const [i, p] of s.placed.entries()) if (s.shown.has(i)) layer.append(textEl(p, s.W, s.H));
 }
 function place(img: HTMLImageElement) {
   const l = layers.get(img);
@@ -289,94 +286,48 @@ function place(img: HTMLImageElement) {
 }
 const resized = new ResizeObserver((entries) => { for (const e of entries) place(e.target as HTMLImageElement); });
 
-/** The overlay of an image, created with its first unit (or plan). */
-function newLayer(img: HTMLImageElement): HTMLDivElement {
-  const layer = document.createElement("div");
+/** The overlay of an image with all its units laid out together and none shown yet (see `show`). */
+function newLayer(img: HTMLImageElement, units: Unit[]): HTMLDivElement {
+  const layer = document.createElement("div"), W = img.naturalWidth, H = img.naturalHeight;
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
   styleFont(layer);
-  layerUnits.set(layer, { units: [], W: img.naturalWidth, H: img.naturalHeight, placed: [], sketch: [], patches: new Map() });
+  layerUnits.set(layer, { units, W, H, placed: arrange(units, W, H, font).placed, shown: new Set() });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
   place(img);
   return layer;
 }
+// An image still decoding would show the English over the original for a few frames, so patches are decoded first.
+const decoded = (url: string) => { const i = new Image(); i.src = url; return i.decode().then(() => url, () => undefined); };
 /**
- * Add units to an overlay and return nothing: each gets its patch (a pending unit's is empty until `applyPatches` fills
- * it: the original art shows meanwhile, under the English with its outline) and its lettering. Patches go in front of
- * every text: a later unit's patch must not cover an earlier unit's text. Sizes come from the plan if there was one
- * (`provisional`), else from these units; earlier bubbles are not touched.
+ * Put units on screen, each together with its erase: its `patch` (a data URL of the erased art) or, without one, a solid
+ * box in the surface colour. Patches go in front of the earlier patches and under every text (a later unit's patch must
+ * not cover an earlier unit's text).
  */
-function addUnits(layer: HTMLDivElement, fresh: Unit[]) {
+async function show(layer: HTMLDivElement, units: [index: number, patch: string | undefined][]) {
+  units = await Promise.all(units.map(async ([i, url]): Promise<[number, string | undefined]> => [i, url ? await decoded(url) : undefined]));
   const s = layerUnits.get(layer)!, firstText = layer.querySelector(".tl-text");
-  if (!s.pin && s.sketch.length) s.pin = provisional(s.sketch, s.W, s.H);
-  for (const [k, u] of fresh.entries()) {
-    const patch = document.createElement("div");
+  for (const [i, url] of units) {
+    const u = s.units[i]!, patch = document.createElement("div");
     patch.className = "tl-patch";
     Object.assign(patch.style, { left: pct(u.box.x1, s.W), top: pct(u.box.y1, s.H), width: pct(u.box.x2 - u.box.x1, s.W), height: pct(u.box.y2 - u.box.y1, s.H) });
-    if (u.patch) patch.style.backgroundImage = `url("${u.patch}")`;
-    else if (u.pending) patch.dataset.pending = "1"; // lets scripted callers (the review harness) wait for the inpainting
-    else solidPatch(patch, u);
+    if (url) patch.style.backgroundImage = `url("${url}")`; else solidPatch(patch, u);
     layer.insertBefore(patch, firstText);
-    s.patches.set(u.id ?? s.units.length + k, { el: patch, u });
+    s.shown.add(i);
   }
-  const r = arrange(fresh, s.W, s.H, font, s.pin && { ...s.pin, before: s.placed });
-  s.pin ??= { target: r.target, medianGlyph: r.medianGlyph };
-  s.units.push(...fresh);
-  s.placed.push(...r.placed);
-  for (const p of r.placed) layer.append(textEl(p, s.W, s.H));
-}
-/** The end of an image's stream: add any unit that wasn't sent before (a cached image sends only these), then start the patches. */
-function finish(img: HTMLImageElement, activePage: string, layer: HTMLDivElement, final: Unit[]) {
-  const s = layerUnits.get(layer)!, missing = final.filter((u, i) => !s.patches.has(u.id ?? i));
-  if (missing.length) addUnits(layer, missing);
-  // Final cutouts include all painted neighbours; replace early JPEGs and restore canonical stacking, not lettering.
-  const firstText = layer.querySelector(".tl-text");
-  for (const [i, u] of final.entries()) {
-    const patch = s.patches.get(u.id ?? i);
-    if (!patch) continue;
-    patch.u = u;
-    patch.el.style.removeProperty("background");
-    patch.el.style.removeProperty("border-radius");
-    if (u.patch) patch.el.style.backgroundImage = `url("${u.patch}")`;
-    else if (u.pending) patch.el.dataset.pending = "1";
-    else solidPatch(patch.el, u);
-    if (!u.pending) delete patch.el.dataset.pending;
-    layer.insertBefore(patch.el, firstText);
-  }
-  layer.dataset.done = "1";
-  if (final.some((u) => u.pending)) void applyPatches(img, activePage, layer);
+  for (const [i] of units) layer.append(textEl(s.placed[i]!, s.W, s.H));
 }
 function solidPatch(patch: HTMLDivElement, u: Unit) {
   patch.style.setProperty("background", `rgb(${u.bg})`, "important");
   patch.style.borderRadius = "6px";
 }
-/** Fill the pending patches when the background has inpainted them; where it failed, cover the lettering with a solid box. */
-async function applyPatches(img: HTMLImageElement, activePage: string, layer: HTMLDivElement) {
-  const { patches } = layerUnits.get(layer)!;
-  try {
-    const r = (await browser.runtime.sendMessage({ type: "patches", src: srcOf(img), page: activePage })) as PatchReply;
-    for (const [id, { el, u }] of patches) {
-      const patch = r.patches[id];
-      if (patch) el.style.backgroundImage = `url("${patch}")`; else if (u.pending) solidPatch(el, u);
-    }
-  } catch {
-    for (const { el, u } of patches.values()) if (u.pending) solidPatch(el, u);
-  }
-  for (const { el } of patches.values()) delete el.dataset.pending;
-}
-
-/** Ask the background to translate an image. `on` gets every message (partial results first, then `done`); resolves with the error text, or null once done. */
-function request(src: string, page: string, on: (m: TranslateMsg) => void): Promise<string | null> {
-  const port = browser.runtime.connect({ name: "translate" }), end = Promise.withResolvers<string | null>();
-  port.onMessage.addListener((msg) => {
-    const m = msg as TranslateMsg;
-    on(m);
-    if (m.type === "done" || m.type === "error") { end.resolve(m.type === "error" ? m.error : null); port.disconnect(); }
-  });
-  port.onDisconnect.addListener(() => end.resolve("The translator's background page stopped answering"));
-  port.postMessage({ src, page } satisfies TranslateRequest);
-  return end.promise;
+/** Text over art appears once the background has inpainted it, each unit with its patch (a solid box where inpainting failed). */
+async function showInpainted(img: HTMLImageElement, activePage: string, layer: HTMLDivElement, pending: number[]) {
+  let patches: PatchReply["patches"] = {};
+  try { patches = ((await browser.runtime.sendMessage({ type: "patches", src: srcOf(img), page: activePage })) as PatchReply).patches; } catch { /* solid boxes */ }
+  await show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
+  layer.dataset.done = "1";
 }
 
 // --- queue: every second, visible/nearby images first
@@ -394,10 +345,6 @@ function candidates() {
 }
 async function work(img: HTMLImageElement) {
   const page = location.href, activePage = currentPage, activeErrorKey = errorKey;
-  // A user retry starts a fresh overlay; a failed stream may have left some units visible.
-  resized.unobserve(img);
-  layers.get(img)?.remove();
-  layers.delete(img);
   state.set(img, "working");
   img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
   inFlight++;
@@ -413,29 +360,21 @@ async function work(img: HTMLImageElement) {
       if (!img.naturalWidth) throw new Error("Reading image failed");
       await loadFonts(font);
     })();
-    void ready.catch(() => undefined); // a terminal provider error need not wait for image readiness
-    // messages are lettered in order as the image and fonts allow: bubbles appear while the translation is still coming in
-    let queue = Promise.resolve(), failed = false;
-    const error = await request(srcOf(img), page, (m) => {
-      if (m.type === "error") { failed = true; return; }
-      queue = queue.then(async () => {
-        await ready;
-        if (currentPage !== activePage || failed) return;
-        const layer = layers.get(img) ?? newLayer(img);
-        if (m.type === "plan") layerUnits.get(layer)!.sketch.push(...m.units);
-        else if (m.type === "units") addUnits(layer, m.units);
-        else finish(img, activePage, layer, m.units);
-      });
-      void queue.catch(() => undefined); // surface a rendering failure at `await queue`, not as an unhandled rejection between stream messages
-    });
-    failed = !!error;
-    if (!error) await queue;
+    void ready.catch(() => undefined); // a translation error need not wait for image readiness
+    const r = (await browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page })) as TranslateReply;
     if (currentPage !== activePage) return;
-    if (error) {
-      state.set(img, "error"); lastError = error;
-      await browser.storage.local.set({ [activeErrorKey]: error });
+    if ("error" in r) {
+      state.set(img, "error"); lastError = r.error;
+      await browser.storage.local.set({ [activeErrorKey]: r.error });
       return;
     }
+    await ready;
+    if (currentPage !== activePage) return;
+    // Text over art waits for its inpainting (a unit is never up without its erase); the rest is up now.
+    const layer = newLayer(img, r.units), now: [number, string | undefined][] = [], pending: number[] = [];
+    for (const [i, u] of r.units.entries()) if (u.pending) pending.push(i); else now.push([i, u.patch]);
+    await show(layer, now);
+    if (pending.length) void showInpainted(img, activePage, layer, pending); else layer.dataset.done = "1";
     state.set(img, "done");
     done++;
     if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });

@@ -16,7 +16,7 @@ const define = { __BAKED_KEYS__: JSON.stringify(baked), __WILD_WORDS__: JSON.str
 
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic
-const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
+const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
 const rest = await Bun.build({ entrypoints: ["src/content.ts", "src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
 for (const r of [bg, rest]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
 

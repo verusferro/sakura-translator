@@ -9,7 +9,7 @@ const run = async (auto: (n: number) => string, final: string) => {
   const asked: string[] = [];
   let probes = 0;
   const env: Env = {
-    settings: DEFAULTS, log() {}, jpeg: async () => "AA==",
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
     detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
     ocr: async (_img, lang) => { asked.push(lang); return lang === "auto" ? auto(probes++) : `${lang}:read`; },
   };

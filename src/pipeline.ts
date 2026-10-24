@@ -2,7 +2,7 @@
 // detect (on-device model) → drop watermarks → read crops with on-device OCR → translate and label with the chosen
 // provider (rolling context; drops credits, watermarks, sound effects and OCR noise) → colors + cleaned patches.
 import { gutterRows, planCuts } from "./strip";
-import { cleaner, type Cleaned, type Interior, type Plan } from "./clean";
+import { clean, type Interior } from "./clean";
 import { growBlock, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
@@ -14,17 +14,12 @@ export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height:
 /** Story so far for the translator: original-language lines of earlier pages (available as soon as they are read, so
  * pages translate in parallel) and the series glossary. */
 export type Context = { previous: string[]; glossary: Record<string, string>; lang?: Lang };
-/** Progress of `Analysis.translate`: `plan` once, before the first reply text is lettered, with every candidate unit as the
- * page will let it be (no English yet: `en` is empty, `patch` unset), for sizing; then `units` for each group of units
- * as their English is ready (each is also in the final list, in page order). A unit's `patch`/`pending` here are
- * provisional: the final list is authoritative. */
-export type Progress = { plan(units: Unit[]): void; units(units: Unit[]): void };
 /** A detected and read image: its original text, and the step that translates it and builds the overlay units.
  * `regions` are the detector's text boxes (image px) with what OCR read in each, before merging into parts. */
 export type Analysis = {
   lang: Lang; sources: string[]; regions: { box: Box; src: string }[];
-  /** the units, cleaned except those marked `pending` (text over art, still being inpainted); `on` sees them as the translation streams in */
-  translate(ctx: Context, on?: Progress): Promise<Unit[]>;
+  /** the units, cleaned except those marked `pending` (text over art, still being inpainted) */
+  translate(ctx: Context): Promise<Unit[]>;
   /** after `translate`: the patch of each pending unit by index (data URL), or null where inpainting failed (draw a solid box) */
   patches(): Promise<Record<number, string | null>>;
 };
@@ -35,7 +30,7 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { id?: number; box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean; style?: LetterStyle };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
   detect: DetectFn;
@@ -45,8 +40,8 @@ export interface Env {
    * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). The
    * image's pixels may be transferred away */
   ocr(img: Img, lang: Lang | "auto"): Promise<string>;
-  /** base64 JPEG (no data: prefix) of `box` of `img` */
-  jpeg(img: Img, box: Box): Promise<string>;
+  /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
+  patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
   /** AOT inpainting for text over art; absent: such text gets a solid box */
   inpaint?: Inpainter;
   /** diagnostics: receives every mask the cleaning paints */
@@ -69,44 +64,12 @@ const LANGS = ["korean", "latin", "japanese", "chinese"]; // what env.ocr(…, "
 const cjk = (l: Lang) => l === "japanese" || l === "chinese";
 // the translator sometimes writes HTML line breaks inside strings ("time to <br/>be brave!") or follows its object
 // with more text: parse the longest prefix that is valid JSON
-export function json(s: string) {
+function json(s: string) {
   const t = s.replace(/<br\s*\/?>/gi, "\\n"), start = t.indexOf("{");
   for (let end = t.lastIndexOf("}"); start >= 0 && end > start; end = t.lastIndexOf("}", end - 1)) {
     try { return JSON.parse(t.slice(start, end + 1)); } catch { /* try a shorter prefix */ }
   }
   throw new Error(`no JSON object in: ${s.slice(0, 80)}`);
-}
-/**
- * The completed objects of the reply's `items` array so far, taken from text that is still arriving: what
- * `json(text).items` holds, one object at a time as its closing brace comes in. Each call scans only the new text; text
- * that does not continue the previous call's (a retried request streams its reply again) starts over.
- */
-export function itemScanner() {
-  let seen = "", pos = 0, depth = 0, quote = -1, escaped = false, last = "", key = "", item = -1, inItems = false;
-  return (text: string): TlItem[] => {
-    if (!text.startsWith(seen)) { pos = depth = 0; quote = item = -1; escaped = inItems = false; last = key = ""; }
-    seen = text;
-    const out: TlItem[] = [];
-    for (; pos < text.length; pos++) {
-      const c = text[pos]!;
-      if (quote >= 0) { // inside a string: only its end matters (and, at depth 1, its text: a key)
-        if (escaped) escaped = false;
-        else if (c === "\\") escaped = true;
-        else if (c === '"') { if (depth === 1) last = text.slice(quote + 1, pos); quote = -1; }
-      } else if (depth === 0) { if (c === "{") depth = 1; }
-      else if (c === '"') quote = pos;
-      else if (c === ":" && depth === 1) key = last;
-      else if (c === "{") { if (++depth === 3 && inItems) item = pos; }
-      else if (c === "[") { if (++depth === 2 && key === "items") inItems = true; }
-      else if (c === "}") {
-        if (depth-- === 3 && inItems && item >= 0) {
-          try { out.push(JSON.parse(text.slice(item, pos + 1).replace(/<br\s*\/?>/gi, "\\n"))); } catch { /* the whole reply won't parse either: the retry decides */ }
-          item = -1;
-        }
-      } else if (c === "]" && depth-- === 2) inItems = false;
-    }
-    return out;
-  };
 }
 const isCredit = (s: string) => /(?:https?:\/\/|www\.|\b[\w-]{3,}\.(?:com|net|org|co|io|me|xyz|gg|to|cc|site|online)\b|discord(?:\.gg)?|patreon|lee(?:lo)? (?:antes|primero) en|read (?:it )?(?:first|earlier|ahead) at|(?:link|enlace).{0,40}(?:navegador|browser)|mejor calidad|best quality|(?:translation|translator|traduc(?:ción|ido|tor)|scanlation|typeset|cleaner|proofread|raw provider)\s*:)/iu.test(s);
 // Text entirely inside the outer 15% of the page width is a vertical site stamp (webtoon lettering is horizontal and
@@ -154,7 +117,7 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
   return kept;
 }
 
-async function translate(env: Env, parts: Part[], ctx: Context, onItem?: (item: TlItem) => void, onStart?: () => void): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
+async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
   const system = `You translate manga and webtoon text (Korean, Japanese, Chinese including simplified/traditional, or Spanish) into natural, concise English, like a good scanlation.
 - Sentence case, never ALL CAPS. Preserve names and address terms, including unnie/eonni, hyung/hyeong, noona/nuna, oppa, sunbae, senpai and honorific suffixes (-ssi, -san, -kun, -chan, -sama). Never replace an uncertain address term with a guessed name, referent or exclamation. Keep its source spelling when the story does not establish a referent; genuine exclamations still translate normally.
 - Japanese manga/book dialogue: preserve each speaker's register (rough, teasing, hesitant, formal) consistently. Sentence-final particles express attitude, not extra literal words; avoid stiff literal syntax and invented subjects. Translate meaningful onomatopoeia spoken inside bubbles naturally; drawn sound effects outside bubbles remain sfx. Read vertical columns top-to-bottom, right-to-left (OCR has already ordered them).
@@ -178,13 +141,8 @@ async function translate(env: Env, parts: Part[], ctx: Context, onItem?: (item: 
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?}]}
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name as written in source>":"<English spelling; gender; how others address them>"}}`;
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}) })) });
-  // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error.
-  // `onItem` sees each item as soon as its object is complete; a retried or fallback reply repeats items it already saw.
-  let scan = onItem && itemScanner();
-  const out = await complete(env.settings, system, user, json, env.log, scan && ((text) => { for (const t of scan!(text)) onItem!(t); }), () => {
-    scan = onItem && itemScanner();
-    onStart?.();
-  });
+  // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
+  const out = await complete(env.settings, system, user, json, env.log);
   return { items: (out.items ?? []) as TlItem[], glossary_add: (out.glossary_add ?? {}) as Record<string, string> };
 }
 
@@ -344,8 +302,10 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       parts.splice(i, 1);
     }
     // free text: grow over the rest of its block (a box covering one line of two left the other untouched). Growth past
-    // 4× the area swallowed a whole credits list or recruiting block under one title line: keep the box then.
-    for (const p of parts.filter((p) => p.free)) {
+    // 4× the area swallowed a whole credits list or recruiting block under one title line: keep the box then. A vertical
+    // CJK column's box already spans the whole column, and growing by rows (horizontal lines) walked it up over the
+    // artwork (a free column beside a blurred figure grew from 277 to 552 px and the figure's face was erased with it).
+    for (const p of parts.filter((p) => p.free && !(cjk(final) && tall(p.text)))) {
       const g = growBlock(img.data, W, H, toBox(p.text), ignore);
       if ((g.x2 - g.x1) * (g.y2 - g.y1) > 4 * (p.text[2] - p.text[0]) * (p.text[3] - p.text[1])) continue;
       p.text = p.layout = [g.x1, g.y1, g.x2, g.y2];
@@ -366,143 +326,72 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const parts = all;
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
-  const touches = (a: Box, b: Box) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
-  const cut = async (u: Unit) => `data:image/jpeg;base64,${await env.jpeg(img, u.box)}`;
-  const tick = () => new Promise<void>((res) => setTimeout(res));
   return {
     lang: final,
     sources: parts.map((p) => p.src),
     regions: regions.flatMap((rs, k) => rs.map((d, i) => ({ box: toBox(d.box), src: read[k]![i]! }))),
     patches: () => later,
-    translate: async (ctx, on) => {
-      // Only continuation chains can grow after the initial plan. Preserve their source pixels for re-analysis; ordinary
-      // pages reuse the original buffer without another page-sized allocation.
-      const source = parts.some((p) => p.continues) ? img.data.slice() : undefined;
-      const cleaning = cleaner(img, { bubbles: dets.flat().filter((d) => d.cls === 0).map((d) => toBox(d.box)), texts: texts.map(toBox), ignore, net: env.inpaint, log: env.log, trace: env.trace, source });
-      // Every part is analysed before the first paint; a merged block is analysed again on the preserved source.
-      const planned = new Map<Part, { key: string; plan: Plan }>();
-      const planOf = (p: Part): Plan => {
-        const b = toBox(p.text), key = `${b.x1},${b.y1},${b.x2},${b.y2}`, hit = planned.get(p);
-        if (hit?.key === key) return hit.plan;
-        const plan = cleaning.plan({ text: b, free: p.free });
-        planned.set(p, { key, plan });
-        return plan;
-      };
-      // free text on an erased surface may spread a little past the original (English runs longer);
-      // on a solid box it stays inside so it never covers art
-      const unitOf = (p: Part, c: Cleaned): Unit => {
-        const chatKind = p.kind === "chat";
-        if (chatKind && p.en) p.en = p.en.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
-        const en = p.en ?? "", lines = en.split("\n");
+    translate: async (ctx) => {
+      // translate; merges only along an unbroken "continues" chain (the translator once joined blocks on opposite
+      // sides of an art panel), otherwise retry once
+      for (let attempt = 0; parts.length && attempt < 2; attempt++) {
+        const tl = await translate(env, parts, ctx);
+        const byId: Record<number, TlItem> = {};
+        for (const t of tl.items) byId[t.id] = t;
+        const merges: [Part, Part][] = [];
+        let bad = false;
+        for (const [pi, p] of parts.entries()) {
+          const to = byId[p.id]?.same_as;
+          const target = to != null && to !== p.id ? parts.find((x) => x.id === to) : undefined;
+          if (!target) continue;
+          const ti = parts.indexOf(target);
+          if (ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues)) merges.push([target, p]);
+          else bad = true;
+        }
+        if (bad && attempt === 0) { env.log("translation merged non-adjacent items, retranslating"); continue; }
+        for (const p of parts) {
+          const t = byId[p.id], kind = t?.kind ?? p.kind;
+          // bubbles hold dialogue even when the text is a lone sound ("아!", "아흣♥")
+          const junk = kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && p.free);
+          p.kind = kind === "sfx" ? "shout" : kind;
+          p.en = junk ? "" : (t?.en ?? "");
+        }
+        const story = parts.filter((p) => p.kind !== "chat").map((p) => p.src).join("\n");
+        for (const [key, value] of Object.entries(tl.glossary_add))
+          if (!/^@|^[\p{Lu}\d_.-]{3,}$/u.test(key) || story.includes(key)) ctx.glossary[key] = value;
+        for (const [target, p] of merges) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); p.en = ""; }
+        break;
+      }
+
+      // free text that is already English (a game UI line) stays as drawn; a bubble is always redrawn, so a laugh the
+      // translator echoes ("JUJU ♥") isn't left untranslated
+      const todo = parts.filter((p) => p.en?.trim() && (!p.free || p.en.trim().toLowerCase() !== p.src.replace(/\s+/g, " ").trim().toLowerCase()));
+      const painted: Mask[] = [];
+      const { cleaned, finished } = await clean(img, todo.map((p) => ({ text: toBox(p.text), free: p.free })), {
+        bubbles: dets.flat().filter((d) => d.cls === 0).map((d) => toBox(d.box)), texts: texts.map(toBox), ignore, net: env.inpaint, log: env.log, trace: painted,
+      });
+      env.trace?.push(...painted);
+      const units: Unit[] = [];
+      for (const [i, p] of todo.entries()) {
+        const c = cleaned[i]!, chatKind = p.kind === "chat";
+        if (chatKind) p.en = p.en!.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
+        const en = p.en!, lines = en.split("\n");
         // left-aligned message layout only for text that is actually "name: message" lines; the translator sometimes calls
         // an ordinary bubble "chat" (seen: a gasp in a speech bubble rendered left-aligned and overflowing)
         const chat = (chatKind ? lines.length >= 2 : lines.length >= 3) && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
+        // free text on an erased surface may spread a little past the original (English runs longer);
+        // on a solid box it stays inside so it never covers art
         const a = p.free && c.erased && !chat
           ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
           : p.free ? c.box : toBox(p.layout);
         // the patch covers whatever was painted, which can poke past the text box
-        return { id: p.id, box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke, style: c.style };
-      };
-      const ready = (async () => {
-        await tick(); // the request is on its way before the (synchronous, ~0.2 s a bubble) analysis starts; it yields between parts so arriving text keeps being read
-        for (const p of parts) { planOf(p); await tick(); }
-        if (parts.length) on?.plan(parts.map((p) => ({ ...unitOf(p, planOf(p).out), patch: undefined })));
-      })();
-      void ready.catch(() => undefined);
-
-      // A continuation chain is committed together once all its items arrive. Retries keep committed chains stable,
-      // but replace uncommitted items and merge decisions rather than mixing different attempts' translations.
-      const items: Record<number, TlItem> = {}, checked = new Set<Part>(), absorbed = new Set<Part>(), settled = new Set<Part>();
-      const lettered = new Map<Part, { u: Unit; plan: Plan }>();
-      let attempt = 0, bad = false, queue: Promise<void> = Promise.resolve();
-      const original = new Map(parts.map((p) => [p, { text: p.text, layout: p.layout }]));
-      const restart = () => {
-        queue = queue.then(() => {
-          for (const p of parts) if (!settled.has(p)) {
-            delete items[p.id]; checked.delete(p); absorbed.delete(p);
-            Object.assign(p, original.get(p)!);
-          }
-          bad = false;
-        });
-        void queue.catch(() => undefined);
-      };
-      const settle = async (flush: boolean) => {
-        await ready;
-        // merges only along an unbroken "continues" chain (the translator once joined blocks on opposite sides of an
-        // art panel), otherwise the whole reply is requested once more
-        for (const [pi, p] of parts.entries()) {
-          const t = items[p.id];
-          if (!t || checked.has(p)) continue;
-          checked.add(p);
-          const to = t.same_as, target = to != null && to !== p.id ? parts.find((x) => x.id === to) : undefined;
-          if (!target) continue;
-          const ti = parts.indexOf(target);
-          if (ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues)) {
-            target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); absorbed.add(p);
-          } else if (attempt === 0) { bad = true; delete items[p.id]; checked.delete(p); }
-        }
-        const batch: Part[] = [];
-        for (const [i, p] of parts.entries()) {
-          let start = i, end = i;
-          while (parts[start]?.continues) start--;
-          while (parts[end + 1]?.continues) end++;
-          if (settled.has(p) || (!flush && !parts.slice(start, end + 1).every((x) => x.id in items))) continue;
-          settled.add(p);
-          const t = items[p.id], kind = t?.kind ?? p.kind;
-          // bubbles hold dialogue even when the text is a lone sound ("아!", "아흣♥")
-          const junk = kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && p.free);
-          p.kind = kind === "sfx" ? "shout" : kind;
-          p.en = absorbed.has(p) || junk ? "" : (t?.en ?? "");
-          // free text that is already English (a game UI line) stays as drawn; a bubble is always redrawn, so a laugh the
-          // translator echoes ("JUJU ♥") isn't left untranslated
-          if (p.en.trim() && (!p.free || p.en.trim().toLowerCase() !== p.src.replace(/\s+/g, " ").trim().toLowerCase())) batch.push(p);
-        }
-        if (!batch.length) return;
-        const plans = batch.map(planOf);
-        cleaning.paint(plans);
-        const fresh = batch.map((p, i) => unitOf(p, plans[i]!.out));
-        // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the
-        // neighbour's original glyphs back on top: a unit waits for the inpainting when its box touches a pending one
-        // already out (a pending unit later in the page draws over it)
-        for (const [i, u] of fresh.entries()) {
-          const c = plans[i]!.out;
-          if (u.patch && (c.pending || [...lettered.values(), ...fresh.slice(0, i).map((o, j) => ({ u: o, plan: plans[j]! }))].some((o) => o.plan.out.pending && touches(u.box, o.u.box)))) { u.pending = true; u.patch = undefined; }
-        }
-        for (const u of fresh) if (u.patch) u.patch = await cut(u);
-        for (const [i, p] of batch.entries()) lettered.set(p, { u: fresh[i]!, plan: plans[i]! });
-        on?.units(fresh);
-      };
-      const feed = (t: TlItem) => {
-        queue = queue.then(() => {
-          if (t.id in items) return;
-          items[t.id] = t;
-          return settle(false);
-        });
-        void queue.catch(() => undefined);
-      };
-
-      let glossary_add: Record<string, string> = {};
-      for (; parts.length && attempt < 2; attempt++) {
-        if (attempt) restart();
-        const tl = await translate(env, parts, ctx, on && feed, on && restart);
-        for (const t of tl.items) feed(t);
-        await queue;
-        if (bad && attempt === 0) { env.log("translation merged non-adjacent items, retranslating"); bad = false; continue; }
-        ({ glossary_add } = tl);
-        break;
+        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke, style: c.style });
       }
-      await ready;
-      await settle(true);
-      const story = parts.filter((p) => p.kind !== "chat").map((p) => p.src).join("\n");
-      for (const [key, value] of Object.entries(glossary_add))
-        if (!/^@|^[\p{Lu}\d_.-]{3,}$/u.test(key) || story.includes(key)) ctx.glossary[key] = value;
-
-      // the final list is the page-order batch result: patches are cut once everything is painted
-      const done = parts.filter((p) => lettered.has(p)).map((p) => lettered.get(p)!);
-      const plans = done.map((d) => d.plan);
-      const finished = cleaning.finish(plans);
-      const units = done.map(({ u, plan }): Unit => { const { pending, patch, ...rest } = u; return { ...rest, patch: plan.out.erased ? "pending" : undefined }; });
-      const waiting = units.flatMap((u, i) => (u.patch && (plans[i]!.out.pending || units.some((o, j) => plans[j]!.out.pending && j !== i && touches(u.box, o.box))) ? [i] : []));
+      // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's
+      // original glyphs back on top. Units whose box touches a pending one wait for the inpainting too; the rest are cut now.
+      const cut = async (u: Unit) => `data:image/png;base64,${await env.patch(img, u.box, painted)}`;
+      const touches = (a: Box, b: Box) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+      const waiting = units.flatMap((u, i) => (u.patch && (cleaned[i]!.pending || units.some((o, j) => cleaned[j]!.pending && j !== i && touches(u.box, o.box))) ? [i] : []));
       for (const i of waiting) { units[i]!.pending = true; units[i]!.patch = undefined; }
       for (const u of units) if (u.patch) u.patch = await cut(u);
       later = finished.then(async (ok) => {

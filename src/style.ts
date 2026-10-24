@@ -1,11 +1,14 @@
 import type { Mask, Rgb } from "./pixels";
 
 /** Width and radius are source-image pixels. Glow radius is 2σ; strength is extrapolated radial
- * RGB opacity (0–1), an approximation rather than an exact CSS blur/convolution fit. */
+ * RGB opacity (0–1), an approximation rather than an exact CSS blur/convolution fit. `em`: the source glyph size in
+ * pixels when the style was measured from the mask itself (a halo read by `haloStyle`), for sizes where the unit's
+ * line height is no guide (a column whose halo joins its glyphs into one run). */
 export type LetterStyle = {
   fill: Rgb;
   outline?: { color: Rgb; width: number };
   glow?: { color: Rgb; radius: number; strength: number };
+  em?: number;
 };
 const delta = (a: Rgb, b: Rgb) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const median = (a: number[]) => a.sort((a, b) => a - b)[a.length >> 1] ?? 0;
@@ -14,7 +17,7 @@ const channels = (): Channels => [[], [], []];
 const color = (a: Channels): Rgb => [median(a[0]), median(a[1]), median(a[2])];
 
 /** Two-pass chamfer distance; subpixel precision beyond this is not supported by compressed lettering. */
-function distance(m: Uint8Array, w: number, h: number, value: number) {
+export function distance(m: Uint8Array, w: number, h: number, value: number) {
   const d = Float32Array.from(m, (v) => v === value ? 0 : 1e6);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const p = y * w + x;
@@ -50,7 +53,7 @@ function exterior(wall: Uint8Array, w: number, h: number) {
  * ponytail: flat RGB/radial model, not text segmentation; textured art, broken outlines and multicolour
  * lettering can be rejected. A coloured counter identical to an outlined stroke is inherently ambiguous.
  */
-export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
+function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
   const { x, y, w, h, m } = mask;
   if (w < 3 || h < 3 || glyphH < 6 || m.length !== w * h) return undefined;
   const offset = (p: number) => ((y + Math.floor(p / w)) * W + x + p % w) * 4;
@@ -178,4 +181,65 @@ export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask
     }
   }
   return result.outline || result.glow ? result : undefined;
+}
+
+/**
+ * `measure`, else the halo of thin strokes: lettering whose outline is a thick rim of one colour round a face `ink` of
+ * another (black strokes in a 5 px white halo on grey art). `measure` reads an outline as an enclosed fill, which thin
+ * strokes blurred by compression fail (their enclosed pixels are mostly antialiasing), so the mask is read by depth here:
+ * the rim (the mask's outer pixels that differ from the surface) must lie off the face→surface line, beyond the surface
+ * or in another hue, as antialiasing and blur never do; its width is the layers that stay near the rim colour.
+ */
+export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
+  return measure(px, W, mask, bg, ink, glyphH) ?? haloStyle(px, W, mask, bg, ink);
+}
+
+function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, face: Rgb): LetterStyle | undefined {
+  const { x, y, w, h, m } = mask;
+  if (w < 3 || h < 3 || m.length !== w * h) return undefined;
+  const depth = distance(m, w, h, 0);
+  let deepest = 0;
+  for (let p = 0; p < m.length; p++) if (m[p]) deepest = Math.max(deepest, depth[p]!);
+  if (deepest < 4) return undefined;
+  const at = (p: number): Rgb => { const i = ((y + Math.floor(p / w)) * W + x + p % w) * 4; return [px[i]!, px[i + 1]!, px[i + 2]!]; };
+  const rim = channels(), levels = Array.from({ length: Math.ceil(deepest) + 1 }, channels);
+  const sample = (a: Channels, c: Rgb) => { for (let k = 0; k < 3; k++) a[k]!.push(c[k]!); };
+  for (let p = 0; p < m.length; p++) {
+    if (!m[p]) continue;
+    const c = at(p), d = depth[p]!;
+    sample(levels[Math.round(d)]!, c);
+    if (d <= 3 && delta(c, bg) > 45 && delta(c, face) >= 120) sample(rim, c); // not the face's own antialiasing, nor dark art edges
+  }
+  if (rim[0].length < 20) return undefined;
+  const band = color(rim);
+  // the face is the caller's; the outline is a rim lighter or darker than both it and the surface
+  const v = bg.map((c, i) => c - face[i]!), r = band.map((c, i) => c - face[i]!), norm = v.reduce((s, c) => s + c * c, 0);
+  if (!norm || delta(band, face) < 120) return undefined;
+  const alpha = r.reduce((s, c, i) => s + c * v[i]!, 0) / norm, off = Math.hypot(...r.map((c, i) => c - alpha * v[i]!));
+  if (alpha < 1.15 && off < 40) return undefined; // between the face and the surface: antialiasing, not a halo
+  let near = 0;
+  for (let i = 0; i < rim[0].length; i++) if (Math.hypot(rim[0][i]! - band[0], rim[1][i]! - band[1], rim[2][i]! - band[2]) < 45) near++;
+  if (near < rim[0].length * 0.55) return undefined;
+  // the visible halo: depth layers nearer the rim colour than the face and the surface (halfway down each blurred edge)
+  let width = 0;
+  for (const level of levels.slice(1)) {
+    if (level[0].length < 10) continue;
+    const c = color(level);
+    if (delta(c, band) < delta(c, face) && delta(c, band) < delta(c, bg)) width++; else if (width) break;
+  }
+  if (!width) return undefined;
+  // glyph size: the shorter of the typical horizontal and vertical runs of the mask (a vertical column's width, a line's
+  // height; the 90th percentile of the rows' or columns' longest runs, since a stroke crosses only part of a glyph and art
+  // stuck to the mask only lengthens runs), less the halo on both sides
+  const typical = (at: (a: number, b: number) => number, n: number, len: number) => {
+    const longest: number[] = [];
+    for (let a = 0; a < n; a++) {
+      let run = 0, best = 0;
+      for (let b = 0; b < len; b++) { run = at(a, b) ? run + 1 : 0; best = Math.max(best, run); }
+      if (best >= 3) longest.push(best);
+    }
+    return longest.sort((p, q) => p - q)[Math.floor(longest.length * 0.9)] ?? 0;
+  };
+  const span = Math.min(typical((a, b) => m[a * w + b]!, h, w), typical((a, b) => m[b * w + a]!, w, h)), em = Math.max(span - 2 * width, span * 0.5);
+  return em > 0 && width <= em * 0.35 ? { fill: face, outline: { color: band, width }, em: Math.round(em * 10) / 10 } : undefined; // a rim wider than that is art
 }

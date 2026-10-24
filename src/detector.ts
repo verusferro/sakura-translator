@@ -2,12 +2,11 @@
 // Single-thread WASM (Firefox extensions have no SharedArrayBuffer); runs inside detector-worker.ts.
 import * as ort from "onnxruntime-web/wasm";
 import type { DetectFn } from "./pipeline";
+import { configureOrt } from "./ort-wasm";
 
 /** `wasmPaths`: where ort-wasm-simd-threaded.{mjs,wasm} live (the extension's ort/ dir). */
-export async function createDetector(model: Uint8Array, wasmPaths?: string): Promise<DetectFn> {
-  ort.env.wasm.numThreads = 1;
-  ort.env.wasm.proxy = false;
-  if (wasmPaths) ort.env.wasm.wasmPaths = wasmPaths;
+export async function createDetector(model: Uint8Array, wasmPaths?: string, module?: WebAssembly.Module): Promise<DetectFn> {
+  configureOrt(wasmPaths, module);
   const session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
   return async (chw, w, h) => {
     const o = await session.run({

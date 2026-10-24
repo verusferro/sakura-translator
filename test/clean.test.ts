@@ -1,6 +1,43 @@
 import { expect, test } from "bun:test";
 import { bubbleInterior, maskRing, paint, paintPlane, smoothSurface } from "../src/pixels";
 import { inpaint } from "../src/inpaint";
+import { haloMask, patchPixels } from "../src/clean";
+
+test("patch cutouts copy painted pixels plus a 2 px seam, and leave the corners of their box and distant pixels transparent", () => {
+  const img = { width: 24, height: 24, data: Uint8ClampedArray.from({ length: 24 * 24 * 4 }, (_, i) => i % 256) };
+  const box = { x1: 2, y1: 2, x2: 22, y2: 22 };
+  const painted = new Set(["10,10", "11,10", "10,11"]);
+  const patch = patchPixels(img, box, [
+    { x: 9, y: 9, w: 3, h: 3, m: Uint8Array.from([0, 0, 0, 0, 1, 1, 0, 1, 0]) },
+    // a second (neighbouring unit's) mask must also count
+    { x: 16, y: 16, w: 1, h: 1, m: Uint8Array.from([1]) },
+  ]);
+  painted.add("16,16");
+  expect([patch.width, patch.height]).toEqual([20, 20]);
+  for (let y = 2; y < 22; y++) for (let x = 2; x < 22; x++) {
+    const o = ((y - 2) * 20 + x - 2) * 4;
+    const near = [...painted].some((k) => { const [px, py] = k.split(",").map(Number); return Math.abs(px! - x) <= 2 && Math.abs(py! - y) <= 2; });
+    expect(patch.data[o + 3]).toBe(near ? 255 : 0);
+    if (near) expect(Array.from(patch.data.slice(o, o + 3))).toEqual(Array.from(img.data.slice((y * 24 + x) * 4, (y * 24 + x) * 4 + 3)));
+  }
+});
+
+test("halo growth takes faint 1-level ringing chained to the lettering, never dark pixels or exact surface, and nothing on a busy surface", () => {
+  const w = 60, h = 40, px = new Uint8ClampedArray(w * h * 4).fill(255);
+  const set = (x: number, y: number, v: number) => { for (let c = 0; c < 3; c++) px[(y * w + x) * 4 + c] = v; };
+  for (let x = 12; x <= 40; x++) set(x, 18, 254); // ringing line 3 px below the lettering
+  set(20, 17, 10); // a dark pixel (outline) beside it
+  const m = new Uint8Array(40 * 20);
+  for (let y = 10; y < 16; y++) for (let x = 10; x < 16; x++) m[(y - 10) * 40 + x - 10] = 1;
+  const mask = { x: 10, y: 10, w: 40, h: 20, m };
+  const box = { x1: 0, y1: 0, x2: w, y2: h };
+  const grown = haloMask(px, w, mask, [255, 255, 255], box);
+  expect(grown.m[(18 - 10) * 40 + 40 - 10]).toBe(1); // far end of the line
+  expect(grown.m[(17 - 10) * 40 + 20 - 10]).toBe(0); // dark pixel
+  expect(grown.m[(25 - 10) * 40 + 20 - 10]).toBe(0); // exact surface colour
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if ((x + y) % 2) set(x, y, 200);
+  expect(haloMask(px, w, mask, [255, 255, 255], box)).toBe(mask);
+});
 
 test("flat bubble fill removes glyphs without repainting its outline, including page-clipped bubbles", () => {
   for (const top of [0, 20]) {
