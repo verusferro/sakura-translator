@@ -12,7 +12,7 @@ const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error
 for (const id of PROVIDER_IDS) provider.add(new Option(PROVIDERS[id].label, id));
 
 let s: Settings = normalize(undefined);
-let signedIn = false, liveModels: string[] = [];
+let signedIn = false, planUsage = false, liveModels: string[] = [];
 let enabledKey: string | undefined, errorKey: string | undefined;
 
 // --- saving: every edit persists immediately so closing the popup cannot drop a pending change
@@ -49,7 +49,7 @@ function render() {
   hint();
 }
 function hint() {
-  const others = PROVIDER_IDS.filter((id) => id !== s.provider && (id === "chatgpt" ? signedIn : s.providers[id].key !== ""));
+  const others = PROVIDER_IDS.filter((id) => id !== s.provider && (id === "chatgpt" ? planUsage : s.providers[id].key !== ""));
   const label = PROVIDERS[s.provider].label;
   $("fallback-hint").textContent = others.length
     ? `If ${label} hits a limit or fails, it tries ${others.map((id) => PROVIDERS[id].label).join(", then ")}.`
@@ -59,14 +59,19 @@ function hint() {
 async function refreshChatgpt() {
   const r = await ask({ type: "chatgpt", op: "status" }).catch(failed);
   signedIn = r.signedIn === true;
+  planUsage = r.planUsage === true;
   $("who").textContent = signedIn ? `Signed in${r.email ? ` as ${r.email}` : ""}` : "Not signed in";
   $("who").classList.toggle("in", signedIn);
-  $("login").hidden = signedIn;
+  $("login").hidden = signedIn && planUsage && !r.reauthorize;
+  $("login").textContent = r.reauthorize ? "Sign in again" : signedIn ? "Enable ChatGPT plan usage" : "Continue with ChatGPT";
   $("logout").hidden = !signedIn;
+  const usageError = signedIn && !planUsage ? "Signed in, but ChatGPT plan usage isn't enabled for this app. Enable it above or choose another provider. Account or workspace eligibility may limit access." : "";
+  message($("login-msg"), r.error ?? usageError, r.error || usageError ? "bad" : undefined);
   hint();
-  if (signedIn && s.provider === "chatgpt") {
+  if (planUsage && !r.reauthorize && s.provider === "chatgpt") {
     const m = await ask({ type: "chatgpt", op: "models" }).catch(failed);
     if (m.models?.length) { liveModels = m.models; render(); }
+    if (m.error) message($("login-msg"), `Couldn't load ChatGPT models: ${m.error}`, "bad");
   }
 }
 function message(el: HTMLElement, text: string, kind?: "ok" | "bad") {
@@ -165,5 +170,5 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
   if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
-  if (changes.chatgpt || changes.chatgptSignedIn) void refreshChatgpt();
+  if (changes.chatgpt || changes.chatgptSignedIn || changes.chatgptLoginError) void refreshChatgpt();
 });

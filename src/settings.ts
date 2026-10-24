@@ -6,7 +6,7 @@ const baked = typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" 
 const wildWords = typeof __WILD_WORDS__ !== "undefined" && __WILD_WORDS__;
 
 /** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. */
-export const PROVIDER_IDS = ["chatgpt", "clinepass", "openrouter"] as const;
+export const PROVIDER_IDS = ["chatgpt", "clinepass", "openrouter", "runinfra"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 /** @font-face names → file under fonts/. AnimeAce and WildWords are commercial: only a PERSONAL_BUILD=1 build with your own copy has them (see build.ts). */
 // Bubblegum Sans draws "~" as a hyphen-like dash, so its range stops short of it and "~" comes from the next face in the stack.
@@ -73,6 +73,9 @@ export const PROVIDERS: Record<ProviderId, Info> = {
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
     ["openai/gpt-6-luna", "GPT-6 Luna"],
   ] },
+  runinfra: { label: "RunInfra", model: "deepseek-v4-1-flash-1017", keyUrl: "https://runinfra.ai", models: [
+    ["deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017 (default)"],
+  ] },
 };
 
 const model = (id: ProviderId) => PROVIDERS[id].model;
@@ -85,6 +88,7 @@ export const DEFAULTS: Settings = {
     chatgpt: { key: "", model: model("chatgpt") },
     clinepass: { key: baked.clineKey, model: model("clinepass") },
     openrouter: { key: baked.orKey, model: model("openrouter") },
+    runinfra: { key: "", model: model("runinfra") },
   },
   rev: REV,
 };

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import "fake-indexeddb/auto";
-import { accessToken, login, logout, status } from "../src/chatgpt";
+import { accessToken, login, logout, models, status } from "../src/chatgpt";
 import { analyzeImage, type Context, type Env, type Img, type Unit } from "../src/pipeline";
-import { complete, FIRST_TEXT, STREAM_GAP } from "../src/providers";
+import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
 /** Settings with only the given providers set up (keys); the others have no key. */
@@ -166,7 +166,7 @@ async function withNetwork(routes: Record<string, (call: Call) => Response | Pro
     const u = new URL(String(url)), raw = init?.body;
     const call: Call = {
       host: u.host, path: u.pathname, headers: (init?.headers ?? {}) as Record<string, string>,
-      body: typeof raw === "string" ? JSON.parse(raw) : Object.fromEntries(raw as URLSearchParams),
+      body: typeof raw === "string" ? JSON.parse(raw) : raw ? Object.fromEntries(raw as URLSearchParams) : {},
     };
     calls.push(call);
     const route = routes[u.host];
@@ -193,7 +193,7 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
     };
     expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
     expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash", messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
-    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "openrouter"]); // API-key-only Gemini and Claude are gone
+    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "openrouter", "runinfra"]); // RunInfra is selectable, not a new default
     expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
   });
 });
@@ -288,8 +288,124 @@ test("ChatGPT tokens live in IndexedDB, refresh safely across logout, and guard 
     await expect(login()).rejects.toThrow("already open");
     await tabOpened.promise;
     const redirectUri = new URL(openedUrl).searchParams.get("redirect_uri")!;
-    captureUrl!({ url: `${redirectUri}?error=access_denied`, tabId: createdTab });
+    captureUrl!({ url: `${redirectUri}?${new URLSearchParams({ error: "access_denied", state: new URL(openedUrl).searchParams.get("state")! })}`, tabId: createdTab });
     expect(await firstLogin).toBe("Sign-in was cancelled");
+  });
+});
+
+test("OAuth uses token grants, accepts optional callback scope and preserves credentials on failed login", async () => {
+  let scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct", tokenError = false;
+  let hold: Promise<void> | undefined, exchanged = Promise.withResolvers<void>();
+  const keys = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  const publicKey = { ...await crypto.subtle.exportKey("jwk", keys.publicKey), kid: "fixture", alg: "RS256", use: "sig" };
+  const encode = (s: string | Uint8Array) => btoa(typeof s === "string" ? s : String.fromCharCode(...s)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  let invalid = "", quota = 0, omitRefreshScope = false, omitAccess = false, omitRefresh = false;
+  const begin = async (callbackScope?: string, overrides: Record<string, string> = {}) => {
+    tabOpened = Promise.withResolvers<void>();
+    const result = login();
+    await tabOpened.promise;
+    const url = new URL(openedUrl), q = new URLSearchParams({ code: "fixture-code", state: url.searchParams.get("state")!, client_id: "oaiapp_fixture" });
+    if (callbackScope !== undefined) q.set("scope", callbackScope);
+    for (const [key, value] of Object.entries(overrides)) q.set(key, value);
+    expect(captureUrl!({ url: `${url.searchParams.get("redirect_uri")}?${q}`, tabId: createdTab })).toEqual({ cancel: true });
+    return { result };
+  };
+  await authDb({ hostId: "urn:uuid:fixture" });
+  await withNetwork({
+    "auth.openai.com": async (c) => {
+      if (c.path.endsWith("/revoke")) return new Response("", { status: 200 });
+      if (c.path.endsWith("/jwks.json")) return response({ keys: [publicKey] });
+      if (c.body.grant_type === "refresh_token") return response({ access_token: "fixture-access", refresh_token: "fixture-refresh-rotated", expires_in: 3600, ...(omitRefreshScope ? {} : { scope }) });
+      const url = new URL(openedUrl);
+      expect(c.body.redirect_uri).toBe(url.searchParams.get("redirect_uri"));
+      expect(c.body.code_verifier).toBeTruthy();
+      expect(c.body.resource).toBe("https://api.openai.com/v1");
+      exchanged.resolve();
+      await hold;
+      if (tokenError) return new Response(JSON.stringify({ error: "invalid_grant", error_description: "https://example.com/?code=DO_NOT_SHOW" }), { status: 400 });
+      const id = { iss: "https://auth.openai.com", aud: "oaiapp_fixture", nonce: url.searchParams.get("nonce"), sub: "fixture-user", exp: Date.now() / 1000 + 3600, iat: Date.now() / 1000 };
+      if (invalid === "exp") id.exp = 1;
+      if (invalid === "iss") id.iss = "https://wrong.invalid";
+      if (invalid === "aud") id.aud = "wrong";
+      if (invalid === "nonce") id.nonce = "wrong";
+      if (invalid === "sub") id.sub = "different-user";
+      const signed = `${encode(JSON.stringify({ alg: "RS256", kid: "fixture" }))}.${encode(JSON.stringify(id))}`;
+      const signature = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(signed)));
+      if (invalid === "signature") signature[0] ^= 1;
+      return response({ ...(omitAccess ? {} : { access_token: "fixture-access" }), ...(omitRefresh ? {} : { refresh_token: "fixture-refresh" }), expires_in: 3600, scope, id_token: `${signed}.${encode(signature)}` });
+    },
+    "api.openai.com": (c) => {
+      expect(c.headers.Authorization).toBe("Bearer fixture-access");
+      if (quota) return failure(quota, quota === 429 ? "subscription_sharing_usage_limit_exceeded" : "subscription_sharing_user_not_eligible");
+      return response({ models: [{ slug: "fixture-model", visibility: "list" }] });
+    },
+  }, async () => {
+    // First registration may omit callback scope. Token grants alone authorize plan use.
+    await (await begin()).result;
+    expect(await status()).toEqual({ signedIn: true, planUsage: true, email: undefined });
+    expect(await accessToken()).toBe("fixture-access");
+    expect(await models()).toEqual(["fixture-model"]);
+    for (const [overrides, error] of [[{ state: "wrong", error: "access_denied" }, "(state)"], [{ client_id: "oaiapp_wrong" }, "different client id"]] as const) {
+      await expect((await begin(undefined, overrides)).result).rejects.toThrow(error);
+      expect((await status()).signedIn).toBe(true);
+    }
+    expect(store.chatgpt).toBeUndefined();
+    scope = "openid profile email";
+    omitAccess = true; omitRefresh = true;
+    await (await begin("chatgpt.tokens.use.direct")).result;
+    expect(await status()).toMatchObject({ signedIn: true, planUsage: false });
+    await expect(accessToken()).rejects.toThrow("plan usage isn't enabled");
+    await expect(models()).rejects.toThrow("plan usage isn't enabled");
+    expect(await usable(config("chatgpt", {}))).toEqual([]);
+    omitAccess = false;
+    scope += " resource.invoke chatgpt.tokens.use.direct";
+    await (await begin("openid")).result;
+    expect(await status()).toMatchObject({ signedIn: true, planUsage: true });
+    expect(await accessToken()).toBe("fixture-access"); // valid direct grant without offline_access
+    await authDb({ ...await authDb(), expiresAt: Date.now() + 60_000 });
+    expect(await accessToken()).toBe("fixture-access"); // no early refresh cutoff for nonrenewable grants
+    await authDb({ ...await authDb(), expiresAt: Date.now() - 1 });
+    await expect(accessToken()).rejects.toThrow("Sign in again");
+    expect(await status()).toMatchObject({ signedIn: true, planUsage: true, reauthorize: true });
+    expect((await authDb()).idToken).toBeTruthy();
+    omitRefresh = false;
+    await (await begin()).result;
+    expect((await status()).error).toBeUndefined();
+    omitRefreshScope = true;
+    await accessToken(true);
+    expect((await status()).planUsage).toBe(true);
+    expect((await authDb()).refresh).toBe("fixture-refresh-rotated");
+    omitRefreshScope = false;
+    scope = "openid";
+    await expect(accessToken(true)).rejects.toThrow("plan usage isn't enabled");
+    expect(await status()).toMatchObject({ signedIn: true, planUsage: false });
+    scope += " chatgpt.tokens.use.direct";
+    await (await begin()).result;
+    for (invalid of ["signature", "exp", "iss", "aud", "nonce", "sub"]) {
+      await expect((await begin()).result).rejects.toThrow(invalid === "sub" ? "different account" : "could not be verified");
+      expect(await status()).toMatchObject({ signedIn: true, planUsage: true });
+      expect(await accessToken()).toBe("fixture-access");
+    }
+    invalid = "";
+    for (quota of [429, 403]) {
+      await expect(complete(config("chatgpt", {}), "s", "u", (t) => t)).rejects.toThrow(quota === 429 ? "subscription_sharing_usage_limit_exceeded" : "subscription_sharing_user_not_eligible");
+      expect(await status()).toMatchObject({ signedIn: true, planUsage: true });
+    }
+    quota = 0;
+    tokenError = true;
+    await expect((await begin()).result).rejects.toThrow("invalid_grant");
+    expect(JSON.stringify(await status())).not.toContain("DO_NOT_SHOW");
+    expect(JSON.stringify(store)).not.toContain("fixture-refresh");
+    expect((await status()).signedIn).toBe(true);
+    tokenError = false;
+    const release = Promise.withResolvers<void>(); hold = release.promise;
+    exchanged = Promise.withResolvers<void>();
+    const pending = (await begin()).result;
+    await exchanged.promise;
+    await logout();
+    release.resolve();
+    await expect(pending).rejects.toThrow("session changed");
+    expect((await status()).signedIn).toBe(false);
   });
 });
 

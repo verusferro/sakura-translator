@@ -5,10 +5,17 @@
 import * as ort from "onnxruntime-web/wasm";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
-type Stat = { sum: number; n: number }; // confidence mass of a read: characters emitted, and the sum of their probabilities
+type Stat = { sum: number; n: number; min?: number }; // confidence mass and weakest emitted glyph
 type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
 type Row = [number, number, number, number][];
 const cjk = (lang: Lang) => lang === "japanese" || lang === "chinese";
+
+/** Ruby is smaller lettering immediately right of a vertical base, not another dialogue column. */
+export function rubyBeside(r: { x1: number; x2: number; y1: number; y2: number }, b: { x1: number; x2: number; y1: number; y2: number }): boolean {
+  const rw = r.x2 - r.x1, bw = b.x2 - b.x1;
+  return rw >= 5 && rw <= 0.55 * bw && r.x1 >= b.x2 && r.x1 - b.x2 <= 0.7 * bw
+    && r.y1 >= b.y1 - 0.25 * bw && r.y2 <= b.y2 + 0.25 * bw;
+}
 
 function resize(s: Rgba, w: number, h: number): Rgba {
   const d = new Uint8ClampedArray(w * h * 4);
@@ -156,7 +163,7 @@ export function createOcr(base: string) {
       for (let c = 1; c < C!; c++) if (p[t * C! + c]! > p[t * C! + best]!) best = c;
       if (best && best !== last) {
         text.push([best - 1 < chars.length ? chars[best - 1]! : " ", (t + 0.5) / T!]);
-        if (stat) { stat.sum += p[t * C! + best]!; stat.n++; }
+        if (stat) { const v = p[t * C! + best]!; stat.sum += v; stat.n++; stat.min = Math.min(stat.min ?? 1, v); }
       }
       last = best;
     }
@@ -166,9 +173,8 @@ export function createOcr(base: string) {
   /** Chinese and Japanese set vertically (self-published books, most manga): columns run top to bottom, right to left. Returns
    * undefined when the crop isn't vertical. Detector boxes that stack up (a column split in two, or one box per glyph
    * or per row of a few columns) form a block; a block much taller than wide is vertical text, and the ink splits it
-   * into columns (slivers narrower than half a glyph, like furigana, are dropped). Each column becomes a strip of
-   * glyph cells separated by blank gaps (CTC merges repeated glyphs that touch), so the horizontal recognizer sees
-   * upright glyphs in reading order. */
+   * into columns. Small kana immediately right of a main column are read separately and attached as ruby, never speech.
+   * Each main column becomes a strip of upright glyph cells separated by blank gaps (CTC merges repeated glyphs that touch). */
   async function vertical(img: Rgba, boxes: Row, lang: Lang, stat?: Stat): Promise<string | undefined> {
     type B = Row[number];
     const w = (b: B) => b[2] - b[0], h = (b: B) => b[3] - b[1];
@@ -199,8 +205,9 @@ export function createOcr(base: string) {
     const isInk = (x: number, y: number, bg: number, sign: number) => { const v = (grey(x, y) - bg) * (sign || 1); return sign ? v > 60 : Math.abs(v) > 60; };
     // columns of every block. The detector's boxes are inflated by the DB unclip (≈ ½ glyph on each side), so glyph
     // size comes from the ink itself: the x-projection of the block splits into runs at blank columns; the glyph size
-    // is the median width of the wide runs (slivers under half of it, like furigana, are dropped)
+    // is the median width of the wide runs; Japanese slivers are retained for spatial ruby association below.
     const cols: { x1: number; x2: number; y1: number; y2: number; bg: number; sign: number; g: number }[] = [];
+    const slivers: typeof cols = [];
     // once the region is vertical, its short columns (a two-glyph column's box is nearly square) count too
     for (const k of blocks.filter((k) => h(k.u) >= w(k.u) && !flat(k))) {
       const [x1, y1, x2, y2] = [Math.max(0, Math.floor(k.u[0])), Math.max(0, Math.floor(k.u[1])), Math.min(img.w, Math.ceil(k.u[2])), Math.min(img.h, Math.ceil(k.u[3]))];
@@ -230,24 +237,34 @@ export function createOcr(base: string) {
       }
       const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), wide = runs.map(([a, b]) => b - a).filter((r) => r >= 0.5 * widest).sort((p, q) => p - q);
       const g = Math.max(8, wide[wide.length >> 1] ?? 8);
-      for (const [a, b] of runs) if (b - a >= 0.5 * g) cols.push({ x1: a, x2: b, y1, y2, bg, sign, g });
+      for (const [a, b] of runs) {
+        const c = { x1: a, x2: b, y1, y2, bg, sign, g };
+        if (b - a >= 0.5 * g) cols.push(c);
+        else if (lang === "japanese") slivers.push({ ...c, g: b - a });
+      }
     }
     if (!cols.length) return undefined;
+    const rubies = new Map<(typeof cols)[number], (typeof cols)[number][]>();
+    const ruby = new Set<(typeof cols)[number]>();
+    if (lang === "japanese") for (const r of [...cols, ...slivers]) {
+      const base = cols.filter((b) => rubyBeside(r, b)).sort((a, b) => b.x2 - a.x2)[0];
+      if (base) { ruby.add(r); const rs = rubies.get(base) ?? []; rs.push(r); rubies.set(base, rs); }
+    }
     // Polarity filtering may expose little isolated art/furigana blocks beside the actual lettering. Such slivers must
     // not outvote the glyph width when fitting the crop's common pitch (as within each DB block above).
     const widest = Math.max(...cols.map((c) => c.g));
     for (let i = cols.length - 1; i >= 0; i--) if (cols[i]!.sign && cols[i]!.g < 0.5 * widest) cols.splice(i, 1);
     cols.sort((p, q) => q.x1 + q.x2 - p.x1 - p.x2);
-    const gs = cols.map((c) => c.g).sort((p, q) => p - q), cw = Math.round(gs[gs.length >> 1]!);
+    const gs = cols.filter((c) => !ruby.has(c)).map((c) => c.g).sort((p, q) => p - q), cw = Math.round(gs[gs.length >> 1]!);
     // ink profile down each column
-    const infos = cols.map((c) => {
+    const infos = cols.map((c, order) => {
       const prof: number[] = [];
       for (let y = c.y1; y < c.y2; y++) {
         let ink = 0;
         for (let x = c.x1; x < c.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, c.bg, c.sign)) ink++;
         prof.push(ink);
       }
-      return { ...c, sm: [] as number[], med: 1, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= 2), last: prof.findLastIndex((p) => p >= 2) };
+      return { ...c, source: c, order, ruby: rubies.get(c) ?? [], sm: [] as number[], med: 1, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= 2), last: prof.findLastIndex((p) => p >= 2) };
     }).filter((c) => c.first >= 0);
     // glyph pitch (line spacing can exceed the glyph width) and where the cells start: the grid of cell boundaries that
     // falls on the least ink. Twice the pitch hits a subset of the same blank rows, so the smallest good pitch wins.
@@ -265,14 +282,18 @@ export function createOcr(base: string) {
       const live = c.sm.filter((v) => v > 0).sort((p, q) => p - q);
       c.med = Math.max(1, live[live.length >> 1] ?? 1);
     }
-    const boundaries = (P: number) => infos.reduce((s, c) => s + Math.max(0, Math.floor((c.last - c.first) / P)), 0);
+    const main = infos.filter((c) => !ruby.has(c.source)), pending = infos.filter((c) => ruby.has(c.source));
+    const accepted = new Set<(typeof cols)[number]>();
+    const boundaries = (P: number) => main.reduce((s, c) => s + Math.max(0, Math.floor((c.last - c.first) / P)), 0);
     const cands: [number, number][] = [];
-    for (let P = Math.round(1.4 * cw) / 2; P <= 1.8 * cw; P += 0.5) cands.push([P, infos.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
+    for (let P = Math.round(1.4 * cw) / 2; P <= 1.8 * cw; P += 0.5) cands.push([P, main.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
     const lowest = Math.min(...cands.map((c) => c[1]));
     const pitch = boundaries(cw) >= 2 ? cands.find((c) => c[1] <= lowest + 0.15)![0] : cw, gap = Math.round(0.35 * pitch);
-    const out: string[] = [];
+    const out: string[] = Array(infos.length).fill("");
     const cellW = Math.round(1.2 * cw), cellH = Math.round(1.1 * pitch);
-    for (const c of infos) {
+    // A geometrically small full column may be ordinary narrow kana. Suppress it only after accepted ruby annotation.
+    for (const c of [...main, ...pending]) {
+      if (accepted.has(c.source)) continue;
       const phase = fit(c, pitch)[0], cuts: number[] = [];
       for (let i = 0; i <= Math.ceil((c.last + 1 - phase) / pitch - 0.2); i++) cuts.push(Math.round(phase + i * pitch));
       const n = cuts.length - 1, cells: Rgba[] = [], inks: number[] = [];
@@ -322,10 +343,36 @@ export function createOcr(base: string) {
         for (const i of lost) cell[i] = again[i]!;
         lost = lost.filter((i) => !cell[i]);
       }
+      for (const r of c.ruby) {
+        // ponytail: separated kana only; touching/ambiguous glyph groups stay unannotated rather than inventing a reading.
+        const bands: [number, number][] = [];
+        for (let y = r.y1; y < r.y2; y++) {
+          let ink = 0;
+          for (let x = r.x1; x < r.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, r.bg, r.sign)) ink++;
+          if (ink < 2) continue;
+          const last = bands.at(-1);
+          if (last && y - last[1] <= 0.25 * r.g) last[1] = y + 1; else bands.push([y, y + 1]);
+        }
+        if (!bands.length || bands.some(([a, b]) => b - a < 0.35 * r.g || b - a > 1.6 * r.g)) continue;
+        const first = Math.floor((bands[0]![0] - c.y1 - phase) / pitch), last = Math.floor((bands.at(-1)![1] - 1 - c.y1 - phase) / pitch);
+        if (first < 0 || last >= cell.length || !cell.slice(first, last + 1).every((t) => /^\p{Script=Han}+$/u.test(t))) continue;
+        const size = Math.ceil(1.05 * Math.max(r.g, ...bands.map(([a, b]) => b - a))), rgap = Math.ceil(0.3 * size), sw = (size + rgap) * bands.length + rgap;
+        const strip: Rgba = { d: new Uint8ClampedArray(sw * size * 4).fill(Math.round(r.bg)), w: sw, h: size };
+        for (let p = 3; p < strip.d.length; p += 4) strip.d[p] = 255;
+        for (const [i, [a, b]] of bands.entries()) {
+          const glyph = cut(img, r.x1, a, r.x2, b), dx = rgap + i * (size + rgap) + ((size - glyph.w) >> 1), dy = (size - glyph.h) >> 1;
+          for (let y = 0; y < glyph.h; y++) strip.d.set(glyph.d.subarray(y * glyph.w * 4, (y + 1) * glyph.w * 4), ((y + dy) * sw + dx) * 4);
+        }
+        const confidence: Stat = { sum: 0, n: 0 }, reading = (await recognize(strip, lang, confidence)).map(([t]) => t).join("");
+        if (confidence.n === bands.length && confidence.sum / confidence.n >= 0.8 && (confidence.min ?? 0) >= 0.65 && /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u.test(reading)) {
+          cell[last] += `(${reading})`;
+          accepted.add(r);
+        }
+      }
       const text = cell.map((t, i) => (kinds[i] === "bar" ? (lang === "chinese" ? "—" : "ー") : kinds[i] === "dots" ? "…" : t)).join("").trim();
-      if (text) out.push(text);
+      if (text) out[c.order] = text;
     }
-    return out.join("\n");
+    return out.filter(Boolean).join("\n");
   }
 
   /** Text of one crop (RGBA), lines joined with \n. Each row is recognized as one strip (words of a row come back as

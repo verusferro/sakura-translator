@@ -14,6 +14,8 @@ export function englishBreaks(text: string): string {
       if (ch !== "\u00ad") { result += ch; letters++; }
       else if (letters >= 3 && word.length - letters >= 3) result += ch;
     }
+    // ponytail: a balanced emergency cut is not always syllabic; use a compound-aware dictionary if that matters.
+    if (result === word) { const cut = Math.floor(word.length / 2); result = word.slice(0, cut) + "\u00ad" + word.slice(cut); }
     return result + match[2];
   }).join("");
 }
@@ -169,7 +171,7 @@ function breakCost(words: string[], i: number): number {
 
 /** Exact DP: break `n` words into exactly `limits.length` lines, line k at most limits[k] wide, minimising squared
  * slack (relative to its limit) plus break penalties and a charge for one-short-word lines. null: doesn't fit. */
-function breakLines(w: number[], sp: number, limits: number[], words: string[], joined: boolean[], hyphen: number): { ends: number[]; cost: number } | null {
+function breakLines(w: number[], sp: number, limits: number[], words: string[], joined: number[], hyphen: number): { ends: number[]; cost: number } | null {
   const n = w.length, L = limits.length, pre = [0];
   for (let i = 0; i < n; i++) pre.push(pre.at(-1)! + w[i]! + (i && !joined[i] ? sp : 0));
   const INF = Infinity;
@@ -180,7 +182,7 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
     const cur = new Array<number>(n + 1).fill(INF), back = new Array<number>(n + 1).fill(-1), lim = limits[k]!;
     for (let j = k + 1; j <= n - (L - 1 - k); j++) {
       for (let i = j - 1; i >= k; i--) {
-        const width = pre[j]! - pre[i]! - (i && !joined[i] ? sp : 0) + (joined[j] ? hyphen : 0);
+        const width = pre[j]! - pre[i]! - (i && !joined[i] ? sp : 0) + (joined[j] === 1 ? hyphen : 0);
         if (width > lim) continue; // ending a discretionary fragment adds a hyphen; the next fragment can be narrower
         if (prev[i] === INF) continue;
         const slack = (lim - width) / lim;
@@ -204,9 +206,11 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
 
 /** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. */
 export function layoutAt(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  const words: string[] = [], joined: boolean[] = [];
+  const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash
   for (const word of text.trim().split(/\s+/).filter(Boolean)) {
-    word.split("\u00ad").forEach((part, i) => { words.push(part); joined.push(i > 0); });
+    // Existing compound/name hyphens are safe breaks, but a stutter's one-letter prefix stays attached.
+    const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").split(/([\u00ad\u200b])/);
+    for (let i = 0; i < parts.length; i += 2) { words.push(parts[i]!); joined.push(i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); }
   }
   if (!words.length) return null;
   const w = words.map((x) => m.measure(x) * size), sp = m.space * size, line = m.lh * size, hyphen = m.measure("-") * size;
@@ -225,9 +229,9 @@ export function layoutAt(text: string, m: Metrics, r: Region, size: number): Lay
     for (let k = 0, i = 0; k < L; k++) {
       let text = words[i]!;
       for (let j = i + 1; j < res.ends[k]!; j++) text += (joined[j] ? "" : " ") + words[j]!;
-      if (joined[res.ends[k]!]) text += "-";
+      if (joined[res.ends[k]!] === 1) text += "-";
       lines.push(text);
-      width = Math.max(width, w.slice(i, res.ends[k]).reduce((a, b) => a + b, 0) + sp * joined.slice(i + 1, res.ends[k]).filter((v) => !v).length + (joined[res.ends[k]!] ? hyphen : 0));
+      width = Math.max(width, w.slice(i, res.ends[k]).reduce((a, b) => a + b, 0) + sp * joined.slice(i + 1, res.ends[k]).filter((v) => !v).length + (joined[res.ends[k]!] === 1 ? hyphen : 0));
       i = res.ends[k]!;
     }
     // a line costs a little (a one-word-per-line stack isn't free); a block shaped like the room (a wide oval takes a

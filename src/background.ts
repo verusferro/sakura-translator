@@ -8,8 +8,9 @@ import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import { patchPixels } from "./clean";
+import { queue } from "./queue";
 
-const CACHE_VERSION = 42; // Atomic clean-text display, alpha PNG patches and outlined vertical OCR invalidate saved pages/context.
+const CACHE_VERSION = 43; // Spatial ruby OCR and page-local story metadata require fresh translated units/context.
 // Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
 // SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
 // starts `eager` workers up front and grows to `size` only while every worker is busy.
@@ -98,18 +99,20 @@ async function get(url: string, tries = 6): Promise<Response> {
 // Desktop canvases take far taller images than Android's 4096 px; one window per image means one detection pass with
 // every chunk in parallel and one translate call (a 9000 px page as three 4096 px windows took 6.6–9.8 s, in series)
 const WINDOW = 16384, OVERLAP = 512;
-let detecting: Promise<unknown> = Promise.resolve(); // analyses queue up so one image's tiles fill the worker pool
+const analyses = queue(1), network = queue(4), upcomingDownloads = queue(1, true);
+let foregroundPreparing = 0;
 /**
  * Fetch, decode, analyse every window, and translate each window as soon as it is analysed. The context a window gets
  * is the original text of everything analysed before it (analyses finish in request order), so translations run in
  * parallel instead of waiting for the previous page's English.
  */
 /** `patches`: once the units are returned, the inpainted patch of each `pending` unit by index (null = it failed). */
-async function translateUrl(url: string, env: Env, context: Promise<Context>): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
-  const bmp = await createImageBitmap(await (await get(url)).blob());
+async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
+  const download = async () => createImageBitmap(await (await get(url)).blob());
+  const bmp = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
   const H = bmp.height; // read after close() below would be 0
   // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
-  const windows: { top: number; height: number; units: Promise<Unit[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
+  const windows: { top: number; height: number; units: Promise<Unit[]>; sources: Promise<string[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
   try {
     for (let top = 0; ; top += WINDOW - OVERLAP) {
       const height = Math.min(WINDOW, bmp.height - top);
@@ -118,21 +121,28 @@ async function translateUrl(url: string, env: Env, context: Promise<Context>): P
       cx.drawImage(bmp, 0, top, bmp.width, height, 0, 0, bmp.width, height);
       const data = cx.getImageData(0, 0, bmp.width, height);
       cv.width = cv.height = 1;
-      const analysis = detecting.then(async () => {
-        const ctx = await context;
+      const analysis = analyses(async () => {
+        job.started = true;
+        const ctx = await context();
         const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
         void inpainters.start(1).catch(() => undefined);
         ctx.lang = a.lang;
+        job.story.lang = a.lang;
         if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
         const previous = ctx.previous.slice(-40);
         ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
-        return { translate: () => a.translate({ previous, glossary: ctx.glossary }), patches: () => a.patches() };
-      });
-      detecting = analysis.catch(() => undefined);
-      windows.push({ top, height, units: analysis.then((a) => a.translate()), patches: () => analysis.then((a) => a.patches()) });
+        // Record only this page's provider writes, never the whole speculative context (which later pages also edit).
+        const glossary = new Proxy(ctx.glossary, { set(target, name, value: string) {
+          if (typeof name === "string") job.story.glossary[name] = value;
+          return Reflect.set(target, name, value);
+        } });
+        return { sources: a.sources, translate: () => a.translate({ previous, glossary }), patches: () => a.patches() };
+      }, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
+      windows.push({ top, height, sources: analysis.then((a) => a.sources), units: analysis.then((a) => network(a.translate, () => !job.foreground)), patches: () => analysis.then((a) => a.patches()) });
       if (top + height >= bmp.height) break;
     }
   } finally { bmp.close(); }
+  void Promise.all(windows.map((w) => w.sources)).then((sources) => job.sourceReady(sources.flat()), () => job.sourceReady([]));
   const units: Unit[] = [], owners: [number, number][] = []; // owners: window index and index in its own units
   for (const [w, { top, height, units: local }] of windows.entries()) {
     // A unit belongs to the window whose middle part (not the overlap with its neighbours) holds its centre.
@@ -168,42 +178,117 @@ const contextOf = (key: string) => {
   if (!c) contexts.set(key, (c = browser.storage.local.get(key).then((r) => (r[key] as Context | undefined) ?? { previous: [], glossary: {} })));
   return c;
 };
+type PrefetchOwner = { cancelled: boolean; contexts: Map<string, Promise<Context>> };
+const prefetchOwners = new Map<string, PrefetchOwner>();
 
 const loadSettings = async () => normalize((await browser.storage.local.get("settings")).settings);
 
-const patchJobs = new Map<string, Promise<Record<number, string | null>>>(); // images whose pending patches are still being inpainted
-async function translate(src: string, page: string): Promise<TranslateReply> {
-  const settings = await loadSettings();
-  const key = `tl${CACHE_VERSION}:${modelTag(settings)}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${modelTag(settings)}:${series(page)}`;
-  const hit = (await browser.storage.local.get(key))[key];
-  if (hit) {
-    // cached pages still belong to the story: their lines must reach the context of the pages translated after them
-    // (a name introduced after cached dialogue was mistranslated without it)
-    const ctx = await contextOf(ctxKey);
-    const fresh = (hit as Unit[]).map((u) => u.src).filter((s) => !ctx.previous.includes(s));
-    if (fresh.length) {
-      ctx.previous = [...ctx.previous, ...fresh].slice(-40);
+const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
+type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
+type Translation = { promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner };
+const translations = new Map<string, Translation>();
+let prefetching = 0;
+async function translate(src: string, page: string, owner?: PrefetchOwner): Promise<TranslateReply> {
+  const ahead = owner !== undefined;
+  let preparing = !ahead;
+  if (preparing) foregroundPreparing++;
+  try {
+    const settings = await loadSettings();
+    if (owner?.cancelled) return { error: "Prefetch cancelled" };
+    const tag = modelTag(settings);
+    const key = `tl${CACHE_VERSION}:${tag}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${tag}:${series(page)}`, storyKey = `story${CACHE_VERSION}:${tag}:${src}`;
+    let job = translations.get(key);
+    if (!job || job.cancelled) {
+      const sources = Promise.withResolvers<string[]>();
+      const entry: Translation = { promise: undefined as unknown as Promise<TranslateReply>, sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner };
+      job = entry;
+      entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).finally(() => entry.sourceReady([]));
+      translations.set(key, entry);
+      void entry.promise.then(async () => { await patchJobs.get(key); }).catch(() => undefined).finally(() => {
+        if (translations.get(key) === entry) translations.delete(key);
+      });
+    } else if (!ahead) {
+      job.foreground = true;
+      analyses.wake(); upcomingDownloads.wake();
+    }
+    else if (owner && job.owner !== owner) {
+      // Replenishing after navigation may join pages analysed under the previous document's owner.
+      const previous = owner.contexts.get(ctxKey), joined = job;
+      owner.contexts.set(ctxKey, job.sources.then(async (lines) => {
+        const ctx = previous ? await previous : structuredClone(await contextOf(ctxKey));
+        ctx.previous = [...ctx.previous, ...lines.filter((s) => !ctx.previous.includes(s))].slice(-40);
+        if (joined.story.lang) ctx.lang = joined.story.lang;
+        return ctx;
+      }));
+      void joined.promise.then(async () => {
+        if (owner.cancelled) return;
+        const ctx = await owner.contexts.get(ctxKey)!;
+        Object.assign(ctx.glossary, joined.story.glossary);
+      }).catch(() => undefined);
+    }
+    if (!ahead) {
+      // Navigation adopts already-read OCR immediately, without waiting for its provider or importing future pages.
+      const lines = await job.sources;
+      const ctx = await contextOf(ctxKey), fresh = lines.filter((s) => !ctx.previous.includes(s));
+      if (fresh.length || (job.story.lang && ctx.lang !== job.story.lang)) {
+        ctx.previous = [...ctx.previous, ...fresh].slice(-40);
+        if (job.story.lang) ctx.lang = job.story.lang;
+        await browser.storage.local.set({ [ctxKey]: ctx });
+      }
+      foregroundPreparing--; preparing = false;
+      analyses.wake(); upcomingDownloads.wake();
+    }
+    const reply = await job.promise;
+    if (!ahead && "units" in reply) {
+      const ctx = await contextOf(ctxKey);
+      Object.assign(ctx.glossary, job.story.glossary);
       await browser.storage.local.set({ [ctxKey]: ctx });
     }
-    return { units: hit as Unit[] };
-  }
-  if (!(await usable(settings)).length)
-    return { error: settings.provider === "chatgpt" ? "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
-  const env: Env = { detect, ocr, patch, inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
-  void detectors.start().catch(() => undefined); // model load (~1 s) overlaps the image download instead of following it
-  try {
-    const { units, patches } = await translateUrl(src, env, contextOf(ctxKey));
-    await browser.storage.local.set({ [ctxKey]: await contextOf(ctxKey) });
-    if (units.some((u) => u.pending)) {
-      // units go out now; the inpainted patches follow (`patches` message), and the cache gets the finished units
-      patchJobs.set(src, patches);
-      void patches.then(async (done) => {
-        await browser.storage.local.set({ [key]: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: done[i] ?? undefined } : u; }) });
-      }).finally(() => patchJobs.delete(src));
-    } else await browser.storage.local.set({ [key]: units });
-    return { units };
-  } catch (e) {
-    return { error: String(e instanceof Error ? e.message : e) };
+    return reply;
+    async function run(entry: Translation): Promise<TranslateReply> {
+      const context = () => {
+        const current = contextOf(ctxKey);
+        if (!owner) return current;
+        if (!owner.contexts.has(ctxKey)) owner.contexts.set(ctxKey, current.then((ctx) => structuredClone(ctx)));
+        return owner.contexts.get(ctxKey)!;
+      };
+      const saved = await browser.storage.local.get([key, storyKey]), hit = saved[key];
+      if (hit) {
+        if (saved[storyKey]) Object.assign(entry.story, saved[storyKey] as PageStory);
+        entry.sourceReady((hit as Unit[]).map((u) => u.src));
+        if (owner) await analyses(async () => {
+          const ctx = await context(), fresh = (hit as Unit[]).map((u) => u.src).filter((s) => !ctx.previous.includes(s));
+          ctx.previous = [...ctx.previous, ...fresh].slice(-40);
+          Object.assign(ctx.glossary, entry.story.glossary);
+          if (entry.story.lang) ctx.lang = entry.story.lang;
+        }, () => !entry.foreground, () => entry.cancelled);
+        return { units: hit as Unit[], key };
+      }
+      if (!(await usable(settings)).length)
+        return { error: settings.provider === "chatgpt" ? (await status()).signedIn
+          ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
+          : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
+      const env: Env = { detect, ocr, patch, inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
+      void detectors.start().catch(() => undefined); // model load overlaps the image download
+      try {
+        const { units, patches } = await translateUrl(src, env, context, entry);
+        if (units.some((u) => u.pending)) {
+          // Keep both single-flight and patches alive through the final cache write, not just through inpainting.
+          const finished = patches.then(async (done) => {
+            await browser.storage.local.set({ [key]: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: done[i] ?? undefined } : u; }), [storyKey]: entry.story });
+            return done;
+          });
+          patchJobs.set(key, finished);
+          void finished.catch(() => undefined).finally(() => patchJobs.delete(key));
+        } else await browser.storage.local.set({ [key]: units, [storyKey]: entry.story });
+        return { units, key };
+      } catch (e) {
+        return { error: String(e instanceof Error ? e.message : e) };
+      }
+    }
+  } catch (e) { return { error: String(e instanceof Error ? e.message : e) }; }
+  finally {
+    if (preparing) { foregroundPreparing--; analyses.wake(); upcomingDownloads.wake(); }
   }
 }
 
@@ -221,10 +306,10 @@ async function options(msg: Msg & { type: "chatgpt" | "test" }): Promise<Options
 }
 
 /** The inpainted patches of an image's pending units: waits for the running job, else reads the finished units from the cache. */
-async function patchesOf(src: string): Promise<PatchReply> {
-  const job = patchJobs.get(src);
+async function patchesOf(key: string): Promise<PatchReply> {
+  if (!key.startsWith(`tl${CACHE_VERSION}:`)) return { patches: {} };
+  const job = patchJobs.get(key);
   if (job) return { patches: await job };
-  const settings = await loadSettings(), key = `tl${CACHE_VERSION}:${modelTag(settings)}:${src}`;
   const units = ((await browser.storage.local.get(key))[key] ?? []) as Unit[];
   return { patches: Object.fromEntries(units.map((u, i) => [i, u.patch ?? null])) };
 }
@@ -244,7 +329,24 @@ browser.tabs.onUpdated.addListener((_id, info, tab) => {
 
 browser.runtime.onMessage.addListener((msg: Msg) => {
   if (msg.type === "translate") return translate(msg.src, msg.page);
-  if (msg.type === "patches") return patchesOf(msg.src);
+  if (msg.type === "patches") return patchesOf(msg.key);
+  if (msg.type === "prefetch") {
+    // Three speculative pipelines overlap network waits; local analyses remain serial and foreground-first.
+    if (prefetching >= 3) return Promise.resolve(false);
+    prefetching++;
+    let owner = prefetchOwners.get(msg.owner);
+    if (!owner) prefetchOwners.set(msg.owner, (owner = { cancelled: false, contexts: new Map() }));
+    void translate(msg.src, msg.page, owner).finally(() => { prefetching--; });
+    return Promise.resolve(true);
+  }
+  if (msg.type === "cancel-prefetch") {
+    const owner = prefetchOwners.get(msg.owner);
+    if (owner) owner.cancelled = true;
+    for (const job of translations.values()) if (job.owner === owner && !job.started && !job.foreground) job.cancelled = true;
+    prefetchOwners.delete(msg.owner);
+    analyses.wake(); upcomingDownloads.wake();
+    return Promise.resolve();
+  }
   if (msg.type === "chatgpt" || msg.type === "test") return options(msg);
   return undefined;
 });

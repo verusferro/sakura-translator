@@ -151,6 +151,7 @@ const CHAT: Record<ProviderId, Chat> = {
   // `reasoning.enabled:false` only hides the thinking text on deepseek-v4.1-flash (751 of 931 output tokens were reasoning, 7 s before the first
   // text); qwen3.7-plus accepts it and does not reason at all. Kept for models that honour it.
   clinepass: (c, system, user, o) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, o),
+  runinfra: (c, system, user, o) => completions("RunInfra", "https://api.runinfra.ai/v1/chat/completions", c, system, user, { reasoning_effort: "none", ...(o.onText ? { stream_options: { include_usage: true } } : {}) }, o),
   openrouter: (c, system, user, o) => lenient(`openrouter:${c.model}`, [{ reasoning: { enabled: false } }, {}],
     (x) => completions("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", c, system, user, x, o)),
   // ChatGPT plan route (preview): store:false and stream:true are required; effort `none` may be refused → minimal → default
@@ -172,7 +173,7 @@ export const provider = (id: ProviderId, c: ProviderConfig): Provider => ({ chat
 /** Providers a translation may use, in order: the default if set up, then (fallback on) the other set-up ones. */
 export async function usable(s: Settings): Promise<ProviderId[]> {
   const ids = s.fallback ? [s.provider, ...PROVIDER_IDS.filter((id) => id !== s.provider)] : [s.provider];
-  const signedInChatgpt = ids.includes("chatgpt") && (await chatgptStatus()).signedIn;
+  const signedInChatgpt = ids.includes("chatgpt") && (await chatgptStatus()).planUsage;
   return ids.filter((id) => (id === "chatgpt" ? signedInChatgpt : s.providers[id].key !== ""));
 }
 

@@ -4,6 +4,7 @@ import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
 import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
 import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
+import { nextReader, readerImage } from "./reader";
 
 type State = "working" | "done" | "error";
 let state = new WeakMap<HTMLImageElement, State>();
@@ -39,6 +40,7 @@ origBtn.textContent = "Original";
 bar.append(origBtn, autoBtn);
 document.documentElement.append(bar);
 function paint() {
+  if (!auto || paused || document.hidden) stopReader();
   bar.hidden = !auto;
   autoBtn.className = auto && !paused ? "tl-on" : "";
   autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : inFlight ? `TL … ${done}` : `TL ✓ ${done}`;
@@ -162,7 +164,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
   const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
   const items = own.map((u, i) => {
-    let text = u.en.replace(/(\p{L})-(?=\p{L})/gu, "$1\u2011"); // no line break inside hyphenated names and stutters
+    let text = u.en;
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
     let region = regionOf(u, W, H, 1);
@@ -178,10 +180,12 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     // grows with them and it gets less breathing room, instead of being held to the quiet bubbles' size.
     const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / 1.2, 1, 1.5) : 1;
     const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= 6;
-    const narrowDialogue = tall && longDialogue;
+    // Short phrases and existing name/honorific compounds need the same readable stack as long dialogue.
+    // A lone exclamation still follows the page size, rather than filling a tall balloon.
+    const narrowDialogue = tall && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text));
     if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
     // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%
-    else if (tall) region = regionOf(u, W, H, 1, narrowDialogue ? 0.04 : 0.06);
+    else if (tall) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06);
     if (narrowDialogue) text = englishBreaks(text);
     const at = (r: Region) => (s: number) => {
       const pad = effectShare(u) * s;
@@ -323,15 +327,67 @@ function solidPatch(patch: HTMLDivElement, u: Unit) {
   patch.style.borderRadius = "6px";
 }
 /** Text over art appears once the background has inpainted it, each unit with its patch (a solid box where inpainting failed). */
-async function showInpainted(img: HTMLImageElement, activePage: string, layer: HTMLDivElement, pending: number[]) {
+async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string) {
   let patches: PatchReply["patches"] = {};
-  try { patches = ((await browser.runtime.sendMessage({ type: "patches", src: srcOf(img), page: activePage })) as PatchReply).patches; } catch { /* solid boxes */ }
+  try { patches = ((await browser.runtime.sendMessage({ type: "patches", key })) as PatchReply).patches; } catch { /* solid boxes */ }
+  if (currentPage !== activePage) return;
   await show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
   layer.dataset.done = "1";
 }
 
 // --- queue: every second, visible/nearby images first
 const srcOf = (img: HTMLImageElement) => img.currentSrc || img.src || img.dataset.src || "";
+let readerFetch: AbortController | undefined, readerAttempt = "", readerOwner = "";
+const readerQueue: { src: string; page: string; owner: string }[] = [];
+let readerSending = false;
+function stopReader() {
+  readerFetch?.abort();
+  readerFetch = undefined;
+  if (readerOwner) void browser.runtime.sendMessage({ type: "cancel-prefetch", owner: readerOwner }).catch(() => undefined);
+  readerOwner = "";
+  readerAttempt = "";
+  readerQueue.length = 0;
+}
+async function sendUpcoming() {
+  if (readerSending) return;
+  readerSending = true;
+  try {
+    while (readerQueue.length && auto && !paused && !document.hidden && !lastError && !candidates().length) {
+      const item = readerQueue[0]!;
+      const accepted = await browser.runtime.sendMessage({ type: "prefetch", ...item });
+      if (item.owner !== readerOwner || !accepted) return;
+      readerQueue.shift();
+    }
+  } catch { readerQueue.length = 0; }
+  finally { readerSending = false; }
+}
+async function pretranslateReader() {
+  if (readerAttempt === currentPage) return;
+  readerAttempt = currentPage;
+  const page = currentPage;
+  let doc = document, next = nextReader(doc, page);
+  if (!next) return;
+  const controller = new AbortController(), owner = crypto.randomUUID();
+  readerFetch = controller; readerOwner = owner;
+  const visited = new Set([page]);
+  try {
+    for (let i = 0; i < 3 && next && !visited.has(next); i++) {
+      visited.add(next);
+      const response = await fetch(next, { credentials: "same-origin", redirect: "error", signal: controller.signal });
+      if (!response.ok || response.url !== next || !response.headers.get("content-type")?.includes("text/html")) return;
+      doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      const src = readerImage(doc, next);
+      if (!src || controller.signal.aborted || currentPage !== page || !auto || paused || document.hidden || lastError || candidates().length) return;
+      // Do not wait for its provider: the next local analysis can overlap this page's network wait.
+      readerQueue.push({ src, page: next, owner });
+      void sendUpcoming();
+      next = nextReader(doc, next);
+    }
+  } catch { /* Speculation never puts the visible page in an error state. */ }
+  finally { if (readerFetch === controller) readerFetch = undefined; }
+}
+addEventListener("pagehide", stopReader);
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopReader(); });
 function candidates() {
   const vw = document.documentElement.clientWidth;
   return [...document.images]
@@ -361,7 +417,9 @@ async function work(img: HTMLImageElement) {
       await loadFonts(font);
     })();
     void ready.catch(() => undefined); // a translation error need not wait for image readiness
-    const r = (await browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page })) as TranslateReply;
+    const translation = browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page });
+    if (!candidates().length) void pretranslateReader();
+    const r = (await translation) as TranslateReply;
     if (currentPage !== activePage) return;
     if ("error" in r) {
       state.set(img, "error"); lastError = r.error;
@@ -374,7 +432,7 @@ async function work(img: HTMLImageElement) {
     const layer = newLayer(img, r.units), now: [number, string | undefined][] = [], pending: number[] = [];
     for (const [i, u] of r.units.entries()) if (u.pending) pending.push(i); else now.push([i, u.patch]);
     await show(layer, now);
-    if (pending.length) void showInpainted(img, activePage, layer, pending); else layer.dataset.done = "1";
+    if (pending.length) void showInpainted(activePage, layer, pending, r.key); else layer.dataset.done = "1";
     state.set(img, "done");
     done++;
     if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
@@ -385,11 +443,13 @@ async function work(img: HTMLImageElement) {
   } finally {
     inFlight--;
     paint();
+    tick();
   }
 }
 function tick() {
   const page = location.href.split("#")[0];
   if (page !== currentPage) {
+    stopReader();
     currentPage = page;
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
@@ -409,6 +469,8 @@ function tick() {
   if (!auto || paused || document.hidden || lastError) return;
   // Pages translate in parallel in the background, with original-language context.
   for (const img of candidates().slice(0, Math.max(0, 4 - inFlight))) void work(img);
+  if (!inFlight && done && !candidates().length) void pretranslateReader();
+  if (readerQueue.length) void sendUpcoming();
 }
 setInterval(tick, 1000);
 
@@ -422,6 +484,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (auto) tick();
   }
   if (changes.settings) {
+    stopReader();
     font = normalize(changes.settings.newValue).font;
     void loadFonts(font).then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
   }

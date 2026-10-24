@@ -4,16 +4,18 @@ import type { ProviderId } from "./settings";
 
 export type Msg =
   | { type: "translate"; src: string; page: string }
-  | { type: "patches"; src: string; page: string }
+  | { type: "prefetch"; src: string; page: string; owner: string }
+  | { type: "cancel-prefetch"; owner: string }
+  | { type: "patches"; key: string }
   | { type: "status" }
   | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
   | { type: "test"; provider: ProviderId };
 /** The units of a translated image in page order (those still `pending` get their patches from a `patches` message), or why it failed. */
-export type TranslateReply = { units: Unit[] } | { error: string };
+export type TranslateReply = { units: Unit[]; key: string } | { error: string };
 /** Inpainted patches (data URLs) of the `pending` units of a translated image, by unit index; null where inpainting failed. */
 export type PatchReply = { patches: Record<number, string | null> };
 /** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */
-export type OptionsReply = { error?: string; signedIn?: boolean; email?: string; models?: string[]; ms?: number; text?: string };
+export type OptionsReply = { error?: string; signedIn?: boolean; planUsage?: boolean; reauthorize?: boolean; email?: string; models?: string[]; ms?: number; text?: string };
 
 type Listener = (msg: Msg, sender: unknown) => Promise<unknown> | undefined;
 type Event<F> = { addListener(fn: F): void; removeListener(fn: F): void };

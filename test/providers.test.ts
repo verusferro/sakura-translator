@@ -82,7 +82,7 @@ async function go(settings: Settings, script: (host: Host, n: number) => Plan): 
 
 const config = (fallback: boolean): Settings => ({
   ...DEFAULTS, provider: "clinepass", fallback,
-  providers: Object.fromEntries(PROVIDER_IDS.map((id: ProviderId) => [id, { key: id === "chatgpt" ? "" : "k", model: PROVIDERS[id].model }])) as Settings["providers"],
+  providers: Object.fromEntries(PROVIDER_IDS.map((id: ProviderId) => [id, { key: id === "clinepass" || id === "openrouter" ? "k" : "", model: PROVIDERS[id].model }])) as Settings["providers"],
 });
 const both = config(true), solo = config(false);
 /** A healthy streamed reply "abcd": headers after `after`, the whole answer 1.25 s after the send (for the default 0.3 s). */

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { balloons, centred, ellipseRegion, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Rows } from "../src/typeset";
+import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -129,4 +129,36 @@ test("the air margin cannot consume narrow partitioned lobes", () => {
   }
   // An ordinary bubble's padding is unchanged.
   expect(spanRegion(0, 4, [[0, 100], [0, 100]], 50, 4, 6).half(1, 5)).toBe(44);
+});
+
+test("existing compound and honorific hyphens wrap without changing characters, stutters stay attached", () => {
+  const narrow = rectRegion(0, 0, 75, 240);
+  for (const text of ["Setoki-sensei?", "mother-in-law", "well-known"]) {
+    const lay = layoutAt(text, m, narrow, 20)!;
+    expect(lay).not.toBeNull();
+    expect(lay.lines.length).toBeGreaterThan(1);
+    expect(lay.lines.join("")).toBe(text);
+    for (const line of lay.lines) expect(width(line, lay.size)).toBeLessThanOrEqual(75);
+    expect(layoutAt(text, m, rectRegion(0, 0, 400, 100), 20)?.lines).toEqual([text]);
+  }
+  expect(layoutAt("S-sensei?", m, narrow, 20)).toBeNull();
+  expect(layoutAt("S-s-sensei?", m, narrow, 20)).toBeNull();
+});
+
+test("short tall dialogue can form a readable stack with discretionary English breaks", () => {
+  const r = ellipseRegion(80, 180, 70, 170, 6);
+  const text = "The girls’ restroom…";
+  const whole = largest((s) => layoutAt(text, m, r, s), 6, 80)!;
+  const broken = largest((s) => layoutAt(englishBreaks(text), m, r, s), 6, 80)!;
+  expect(broken.size).toBeGreaterThan(whole.size * 1.2);
+  expect(broken.lines.join("").replaceAll("-", "")).toBe(text.replaceAll(" ", ""));
+  expect(broken.lines.some((l) => l.endsWith("-"))).toBe(true);
+  expect(englishBreaks("restroom…")).toBe("rest\u00adroom…");
+  // A usable dictionary break wins over the emergency midpoint.
+  expect(englishBreaks("bathroom…")).toBe("bath\u00adroom…");
+  expect(englishBreaks("something")).toBe("some\u00adthing");
+  expect(englishBreaks("remember")).toBe("remem\u00adber"); // not the emergency midpoint reme-mber
+  for (const token of ["Setatoki", "S-s-sensei?", "well-known", "Huh?"]) expect(englishBreaks(token)).toBe(token);
+  const wide = layoutAt(englishBreaks(text), m, rectRegion(0, 0, 500, 100), 20)!;
+  expect(wide.lines).toEqual([text]); // discretionary marks do not alter text when no break is needed
 });
