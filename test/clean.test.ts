@@ -321,3 +321,74 @@ test("a job's ruby boxes are erased with its lettering, and the hatching beside 
   for (const [x, y] of marks) expect(data[(y * w + x) * 4]).toBe(180);
   for (let y = 0; y < h; y++) for (let x = 76; x < w; x++) expect(data[(y * w + x) * 4]).toBe(before[(y * w + x) * 4]);
 });
+
+test("lettering overlapping a thick art stroke that leaves its box is erased; the stroke and the outline stay", async () => {
+  const w = 200, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  const set = (x: number, y: number, v: number) => { for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) set(x, y, v); };
+  rect(30, 20, 170, 180, 0); rect(33, 23, 167, 177, 255); // the bubble's 3 px outline
+  const letters: [number, number, number, number][] = [[70, 45, 75, 80], [70, 45, 105, 50], [95, 60, 100, 100], [70, 110, 105, 115], [70, 110, 75, 130]];
+  for (const l of letters) rect(...l, 0); // 5 px strokes
+  rect(75, 126, 105, 131, 0); // the last glyph's foot, which runs into the art stroke
+  rect(94, 128, 106, 200, 0); // a 12 px art stroke from the box edge out through the outline
+  const text = { x1: 60, y1: 40, x2: 140, y2: 150 }, bubble = { x1: 30, y1: 20, x2: 170, y2: 180 };
+  const before = data.slice();
+  const result = await clean({ data, width: w, height: h }, [{ text, free: false }], { bubbles: [bubble], texts: [text], ignore: [], log: () => {} });
+  expect(await result.finished).toEqual([true]);
+  const px = (x: number, y: number) => data[(y * w + x) * 4]!;
+  for (const [x1, y1, x2, y2] of letters) expect(px((x1 + x2) >> 1, (y1 + y2) >> 1)).toBe(255);
+  expect(px(80, 128)).toBe(255); // the foot beside the stroke
+  for (let y = 135; y < 200; y++) for (let x = 94; x < 106; x++) expect(px(x, y)).toBe(0); // the stroke below its first rows
+  for (let y = 20; y < 180; y++) for (let x = 30; x < 170; x++) if (y < 23 || y >= 177 || x < 33 || x >= 167) expect(px(x, y)).toBe(before[(y * w + x) * 4]!); // the outline
+});
+
+test("a balloon whose outline is a dotted ring is filled inside it, never out through the gaps; a ring open too wide is not", async () => {
+  const dotted = (spacing: number) => {
+    const w = 220, h = 260, data = new Uint8ClampedArray(w * h * 4).fill(255);
+    const set = (x: number, y: number, v: number) => { for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+    const cx = 110, cy = 130, rx = 70, ry = 95, dots = Math.round(2 * Math.PI * 85 / spacing);
+    for (let k = 0; k < dots; k++) {
+      const a = (2 * Math.PI * k) / dots, dx = Math.round(cx + rx * Math.cos(a)), dy = Math.round(cy + ry * Math.sin(a));
+      for (let y = dy - 2; y <= dy + 2; y++) for (let x = dx - 2; x <= dx + 2; x++) set(x, y, 0); // 5 px dots
+    }
+    const letters: [number, number, number, number][] = [[95, 80, 100, 130], [95, 80, 125, 85], [95, 150, 125, 155], [115, 150, 120, 190]];
+    for (const l of letters) for (let y = l[1]; y < l[3]; y++) for (let x = l[0]; x < l[2]; x++) set(x, y, 0);
+    return { w, h, data, letters, text: { x1: 90, y1: 75, x2: 130, y2: 195 }, bubble: { x1: cx - rx - 4, y1: cy - ry - 4, x2: cx + rx + 4, y2: cy + ry + 4 } };
+  };
+  const { w, h, data, letters, text, bubble } = dotted(11); // 6 px gaps between the dots
+  const before = data.slice();
+  const result = await clean({ data, width: w, height: h }, [{ text, free: false }], { bubbles: [bubble], texts: [text], ignore: [], log: () => {} });
+  expect(await result.finished).toEqual([true]);
+  expect(result.cleaned[0]!.interior).toBeDefined();
+  const px = (x: number, y: number) => data[(y * w + x) * 4]!;
+  for (const [x1, y1, x2, y2] of letters) expect(px((x1 + x2) >> 1, (y1 + y2) >> 1)).toBe(255);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (((x - 110) / 78) ** 2 + ((y - 130) / 103) ** 2 > 1) expect(px(x, y)).toBe(before[(y * w + x) * 4]!); // nothing outside the ring changes
+    else if (before[(y * w + x) * 4] === 0 && !letters.some(([x1, y1, x2, y2]) => x >= x1 && x < x2 && y >= y1 && y < y2)) expect(px(x, y)).toBe(0); // the dots stay
+  }
+  const wide = dotted(22); // 17 px gaps: an open balloon, not a dotted one
+  expect(bubbleInterior(wide.data, wide.w, wide.h, wide.bubble, [wide.text])).toBeNull();
+});
+
+test("flecks of a bubble's outline just past the fill are left alone, not sent to the inpainter; a thick blob there still is", async () => {
+  const scene = (blob: boolean) => {
+    const w = 200, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(255);
+    const rect = (x1: number, y1: number, x2: number, y2: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = 0; };
+    rect(30, 20, 170, 23); rect(30, 177, 170, 180); rect(30, 20, 33, 180); rect(167, 20, 170, 180); // 3 px outline
+    for (let y = 62; y < 135; y += 6) rect(35, y, 35 + (y % 3), y + 1 + (y % 2)); // 1-2 px flecks 2 px inside the outline, detached from the lettering
+    rect(48, 60, 53, 120); rect(48, 60, 78, 65); rect(68, 90, 73, 130); // lettering 5 px strokes, 15 px from the left edge
+    if (blob) rect(35, 140, 39, 144); // a 4×4 px blob in the same place
+    return { w, h, data, text: { x1: 43, y1: 55, x2: 83, y2: 160 } };
+  };
+  for (const blob of [false, true]) {
+    const { w, h, data, text } = scene(blob);
+    let calls = 0;
+    const result = await clean({ data, width: w, height: h }, [{ text, free: false }], { bubbles: [{ x1: 30, y1: 20, x2: 170, y2: 180 }], texts: [text], ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => { calls++; return new Uint8Array(j.rgb.length).fill(255); } } });
+    expect(await result.finished).toEqual([true]);
+    const px = (x: number, y: number) => data[(y * w + x) * 4]!;
+    expect(px(50, 90)).toBe(255); // lettering erased
+    expect(result.cleaned[0]!.erased).toBe(true);
+    if (!blob) { expect(calls).toBe(0); for (let y = 62; y < 135; y += 6) expect(px(35, y)).toBe(0); } // flecks stay, the net never runs
+    else expect(px(37, 142)).toBe(255); // the blob is repainted
+  }
+});

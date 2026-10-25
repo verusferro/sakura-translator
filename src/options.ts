@@ -3,6 +3,7 @@
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
 import { FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
+import type { MangaStatus } from "./manga-ocr";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
 const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
@@ -94,6 +95,34 @@ $("show").onclick = () => { key.type = key.type === "password" ? "text" : "passw
 $("fallback").onchange = () => { s.fallback = $("fallback").checked; commit(); };
 $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
 
+// --- quality: the background page downloads a model when its switch turns on (settings change) and reports under the `jocr` key
+let jocr: MangaStatus | undefined;
+function showJocr() {
+  const el = $("jocr-status"), on = s.betterJapaneseOcr;
+  const mb = (n: number) => (n / 1e6).toFixed(0);
+  const text = jocr?.state === "ready" ? "Downloaded; sessions load when a bubble needs them and are released after a minute idle."
+    : jocr?.state === "downloading" ? `Downloading ${mb(jocr.done)} of ${mb(jocr.total)} MB…`
+    : jocr?.state === "removed" ? (on ? "Starting the download…" : "Downloaded model removed.")
+    : jocr?.state === "error" ? `Download failed: ${jocr.error}. Switch it off and on to try again.`
+    : on ? "Starting the download…" : "";
+  el.textContent = text;
+  el.hidden = !text || (!on && jocr?.state !== "ready" && jocr?.state !== "removed");
+  el.classList.toggle("bad", jocr?.state === "error");
+}
+$("jocr").onchange = () => { s.betterJapaneseOcr = $("jocr").checked; if (s.betterJapaneseOcr && jocr?.state === "error") jocr = undefined; showJocr(); commit(); };
+$("erase").onchange = () => { s.betterErase = $("erase").checked; if (s.betterErase && erase?.state === "error") erase = undefined; showErase(); commit(); };
+// the background writes `erase` when a LaMa or glyph-model download fails or its files were removed (switch off)
+type EraseStatus = { state: "removed" } | { state: "error"; error: string };
+let erase: EraseStatus | undefined;
+function showErase() {
+  const el = $("erase-status"), on = s.betterErase;
+  const text = erase?.state === "error" ? (on ? `Download failed: ${erase.error}. Switch it off and on to try again.` : "")
+    : erase?.state === "removed" && !on ? "Downloaded models removed." : "";
+  el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle("bad", erase?.state === "error" && on);
+}
+
 // --- display: one radio per font, each previewed in its own face (a <select> can't style its options on Android)
 document.head.append(Object.assign(document.createElement("style"), {
   textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
@@ -152,9 +181,15 @@ async function load() {
     $("site-hint").textContent = "Translate manhwa on every page of this site.";
     enabled.disabled = false;
   }
-  const data = await browser.storage.local.get(enabledKey ? ["settings", enabledKey, errorKey!] : ["settings"]);
+  const data = await browser.storage.local.get(enabledKey ? ["settings", "jocr", "erase", enabledKey, errorKey!] : ["settings", "jocr", "erase"]);
   s = normalize(data.settings);
   $("fallback").checked = s.fallback;
+  $("jocr").checked = s.betterJapaneseOcr;
+  $("erase").checked = s.betterErase;
+  jocr = data.jocr as MangaStatus | undefined;
+  showJocr();
+  erase = data.erase as EraseStatus | undefined;
+  showErase();
   await renderFonts();
   render();
   if (enabledKey) { enabled.checked = data[enabledKey] === true; showError(String(data[errorKey!] || "")); }
@@ -172,4 +207,6 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
   if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
   if (changes.chatgpt || changes.chatgptSignedIn || changes.chatgptLoginError) void refreshChatgpt();
+  if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
+  if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
 });

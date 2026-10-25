@@ -4,7 +4,7 @@ import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
 import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
 import { DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
-import { hiddenAhead, newOwner, nextReader, readerImage } from "./reader";
+import { aheadLabel, hiddenAhead, newOwner, nextReader, readerImage } from "./reader";
 
 type State = "working" | "done" | "error";
 let state = new WeakMap<HTMLImageElement, State>();
@@ -31,7 +31,7 @@ style.textContent = `
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
-.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006}
+.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums}
 .tl-bar button.tl-on{background:#c2185bdd}
 `;
 
@@ -48,7 +48,8 @@ function paint() {
   autoBtn.className = auto && !paused ? "tl-on" : "";
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
-  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : busy ? `TL … ${done}` : `TL ✓ ${done}`;
+  const ahead = aheadLabel(aheadReady, aheadTarget);
+  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : busy ? `TL … ${done}${ahead}` : `TL ✓ ${done}${ahead}`;
   autoBtn.title = lastError || (paused ? "Resume translation on this page" : "Pause translation on this page");
   autoBtn.setAttribute("aria-pressed", String(auto && !paused));
   origBtn.classList.toggle("tl-on", original);
@@ -169,7 +170,7 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): 
   return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
 }
 
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; stroke: boolean; at: (size: number) => Layout | null };
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null };
 // how far above the chapter's typical size a unit may go, by kind (default 1.5)
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
@@ -217,7 +218,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
     // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%
     else if (tall || shared) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06);
-    if (narrowDialogue) text = englishBreaks(text);
+    if (!u.chat) text = englishBreaks(text); // a last resort: `layoutAt` breaks a word only where no stack of whole words fits
     const at = (r: Region) => (s: number) => {
       const pad = effectShare(u) * s, room = r.bottom - r.top;
       // Limit the available height before breaking lines: rejecting the preferred stack afterward can discard a
@@ -258,18 +259,22 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     const size = Math.min(...(group.get(i) ?? [i]).map((j) => { const o = items[j]!; return o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }));
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
     const lay = u.chat ? fit : narrowDialogue ? (size < fit.size ? at(size) ?? fit : fit) : settle(at, size, tall || shared ? 9000 : undefined) ?? fit;
-    return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, stroke, at };
+    return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
   });
-  // cramped pages: a block never overprints an earlier one, the later one shrinks instead
+  // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down
+  // past it while it stays in its area, the way English runs longer than the Japanese it replaces; otherwise the later
+  // block shrinks.
   const rect = (p: Placed) => {
     const pad = effectShare(p.u) * p.lay.size, x = p.u.chat ? p.cx : p.cx - p.lay.w / 2;
     return [x - pad, p.cy - p.lay.h / 2 - pad, x + p.lay.w + pad, p.cy + p.lay.h / 2 + pad] as const;
   };
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
   for (let i = 0; i < placed.length; i++) {
-    for (const [j, other] of placed.slice(0, i).entries()) {
-      if (group.get(i)?.includes(j)) continue; // parts of one balloon are disjoint
-      for (let p = placed[i]!, n = 0; n < 8 && !p.u.chat && clash(p, other); n++) p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
+    const p = placed[i]!;
+    for (let n = 0, other: Placed | undefined; n < 16 && !p.u.chat && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint
+      const dy = rect(other!)[3] - rect(p)[1];
+      if (!isBubble(p.u.kind) && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy;
+      else p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
     }
   }
   return { placed };
@@ -383,6 +388,9 @@ const small = new Set<string>();
 let readerFetch: AbortController | undefined, readerAttempt = "", readerOwner = "";
 const readerQueue: { src: string; page: string; owner: string }[] = [];
 const sentAhead = new Set<string>();
+// The pill's `n(m)`: of the m pages ahead of the reader, n have a translation reply (see refreshAhead). `chain` are the linked next pages walked so far.
+const chainLimit = 3, chain: string[] = [];
+let chainTarget = 0, aheadReady = 0, aheadTarget = 0, aheadBusy = false, settledAhead = "", settledReady = 0; // settledAhead: the look-ahead set whose pages each have a reply or failed for good at the last query (no more queries until it changes); settledReady: how many replied
 let readerSending = false, readerRetry = 0;
 function stopReader() {
   readerFetch?.abort();
@@ -392,6 +400,9 @@ function stopReader() {
   readerAttempt = "";
   sentAhead.clear();
   readerQueue.length = 0;
+  chain.length = 0;
+  settledAhead = "";
+  chainTarget = 0;
 }
 async function sendUpcoming() {
   if (readerSending || Date.now() < readerRetry) return;
@@ -427,6 +438,39 @@ function readAhead() {
   for (const src of ahead) if (!sentAhead.has(src)) { sentAhead.add(src); readerQueue.push({ src, page: currentPage, owner }); }
   void sendUpcoming();
 }
+/**
+ * Look-ahead shown in the pill. Ahead = a long strip's reading-sized images below the screen within the 8 screens translated ahead (ready = overlay present;
+ * unreadable ones are not counted); else a linked reader's next pages, up to `chainLimit` (ready = the background has the reply); else a single-page reader's
+ * `hiddenAhead` pages (same). A failed page is not ready. Where nothing is ahead the target is 0 and the pill shows no count.
+ */
+async function refreshAhead() {
+  if (aheadBusy) return;
+  aheadBusy = true;
+  try {
+    let target = 0, ready = 0, srcs: string[] = [];
+    if (auto && !paused && !document.hidden && !lastError) {
+      const below = [...document.images].filter((img) => {
+        const { top } = img.getBoundingClientRect();
+        return top >= innerHeight && top < innerHeight * 8 && state.get(img) !== "error" && pageSized(img);
+      });
+      if (below.length) { target = below.length; ready = below.filter((img) => layers.has(img)).length; }
+      else if (nextReader(document, currentPage)) { srcs = [...chain]; target = chainTarget; }
+      else { const shown = shownReader(); if (shown) target = (srcs = hiddenAhead(shown, document.images).map(srcOf)).length; }
+      const key = srcs.join("\n");
+      if (srcs.length && key === settledAhead) ready = settledReady;
+      else if (srcs.length) {
+        const states = (await browser.runtime.sendMessage({ type: "ready", srcs })) as ("ready" | "pending" | "failed")[];
+        ready = states.filter((s) => s === "ready").length;
+        // Settled: every page has its reply or failed for good. A page not yet sent (queued, or a hidden page the next look-ahead pass sends) is still to come.
+        const unsent = (s: string) => readerQueue.some((q) => q.src === s) || (!nextReader(document, currentPage) && !sentAhead.has(s));
+        settledAhead = srcs.length === target && !states.includes("pending") && !srcs.some(unsent) ? key : "";
+        settledReady = ready;
+      }
+    }
+    if (ready !== aheadReady || target !== aheadTarget) { aheadReady = ready; aheadTarget = target; paint(); }
+  } catch { /* the count stays as it was until the next tick */ }
+  finally { aheadBusy = false; }
+}
 async function pretranslateReader() {
   if (!nextReader(document, currentPage)) return readAhead();
   if (readerAttempt === currentPage) return;
@@ -436,9 +480,10 @@ async function pretranslateReader() {
   if (!next) return;
   const controller = new AbortController(), owner = newOwner();
   readerFetch = controller; readerOwner = owner;
+  chainTarget = chainLimit;
   const visited = new Set([page]);
   try {
-    for (let i = 0; i < 3 && next && !visited.has(next); i++) {
+    for (let i = 0; i < chainLimit && next && !visited.has(next); i++) {
       visited.add(next);
       const response = await fetch(next, { credentials: "same-origin", redirect: "error", signal: controller.signal });
       if (!response.ok || response.url !== next || !response.headers.get("content-type")?.includes("text/html")) return;
@@ -447,21 +492,24 @@ async function pretranslateReader() {
       if (!src || controller.signal.aborted || currentPage !== page || !auto || paused || document.hidden || lastError || candidates().length) return;
       // Do not wait for its provider: the next local analysis can overlap this page's network wait.
       readerQueue.push({ src, page: next, owner });
+      chain.push(src);
       void sendUpcoming();
       next = nextReader(doc, next);
     }
   } catch { /* Speculation never puts the visible page in an error state. */ }
-  finally { if (readerFetch === controller) readerFetch = undefined; }
+  finally { if (readerFetch === controller) { readerFetch = undefined; chainTarget = chain.length; } }
 }
 addEventListener("pagehide", stopReader);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopReader(); });
+/** Reading-sized and not a known placeholder: what the translator takes for a comic page. Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least ~600 px wide. */
+function pageSized(img: HTMLImageElement) {
+  const src = srcOf(img);
+  return /^https?:/.test(src) && !small.has(src) && img.clientWidth >= Math.min(400, document.documentElement.clientWidth * 0.6) && !(img.naturalWidth && img.naturalWidth < 400);
+}
 function candidates() {
-  const vw = document.documentElement.clientWidth;
   return [...document.images]
     .filter((img) => {
-      if ((state.has(img) && sources.get(img) === srcOf(img)) || !/^https?:/.test(srcOf(img)) || small.has(srcOf(img)) || img.clientWidth < Math.min(400, vw * 0.6)) return false;
-      // Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least ~600 px wide.
-      if (img.naturalWidth && img.naturalWidth < 400) return false;
+      if ((state.has(img) && sources.get(img) === srcOf(img)) || !pageSized(img)) return false;
       const { top, bottom } = img.getBoundingClientRect();
       // ~8 screens ahead keeps translation (6–17 s per image) in front of normal reading without chasing the far end
       return bottom > 0 && top < innerHeight * 8;
@@ -574,6 +622,7 @@ function tick() {
   }
   sync();
   place();
+  void refreshAhead();
   if (!auto || paused || document.hidden || lastError) return;
   // Pages translate in parallel in the background, with original-language context.
   for (const img of candidates().slice(0, Math.max(0, 4 - working.size))) void work(img);

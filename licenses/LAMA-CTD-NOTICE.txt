@@ -1,0 +1,12 @@
+Optional models of "Better erase over art" (downloaded on demand from Hugging Face, checked against a pinned SHA-256, never packaged in the extension)
+
+LaMa-manga inpainting (int8)
+  https://huggingface.co/Liiesl/lama-manga-onnx-quant  (lama-manga_int8.onnx, SHA-256 502ce98fbd8d030501040d4505daea0616003266f4eb82b1d27fd4fca5b55f4a, Apache-2.0)
+  <- https://huggingface.co/mayocream/lama-manga-onnx (Apache-2.0)
+  <- https://github.com/dreMaz/AnimeMangaInpainting (MIT): big-lama (https://github.com/advimman/lama, Apache-2.0) fine-tuned on manga/anime images.
+  The extension declares the input height and width symbolic in memory before loading; the weights are not changed.
+
+comic-text-detector (text segmentation head)
+  https://huggingface.co/mayocream/comic-text-detector-onnx  (comic-text-detector.onnx, SHA-256 1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f, listed there as Apache-2.0)
+  Original: https://github.com/dmMaze/comic-text-detector (GPL-3.0 in the upstream repository: check that this use is compatible before publishing).
+  The extension keeps only the nodes that compute the `seg` output, in memory; the weights are not changed.

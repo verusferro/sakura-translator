@@ -49,6 +49,10 @@ export type Settings = {
   fallback: boolean;
   /** lettering font (read by the content script) */
   font: FontId;
+  /** opt-in: re-read weakly recognized vertical Japanese bubbles with manga-ocr (a 117 MB model downloaded on first use, see manga-ocr.ts) */
+  betterJapaneseOcr: boolean;
+  /** opt-in: erase text over art with LaMa (a ~60 MB model downloaded on first use) instead of AOT */
+  betterErase: boolean;
   /** `key` is unused for chatgpt: its tokens come from "Sign in with ChatGPT" and live under the `chatgpt` storage key */
   providers: Record<ProviderId, ProviderConfig>;
   /** the REV these settings were normalized under */
@@ -111,6 +115,8 @@ export const DEFAULTS: Settings = {
     openrouter: { key: baked.orKey, model: model("openrouter") },
     runinfra: { key: "", model: model("runinfra") },
   },
+  betterJapaneseOcr: false,
+  betterErase: false,
   rev: REV,
 };
 
@@ -145,6 +151,8 @@ export function normalize(saved: unknown): Settings {
     // ALL CAPS (Official look without it); false was just the old default, so it takes the new one
     font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
     providers,
+    betterJapaneseOcr: typeof s.betterJapaneseOcr === "boolean" ? s.betterJapaneseOcr : DEFAULTS.betterJapaneseOcr,
+    betterErase: typeof s.betterErase === "boolean" ? s.betterErase : DEFAULTS.betterErase,
     rev: REV,
   };
 }
@@ -154,6 +162,7 @@ const tagged = (id: ProviderId, s: Settings): string => (id === "openrouter" && 
 export const modelTag = (s: Settings) => JSON.stringify([
   s.provider, tagged(s.provider, s), s.fallback,
   ...(s.fallback ? PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => [id, tagged(id, s)]) : []),
+  ...(s.betterJapaneseOcr ? ["manga-ocr"] : []), // different source text → different translation; OFF keeps the tag (and every cached page) unchanged
 ]);
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.

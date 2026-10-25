@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cjkLine, pickLang, type Reading } from "../src/ocr";
+import { barGlyph, cjkLine, pickLang, type Reading } from "../src/ocr";
 import { series } from "../src/series";
 
 test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
@@ -16,6 +16,17 @@ test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
   expect(probe({ text: "한", score: 0.7 }, { text: "あ", score: 0.98 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "あ♥", score: 1.2, min: 0.3 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "", score: 0 }, { text: "V", score: 0.99 })).toBe("");
+});
+
+test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {
+  expect(barGlyph("ようこそ", "♥")).toBe("ー");
+  expect(barGlyph("ボックス", "")).toBe("ー");
+  expect(barGlyph("君", "お")).toBe("ー");
+  expect(barGlyph("", "３")).toBe("１");
+  expect(barGlyph("", "3")).toBe("1");
+  expect(barGlyph("", "名")).toBe("一");
+  expect(barGlyph("１０", "０")).toBe("１");
+  expect(barGlyph("１", "")).toBe("一");
 });
 
 test("single-page readers share context without mixing works", () => {

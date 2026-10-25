@@ -1,7 +1,7 @@
 // Take the translated lettering off the page. Speech bubbles get their whole flat interior painted in one colour; text on
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
-import { inpaint, type Inpainter } from "./inpaint";
+import { inpaint, type Inpainter, type Route } from "./inpaint";
 import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, interiorSpans, maskRing, paint, paintPlane, ringStats, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
@@ -18,7 +18,7 @@ export type Job = { text: Box; free: boolean; ruby?: Box[] };
  */
 export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; style?: LetterStyle; rejected?: string };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
-type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb };
+type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb; route?: Route };
 
 /** Pixels a patch extends past what was painted, copied unchanged: the browser smooths the page image when it scales it,
  * which bleeds the hidden 253s under a patch edge into the visible pixels beside it as a faint outline of its rectangle. */
@@ -87,6 +87,32 @@ const fringe = (a: Mask, b: Mask, r: number): Mask => {
       return v && x >= 0 && y >= 0 && x < b.w && y < b.h && near.m[at] && !b.m[at] ? 1 : 0;
     }),
   };
+};
+/**
+ * `a` (a part of `whole`, same rectangle) without its flecks: the 8-connected pieces of `whole` that are at most 2 px thick
+ * (no 3×3 block of set pixels) and lie further than `r` px from every set pixel of `anchor` lose their pixels of `a`.
+ */
+const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
+  const near = dilate(anchor, r), seen = new Uint8Array(whole.m.length), m = a.m.slice();
+  for (let p0 = 0; p0 < whole.m.length; p0++) {
+    if (!whole.m[p0] || seen[p0]) continue;
+    const piece = [p0];
+    seen[p0] = 1;
+    for (let i = 0; i < piece.length; i++) {
+      const x = piece[i]! % whole.w, y = (piece[i]! - x) / whole.w;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const q = (y + dy) * whole.w + x + dx;
+        if (x + dx >= 0 && x + dx < whole.w && y + dy >= 0 && y + dy < whole.h && whole.m[q] && !seen[q]) { seen[q] = 1; piece.push(q); }
+      }
+    }
+    const solid = piece.some((q) => {
+      const x = q % whole.w, y = (q - x) / whole.w;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (x + dx < 0 || x + dx >= whole.w || y + dy < 0 || y + dy >= whole.h || !whole.m[q + dy * whole.w + dx]) return false;
+      return true;
+    });
+    if (!solid && !piece.some((q) => near.m[q])) for (const q of piece) m[q] = 0;
+  }
+  return { ...a, m };
 };
 /**
  * Erases lettering from `img` in place, a job at a time. `plan` analyses a job on the page as it is now, so plan every
@@ -160,7 +186,15 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
       const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
       out.interior = interiorSpans(interior.mask, clip, centre(text)[0]) ?? undefined;
       // lettering just past the fill (poking out through the outline) is erased like free text; art further out stays
-      if (rest) rest = fringe(rest, interior.mask, 3);
+      // ...but not flecks: ink just past the fill that is at most 2 px thick and touches none of the lettering inside it (a
+      // speck of the outline's antialiasing, its broken inner ring) is the bubble's own outline; repainting it changes nothing
+      if (rest) {
+        const inside = { ...g!.mask, m: g!.mask.m.map((v, p) => {
+          const x = g!.mask.x + (p % g!.mask.w) - interior.mask.x, y = g!.mask.y + ((p / g!.mask.w) | 0) - interior.mask.y;
+          return v && x >= 0 && y >= 0 && x < interior.mask.w && y < interior.mask.h && interior.mask.m[y * interior.mask.w + x] ? 1 : 0;
+        }) };
+        rest = unfleck(fringe(rest, interior.mask, 3), g!.mask, inside, 3);
+      }
     }
     if (rest && rest.m.reduce((a, v) => a + v, 0) >= (interior ? 8 : 1)) {
       // Scale expansion to the lettering's height (≈0.5–1 stroke width, 1–4 px), and inside a rejected bubble keep a
@@ -200,7 +234,7 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
       out.box = { x1: Math.max(0, b.x1 - SEAM), y1: Math.max(0, b.y1 - SEAM), x2: Math.min(W, b.x2 + SEAM), y2: Math.min(H, b.y2 + SEAM) };
     }
     if (art) out.pending = true;
-    return { out, padded, fills, planes, art, snap };
+    return { out, padded, fills, planes, art, snap, route: art ? { text, free: job.free, interior: !!interior } : undefined };
   };
   const plan = (job: Job): Plan => {
     const t = performance.now();
@@ -217,14 +251,15 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
   // later. It never rejects: per plan, false = the net failed on its crops (the caller must preserve the original, not
   // draw English); one plan's failure leaves the others' repaint in place.
   const finish = async (plans: Plan[]): Promise<boolean[]> => {
-    const arts: Mask[] = [], id = new Map<Plan, number>();
-    for (const p of plans) if (p.art) { id.set(p, arts.length); arts.push(p.art); }
+    const arts: Mask[] = [], routes: Route[] = [], id = new Map<Plan, number>();
+    for (const p of plans) if (p.art) { id.set(p, arts.length); arts.push(p.art); routes.push(p.route!); }
     log(`clean: ${plans.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => p.out.rejected).length} kept original; analyse+paint ${Math.round(spent)} ms`);
     if (!arts.length || !net) return plans.map(() => true);
     const t = performance.now();
     try {
-      const { crops, failed, errors } = await inpaint(data, W, H, arts, net);
+      const { crops, lama, failed, errors, fell } = await inpaint(data, W, H, arts, net, routes);
       for (const e of errors) log(`inpaint failed: ${e}`);
+      for (const f of fell) log(`inpaint: ${f}`);
       const ok = (p: Plan) => !p.art || !failed.has(id.get(p)!);
       // The net returns the flat surface it repaints as 252-254 instead of 255: pixels within 3 levels of that surface go back to it
       for (const p of plans) if (p.art && p.snap && ok(p)) {
@@ -235,7 +270,7 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
           if (Math.abs(data[i]! - c[0]) <= 3 && Math.abs(data[i + 1]! - c[1]) <= 3 && Math.abs(data[i + 2]! - c[2]) <= 3) { data[i] = c[0]; data[i + 1] = c[1]; data[i + 2] = c[2]; }
         }
       }
-      log(`inpainted ${arts.length - failed.size} of ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
+      log(`inpainted ${arts.length - failed.size} of ${arts.length} masks in ${crops} crops${lama ? ` (${lama} by LaMa)` : ""}, ${Math.round(performance.now() - t)} ms`);
       return plans.map(ok);
     } catch (e) {
       log(`inpaint failed: ${e}`);

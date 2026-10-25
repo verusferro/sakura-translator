@@ -61,3 +61,5 @@ export function hiddenAhead(shown: HTMLImageElement, images: Iterable<HTMLImageE
   }
   return ahead;
 }
+/** The pill's look-ahead part: `(ready)` pages ahead already have a translation reply; no page ahead (target 0), no bracket. */
+export const aheadLabel = (ready: number, target: number) => (target ? `(${ready})` : "");

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { hiddenAhead, newOwner, nextReader, readerImage } from "../src/reader";
+import { aheadLabel, hiddenAhead, newOwner, nextReader, readerImage } from "../src/reader";
 import { queue } from "../src/queue";
 
 const doc = (links: string[], images = ["https://images.example/2.png"]) => ({
@@ -112,6 +112,24 @@ test("look-ahead keeps page order: a hidden page still loading ends the list ins
   expect(urls(shown, [shown, p(2, false), p(3), p(4), p(5)])).toEqual([]);
   expect(urls(shown, [shown, p(2), p(3), p(4, false), p(5)])).toEqual(["2.png", "3.png"]);
   expect(urls(shown, [shown, p(2), p(3), p(4), p(5, false)])).toEqual(["2.png", "3.png", "4.png"]);
+});
+
+test("the pill's look-ahead count drops by one when the reader turns a page and recovers once the newly needed page is translated", () => {
+  const box = el(), pages = [1, 2, 3, 4, 5, 6].map((n) => page(box, n, n === 1 ? { clientWidth: 900, clientHeight: 1200 } : {}));
+  const replied = new Set<string>();
+  const pill = (at: number) => { // page `at` is the shown one: the others are hidden, as on a reader that flips by toggling display
+    pages.forEach((p, i) => { p.clientWidth = p.clientHeight = i === at ? 900 : 0; });
+    const ahead = hiddenAhead(pages[at] as unknown as HTMLImageElement, pages as unknown as HTMLImageElement[]).map((i) => i.src);
+    return aheadLabel(ahead.filter((s) => replied.has(s)).length, ahead.length);
+  };
+  expect(pill(0)).toBe("(0)");
+  for (const n of [2, 3, 4]) replied.add(`https://cdn.example/${n}.png`);
+  expect(pill(0)).toBe("(3)");
+  expect(pill(1)).toBe("(2)"); // page 2 is shown: 3 and 4 are ready, 5 is not
+  replied.add("https://cdn.example/5.png");
+  expect(pill(1)).toBe("(3)");
+  expect(pill(4)).toBe("(0)"); // only page 6 is left ahead and it is not translated yet
+  expect(pill(5)).toBe(""); // the last page: nothing ahead, no bracket
 });
 
 test("owner ids work on plain-http pages, where crypto.randomUUID does not exist (secure contexts only)", () => {

@@ -616,10 +616,18 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | 
  * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
  */
 export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = 25): { mask: Mask; color: Rgb } | null {
-  return flatInterior(px, w, h, bubble, texts, others, tol);
+  // An outline with gaps (dotted, sketchy, a broken corner) lets the flood out into the panel. When the flood leaked, try
+  // again with the outline thickened by 1-3 more px (closing gaps up to 2×gap px wide); every check still has to pass.
+  const leak = { leaked: false };
+  for (let gap = 1; gap <= 4; gap++) {
+    leak.leaked = false;
+    const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak);
+    if (found || !leak.leaked) return found;
+  }
+  return null;
 }
 
-function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false): { mask: Mask; color: Rgb } | null {
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }): { mask: Mask; color: Rgb } | null {
   const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   if (cw < 16 || ch < 16) return null;
@@ -647,11 +655,12 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { let v = 1; for (let k = -r; k <= r && v; k++) v = get(t, x, y + k); o[y * cw + x] = v; }
     return o;
   };
-  // within `t` of the bubble colour, and not touching a pixel beyond it: a 1 px gap in the outline stays shut
+  // within `t` of the bubble colour, and not within `gap` px of a pixel beyond it: a gap in the outline of up to 2×gap px
+  // stays shut (the flooded region is then grown back by gap-1 px, within the colour, to the outline)
   const flood = (t: number) => {
     const m = new Uint8Array(n), stack = new Int32Array(n), near = new Uint8Array(n);
     for (let p = 0; p < n; p++) near[p] = +(Math.abs(rgb[p * 3]! - bg[0]) <= t && Math.abs(rgb[p * 3 + 1]! - bg[1]) <= t && Math.abs(rgb[p * 3 + 2]! - bg[2]) <= t);
-    const ok = erode(near, 1, 1);
+    const ok = erode(near, gap, 1);
     let sp = 0;
     const add = (p: number) => { if (!m[p] && ok[p]) { m[p] = 1; stack[sp++] = p; } };
     // seeds from the middle of each box: a box poking past a curved outline must not seed the panel outside
@@ -666,19 +675,95 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
       if (p >= cw) add(p - cw);
       if (p < n - cw) add(p + cw);
     }
+    for (let k = 1; k < gap; k++) {
+      const grown = m.slice();
+      for (let p = 0; p < n; p++) {
+        if (m[p] || !near[p]) continue;
+        const x = p % cw;
+        if ((x > 0 && m[p - 1]) || (x < cw - 1 && m[p + 1]) || (p >= cw && m[p - cw]) || (p < n - cw && m[p + cw])) grown[p] = 1;
+      }
+      m.set(grown);
+    }
     return m;
   };
   const count = (m: Uint8Array) => m.reduce((a, v) => a + v, 0);
-  const reach = flood(tol), shut = holes(reach, cw, ch);
+  // Lettering that overlaps a thick stroke of art is joined to the outside, so the flood-and-holes interior leaves it.
+  // Art is the ink that a disc fits in that the lettering's own strokes hardly do (smallest radius leaving ≤10% of the
+  // glyph ink) and that runs on out of the lettering boxes. Any other dark ink inside a lettering box is lettering, unless it
+  // runs on thin out of the box (an outline); its fringe goes with it.
+  const detach = (shut: Uint8Array) => {
+    const dark = shut.map((_, p) => +(Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol));
+    const inBox = (x: number, y: number) => ts.some((t) => x >= t.x1 && x < t.x2 && y >= t.y1 && y < t.y2);
+    if (!dark.some((v, p) => v && !shut[p] && inBox(p % cw, (p / cw) | 0))) return shut;
+    const glyph = dark.map((v, p) => v & shut[p]!), total = count(glyph);
+    if (!total) return shut;
+    // disc erosion (all of the disc set) or dilation (any of it); beyond the crop counts as unset
+    const morph = (m: Uint8Array, r: number, all: boolean) => {
+      const disc: number[][] = [], out = new Uint8Array(n), on = (x: number, y: number) => x >= 0 && x < cw && y >= 0 && y < ch;
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r) disc.push([dx, dy]);
+      for (let p = 0; p < n; p++) {
+        if (!m[p]) continue;
+        const x = p % cw, y = (p - x) / cw;
+        if (all) out[p] = +disc.every(([dx, dy]) => on(x + dx!, y + dy!) && m[p + dy! * cw + dx!]);
+        else for (const [dx, dy] of disc) if (on(x + dx!, y + dy!)) out[p + dy! * cw + dx!] = 1;
+      }
+      return out;
+    };
+    let r = 1;
+    while (r < 8 && count(morph(glyph, r, true)) > total * 0.1) r++;
+    // connected pieces of `m` (8-connected: diagonal strokes), each a list of pixels
+    const pieces = (m: Uint8Array) => {
+      const seen = new Uint8Array(n), out: number[][] = [];
+      for (let p0 = 0; p0 < n; p0++) {
+        if (!m[p0] || seen[p0]) continue;
+        const comp = [p0];
+        seen[p0] = 1;
+        for (let i = 0; i < comp.length; i++) {
+          const x = comp[i]! % cw, y = (comp[i]! - x) / cw;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const q = (y + dy) * cw + x + dx;
+            if (x + dx >= 0 && x + dx < cw && y + dy >= 0 && y + dy < ch && m[q] && !seen[q]) { seen[q] = 1; comp.push(q); }
+          }
+        }
+        out.push(comp);
+      }
+      return out;
+    };
+    const opened = morph(morph(dark, r, true), r, false), core = new Uint8Array(n);
+    for (const comp of pieces(opened)) if (comp.some((p) => !inBox(p % cw, (p / cw) | 0))) for (const p of comp) core[p] = 1;
+    const art = morph(core, 1, false).map((v, p) => v & dark[p]!);
+    const cand = dark.map((v, p) => +(v && !shut[p] && !art[p] && inBox(p % cw, (p / cw) | 0))), take = new Uint8Array(n);
+    for (const comp of pieces(cand)) {
+      const runsOn = comp.some((p) => {
+        const x = p % cw, y = (p - x) / cw;
+        return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => {
+          const nx = x + dx!, ny = y + dy!;
+          return nx < 0 || ny < 0 || nx >= cw || ny >= ch || (dark[ny * cw + nx] && !art[ny * cw + nx] && !inBox(nx, ny));
+        });
+      });
+      if (!runsOn) for (const p of comp) take[p] = 1;
+    }
+    const taken = morph(take, 2, false);
+    return shut.map((v, p) => v | (taken[p]! & (1 - art[p]!)));
+  };
+  const reach = flood(tol), shut = detach(holes(reach, cw, ch));
+  const bx = inCrop({ x1: bubble.x1 - 2, y1: bubble.y1 - 2, x2: bubble.x2 + 2, y2: bubble.y2 + 2 }), os = others.map((o) => inCrop({ x1: o.x1 - 2, y1: o.y1 - 2, x2: o.x2 + 2, y2: o.y2 + 2 }));
+  const hit = (b: Box, x: number, y: number) => x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2;
   // Caption boundaries can have less than 70 levels of contrast; their strict rectangular/flatness checks below
   // provide the shape evidence, while a modestly looser flood still rejects shading within that shape.
-  const loose = count(holes(flood(rectangle ? tol + 10 : 70), cw, ch)), area = count(shut);
-  if (loose > area * 1.2) return null;
+  // A balloon's own box (and its joined neighbours') is where a gradient or soft edge shows as more interior; a soft or
+  // dotted outline lets the loose flood out into the panel beyond it while the strict one stays shut, and that extra is
+  // not shading (what the strict flood paints beyond the box is bounded below).
+  const looseShut = holes(flood(rectangle ? tol + 10 : 70), cw, ch);
+  let loose = 0, area = 0;
+  for (let p = 0; p < n; p++) {
+    const x = p % cw, y = (p - x) / cw;
+    if (rectangle || hit(bx, x, y) || os.some((o) => hit(o, x, y))) { loose += looseShut[p]!; area += shut[p]!; }
+  }
+  if (loose > area * 1.2) { if (leak) leak.leaked = true; return null; }
   // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
   // is a gap in the outline, and the panel outside would be painted (with the outline's faint stretches, closed in
   // between, painted over too)
-  const bx = inCrop({ x1: bubble.x1 - 2, y1: bubble.y1 - 2, x2: bubble.x2 + 2, y2: bubble.y2 + 2 }), os = others.map((o) => inCrop({ x1: o.x1 - 2, y1: o.y1 - 2, x2: o.x2 + 2, y2: o.y2 + 2 }));
-  const hit = (b: Box, x: number, y: number) => x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2;
   let beyond = 0, left = 0;
   for (let p = 0; p < n; p++) {
     if (!shut[p]) continue;
@@ -688,6 +773,7 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
   let inkPixels = 0;
   for (let p = 0; p < n; p++) if (inner[p] && Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol) inkPixels++;
+  if (!rectangle && beyond > box * 0.12 && leak) leak.leaked = true;
   if ((!rectangle && (beyond > box * 0.12 || left < box * 0.25 || left > box * 1.1)) || inkPixels > area * 0.35) return null;
   if (rectangle) {
     const b = bounds({ x: x1, y: y1, w: cw, h: ch, m: inner });
@@ -706,7 +792,11 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // text-free evidence only: lettering and its glow (pink/black halos pass the flood tolerance) are not the background
   const sample = erode(reach, 2), idx: number[] = [];
   const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - 6 && x < t.x2 + 6 && y >= t.y1 - 6 && y < t.y2 + 6);
-  for (let p = 0; p < n; p++) if (sample[p] && !nearText(p % cw, Math.floor(p / cw))) idx.push(((y1 + Math.floor(p / cw)) * w + x1 + p % cw) * 4);
+  const at = (p: number) => ((y1 + Math.floor(p / cw)) * w + x1 + p % cw) * 4;
+  for (let p = 0; p < n; p++) if (sample[p] && !nearText(p % cw, Math.floor(p / cw))) idx.push(at(p));
+  // lettering that fills its bubble leaves no text-free margin: take the flood 3 px clear of any ink instead (the same
+  // flatness test still has to pass, so a glow around the lettering fails it)
+  if (idx.length < 32) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
   const color = flatSurface(px, w, idx, bubble);
   return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : null;
 }

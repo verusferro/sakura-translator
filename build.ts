@@ -4,7 +4,7 @@
 import { cp, mkdir, rm, exists } from "node:fs/promises";
 import { FACES } from "./src/settings";
 
-const out = "dist";
+const out = process.env.OUT_DIR ?? "dist"; // OUT_DIR: parallel test builds; release builds use dist
 await rm(out, { recursive: true, force: true });
 await mkdir(`${out}/ort`, { recursive: true });
 
@@ -16,7 +16,7 @@ const define = { __BAKED_KEYS__: JSON.stringify(baked), __WILD_WORDS__: JSON.str
 
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic
-const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
+const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/manga-ocr-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
 const rest = await Bun.build({ entrypoints: ["src/content.ts", "src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
 for (const r of [bg, rest]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
 
@@ -76,7 +76,7 @@ for (const { file } of Object.values(FACES)) {
   await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 }
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
-for (const f of ["AOT-MODIFIED-MIT.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["AOT-MODIFIED-MIT.txt", "LAMA-CTD-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("src/options.html", `${out}/options.html`);
 await cp("icons", `${out}/icons`, { recursive: true });

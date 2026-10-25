@@ -110,6 +110,14 @@
     <h2>Display</h2>
     <div id="fonts" role="radiogroup" aria-label="Lettering font"></div>
   </section>
-  <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
+
+  <section class="card">
+    <h2>Quality</h2>
+    <label class="switch"><span><b>Better Japanese OCR</b><small>Downloads 117 MB once, slower, uses more memory. Re-reads vertical Japanese bubbles the default reader is unsure of.</small></span><input id="jocr" type="checkbox" role="switch" /></label>
+    <p class="hint" id="jocr-status" role="status" hidden></p>
+    <label class="switch sep"><span><b>Better erase over art</b><small>Downloads up to ~155 MB once (about 60 MB now, about 95 MB more the first time a see-through caption needs it), slower clean-up, more memory.</small></span><input id="erase" type="checkbox" role="switch" /></label>
+    <p class="hint" id="erase-status" role="status" hidden>Downloaded models removed.</p>
+  </section>
+  <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Better erase model notice</a>. Better Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
 </main>
 <script src="options.js"></script>

@@ -9,13 +9,13 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
+import { downloadManga, escalator, loadManga, MANGA_FILES, mangaReady, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
+import { cachedModel, hasModel, removeModels, type ModelFile } from "./models";
+import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
+import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 45; // OCR results (hearts, ruby, retries), erase and unit shape changed: older cached pages are stale.
-// Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
-// SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
-// starts `eager` workers up front and grows to `size` only while every worker is busy.
-type Slot = { worker: Worker; busy: number; pending: Map<number, { resolve(r: never): void; reject(e: Error): void }> };
+const CACHE_VERSION = 46; // OCR column split/deskew, prompt and glossary rules, crop margin, erase and layout changed: older cached pages are stale.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -25,63 +25,133 @@ const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm
   ortWasm = undefined; // a later translation may retry a failed load
   throw new Error("ORT wasm compilation failed", { cause });
 }));
-type Boot = [model: ArrayBuffer, wasm: WebAssembly.Module, init: object];
-/** `init`: what every worker is told at boot besides its model and the ORT module. */
-function pool(script: string, modelFile: string, size: number, init: () => Promise<object>, eager = size) {
-  let boot: Promise<Boot> | null = null, nextId = 0;
-  const slots: Slot[] = [];
-  const load = () => (boot ??= Promise.all([fetch(browser.runtime.getURL(modelFile)).then((r) => r.arrayBuffer()), compileOrt(), init()]).catch((e) => { boot = null; throw e; }));
-  const spawn = ([bytes, wasm, extra]: Boot): Slot => {
-    const slot: Slot = { worker: new Worker(browser.runtime.getURL(script), { type: "module" }), busy: 0, pending: new Map() };
-    slot.worker.onmessage = (e: MessageEvent<{ id: number; error?: string }>) => {
-      const p = slot.pending.get(e.data.id);
-      slot.pending.delete(e.data.id);
-      slot.busy--;
-      if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data as never);
-    };
-    // a worker that fails to load would leave every request waiting forever
-    slot.worker.onerror = (e) => { for (const p of slot.pending.values()) p.reject(new Error(`${script}: ${e.message}`)); slot.pending.clear(); };
-    const copy = bytes.slice(0);
-    try { slot.worker.postMessage({ model: new Uint8Array(copy), wasm, ...extra }, [copy]); }
-    catch (cause) { slot.worker.terminate(); throw new Error(`${script}: cannot share ORT WebAssembly.Module`, { cause }); }
-    slots.push(slot);
-    return slot;
-  };
-  const start = async (n = eager) => {
-    const loaded = await load();
-    while (slots.length < Math.max(1, n)) spawn(loaded);
-  };
-  const run = async <T>(msg: object, transfer: Transferable[]): Promise<T> => {
-    await start();
-    let slot = slots.reduce((a, b) => (b.busy < a.busy ? b : a));
-    if (slot.busy > 0 && slots.length < size) {
-      const loaded = await load();
-      if (slots.length < size) slot = spawn(loaded);
-    }
-    slot.busy++;
-    const id = nextId++, { promise, resolve, reject } = Promise.withResolvers<T>();
-    slot.pending.set(id, { resolve, reject });
-    slot.worker.postMessage({ id, ...msg }, transfer);
-    return promise;
-  };
-  return { start, run };
-}
+const host: PoolHost = {
+  worker: (script) => new Worker(browser.runtime.getURL(script), { type: "module" }),
+  packaged: (path) => fetch(browser.runtime.getURL(path)).then((r) => r.arrayBuffer()),
+  ort: compileOrt,
+};
+const pool = (...args: DropFirst<Parameters<typeof createPool>>) => createPool(host, ...args);
+type DropFirst<T extends unknown[]> = T extends [unknown, ...infer R] ? R : never;
 // Detection and OCR: a page's tiles and bubbles run in parallel (one detector took 2.4–3 s per 2500 px page, one tile at
 // a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no faster on a 6-core CPU.
 // Keep six on 8-core Android too: fewer workers sacrifice warm parallelism. Shared code lowers measured Firefox RSS;
 // Firefox exposes cores but no deviceMemory, so do not invent a physical-RAM estimate from the core count.
 const WORKERS = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
 let lastLang: string | undefined; // last value written to storage "lang"
+// A detector/OCR run that never settles blocks its worker for good (ORT's one run at a time), and with it the page and the analyses queue.
+// ponytail: 60 s is a guess, about 10x the slowest phone run seen (a 2500 px tile, 4-6 s); lower it once hang timings are measured. A restart
+// costs a model boot (~1-4 s), so a too-short deadline only slows pages; the first job on a fresh worker waits for that boot inside the deadline.
+const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
-const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }));
+const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby }) => ({ text, ruby }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak }) => ({ text, ruby, ...(weak ? { weak } : {}) }));
+// Opt-in Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads once, never in a page's way: at startup or when the switch turns on
+// (a failed download is not retried until the switch is turned off and on again). Its sessions live in a dedicated worker that the first
+// weakly read bubble opens and that is terminated after a minute without one. Switched off, nothing below runs but a settings check.
+let mangaJob: Promise<void> | undefined, mangaFailed = false, mangaOn = false, mangaShown = 0;
+const mangaStatus = (s: MangaStatus) => {
+  if (s.state === "downloading" && Date.now() - mangaShown < 250) return; // progress at 4 Hz at most
+  mangaShown = Date.now();
+  void browser.storage.local.set({ jocr: s });
+};
+function prepareManga() {
+  if (mangaFailed) return;
+  mangaJob ??= mangaReady().then((ok) => (ok ? mangaStatus({ state: "ready" }) : downloadManga(mangaStatus, () => mangaOn)))
+    .catch((e) => { mangaFailed = true; mangaStatus({ state: "error", error: String(e instanceof Error ? e.message : e) }); })
+    .finally(() => { mangaJob = undefined; });
+}
+const readManga = escalator(async () => {
+  if (!(await mangaReady())) { prepareManga(); throw new Error("the model is not downloaded yet"); }
+  const [model, wasm] = await Promise.all([loadManga(), compileOrt()]);
+  return openWorker({ script: browser.runtime.getURL("manga-ocr-worker.js"), wasmPaths: browser.runtime.getURL("ort/"), wasm, model });
+}, (m) => console.log(`[translator] ${m}`));
+let eraseOn = false;
+void browser.storage.local.get("settings").then(({ settings }) => { const s = normalize(settings); mangaOn = s.betterJapaneseOcr; eraseOn = s.betterErase; if (mangaOn) prepareManga(); if (eraseOn) downloadLama(); }).catch(() => undefined);
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.settings) return;
+  const { betterJapaneseOcr: on, betterErase: erase } = normalize(changes.settings.newValue);
+  if (on && !mangaOn) { mangaFailed = false; prepareManga(); }
+  // switching a feature off gives its downloaded model files back; switching it on downloads them again
+  if (!on && mangaOn) removeModels(MANGA_FILES).then(() => browser.storage.local.set({ jocr: { state: "removed" } satisfies MangaStatus })).catch((e) => console.warn("[translator] removing the manga-ocr model failed:", e));
+  mangaOn = on;
+  if (erase && !eraseOn) { void browser.storage.local.remove("erase"); downloadLama(); }
+  if (!erase && eraseOn) removeModels([LAMA_MODEL, SEG_MODEL]).then(() => browser.storage.local.set({ erase: { state: "removed" } })).catch((e) => console.warn("[translator] removing the erase models failed:", e));
+  eraseOn = erase;
+});
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
 const android = /Android/i.test(navigator.userAgent);
 const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", android ? 1 : 2, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0);
 const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
+// Opt-in "Better erase over art" (inpaint.ts): LaMa repaints the lettering over art that AOT smears, comic-text-detector's glyph mask
+// narrows see-through captions. Both models download once (models.ts), never in a page's way: LaMa when the switch turns on, the
+// glyph model on the first see-through caption; until a model is there its units use AOT / the pixel mask. Each runs in its own
+// worker (one, as the AOT session is already ~400 MB), terminated after a minute (glyphs: 20 s) without a job. A call that
+// fails or takes too long falls back (inpaint.ts), so switched off, or broken, nothing changes for a page.
+const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
+const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
+const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, 60_000);
+const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, 20_000);
+/** Why a model's download failed (until the switch is turned off and on: `downloadLama`); shown in the options page under `erase`. */
+const modelFailed = new Map<string, string>();
+/** Resolves when `f` is stored; else starts its download (once at a time) and rejects: its units use AOT / the pixel mask meanwhile. */
+async function present(f: ModelFile) {
+  if (await hasModel(f)) return;
+  const failed = modelFailed.get(f.name);
+  if (failed) throw new Error(failed);
+  cachedModel(f).catch((e) => {
+    const error = String(e instanceof Error ? e.message : e);
+    modelFailed.set(f.name, error);
+    console.warn(`[translator] ${f.name} download failed: ${error}`);
+    void browser.storage.local.set({ erase: { state: "error", error } });
+  });
+  throw new Error(`${f.name} model is not downloaded yet`);
+}
+/** `work`, or a rejection and a stopped pool after `ms` of running: a session stuck on a huge window must not hold the page. */
+const guarded = <T>(work: () => Promise<T>, stop: () => void, ms: number) => {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const t = setTimeout(() => { stop(); reject(new Error(`no answer in ${ms / 1000} s`)); }, ms);
+  work().then(resolve, reject).finally(() => clearTimeout(t));
+  return promise;
+};
+/** One job at a time per model, so `guarded` times a job from when it starts, not from when it was queued behind others. */
+const inOrder = () => {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(job: () => Promise<T>) => { const r = tail.then(job); tail = r.catch(() => undefined); return r; };
+};
+const lamaTurn = inOrder(), segTurn = inOrder();
+// Android: at most one big inpaint model (AOT, LaMa or glyph segmentation, 340-400 MB each) is resident. A job of one kind waits for
+// the others' jobs, stops their workers (they boot again on demand) and runs; the glyph model is released right after its last job.
+const active = { aot: 0, lama: 0, seg: 0 }, waiting: (() => void)[] = [];
+type Model = keyof typeof active;
+const stops: Record<Model, () => void> = { aot: inpainters.stop, lama: lamaWorkers.stop, seg: segWorkers.stop };
+async function resident<T>(kind: Model, job: () => Promise<T>): Promise<T> {
+  if (!android) return job();
+  const others = (Object.keys(active) as Model[]).filter((k) => k !== kind);
+  while (others.some((k) => active[k] > 0)) { const gate = Promise.withResolvers<void>(); waiting.push(gate.resolve); await gate.promise; }
+  for (const k of others) stops[k]();
+  active[kind]++;
+  try { return await job(); }
+  finally {
+    active[kind]--;
+    if (kind === "seg" && !active.seg) stops.seg();
+    for (const wake of waiting.splice(0)) wake();
+  }
+}
+/** The AOT worker boots ahead of need, except on Android while LaMa or glyph segmentation holds the memory. */
+const warmInpainter = () => { if (!(android && (active.lama || active.seg))) void inpainters.start(1, true).catch(() => undefined); };
+const betterInpaint: Env["inpaint"] = {
+  maxSide: inpaint.maxSide,
+  run: (job) => resident("aot", () => inpaint.run(job)),
+  lama: {
+    maxSide: android ? 384 : 512,
+    run: async (job) => { await present(LAMA_MODEL); return resident("lama", () => lamaTurn(() => guarded(() => lamaWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out), lamaWorkers.stop, 120_000))); },
+    seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segTurn(() => guarded(() => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out), segWorkers.stop, 30_000))); },
+  },
+};
+const downloadLama = () => { modelFailed.clear(); present(LAMA_MODEL).catch(() => undefined); };
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved
@@ -150,7 +220,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
         job.started = true;
         const ctx = await context();
         const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
-        void inpainters.start(1).catch(() => undefined);
+        warmInpainter();
         ctx.lang = a.lang;
         job.story.lang = a.lang;
         if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
@@ -208,16 +278,25 @@ const prefetchOwners = new Map<string, PrefetchOwner>();
 
 const loadSettings = async () => normalize((await browser.storage.local.get("settings")).settings);
 
+// The model tag `ready` queries answer for: read once, dropped when the settings change (the pill asks every second while pages are still translating).
+let readyTag: Promise<string> | undefined;
+browser.storage.onChanged.addListener((changes, area) => { if (area === "local" && changes.settings) readyTag = undefined; });
 const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
 type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
+/** Keys of images whose translation returned units (a page still inpainting counts): what the pill reports as pretranslated. */
+const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner };
 const translations = new Map<string, Translation>();
 let prefetching = 0;
+/** Images with a translate() call still running (any caller): what the pill's `ready` query calls pending; no reply and not in flight means failed. */
+type ReadyState = "ready" | "pending" | "failed";
+const inFlight = new Map<string, number>();
 async function translate(src: string, page: string, owner?: PrefetchOwner): Promise<TranslateReply> {
   if (!publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const ahead = owner !== undefined;
   let preparing = !ahead;
   if (preparing) foregroundPreparing++;
+  inFlight.set(src, (inFlight.get(src) ?? 0) + 1);
   try {
     const settings = await loadSettings();
     if (owner?.cancelled) return { error: "Prefetch cancelled" };
@@ -228,7 +307,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
       const sources = Promise.withResolvers<string[]>();
       const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner };
       job = entry;
-      entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).finally(() => entry.sourceReady([]));
+      entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).then((r) => { if ("units" in r) replied.add(key); return r; }).finally(() => entry.sourceReady([]));
       translations.set(key, entry);
       void entry.promise.then(async () => { await patchJobs.get(key); }).catch(() => undefined).finally(() => {
         if (translations.get(key) === entry) translations.delete(key);
@@ -295,7 +374,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
         return { error: settings.provider === "chatgpt" ? (await status()).signedIn
           ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
           : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
-      const env: Env = { detect, ocr, patch, inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const { units, patches } = await translateUrl(src, env, context, entry);
@@ -320,6 +399,8 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
   } catch (e) { return { error: String(e instanceof Error ? e.message : e) }; }
   finally {
     if (preparing) { foregroundPreparing--; analyses.wake(); upcomingDownloads.wake(); }
+    const left = inFlight.get(src)! - 1;
+    if (left) inFlight.set(src, left); else inFlight.delete(src);
   }
 }
 
@@ -347,7 +428,7 @@ async function patchesOf(key: string): Promise<PatchReply> {
 
 // the first inpainter loads when a site is enabled (~0.5 s, ~400 MB), so the first page that needs it doesn't wait for it
 browser.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && Object.entries(changes).some(([k, c]) => k.startsWith("site:") && c.newValue === true)) void inpainters.start(1).catch(() => undefined);
+  if (area === "local" && Object.entries(changes).some(([k, c]) => k.startsWith("site:") && c.newValue === true)) warmInpainter();
 });
 // the detector workers boot (~1 s wasm instantiate each, 4 s on slow cores) while an enabled site's tab is still loading,
 // not when its first image is picked up a second later
@@ -373,6 +454,7 @@ void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) =
 browser.runtime.onMessage.addListener((msg: Msg) => {
   if (msg.type === "translate") return translate(msg.src, msg.page);
   if (msg.type === "patches") return patchesOf(msg.key);
+  if (msg.type === "ready") return (readyTag ??= loadSettings().then(modelTag)).then((tag) => msg.srcs.map((src): ReadyState => replied.has(`tl${CACHE_VERSION}:${tag}:${src}`) ? "ready" : inFlight.has(src) ? "pending" : "failed"));
   if (msg.type === "prefetch") {
     // Three speculative pipelines overlap network waits; local analyses remain serial and foreground-first.
     if (prefetching >= 3) return Promise.resolve(false);

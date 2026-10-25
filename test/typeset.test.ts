@@ -167,7 +167,11 @@ test("short tall dialogue can form a readable stack with discretionary English b
     expect(broken).toContain("\u00ad");
     expect(broken.replaceAll("\u00ad", "")).toBe(`announcement${dash}`);
   }
-  for (const token of ["Setatoki", "S-s-sensei?", "well-known", "Huh?"]) expect(englishBreaks(token)).toBe(token);
+  for (const token of ["S-s-sensei?", "well-known", "Huh?", "Six", "SIX"]) expect(englishBreaks(token)).toBe(token);
+  // a capital marks a name, unless the word opens a sentence
+  expect(englishBreaks("Tell Setatoki now")).toBe("Tell Setatoki now");
+  expect(englishBreaks("Masturbation♥")).toContain("\u00ad");
+  expect(englishBreaks("Stop. Masturbation")).toContain("\u00ad");
   const wide = layoutAt(englishBreaks(text), m, rectRegion(0, 0, 500, 100), 20)!;
   expect(wide.lines).toEqual([text]); // discretionary marks do not alter text when no break is needed
 });
@@ -189,4 +193,35 @@ test("a reserved central block is fitted before choosing its line stack", () => 
   expect(block.cy - lay.h / 2).toBeGreaterThanOrEqual(block.top);
   expect(block.cy + lay.h / 2).toBeLessThanOrEqual(block.bottom);
   expect(lay.lines.join(" ")).toBe(text);
+});
+
+test("a word is cut only when no stack of whole words fits at 70% of the cut size", () => {
+  const box = rectRegion(0, 0, 100, 120);
+  const sized = (text: string) => largest((s) => layoutAt(englishBreaks(text), m, box, s), 6, 60)!;
+  // "permission" is 5 em: whole at size 20, against ~29 with a cut: whole words win
+  const whole = sized("Without permission");
+  expect(whole.cut).toBe(false);
+  expect(whole.lines).toEqual(["Without", "permission"]);
+  // "masturbation" is 6 em: whole at size 16.5, under 70% of the cut size, so the word breaks
+  const cut = sized("Stop masturbation");
+  expect(cut.cut).toBe(true);
+  expect(cut.lines.some((l) => l.endsWith("-"))).toBe(true);
+  expect(cut.lines.join("").replaceAll("-", "")).toBe("Stopmasturbation");
+  // at one size the whole-word stack wins whenever it exists
+  expect(layoutAt(englishBreaks("Without permission"), m, box, 18)?.cut).toBe(false);
+});
+
+test("a short word is never split, however narrow the box", () => {
+  const narrow = rectRegion(0, 0, 20, 600);
+  for (const word of ["SIX", "S-IX", "Six", "Hmph", "Stop"]) {
+    const lay = largest((s) => layoutAt(englishBreaks(word), m, narrow, s), 6, 40);
+    expect(lay?.lines ?? [word]).toEqual([word]);
+  }
+});
+
+test("an em dash is a break point and adds no hyphen", () => {
+  const lay = layoutAt("finished—imperial ejaculation", m, rectRegion(0, 0, 130, 300), 20)!;
+  expect(lay.lines.join("")).toBe("finished—imperialejaculation");
+  expect(lay.lines.some((l) => l.endsWith("—"))).toBe(true);
+  expect(lay.cut).toBe(false);
 });

@@ -16,6 +16,7 @@ beforeAll(async () => {
 });
 
 function background(saved: Record<string, unknown> = {}, keysApi = true) {
+  const changed: ((c: Record<string, unknown>, area: string) => void)[] = [];
   const data = structuredClone(saved), counts: Record<number, { ocr: number; provider: number; inpaint: number }> = {};
   const gates = new Map<string, PromiseWithResolvers<void>>(), previous: Record<number, string[]> = {};
   const failures = new Set<number>();
@@ -71,11 +72,12 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
         ...(keysApi ? { getKeys: async () => Object.keys(data) } : {}),
         set: async (values: Record<string, unknown>) => { Object.assign(data, structuredClone(values)); },
         remove: async (keys: string | string[]) => { for (const k of [keys].flat()) delete data[k]; },
-      }, onChanged: { addListener() {} } }, tabs: { onUpdated: { addListener() {} } },
+      }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } }, tabs: { onUpdated: { addListener() {} } },
     },
   });
   const send = (m: Msg) => listener(m);
   return { data, counts, previous, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send,
+    changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
     translate: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>,
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
     hold: (stage: string, id: number) => { gates.set(`${stage}:${id}`, Promise.withResolvers<void>()); },
@@ -154,6 +156,23 @@ test("an undecodable image fails only itself, a provider failure still fails the
   expect("image" in provider).toBe(false);
   await flush(); // let the failed single-flight release
   expect("units" in await b.translate(8)).toBe(true); // the page itself still translates
+});
+
+test("ready: a page counts once its translation returned units, for the current settings only; a failed page never does", async () => {
+  const b = background();
+  const ready = (...ids: number[]) => b.send({ type: "ready", srcs: ids.map((id) => `https://images.test/${id}`) });
+  b.hold("provider", 2); b.failures.add(3);
+  await b.prefetch(2); await b.prefetch(3); await b.prefetch(4);
+  await until(() => !!b.counts[4]?.provider);
+  await flush();
+  expect(await ready(2, 3, 4)).toEqual(["pending", "failed", "ready"]); // 2 still waits for its provider, 3 failed for good (no reply, nothing running: the pill stops asking), 4 replied
+  b.release("provider", 2);
+  let states = await ready(2, 3, 4);
+  for (let i = 0; i < 100 && states[0] !== "ready"; i++) { await flush(); states = await ready(2, 3, 4); }
+  expect(states).toEqual(["ready", "failed", "ready"]);
+  b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "other-model" } } };
+  b.changed("settings"); // the cached model tag is dropped only by the storage change
+  expect(await ready(2, 4)).toEqual(["failed", "failed"]); // replies belong to the old model and nothing runs for the new one
 });
 
 test("pause cancels queued local work, foreground navigation can retry it, and speculative failures do not poison normal translation", async () => {

@@ -4,11 +4,16 @@
 import { hyphenateSync } from "hyphen/en-us";
 
 /** Discretionary English breaks, never names, stutters or existing compounds. Keep at least three letters at either end.
- * Seven-letter words break only where the dictionary allows; the balanced emergency cut is for words of eight or more. */
+ * Seven-letter words break only where the dictionary allows; the balanced emergency cut is for words of eight or more.
+ * A capital marks a name unless the word opens a sentence ("Masturbation" is a word, "Katsuragi" mid-sentence a name).
+ * These are only offered: `layoutAt` breaks a word only when no stack of whole words fits. */
 export function englishBreaks(text: string): string {
+  let opens = true;
   return text.split(/(\s+)/).map((token) => {
-    const match = /^([a-z]{7,})([-.,!?…—–]*)$/.exec(token);
-    if (!match) return token;
+    const open = opens;
+    if (token.trim()) opens = /[.!?…♥]["'”’)]*$/.test(token);
+    const match = /^([A-Za-z][a-z]{6,})([^\p{L}\s]*)$/u.exec(token);
+    if (!match || (!open && /^[A-Z]/.test(token))) return token;
     const word = match[1]!;
     let result = "", letters = 0;
     for (const ch of hyphenateSync(word)) {
@@ -25,8 +30,8 @@ export function englishBreaks(text: string): string {
  * ink covers image rows y0..y1 (0 when the shape has no room there). A measured interior (`spanRegion`) can also say
  * where its midline runs over some rows (`mid`) and give the same shape with the lines' common axis moved (`axis`). */
 export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region };
-/** `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. */
-export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number };
+/** `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is broken. */
+export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean };
 export type Measure = (word: string) => number;
 export type Metrics = { measure: Measure; space: number; lh: number };
 
@@ -205,12 +210,17 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
   return { ends, cost: prev[n]! };
 }
 
-/** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. */
+/** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. Whole words first: a
+ * discretionary dash (see `englishBreaks`) is used only where no stack of whole words fits this size (`Layout.cut`). */
 export function layoutAt(text: string, m: Metrics, r: Region, size: number): Layout | null {
+  return stack(text.replace(/\u00ad/g, ""), m, r, size) ?? (text.includes("\u00ad") ? stack(text, m, r, size) : null);
+}
+
+function stack(text: string, m: Metrics, r: Region, size: number): Layout | null {
   const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash
   for (const word of text.trim().split(/\s+/).filter(Boolean)) {
-    // Existing compound/name hyphens are safe breaks, but a stutter's one-letter prefix stays attached.
-    const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").split(/([\u00ad\u200b])/);
+    // Existing compound/name hyphens and dashes are safe breaks, but a stutter's one-letter prefix stays attached.
+    const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").replace(/([—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/);
     for (let i = 0; i < parts.length; i += 2) { words.push(parts[i]!); joined.push(i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); }
   }
   if (!words.length) return null;
@@ -239,7 +249,7 @@ export function layoutAt(text: string, m: Metrics, r: Region, size: number): Lay
     // a line costs a little (a one-word-per-line stack isn't free); a block shaped like the room (a wide oval takes a
     // squat stack, a tall box a tall one) beats a wide two-liner on a big bubble
     const cost = res.cost + 100 * L + 300 * Math.log(width / (L * line) / roomAspect) ** 2;
-    if (!best || cost < best.cost) best = { size, lines, w: width, h: L * line, cost };
+    if (!best || cost < best.cost) best = { size, lines, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1) };
   }
   return best;
 }
@@ -261,8 +271,7 @@ export function layoutChat(text: string, m: Metrics, r: Region, size: number): L
   return lines.length && h <= r.bottom - r.top && width <= limit ? { size, lines, w: width, h, cost: 0 } : null;
 }
 
-/** Largest size in [min, max] at which `at` fits (feasibility is monotone in size), or null if even `min` doesn't. */
-export function largest(at: (size: number) => Layout | null, min: number, max: number): Layout | null {
+const search = (at: (size: number) => Layout | null, min: number, max: number): Layout | null => {
   const top = at(max);
   if (top) return top;
   let ok = at(min);
@@ -272,6 +281,14 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
     if (l) { ok = l; lo = mid; } else hi = mid;
   }
   return ok;
+};
+
+/** Largest size in [min, max] at which `at` fits (feasibility is monotone in size), or null if even `min` doesn't. Where
+ * that takes a cut word, whole words win if they fit at 70% of that size or more: a hyphen is for words that can't fit. */
+export function largest(at: (size: number) => Layout | null, min: number, max: number): Layout | null {
+  const cut = search(at, min, max);
+  if (!cut?.cut) return cut;
+  return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, Math.max(min, cut.size * 0.7), cut.size) ?? cut;
 }
 
 /** The layout near `size`: a slightly smaller size can break into much better lines (a one-word middle line at the

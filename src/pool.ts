@@ -1,0 +1,92 @@
+// Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
+// SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
+// starts `eager` workers up front and grows to `size` only while every worker is busy.
+type Slot = { worker: Worker; busy: number; timer?: ReturnType<typeof setTimeout>; pending: Map<number, { resolve(r: never): void; reject(e: Error): void }> };
+type Boot = [model: ArrayBuffer, wasm: WebAssembly.Module, init: object];
+/** What a pool needs from its host (the extension's background page; a test passes fakes). */
+export type PoolHost = {
+  /** a module worker running `script` */
+  worker(script: string): Worker;
+  /** the bytes of a model file packaged in the extension */
+  packaged(path: string): Promise<ArrayBuffer>;
+  /** the compiled ORT wasm, shared by every worker */
+  ort(): Promise<WebAssembly.Module>;
+};
+
+/**
+ * `init`: what every worker is told at boot besides its model and the ORT module. `modelFile`: a path in the extension, or a
+ * function that reads the model (a downloaded one). `idleMs`: terminate the workers after that long without a job and forget
+ * the model bytes (the next job boots again); the boot message then moves the model to the worker instead of copying it.
+ * `deadlineMs`: a worker that has jobs but answers none for that long is dead (a never-settling ORT run blocks every job behind it
+ * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. The
+ * clock restarts whenever the worker answers, so it measures the running job, not the queue behind it.
+ * `stop` terminates the workers, rejects their pending jobs and invalidates every boot still loading: a job that was waiting for
+ * such a boot is rejected (its caller decides whether to ask again), never restarted, and a prewarm just gives up.
+ */
+export function createPool(host: PoolHost, script: string, modelFile: string | (() => Promise<ArrayBuffer>), size: number, init: () => Promise<object>, eager = size, idleMs = 0, deadlineMs = 0) {
+  let boot: Promise<Boot> | null = null, nextId = 0, epoch = 0, idle: ReturnType<typeof setTimeout> | undefined;
+  const slots: Slot[] = [];
+  const model = () => (typeof modelFile === "string" ? host.packaged(modelFile) : modelFile());
+  const load = () => (boot ??= Promise.all([model(), host.ort(), init()]).catch((e) => { boot = null; throw e; }));
+  const stop = () => {
+    epoch++;
+    for (const s of slots.splice(0)) { clearTimeout(s.timer); s.worker.terminate(); for (const p of s.pending.values()) p.reject(new Error(`${script} stopped`)); }
+    boot = null;
+  };
+  const watch = (slot: Slot) => {
+    clearTimeout(slot.timer);
+    if (!deadlineMs || !slot.busy) return;
+    slot.timer = setTimeout(() => {
+      const at = slots.indexOf(slot);
+      if (at >= 0) slots.splice(at, 1);
+      slot.worker.terminate();
+      for (const p of slot.pending.values()) p.reject(new Error(`${script}: no answer in ${deadlineMs / 1000} s, worker restarted`));
+      slot.pending.clear();
+    }, deadlineMs);
+  };
+  const rest = () => { clearTimeout(idle); if (idleMs) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs); };
+  const spawn = ([bytes, wasm, extra]: Boot): Slot => {
+    const slot: Slot = { worker: host.worker(script), busy: 0, pending: new Map() };
+    slot.worker.onmessage = (e: MessageEvent<{ id: number; error?: string }>) => {
+      const p = slot.pending.get(e.data.id);
+      slot.pending.delete(e.data.id);
+      slot.busy--;
+      watch(slot);
+      rest();
+      if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data as never);
+    };
+    // a worker that fails to load would leave every request waiting forever
+    slot.worker.onerror = (e) => { for (const p of slot.pending.values()) p.reject(new Error(`${script}: ${e.message}`)); slot.pending.clear(); };
+    const copy = idleMs ? bytes : bytes.slice(0);
+    try { slot.worker.postMessage({ model: new Uint8Array(copy), wasm, ...extra }, [copy]); }
+    catch (cause) { slot.worker.terminate(); throw new Error(`${script}: cannot share ORT WebAssembly.Module`, { cause }); }
+    slots.push(slot);
+    return slot;
+  };
+  const start = async (n = eager, prewarm = false): Promise<void> => {
+    if (slots.length >= Math.max(1, n)) return;
+    const gen = epoch, loaded = await load();
+    if (gen !== epoch) { if (prewarm) return; throw new Error(`${script} stopped while loading`); }
+    while (slots.length < Math.max(1, n)) spawn(loaded);
+    if (idleMs) boot = null;
+    rest();
+  };
+  const run = async <T>(msg: object, transfer: Transferable[]): Promise<T> => {
+    await start();
+    clearTimeout(idle);
+    if (!slots.length) throw new Error(`${script} stopped`); // stopped between the boot and here
+    let slot = slots.reduce((a, b) => (b.busy < a.busy ? b : a));
+    if (slot.busy > 0 && slots.length < size) {
+      const gen = epoch, loaded = await load();
+      if (gen !== epoch) throw new Error(`${script} stopped while loading`);
+      if (slots.length < size) slot = spawn(loaded);
+    }
+    slot.busy++;
+    if (slot.busy === 1) watch(slot); // a busy worker's clock already runs
+    const id = nextId++, { promise, resolve, reject } = Promise.withResolvers<T>();
+    slot.pending.set(id, { resolve, reject });
+    slot.worker.postMessage({ id, ...msg }, transfer);
+    return promise;
+  };
+  return { start, run, stop };
+}

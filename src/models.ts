@@ -1,0 +1,103 @@
+// Optional models that are not packaged in the XPI: downloaded once on demand from a pinned URL, checked against a pinned
+// SHA-256 and kept in this extension's IndexedDB (survives restarts; `unlimitedStorage` lifts the quota).
+export type ModelFile = { name: string; url: string; sha256: string; size: number };
+/** Where verified bytes live. Default: IndexedDB; tests pass a Map-backed one. */
+export type Store = { has(key: string): Promise<boolean>; get(key: string): Promise<Uint8Array | undefined>; put(key: string, bytes: Uint8Array): Promise<void>; delete(key: string): Promise<void> };
+
+const db = () => new Promise<IDBDatabase>((ok, bad) => {
+  const r = indexedDB.open("models", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("files");
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => bad(r.error);
+});
+/** Blobs: the browser keeps them as files instead of cloning 100 MB into the database. */
+export const idbStore: Store = {
+  async has(key) {
+    const d = await db();
+    try { return (await new Promise<number>((ok, bad) => { const r = d.transaction("files").objectStore("files").count(key); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); })) > 0; }
+    finally { d.close(); }
+  },
+  async get(key) {
+    const d = await db();
+    try {
+      const v = await new Promise<unknown>((ok, bad) => { const r = d.transaction("files").objectStore("files").get(key); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); });
+      return v instanceof Blob ? new Uint8Array(await v.arrayBuffer()) : undefined;
+    } finally { d.close(); }
+  },
+  async delete(key) {
+    const d = await db();
+    try {
+      await new Promise<void>((ok, bad) => {
+        const t = d.transaction("files", "readwrite");
+        t.objectStore("files").delete(key);
+        t.oncomplete = () => ok();
+        t.onerror = t.onabort = () => bad(t.error);
+      });
+    } finally { d.close(); }
+  },
+  async put(key, bytes) {
+    const d = await db();
+    try {
+      await new Promise<void>((ok, bad) => {
+        const t = d.transaction("files", "readwrite");
+        t.objectStore("files").put(new Blob([bytes as BlobPart]), key);
+        t.oncomplete = () => ok();
+        t.onerror = t.onabort = () => bad(t.error);
+      });
+    } finally { d.close(); }
+  },
+};
+
+// the key carries the pinned hash: changing a pin never serves older bytes
+const keyOf = (f: ModelFile) => `${f.name}@${f.sha256}`;
+const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+const inflight = new Map<string, Promise<Uint8Array>>();
+
+/** True when `f` is already stored (no download, bytes not read into memory by the caller). */
+export async function hasModel(f: ModelFile, store: Store = idbStore): Promise<boolean> {
+  return store.has(keyOf(f));
+}
+
+/**
+ * The verified bytes of `f`: from the store, else downloaded (`onProgress(bytesDone)`), SHA-256 checked and stored. A wrong size, a
+ * wrong hash or a network/HTTP failure rejects and stores nothing. Concurrent calls for one file share one download.
+ */
+export function cachedModel(f: ModelFile, onProgress?: (done: number) => void, store: Store = idbStore): Promise<Uint8Array> {
+  const key = keyOf(f);
+  let job = inflight.get(key);
+  if (!job) {
+    job = (async () => {
+      const have = await store.get(key);
+      if (have?.byteLength === f.size) return have;
+      const r = await fetch(f.url);
+      if (!r.ok || !r.body) throw new Error(`${f.name}: HTTP ${r.status}`);
+      const bytes = new Uint8Array(f.size);
+      let n = 0;
+      const reader = r.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (n + value.length > f.size) { void reader.cancel(); throw new Error(`${f.name}: larger than the expected ${f.size} bytes`); }
+        bytes.set(value, n);
+        n += value.length;
+        onProgress?.(n);
+      }
+      if (n !== f.size) throw new Error(`${f.name}: ${n} bytes, expected ${f.size}`);
+      const got = hex(await crypto.subtle.digest("SHA-256", bytes));
+      if (got !== f.sha256) throw new Error(`${f.name}: sha256 ${got}, expected ${f.sha256}`);
+      await store.put(key, bytes);
+      return bytes;
+    })().finally(() => inflight.delete(key));
+    inflight.set(key, job);
+  }
+  return job;
+}
+
+/** Deletes the stored bytes of each file (switching its feature off gives the space back; switching on downloads again). A download of
+ * one of them that is still running is waited for first, so it cannot store the file after this returns. */
+export async function removeModels(files: ModelFile[], store: Store = idbStore): Promise<void> {
+  for (const f of files) {
+    await inflight.get(keyOf(f))?.catch(() => undefined);
+    await store.delete(keyOf(f));
+  }
+}

@@ -640,6 +640,98 @@ test("a server that ignores stream still answers", async () => {
   });
 });
 
+// a sentence spread over boxes that each lack a sentence end is a run; an empty member takes half of the one above it
+test("run members are marked, and a member left empty after the redo takes the second half of the member above", async () => {
+  const bodies: { items: { id: number; run?: number }[]; redo?: string[] }[] = [];
+  const reply = JSON.stringify({ items: [{ id: 1, kind: "narration", en: "One two three four five six", same_as: null }, { id: 2, kind: "narration", en: "", same_as: null }, { id: 3, kind: "narration", en: "", same_as: null }] });
+  await withNetwork({ "api.cline.bot": (c) => { bodies.push(JSON.parse(c.body.messages[1].content)); return completion(reply); } }, async () => {
+    const units = await (await page(config("clinepass", { clinepass: "k" }))).translate(fresh());
+    expect(bodies[0]!.items.map((i) => i.run)).toEqual([1, 1, 1]); // OCR "안녕하세요" never ends a sentence
+    expect(bodies[1]!.redo!.join()).toContain("empty #2");
+    expect(units.map((u) => u.en)).toEqual(["One two three", "four", "five six"]);
+  });
+});
+
+test("a box whose text ends its sentence closes the run, and the next box starts none", async () => {
+  const bodies: { items: { id: number; run?: number }[] }[] = [];
+  const env: Env = { settings: config("clinepass", { clinepass: "k" }), detect: threeLines, log() {}, patch: async () => "AA==", ocr: async () => ({ text: "안녕하세요.", ruby: [] }) };
+  await withNetwork({ "api.cline.bot": (c) => { bodies.push(JSON.parse(c.body.messages[1].content)); return completion(JSON.stringify({ items: [1, 2, 3].map((id) => ({ id, kind: "narration", en: "Hi.", same_as: null })) })); } }, async () => {
+    await (await analyzeImage(env, stacked())).translate(fresh());
+    expect(bodies[0]!.items.map((i) => i.run)).toEqual([undefined, undefined, undefined]);
+  });
+});
+
+// runs are for caption boxes: a rectangular frame joins one, an elliptical balloon never does, and nor does a fragment under 4 letters
+test("runs span rectangular caption boxes only, never round balloons or short fragments", async () => {
+  const boxes = [[60, 60, 300, 200], [60, 300, 300, 440]], texts = [[100, 100, 240, 160], [100, 340, 240, 400]];
+  const draw = (ellipse: boolean): Img => {
+    const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4).fill(40);
+    for (const [x1, y1, x2, y2] of boxes as number[][]) for (let y = y1!; y < y2!; y++) for (let x = x1!; x < x2!; x++) {
+      const nx = (x - (x1! + x2!) / 2) / ((x2! - x1!) / 2), ny = (y - (y1! + y2!) / 2) / ((y2! - y1!) / 2);
+      if (!ellipse || nx * nx + ny * ny <= 1) data.fill(255, (y * width + x) * 4, (y * width + x) * 4 + 3);
+    }
+    return { data, width, height };
+  };
+  const detect = async () => ({ labels: [0, 1, 0, 1], scores: [0.9, 0.9, 0.9, 0.9], boxes: [...boxes[0]!, ...texts[0]!, ...boxes[1]!, ...texts[1]!] });
+  const runs = async (img: Img, text = "안녕하세요") => {
+    let seen: { items: { run?: number }[] } | undefined;
+    const env: Env = { settings: config("clinepass", { clinepass: "k" }), detect, log() {}, patch: async () => "AA==", ocr: async () => ({ text, ruby: [] }) };
+    await withNetwork({ "api.cline.bot": (c) => { seen = JSON.parse(c.body.messages[1].content); return completion(JSON.stringify({ items: [1, 2].map((id) => ({ id, kind: "narration", en: "Hi", same_as: null })) })); } }, async () => { await (await analyzeImage(env, img)).translate(fresh()); });
+    return seen!.items.map((i) => i.run);
+  };
+  expect(await runs(draw(false))).toEqual([1, 1]);
+  expect(await runs(draw(true))).toEqual([undefined, undefined]);
+  expect(await runs(draw(false), "안녕")).toEqual([undefined, undefined]);
+});
+
+// same_as joins consecutive continuation lines of ONE block; any other linked box would keep its Japanese
+test("a same_as that is not a continuation is retried with the defect named, and every box keeps its own English", async () => {
+  const bodies: { redo?: string[] }[] = [];
+  const answers = [
+    [{ id: 1, en: "A sentence", same_as: null }, { id: 2, en: "", same_as: 1 }, { id: 3, en: "", same_as: 1 }],
+    [{ id: 1, en: "A sentence", same_as: null }, { id: 2, en: "", same_as: 1 }, { id: 3, en: "Elsewhere", same_as: null }],
+  ];
+  await withNetwork({ "api.cline.bot": (c) => { bodies.push(JSON.parse(c.body.messages[1].content)); return completion(JSON.stringify({ items: answers[bodies.length - 1]!.map((i) => ({ ...i, kind: "speech" })) })); } }, async () => {
+    const units = await (await page(config("clinepass", { clinepass: "k" }))).translate(fresh());
+    expect(units.map((u) => u.en)).toEqual(["A sentence", "Elsewhere"]);
+    expect(bodies[0]!.redo).toBeUndefined();
+    expect(bodies[1]!.redo!.join()).toContain("same_as #3->#1");
+  });
+});
+
+test("a dialogue bubble with CJK letters is never left empty, but a bubble of stray marks may be noise", async () => {
+  const env = (text: string): Env => ({ settings: config("clinepass", { clinepass: "k" }), detect: inBubble, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? `japanese\n${text}` : text, ruby: [] }) });
+  const answer = (kind: string, en: string) => completion(JSON.stringify({ items: [{ id: 1, kind, en, same_as: null }] }));
+  let calls = 0;
+  await withNetwork({ "api.cline.bot": () => answer(++calls === 1 ? "noise" : "speech", calls === 1 ? "" : "Ngh♥") }, async () => {
+    const units = await (await analyzeImage(env("ッ♥"), image())).translate(fresh());
+    expect(units.map((u) => u.en)).toEqual(["Ngh♥"]);
+    expect(calls).toBe(2);
+  });
+  calls = 0;
+  await withNetwork({ "api.cline.bot": () => { calls++; return answer("noise", ""); } }, async () => {
+    expect(await (await analyzeImage(env("%"), image())).translate(fresh())).toEqual([]);
+    expect(calls).toBe(1);
+  });
+});
+
+// A name read once from garbled OCR is how invented names ("Sam", a misread kanji pair) reached the series glossary.
+test("glossary names need two separate source occurrences, or to be known already", async () => {
+  const add = (glossary_add: Record<string, string>) => completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hi", same_as: null }], glossary_add }));
+  const env = (text: string): Env => ({ settings: config("clinepass", { clinepass: "k" }), detect: freeText, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? `korean\n${text}` : text, ruby: [] }) });
+  const run = (glossary_add: Record<string, string>, ctx: Context, text = "박철수 안녕") =>
+    withNetwork({ "api.cline.bot": () => add(glossary_add) }, async () => { await (await analyzeImage(env(text), image())).translate(ctx); });
+  const once: Context = { previous: [], glossary: {} };
+  await run({ "박철수": "Park Cheol-su", Sam: "Sam" }, once); // one occurrence; a romanized key is no source text at all
+  expect(once.glossary).toEqual({});
+  const seen: Context = { previous: ["박 철수는 어디?"], glossary: {} }; // earlier page wrote it too (OCR may break the line inside the name)
+  await run({ "박철수": "Park Cheol-su", Sam: "Sam" }, seen);
+  expect(seen.glossary).toEqual({ "박철수": "Park Cheol-su" });
+  const known: Context = { previous: [], glossary: { "박철수": "Park" } };
+  await run({ "박철수": "Park Cheol-su", "constructor": "x" }, known, "안녕");
+  expect(known.glossary).toEqual({ "박철수": "Park Cheol-su" });
+});
+
 // A free vertical CJK column is one detector box that already spans its whole column. Growing it by rows (the step for
 // horizontal lines) walked it up over the dark art above (a blurred figure beside a column on a book page), which
 // then counted as lettering to erase and moved the English up off the column.

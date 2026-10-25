@@ -53,7 +53,7 @@ export interface Env {
 type B = [number, number, number, number];
 type Det = { box: B; cls: number; score: number }; // cls 0 bubble, 1 text_bubble, 2 text_free
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. */
-type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean };
+type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean; caption?: boolean };
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
 
 const overlap = (a: B, b: B) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
@@ -130,30 +130,77 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
   return kept;
 }
 
-async function translate(env: Env, parts: Part[], ctx: Context): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
+/** Kinds that get no lettering. A bubble holds dialogue even when it is a lone sound ("아!", "아흣♥"): only a drawn sfx is junk. */
+const blank = (kind: string, free: boolean) => kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && free);
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+/**
+ * A rectangular frame (a caption box) fills its detector box into the corners; an elliptical balloon leaves them to the
+ * panel (an ellipse covers at most π/4 of its box), and a tilted frame leaves them too. True when all four corner
+ * squares are mostly the box's median luminance.
+ */
+const boxy = (px: Uint8Array | Uint8ClampedArray, W: number, b: B) => {
+  const [x1, y1, x2, y2] = b.map(Math.round) as B, side = Math.min(x2 - x1, y2 - y1), s = Math.max(2, Math.round(0.1 * side)), gap = Math.max(3, Math.round(0.06 * side));
+  const lum = (x: number, y: number) => { const i = (y * W + x) * 4; return (px[i]! + px[i + 1]! + px[i + 2]!) / 3; };
+  if (side < 12) return false;
+  const inner: number[] = [];
+  for (let y = y1 + gap; y < y2 - gap; y += 3) for (let x = x1 + gap; x < x2 - gap; x += 3) inner.push(lum(x, y));
+  const bg = inner.sort((a, c) => a - c)[inner.length >> 1]!;
+  return [[x1 + gap, y1 + gap], [x2 - gap - s, y1 + gap], [x1 + gap, y2 - gap - s], [x2 - gap - s, y2 - gap - s]].every(([cx, cy]) => {
+    let near = 0;
+    for (let y = cy!; y < cy! + s; y++) for (let x = cx!; x < cx! + s; x++) near += +(Math.abs(lum(x, y) - bg) <= 40);
+    return near >= 0.9 * s * s;
+  });
+};
+/**
+ * Runs: consecutive caption/narration boxes (rectangular frames or free text on a flat surface; never balloons, never
+ * fragments under 4 letters) in reading order whose src does not end a sentence flow into the next one, so a sentence
+ * spread over several boxes is translated and split as one. Maps item id → id of the run's first item; singletons absent.
+ */
+const runsOf = (parts: Part[]) => {
+  const run: Record<number, number> = {};
+  let q: Part | undefined;
+  for (const p of parts) {
+    if (!p.caption || (p.src.match(/\p{L}/gu) ?? []).length < 4) continue;
+    if (q && q.free === p.free && !/[。．.!?！？…‥」』"”~～♥♡]\s*$/u.test(q.src)) run[p.id] = run[q.id] ??= q.id;
+    q = p;
+  }
+  return run;
+};
+/**
+ * A new glossary name is believed only when it is written in two separate source blocks (this page's non-chat text plus
+ * the earlier pages' lines). One garbled occurrence is how invented names entered the series glossary and then biased
+ * every later page; a real name recurs, and the translator proposes it again once it is in `previous`.
+ */
+const attested = (key: string, previous: string[], parts: Part[]) => {
+  const flat = (s: string) => s.toLowerCase().replace(/\s+/g, ""), k = flat(key);
+  return !!k && [...previous, ...parts.filter((p) => p.kind !== "chat").map((p) => p.src)].filter((s) => flat(s).includes(k)).length >= 2;
+};
+
+async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = []): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
   const system = `You translate manga and webtoon text (Korean, Japanese, Chinese including simplified/traditional, or Spanish) into natural, concise English, like a good scanlation.
-- Sentence case, never ALL CAPS. Preserve names and address terms, including unnie/eonni, hyung/hyeong, noona/nuna, oppa, sunbae, senpai and honorific suffixes (-ssi, -san, -kun, -chan, -sama). Never replace an uncertain address term with a guessed name, referent or exclamation. Keep its source spelling when the story does not establish a referent; genuine exclamations still translate normally.
+- Sentence case, never ALL CAPS (interjections excepted). Preserve names and address terms, including unnie/eonni, hyung/hyeong, noona/nuna, oppa, sunbae, senpai and honorific suffixes (-ssi, -san, -kun, -chan, -sama). Never replace an uncertain address term with a guessed name, referent or exclamation. Keep its source spelling when the story does not establish a referent; genuine exclamations still translate normally.
 - Japanese manga/book dialogue: preserve each speaker's register (rough, teasing, hesitant, formal) consistently. Sentence-final particles express attitude, not extra literal words; avoid stiff literal syntax and invented subjects. Translate meaningful onomatopoeia spoken inside bubbles naturally; drawn sound effects outside bubbles remain sfx. Read vertical columns top-to-bottom, right-to-left (OCR has already ordered them).
 - Chinese names normally use pinyin, surname first, unless the glossary or a Japanese work's established names indicate otherwise. Chinese book scanlations may retain Japanese names/honorifics: preserve that setting, not an invented Chinese relocation. Do not invent explanatory translation notes or missing story details.
 - Chat messages: one message per line (separate lines with \n). Keep usernames, @handles and emotes unchanged; translate only the message.
 - Never add chat usernames, handles, groups, sites, or credits to the glossary.
 - Narration must be especially concise so it fits the original line.
 - Keep it short enough to fit the original space.
-- Moans, gasps and other interjections, in any language (아, 앗, 아앙, 하앙, 흐읏, 헉, 크윽, あっ, んっ, はぁ, ¡HAAANG!, ¡HNNG!…), become English interjections (Ah, Ahn, Hah, Ngh, Gasp, Ugh…), never words and never romanized syllables ("Yah-hae Aeng", "Haing", "Ovulhign" are wrong); keep ♥ and ~. Only meaningless sounds are gasps: short names and address terms are not exclamations just because they have a few syllables or punctuation. Real words stay words: 아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining".
-- Laughs and giggles in any language (JUJU, JAJA, JEJE, JIJI, ㅋㅋ, ㅎㅎ, ふふ, ははは, ひひ) become English ("JUJU ♥" → "Hehe ♥", "JAJA" → "Haha", ㅋㅋ → "Heh heh"), never the original letters, and inside a bubble they are speech, never noise; keep ♥ and ~.
-- Output English, romanizing Korean and Japanese names of people and places when their reading is supported by the source or glossary (김민수 → Kim Min-su, 田中 → Tanaka; Japanese family name first). If a name's reading is uncertain, preserve its original source lettering rather than inventing a spelling. A word is a name only if the glossary or the story uses it as one; never turn an ordinary word into a name. Do not treat an OCR-corrupted name as an ordinary phrase or silently assign a plausible different name.
+- Moans, gasps, laughs and other voiced sounds, in any language (아앙, 흐읏, 헉, あっ, んっ, はぁ, ¡HNNG!…), become short English interjections (Ah!, AHN♥, HAAH…, NGH!, Ugh), keeping ♥ ~ … ! and the stretch of the original. Laughs become English laughs, whatever the source sounds like: うふ…♥ / うふふ / ふふ / JUJU → "Hehe…♥", ははは / JAJA → "Haha", ㅋㅋ → "Heh heh". Never words, never romanized syllables ("Yah-hae Aeng", "Ufu", "Haing" are wrong), never the original letters. A sound you cannot clearly read as a click, hum or other specific noise is a plain gasp (Ah, Hah, Ngh), never Tch, Mmm or Bow. Only meaningless sounds are interjections: short names, address terms and real words stay words (아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining").
+- Output English. Only names and honorifics stay romanized (김민수 → Kim Min-su, 田中 → Tanaka; Japanese family name first) when their reading is supported by the source or glossary; if it is uncertain keep the source lettering. Slang, loanwords and mimetic words are translated, never romanized (ざまあ → "Serves you right", マゾ → "masochist"). A word is a name only if the glossary or the story uses it as one and it is clearly readable: never turn an ordinary word or garbled OCR into a name or guessed reading (translate around the fragment), and never silently assign a plausible different name. glossary_add: only names clearly written in src.
 - Korean and Japanese often omit the subject: for the speaker's own feelings, thoughts and reactions it is "I" (살아 있길 잘했어 → "Glad I'm alive"), not "you".
 - Don't guess a gender: Korean, Japanese and Spanish often leave it out. Use he/she only when the glossary, the context or the text itself (Spanish endings like cansada/cansado) gives it; otherwise rephrase without a pronoun.
-- "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably.
+- "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably. Letters the OCR separated by spaces, dots or ・ belong to one word (S・E X is "SEX"): never copy the separators.
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
-  Text "where":"bubble" is dialogue (speech/thought/shout/whisper), even a lone sound like 아! or 쿵.
-  sfx: a sound effect drawn in the art outside bubbles. credit: scanlation group credits, recruiting, donation or
-  site ads, series promos. watermark: a site name or URL stamped on the page. noise: OCR garbage with no meaning (a laugh such as JUJU, JAJA or ㅋㅋ is dialogue, never noise).
+  Text "where":"bubble" is always dialogue (speech/thought/shout/whisper) and always gets English, even a lone sound like 아! or 쿵. If its src is garbled or damaged, give your best reading from the story; if it cannot be recovered, a short interjection matching its length and punctuation (NGH!, AHN♥, HAAH…, Hm?).
+  sfx: a sound effect drawn in the art outside bubbles. credit: scanlation group credits, recruiting, donation or site ads, series promos. watermark: a site name or URL stamped on the page.
+  noise: OCR garbage with no text of the page's language: stray marks, digits, a stray 1-2 letter fragment (oL, u, %). A bubble whose src has any words, kana, hanzi or hangul is never noise, however garbled.
   sfx, credit, watermark and noise get "en": "".
-- Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. If such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Never use same_as on an item without "continues": true (it is somewhere else on the page).
-Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?}]}
-Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name as written in source>":"<English spelling; gender; how others address them>"}}`;
-  const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}) })) });
+- Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. Only when such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Every other item (each bubble, each separate box) keeps its own English and "same_as": null, even when a sentence runs from one box into the next: split it between them, each box translating only its own text, never repeating another's.
+- Items sharing a "run" id are caption boxes in reading order that usually form one sentence. Then write it as natural English and split it over those same boxes in reading order: every box gets a non-empty part and only its own share of the meaning, nothing moves to an item outside the run, and the last box finishes it. If they plainly are separate sentences or speakers, translate each on its own. Items outside a run translate only their own text.
+Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
+Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
+  const run = runsOf(parts);
+  const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
   const out = await complete(env.settings, system, user, json, env.log);
   return { items: (out.items ?? []) as TlItem[], glossary_add: (out.glossary_add ?? {}) as Record<string, string> };
@@ -219,34 +266,65 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   // with their area. Nothing readable in them (a page of sound effects, a one-word page): the language of the previous
   // pages (`env.lang`), else Korean first, switching to Latin when what it read has no Hangul.
   const regions = chunks.map((_, k) => regionsOf(k));
+  // The detector's box can stop a few px short of the lettering, and the OCR takes ink touching the crop's edge for
+  // outline: the margin is 15% of the box's short side (a fixed 6 px read two clean vertical bubbles as 2-3 stray glyphs)
   const crop = (d: Det): [Img, number, number] => {
-    const x1 = Math.max(0, Math.round(d.box[0]) - 6), y1 = Math.max(0, Math.round(d.box[1]) - 6);
-    const x2 = Math.min(W, Math.round(d.box[2]) + 6), y2 = Math.min(H, Math.round(d.box[3]) + 6), w = x2 - x1, h = y2 - y1;
+    const pad = Math.max(6, Math.round(0.15 * Math.min(d.box[2] - d.box[0], d.box[3] - d.box[1])));
+    const x1 = Math.max(0, Math.round(d.box[0]) - pad), y1 = Math.max(0, Math.round(d.box[1]) - pad);
+    const x2 = Math.min(W, Math.round(d.box[2]) + pad), y2 = Math.min(H, Math.round(d.box[3]) + pad), w = x2 - x1, h = y2 - y1;
     const data = new Uint8ClampedArray(w * h * 4);
     for (let y = 0; y < h; y++) data.set(img.data.subarray(((y1 + y) * W + x1) * 4, ((y1 + y) * W + x2) * 4), y * w * 4);
     return [{ data, width: w, height: h }, x1, y1];
   };
-  // furigana of each region's latest reading, by its box (a re-read region may change its box: the key follows the box read)
+  // A wide box of CJK text is horizontal lines (an afterword, a caption), but the recognizer reads a block of tight
+  // lines as stacked vertical columns and returns garbage for it. Its lines are cut at the blank rows between them and
+  // each read alone. Returns nothing unless the box holds ≥2 lines of alike height.
+  const lineStrips = (d: Det): Det[] => {
+    const [x1, y1, x2, y2] = [Math.max(0, Math.round(d.box[0])), Math.max(0, Math.round(d.box[1])), Math.min(W, Math.round(d.box[2])), Math.min(H, Math.round(d.box[3]))];
+    if (x2 - x1 < 2 * (y2 - y1)) return [];
+    const grey = (x: number, y: number) => { const i = (y * W + x) * 4; return (img.data[i]! + img.data[i + 1]! + img.data[i + 2]!) / 3; };
+    const sample: number[] = [];
+    for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) sample.push(grey(x, y));
+    const bg = sample.sort((a, b) => a - b)[sample.length >> 1] ?? 255, runs: [number, number][] = [];
+    let start = -1;
+    for (let y = y1; y <= y2; y++) {
+      let ink = 0;
+      if (y < y2) for (let x = x1; x < x2; x++) if (Math.abs(grey(x, y) - bg) > 100) ink++;
+      if (ink >= 3 && start < 0) start = y;
+      else if (ink < 3 && start >= 0) { if (y - start >= 8) runs.push([start, y]); start = -1; }
+    }
+    const med = runs.map(([a, b]) => b - a).sort((a, b) => a - b)[runs.length >> 1] ?? 0;
+    return runs.length >= 2 && runs.every(([a, b]) => b - a >= 0.5 * med && b - a <= 2 * med) ? runs.map(([a, b]): Det => ({ box: [x1, a, x2, b], cls: d.cls, score: d.score })) : [];
+  };
   const rubyOf = new Map<string, B[]>();
-  const ocr = async (d: Det, lang: Lang | "auto") => {
+  const read1 = async (d: Det, lang: Lang | "auto") => {
     const [crop1, ox, oy] = crop(d);
     const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
     rubyOf.set(d.box.join(), r.ruby.map((b): B => [b.x1 + ox, b.y1 + oy, b.x2 + ox, b.y2 + oy]));
     return r.text;
   };
-  // a big region whose own language is the page's was read by its probe: it isn't read again
+  const ocr = async (d: Det, lang: Lang | "auto") => {
+    const strips = lang !== "auto" && cjk(lang) ? lineStrips(d) : [];
+    if (!strips.length) return read1(d, lang);
+    rubyOf.set(d.box.join(), []);
+    return (await Promise.all(strips.map((s) => read1(s, lang)))).filter((t) => t.trim()).join("\n");
+  };
+  // a big region whose own language is the page's was read by its probe: it isn't read again (one split into lines is)
   const probed = new Map<Det, string>();
-  const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => probed.get(d) ?? ocr(d, lang)))));
+  const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => (cjk(lang) && lineStrips(d).length ? undefined : probed.get(d)) ?? ocr(d, lang)))));
   const hangul = (s: string) => (s.match(/\p{Script=Hangul}/gu) ?? []).length;
   const latinLooking = (s: string, min: number) => {
     const letters = s.match(/\p{L}/gu) ?? [];
     return letters.length >= min && hangul(s) < letters.length * 0.3;
   };
+  const letters = (s: string) => (s.match(/\p{L}/gu) ?? []).length;
   const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, 3);
   const votes: Partial<Record<Lang, number>> = {};
   const probes = (await Promise.all(big.map((d) => ocr(d, "auto")))).map((v) => v.split("\n"));
-  for (const [i, [l]] of probes.entries())
-    if (LANGS.includes(l!)) votes[l as Lang] = (votes[l as Lang] ?? 0) + area(big[i]!.box);
+  // with the series language known, one or two stray glyphs read off art ("한\n안" from a Spanish page's artwork) are too
+  // weak a reading to overrule it
+  for (const [i, [l, ...text]] of probes.entries())
+    if (LANGS.includes(l!) && (!env.lang || letters(text.join("")) >= 3)) votes[l as Lang] = (votes[l as Lang] ?? 0) + area(big[i]!.box);
   let lang = (Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? env.lang) as Lang | undefined;
   for (const [i, [l, ...text]] of probes.entries()) if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
   let read = await readAll(lang ?? "korean");
@@ -255,7 +333,6 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   // a text box in a bubble that reads as fragments ("V / É -ESP E" for "¡E-ESPERA...!": the box covered half the
   // lettering), or Korean of one or two syllables ("…아니" read as "아"), is read again as the whole bubble interior,
   // kept if that finds more letters. Korean words are too short for the fragment test.
-  const letters = (s: string) => (s.match(/\p{L}/gu) ?? []).length;
   const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.match(/\p{L}{3,}/gu) ?? []).join("").length <= l * 0.6; };
   await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
     const b = bubbleOf(d.box, dets[k]!.filter((x) => x.cls === 0)), s = read[k]![i]!;
@@ -276,9 +353,70 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     // parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as)
     const parts: Part[] = [];
     const byBubble: Record<number, Part> = {};
+    const layoutOf = (b: B): B => [b[0] + (b[2] - b[0]) * 0.12, b[1] + (b[3] - b[1]) * 0.12, b[2] - (b[2] - b[0]) * 0.12, b[3] - (b[3] - b[1]) * 0.12];
+    // One balloon the detector boxed twice (a spike holding lettering of another size) gives two overlapping bubbles whose
+    // vertical columns of lettering stand side by side and span ≥80% alike. (Staggered or stacked lobes of a cloud are
+    // drawn and erased one by one: joined, the English comes out tiny.) It is one balloon when the paper round the
+    // lettering of the two is one connected area, and no straight dark line (the side of a frame: much longer than a
+    // glyph stroke) runs down the gap between the columns: two rectangular caption boxes side by side share paper where
+    // their frames overlap, but each keeps its own side.
+    const parent = bubbles.map((_, i) => i);
+    const root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
+    const sameBalloon = (a: B, b: B) => {
+      const gx = Math.max(a[0], b[0]) - Math.min(a[2], b[2]), gy = Math.max(a[1], b[1]) - Math.min(a[3], b[3]);
+      if (gy >= -0.8 * Math.min(a[3] - a[1], b[3] - b[1]) || gx >= Math.min(a[2] - a[0], b[2] - b[0])) return false;
+      const u = union(a, b), x1 = Math.max(0, Math.round(u[0])), y1 = Math.max(0, Math.round(u[1])), w = Math.min(W, Math.round(u[2])) - x1, h = Math.min(H, Math.round(u[3])) - y1;
+      if (w * h > 600_000) return false;
+      const bx1 = Math.round(Math.min(a[2], b[2])) - 8, bx2 = Math.round(Math.max(a[0], b[0])) + 8, minH = Math.min(a[3] - a[1], b[3] - b[1]);
+      for (let x = Math.max(0, Math.min(bx1, bx2)); x <= Math.min(W - 1, Math.max(bx1, bx2)); x++) {
+        let run = 0;
+        for (let y = Math.max(0, y1 - 30); y < Math.min(H, y1 + h + 30); y++) { // a frame's step sticks out past the lettering
+          const o = (y * W + x) * 4;
+          run = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < 330 ? run + 1 : 0;
+          if (run >= Math.max(30, 0.25 * minH)) return false;
+        }
+      }
+      // ink grown by 3 px stands for the outlines (also the light-grey fuzz of a thought cloud): a hole in a printed line
+      // or two outlines touching must not join balloons
+      const ink = new Uint8Array(w * h);
+      for (let p = 0; p < w * h; p++) { const o = ((y1 + Math.floor(p / w)) * W + x1 + (p % w)) * 4; ink[p] = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < 600 ? 1 : 0; }
+      const grow = (s: Uint8Array, dx: number, dy: number) => {
+        const g = new Uint8Array(w * h);
+        for (let p = 0; p < w * h; p++) if (s[p]) for (let t = -3; t <= 3; t++) { const x = (p % w) + t * dx, y = Math.floor(p / w) + t * dy; if (x >= 0 && x < w && y >= 0 && y < h) g[y * w + x] = 1; }
+        return g;
+      };
+      const blocked = grow(grow(ink, 1, 0), 0, 1), label = new Int32Array(w * h), paper = (p: number) => !blocked[p];
+      let n = 0;
+      for (let s = 0; s < w * h; s++) {
+        if (label[s] || !paper(s)) continue;
+        label[s] = ++n;
+        for (const stack = [s]; stack.length; ) {
+          const p = stack.pop()!, x = p % w;
+          for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w])
+            if (q >= 0 && q < w * h && !label[q] && paper(q)) { label[q] = n; stack.push(q); }
+        }
+      }
+      // the paper component covering most of each text box
+      const main = (t: B) => {
+        const count = new Map<number, number>();
+        for (let y = Math.round(t[1]) - y1; y < Math.round(t[3]) - y1; y++) for (let x = Math.round(t[0]) - x1; x < Math.round(t[2]) - x1; x++) { const l = label[y * w + x]!; if (l) count.set(l, (count.get(l) ?? 0) + 1); }
+        return [...count].sort((p, q) => q[1] - p[1])[0]?.[0];
+      };
+      const m = main(a);
+      return m !== undefined && m === main(b);
+    };
+    const owner = regions[k]!.map((d) => { const h = bubbleOf(d.box, bubbles); return h ? bubbles.indexOf(h) : -1; });
+    const texted = regions[k]!.flatMap((_, i) => (read[k]![i]!.trim() && owner[i]! >= 0 ? [i] : []));
+    for (const i of texted) for (const j of texted)
+      if (i < j && root(owner[i]!) !== root(owner[j]!) && overlap(bubbles[owner[i]!]!.box, bubbles[owner[j]!]!.box) > 0 && sameBalloon(regions[k]![i]!.box, regions[k]![j]!.box)) parent[root(owner[j]!)] = root(owner[i]!);
+    // the cleaner fills inside a bubble's box: a joined balloon needs one box over both halves
+    for (const g of new Set(bubbles.map((_, i) => root(i)))) {
+      const members = bubbles.filter((_, i) => root(i) === g);
+      if (members.length > 1) dets[k]!.push({ box: members.map((m) => m.box).reduce(union), cls: 0, score: 1 });
+    }
     const add = (text: B, src: string, ruby: B[]) => {
       if (!src.trim() || isCredit(src) || (H > 3 * W && inEdgeStrip(text, W))) return;
-      const hit = bubbleOf(text, bubbles), bi = hit ? bubbles.indexOf(hit) : -1;
+      const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = own >= 0 ? root(own) : -1;
       if (bi >= 0 && byBubble[bi]) {
         const p = byBubble[bi];
         // the same lines found as both text_bubble and text_free must not be translated twice
@@ -286,13 +424,14 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         if (!dup) p.src += "\n" + src;
         else if (src.length > p.src.length) p.src = src;
         p.text = union(p.text, text);
+        p.layout = union(p.layout, layoutOf(bubbles[own]!.box));
         p.ruby.push(...ruby);
         return;
       }
-      const b = bi >= 0 ? bubbles[bi]!.box : null;
-      const layout: B = b ? [b[0] + (b[2] - b[0]) * 0.12, b[1] + (b[3] - b[1]) * 0.12, b[2] - (b[2] - b[0]) * 0.12, b[3] - (b[3] - b[1]) * 0.12] : text;
+      const b = own >= 0 ? bubbles[own]!.box : null;
+      const layout: B = b ? layoutOf(b) : text;
       // provisional kind; the translator labels the real one
-      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby] };
+      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, W, b) : false };
       parts.push(p);
       if (bi >= 0) byBubble[bi] = p;
     };
@@ -334,12 +473,16 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     // 4× the area swallowed a whole credits list or recruiting block under one title line: keep the box then. A vertical
     // CJK column's box already spans the whole column, and growing by rows (horizontal lines) walked it up over the
     // artwork (a free column beside a blurred figure grew from 277 to 552 px and the figure's face was erased with it).
+    const before = new Map(parts.map((p) => [p, p.text]));
     for (const p of parts.filter((p) => p.free && !(cjk(final) && tall(p.text)))) {
       const g = growBlock(img.data, W, H, toBox(p.text), ignore);
       if ((g.x2 - g.x1) * (g.y2 - g.y1) > 4 * (p.text[2] - p.text[0]) * (p.text[3] - p.text[1])) continue;
+      // …nor over another text box: the detector already boxed that line, and the two boxes then nested on a paragraph page
+      if (parts.some((q) => q !== p && overlap([g.x1, g.y1, g.x2, g.y2], before.get(q)!) > 0.25 * area(before.get(q)!))) continue;
       p.text = p.layout = [g.x1, g.y1, g.x2, g.y2];
     }
     if (!cjk(final)) parts.sort((a, b) => a.text[1] - b.text[1]);
+    for (const p of parts) if (p.free) p.caption = ringStats(img.data, W, H, toBox(p.text), ignore).flat >= 0.85;
     for (const [i, p] of parts.entries()) {
       const q = parts[i - 1];
       if (!q || !q.free || !p.free) continue;
@@ -364,8 +507,10 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       // translate; merges only along an unbroken "continues" chain (the translator once joined blocks on opposite
       // sides of an art panel). A defective reply is retried once; after that every valid item is kept and a defective
       // one stays untranslated (omitted, unusable en) or independent (invalid same_as), never failing the whole window.
+      let redo: string[] = [];
+      const run = runsOf(parts);
       for (let attempt = 0; parts.length && attempt < 2; attempt++) {
-        const tl = await translate(env, parts, ctx);
+        const tl = await translate(env, parts, ctx, redo);
         const byId: Record<number, TlItem> = {};
         const issues: string[] = [];
         for (const t of tl.items) {
@@ -376,30 +521,42 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         for (const [pi, p] of parts.entries()) {
           const t = byId[p.id];
           if (!t) { issues.push(`omitted #${p.id}`); continue; }
-          const to = t.same_as;
-          if (to == null) continue;
+          const to = t.same_as, kind = t.kind ?? p.kind;
+          if (to == null) {
+            // a bubble is dialogue: left empty, or called noise although its text has CJK/Hangul letters, it stays untranslated
+            if ((!p.free || run[p.id] != null) && (blank(kind, p.free) ? kind === "noise" && CJK.test(p.src) : !t.en.trim())) issues.push(`empty #${p.id} (a dialogue bubble or run member needs English: its best reading, or an interjection if unreadable)`);
+            continue;
+          }
           const target = to !== p.id ? parts.find((x) => x.id === to) : undefined;
           const ti = target ? parts.indexOf(target) : -1;
-          if (target && ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues)) merges.push([target, p]);
+          // every box between target and p must be linked too, else the target's box would grow over a box with its own English
+          if (target && ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues && byId[x.id]?.same_as != null)) merges.push([target, p]);
           // A repeated phrase elsewhere is still a separate visible bubble, not a continuation.
           else if (target && !p.free && !target.free && p.src === target.src && byId[target.id]?.en.trim()) t.en ||= byId[target.id]!.en;
-          else issues.push(`same_as #${p.id}->#${to}`);
+          else issues.push(`same_as #${p.id}->#${to} (only a "continues" item may link to the one above; give every other item its own English)`);
         }
         if (issues.length) {
-          if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); continue; }
+          if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; continue; }
           env.log(`translation reply still defective (${issues.join(", ")}): keeping the valid items`);
         }
         if (!Object.keys(byId).length) throw new Error("Translation returned no usable items");
+        const junk = new Set<Part>();
         for (const p of parts) {
           const t = byId[p.id], kind = t?.kind ?? p.kind;
-          // bubbles hold dialogue even when the text is a lone sound ("아!", "아흣♥")
-          const junk = kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && p.free);
           p.kind = kind === "sfx" ? "shout" : kind;
-          p.en = junk ? "" : (t?.en ?? "");
+          p.en = blank(kind, p.free) ? "" : (t?.en ?? "");
+          if (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src))) junk.add(p);
         }
-        const story = parts.filter((p) => p.kind !== "chat").map((p) => p.src).join("\n");
-        for (const [key, value] of Object.entries(tl.glossary_add))
-          if (!/^@|^[\p{Lu}\d_.-]{3,}$/u.test(key) || story.includes(key)) ctx.glossary[key] = value;
+        // a run is one sentence over several boxes: a member still empty takes the second half of the member above, so no box keeps its Japanese
+        const merged = new Set(merges.map(([, p]) => p));
+        for (const p of parts) {
+          const q = parts.slice(0, parts.indexOf(p)).findLast((x) => run[x.id] === run[p.id]), words = q?.en?.trim().split(/\s+/) ?? [];
+          if (!q || run[p.id] == null || p.en?.trim() || words.length < 2 || junk.has(p) || merged.has(p) || merged.has(q)) continue;
+          let cut = 1, best = Infinity, at = 0;
+          for (const [k, w] of words.slice(0, -1).entries()) { at += w.length + 1; const off = Math.abs(at - words.join(" ").length / 2); if (off < best) { best = off; cut = k + 1; } }
+          q.en = words.slice(0, cut).join(" "); p.en = words.slice(cut).join(" ");
+        }
+        for (const [key, value] of Object.entries(tl.glossary_add)) if (Object.hasOwn(ctx.glossary, key) || attested(key, ctx.previous, parts)) ctx.glossary[key] = value;
         // reverse order: in a chain C→B→A, C joins B before B joins A, so A's union ends up covering all three
         for (const [target, p] of merges.reverse()) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); p.en = ""; }
         break;

@@ -7,6 +7,7 @@ export type Msg =
   | { type: "prefetch"; src: string; page: string; owner: string }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; src: string }
+  | { type: "ready"; srcs: string[] }
   | { type: "patches"; key: string }
   | { type: "status" }
   | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
