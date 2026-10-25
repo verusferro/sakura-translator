@@ -49,6 +49,41 @@ function exterior(wall: Uint8Array, w: number, h: number) {
   return seen;
 }
 
+/** Connected pieces of `on` as labels (1…n) and their areas; `eight`: diagonal neighbours join. */
+function pieces(on: Uint8Array, w: number, h: number, eight: boolean) {
+  const label = new Int32Array(on.length), areas = [0], stack: number[] = [];
+  for (let p0 = 0; p0 < on.length; p0++) {
+    if (!on[p0] || label[p0]) continue;
+    const id = areas.length;
+    let n = 0;
+    label[p0] = id; stack.push(p0);
+    while (stack.length) {
+      const p = stack.pop()!, x = p % w, y = (p - x) / w;
+      n++;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy, q = ny * w + nx;
+        if ((dx || dy) && (eight || !dx || !dy) && nx >= 0 && nx < w && ny >= 0 && ny < h && on[q] && !label[q]) { label[q] = id; stack.push(q); }
+      }
+    }
+    areas.push(n);
+  }
+  return { label, areas };
+}
+
+/** Share of `m`'s area in glyph pieces (8-connected) that enclose a hole of `inside` of at least 24 px. */
+function hollow(m: Uint8Array, inside: Uint8Array, w: number, h: number) {
+  const glyphs = pieces(m, w, h, true), holes = pieces(inside, w, h, false), held = new Set<number>(), seen = new Set<number>();
+  for (let p = 0; p < m.length; p++) {
+    const hole = holes.label[p]!;
+    if (!hole || seen.has(hole) || holes.areas[hole]! < 24) continue;
+    const x = p % w, next = [x ? p - 1 : -1, x + 1 < w ? p + 1 : -1, p >= w ? p - w : -1, p + w < m.length ? p + w : -1].find((q) => q >= 0 && m[q]);
+    if (next !== undefined) { held.add(glyphs.label[next]!); seen.add(hole); }
+  }
+  let all = 0, hollowArea = 0;
+  for (const [id, area] of glyphs.areas.entries()) if (id) { all += area; if (held.has(id)) hollowArea += area; }
+  return hollowArea / Math.max(1, all);
+}
+
 /** Conservative single fill/band/halo inference on untouched pixels. No decoration means undefined.
  * ponytail: flat RGB/radial model, not text segmentation; textured art, broken outlines and multicolour
  * lettering can be rejected. A coloured counter identical to an outlined stroke is inherently ambiguous.
@@ -71,20 +106,24 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   let wallCount = 0;
   for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, ink) <= tolerance) { wall[p] = 1; wallCount++; }
   if (wallCount < 20) return undefined;
-  const inferOutline = (band: Rgb, primary: boolean): LetterStyle | undefined => {
-    const bandWall = primary ? wall : new Uint8Array(m.length);
-    let count = primary ? wallCount : 0;
-    if (!primary) {
+  const inferOutline = (band: Rgb, kind: "ink" | "band" | "mask"): LetterStyle | undefined => {
+    const bandWall = kind === "ink" ? wall : new Uint8Array(m.length);
+    let count = kind === "ink" ? wallCount : 0;
+    if (kind === "band") {
       const tol = Math.max(30, Math.min(60, delta(band, bg) * 0.4));
       for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, band) <= tol) { bandWall[p] = 1; count++; }
+    } else if (kind === "mask") {
+      for (let p = 0; p < m.length; p++) if (m[p]) { bandWall[p] = 1; count++; }
     }
     const outside = exterior(bandWall, w, h), inside = new Uint8Array(m.length), samples = channels();
     let enclosed = 0;
     for (let p = 0; p < m.length; p++) if (!bandWall[p] && !outside[p]) { inside[p] = 1; enclosed++; append(samples, p); }
-    if (enclosed < 24 || enclosed / (enclosed + count) <= 0.3) return undefined;
+    if (enclosed < 24 || enclosed / (enclosed + count) <= (kind === "mask" ? 0.2 : 0.3)) return undefined;
     const fill = color(samples);
     // A secondary band must enclose the caller's actual face colour, not unrelated artwork.
-    if (!primary && delta(fill, ink) > 30) return undefined;
+    if (kind === "band" && delta(fill, ink) > 30) return undefined;
+    // Counters alone (an O, an A) are not a face: nearly all of outlined lettering encloses one (an I, an E), solid lettering does not.
+    if (kind === "mask" && hollow(m, inside, w, h) < 0.75) return undefined;
     let consistent = 0;
     for (let p = 0; p < m.length; p++) if (inside[p] && pixelDelta(p, fill) < 30) consistent++;
     // Achromatic counters enclose background too; require chromatic evidence in that ambiguous case.
@@ -98,7 +137,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     if (width < 0.75 || width > glyphH * 0.18) return undefined;
     return { fill, outline: { color: band, width: Math.round(width * 10) / 10 } };
   };
-  let result = inferOutline(ink, true);
+  let result = inferOutline(ink, "ink");
   if (!result) {
     // commonColor can select the face, not the band. One secondary palette candidate is enough;
     // reject colours along the face→surface segment, which are ordinary antialiasing/glow.
@@ -116,7 +155,14 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     }
     let best: Channels | undefined;
     for (const bucket of palette.values()) if (!best || bucket[0].length > best[0].length) best = bucket;
-    if (best && best[0].length >= 20) result = inferOutline(color(best), false);
+    if (best && best[0].length >= 20) result = inferOutline(color(best), "band");
+  }
+  if (!result) {
+    // An outline that shades from one hue to another is no single band colour, yet the glyphs are still rings round a
+    // face: take the whole mask as the band.
+    const rim = channels();
+    for (let p = 0; p < m.length; p++) if (m[p]) append(rim, p);
+    result = inferOutline(color(rim), "mask");
   }
   result ??= { fill: ink };
 
@@ -191,7 +237,33 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
  * or in another hue, as antialiasing and blur never do; its width is the layers that stay near the rim colour.
  */
 export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
-  return measure(px, W, mask, bg, ink, glyphH) ?? haloStyle(px, W, mask, bg, ink);
+  const style = measure(px, W, mask, bg, ink, glyphH) ?? haloStyle(px, W, mask, bg, ink);
+  // an outlined face was read from what the outline encloses; any other face is the lettering's own core
+  const face = style?.outline ? undefined : coreFace(px, W, mask, bg, ink);
+  return style && face ? { ...style, fill: face.fill } : style ?? face;
+}
+
+/**
+ * Plain coloured lettering: the colour of the face's core. `ink` is the commonest 32-level bucket, and thin lettering is
+ * mostly its own rim (a darker crimson edge round a hot pink face, antialiasing), so the English came out as the rim.
+ * The face lies deepest inside the strong pixels (those at least half as far from the surface as the ink, up to 4 px
+ * from the mask: the face's brighter core can lie just outside the tolerance that made the mask), and is taken from
+ * the deeper half of them, restricted to the ink's hue family. Grey, black and white lettering (little chroma) is left
+ * to the pen logic that traced it.
+ */
+function coreFace(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb): LetterStyle | undefined {
+  if (Math.max(...ink) - Math.min(...ink) < 40) return undefined;
+  const { x, y, w, h, m } = mask, strong = delta(ink, bg) * 0.5, reach = distance(m, w, h, 1), solid = new Uint8Array(m.length);
+  const at = (p: number): Rgb => { const i = ((y + Math.floor(p / w)) * W + x + p % w) * 4; return [px[i]!, px[i + 1]!, px[i + 2]!]; };
+  for (let p = 0; p < m.length; p++) if (reach[p]! <= 4 && delta(at(p), bg) >= strong) solid[p] = 1;
+  const depth = distance(solid, w, h, 0), depths: number[] = [];
+  for (let p = 0; p < m.length; p++) if (solid[p]) depths.push(depth[p]!);
+  depths.sort((a, b) => a - b);
+  const deep = Math.max(1.5, (depths[Math.floor(depths.length * 0.9)] ?? 0) * 0.5), core: Rgb[] = [];
+  for (let p = 0; p < m.length; p++) if (solid[p] && depth[p]! >= deep) { const c = at(p); if (delta(c, ink) <= 90) core.push(c); }
+  if (core.length < 20) return undefined;
+  const face: Rgb = [median(core.map((c) => c[0])), median(core.map((c) => c[1])), median(core.map((c) => c[2]))];
+  return delta(face, ink) >= 12 ? { fill: face } : undefined;
 }
 
 function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, face: Rgb): LetterStyle | undefined {

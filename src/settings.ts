@@ -51,8 +51,12 @@ export type Settings = {
   font: FontId;
   /** opt-in: re-read weakly recognized vertical Japanese bubbles with manga-ocr (a 117 MB model downloaded on first use, see manga-ocr.ts) */
   betterJapaneseOcr: boolean;
+  /** opt-in, needs betterJapaneseOcr: read EVERY vertical Japanese bubble with manga-ocr first, keeping PP-OCR's reading only when manga-ocr is unsure */
+  bestJapaneseOcr: boolean;
   /** opt-in: erase text over art with LaMa (a ~60 MB model downloaded on first use) instead of AOT */
   betterErase: boolean;
+  /** pages pre-translated ahead of the one being read (0 = none), see `aheadOf` */
+  ahead: number;
   /** `key` is unused for chatgpt: its tokens come from "Sign in with ChatGPT" and live under the `chatgpt` storage key */
   providers: Record<ProviderId, ProviderConfig>;
   /** the REV these settings were normalized under */
@@ -116,10 +120,15 @@ export const DEFAULTS: Settings = {
     runinfra: { key: "", model: model("runinfra") },
   },
   betterJapaneseOcr: false,
+  bestJapaneseOcr: false,
   betterErase: false,
+  ahead: 3,
   rev: REV,
 };
 
+/** Pages translated ahead of the reader (read by the content script, from its own storage key `ahead`): whole numbers 0..AHEAD_MAX, anything else is the default. */
+export const AHEAD_MAX = 10;
+export const aheadOf = (v: unknown): number => typeof v === "number" && !Number.isNaN(v) ? Math.min(AHEAD_MAX, Math.max(0, Math.round(v))) : DEFAULTS.ahead;
 type Stored = Partial<{ [K in keyof Settings]: unknown }> & { caps?: unknown; orKey?: unknown; clineKey?: unknown; translator?: unknown };
 const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback);
 
@@ -152,7 +161,9 @@ export function normalize(saved: unknown): Settings {
     font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
     providers,
     betterJapaneseOcr: typeof s.betterJapaneseOcr === "boolean" ? s.betterJapaneseOcr : DEFAULTS.betterJapaneseOcr,
+    bestJapaneseOcr: s.bestJapaneseOcr === true && s.betterJapaneseOcr === true,
     betterErase: typeof s.betterErase === "boolean" ? s.betterErase : DEFAULTS.betterErase,
+    ahead: aheadOf(s.ahead),
     rev: REV,
   };
 }
@@ -162,7 +173,7 @@ const tagged = (id: ProviderId, s: Settings): string => (id === "openrouter" && 
 export const modelTag = (s: Settings) => JSON.stringify([
   s.provider, tagged(s.provider, s), s.fallback,
   ...(s.fallback ? PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => [id, tagged(id, s)]) : []),
-  ...(s.betterJapaneseOcr ? ["manga-ocr"] : []), // different source text → different translation; OFF keeps the tag (and every cached page) unchanged
+  ...(s.betterJapaneseOcr ? [s.bestJapaneseOcr ? "manga-ocr-best" : "manga-ocr"] : []), // different source text → different translation; OFF keeps the tag (and every cached page) unchanged
 ]);
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.

@@ -5,6 +5,7 @@ import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pip
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
+import { pageKeys } from "./pagecache";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
@@ -12,10 +13,11 @@ import { patchPixels } from "./clean";
 import { downloadManga, escalator, loadManga, MANGA_FILES, mangaReady, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
 import { cachedModel, hasModel, removeModels, type ModelFile } from "./models";
 import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
+import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 46; // OCR column split/deskew, prompt and glossary rules, crop margin, erase and layout changed: older cached pages are stale.
+const CACHE_VERSION = 47; // caption runs per box, romanized-SFX guard, balloon split, bar/I/1 OCR rules, layout sizes: older cached pages are stale.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -45,7 +47,7 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak }) => ({ text, ruby, ...(weak ? { weak } : {}) }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, vertical }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(vertical ? { vertical } : {}) }));
 // Opt-in Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads once, never in a page's way: at startup or when the switch turns on
 // (a failed download is not retried until the switch is turned off and on again). Its sessions live in a dedicated worker that the first
 // weakly read bubble opens and that is terminated after a minute without one. Switched off, nothing below runs but a settings check.
@@ -76,7 +78,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (!on && mangaOn) removeModels(MANGA_FILES).then(() => browser.storage.local.set({ jocr: { state: "removed" } satisfies MangaStatus })).catch((e) => console.warn("[translator] removing the manga-ocr model failed:", e));
   mangaOn = on;
   if (erase && !eraseOn) { void browser.storage.local.remove("erase"); downloadLama(); }
-  if (!erase && eraseOn) removeModels([LAMA_MODEL, SEG_MODEL]).then(() => browser.storage.local.set({ erase: { state: "removed" } })).catch((e) => console.warn("[translator] removing the erase models failed:", e));
+  if (!erase && eraseOn) { eraseStatus.clear(); removeModels([LAMA_MODEL, SEG_MODEL]).then(() => browser.storage.local.set({ erase: { state: "removed" } })).catch((e) => console.warn("[translator] removing the erase models failed:", e)); }
   eraseOn = erase;
 });
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
@@ -101,14 +103,15 @@ async function present(f: ModelFile) {
   if (await hasModel(f)) return;
   const failed = modelFailed.get(f.name);
   if (failed) throw new Error(failed);
-  cachedModel(f).catch((e) => {
-    const error = String(e instanceof Error ? e.message : e);
-    modelFailed.set(f.name, error);
-    console.warn(`[translator] ${f.name} download failed: ${error}`);
-    void browser.storage.local.set({ erase: { state: "error", error } });
-  });
+  void fetchModel(f);
   throw new Error(`${f.name} model is not downloaded yet`);
 }
+// what the options page shows under the erase switch (erase-status.ts); nothing is written while the switch is off
+const eraseStatus = createEraseStatus((v) => { if (eraseOn) void browser.storage.local.set({ erase: v }); });
+const fetchModel = (f: ModelFile) => ensureModel(f, f === LAMA_MODEL ? eraseStatus.lama : eraseStatus.text).catch((e) => {
+  modelFailed.set(f.name, String(e instanceof Error ? e.message : e));
+  console.warn(`[translator] ${f.name} download failed: ${modelFailed.get(f.name)}`);
+});
 /** `work`, or a rejection and a stopped pool after `ms` of running: a session stuck on a huge window must not hold the page. */
 const guarded = <T>(work: () => Promise<T>, stop: () => void, ms: number) => {
   const { promise, resolve, reject } = Promise.withResolvers<T>();
@@ -151,7 +154,11 @@ const betterInpaint: Env["inpaint"] = {
     seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segTurn(() => guarded(() => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out), segWorkers.stop, 30_000))); },
   },
 };
-const downloadLama = () => { modelFailed.clear(); present(LAMA_MODEL).catch(() => undefined); };
+const downloadLama = () => {
+  modelFailed.clear();
+  void fetchModel(LAMA_MODEL);
+  void hasModel(SEG_MODEL).then((has) => { if (has) eraseStatus.text({ state: "ready" }); }).catch(() => undefined);
+};
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved
@@ -374,7 +381,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
         return { error: settings.provider === "chatgpt" ? (await status()).signedIn
           ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
           : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
-      const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga, settings.bestJapaneseOcr) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const { units, patches } = await translateUrl(src, env, context, entry);
@@ -417,6 +424,14 @@ async function options(msg: Msg & { type: "chatgpt" | "test" }): Promise<Options
   }
 }
 
+/** "Clear translated pages": every cached page and its patches, all versions, and the in-memory copies (the pill's replies, finished jobs); settings and `ctx` rows stay. Jobs still running finish and cache normally. */
+async function clearPages(): Promise<void> {
+  const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
+  await browser.storage.local.remove(pageKeys(keys));
+  replied.clear();
+  for (const [key, job] of translations) if (!inFlight.has(job.src)) translations.delete(key);
+}
+
 /** The inpainted patches of an image's pending units: waits for the running job, else reads the finished units from the cache. */
 async function patchesOf(key: string): Promise<PatchReply> {
   if (!key.startsWith(`tl${CACHE_VERSION}:`)) return { patches: {} };
@@ -454,6 +469,7 @@ void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) =
 browser.runtime.onMessage.addListener((msg: Msg) => {
   if (msg.type === "translate") return translate(msg.src, msg.page);
   if (msg.type === "patches") return patchesOf(msg.key);
+  if (msg.type === "clear-pages") return clearPages();
   if (msg.type === "ready") return (readyTag ??= loadSettings().then(modelTag)).then((tag) => msg.srcs.map((src): ReadyState => replied.has(`tl${CACHE_VERSION}:${tag}:${src}`) ? "ready" : inFlight.has(src) ? "pending" : "failed"));
   if (msg.type === "prefetch") {
     // Three speculative pipelines overlap network waits; local analyses remain serial and foreground-first.

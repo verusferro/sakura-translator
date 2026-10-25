@@ -9,6 +9,7 @@ export type Msg =
   | { type: "abandon"; src: string }
   | { type: "ready"; srcs: string[] }
   | { type: "patches"; key: string }
+  | { type: "clear-pages" }
   | { type: "status" }
   | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
   | { type: "test"; provider: ProviderId };
@@ -34,6 +35,7 @@ declare global {
       local: {
         get(keys: string | string[] | null): Promise<Record<string, unknown>>;
         getKeys?(): Promise<string[]>; // Firefox 143+
+        getBytesInUse?(keys: string | string[] | null): Promise<number>;
         set(items: Record<string, unknown>): Promise<void>;
         remove(keys: string | string[]): Promise<void>;
       };

@@ -225,3 +225,27 @@ test("an em dash is a break point and adds no hyphen", () => {
   expect(lay.lines.some((l) => l.endsWith("—"))).toBe(true);
   expect(lay.cut).toBe(false);
 });
+
+test("a trailing run of 2+ hearts may leave its word, only where whole words don't fit, and no heart stands alone", () => {
+  // "kitty♥♥" is 3.5 em, 35 px at size 10; "my kitty♥♥" is 52.5 px
+  const whole = layoutAt("my kitty♥♥", m, rectRegion(0, 0, 40, 400), 10)!;
+  expect(whole.lines).toEqual(["my", "kitty♥♥"]);
+  expect(whole.cut).toBe(false);
+  // too narrow for the word and its hearts together: the run drops to the next line, no hyphen is added
+  const cut = layoutAt("kitty♥♥", m, rectRegion(0, 0, 30, 400), 10)!;
+  expect(cut.lines).toEqual(["kitty", "♥♥"]);
+  expect(cut.cut).toBe(true);
+  // a run of one heart stays with its word
+  expect(layoutAt("kitty♥", m, rectRegion(0, 0, 28, 400), 10)).toBeNull();
+  // inside a run of 3+: breaks leave at least two hearts on the new line, never one alone
+  for (const text of ["NGH♥♥♥", "NGH♥♥♥♥♥♥"]) {
+    const lay = layoutAt(text, m, rectRegion(0, 0, 25, 400), 10)!;
+    expect(lay.lines.join("")).toBe(text);
+    expect(lay.lines.length).toBeGreaterThan(1);
+    for (const line of lay.lines) expect(line).not.toBe("♥");
+    for (const line of lay.lines.slice(1)) expect([...line].length).toBeGreaterThanOrEqual(2);
+  }
+  // so the word, not its hearts, sets the size: at 16 only the cut fits 40 px
+  const box = rectRegion(0, 0, 40, 400);
+  expect(layoutAt("my kitty♥♥", m, box, 16)?.lines).toEqual(["my", "kitty", "♥♥"]);
+});

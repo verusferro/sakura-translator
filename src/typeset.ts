@@ -194,6 +194,7 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
         const slack = (lim - width) / lim;
         let c = prev[i]! + 1000 * slack * slack + (j < n ? breakCost(words, j - 1) : 0);
         if (joined[j]) c += 900; // prefer whole words whenever they fit at the same size
+        if (j - i === 1 && joined[i] === 3 && words[i]!.length === 1) continue; // a heart never stands alone
         // a lone short word on a line ("time", "to") reads as an orphan unless the whole text is that short
         if (j - i === 1 && n > 1 && words[i]!.replace(/\W/g, "").length < 5) c += 400;
         else if (j - i === 1 && n > 2 && k === L - 1) c += 150;
@@ -211,17 +212,31 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
 }
 
 /** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. Whole words first: a
- * discretionary dash (see `englishBreaks`) is used only where no stack of whole words fits this size (`Layout.cut`). */
+ * discretionary dash (see `englishBreaks`) or a cut inside a heart run (`heartParts`) is used only where no stack of
+ * whole words fits this size (`Layout.cut`). */
 export function layoutAt(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  return stack(text.replace(/\u00ad/g, ""), m, r, size) ?? (text.includes("\u00ad") ? stack(text, m, r, size) : null);
+  return stack(text.replace(/\u00ad/g, ""), m, r, size, false) ?? (/\u00ad|[♥♡❤❣♪☆★~～]{2}/u.test(text) ? stack(text, m, r, size, true) : null);
 }
 
-function stack(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash
+const SYMBOLS = "♥♡❤❣♪☆★~～";
+const TRAILING_RUN = new RegExp(`^(.*?)([${SYMBOLS}]{2,})$`, "su");
+/** A word with a trailing run of 2+ hearts or similar symbols, as the word and the run's pieces: the run may break after
+ * the word and between hearts, but never so that one heart stands alone (the last two stay together). */
+function heartParts(word: string): string[] {
+  const m = TRAILING_RUN.exec(word);
+  if (!m) return [word];
+  const run = [...m[2]!], last = run.splice(-2).join("");
+  return [...(m[1] ? [m[1]] : []), ...run, last];
+}
+
+function stack(text: string, m: Metrics, r: Region, size: number, soft: boolean): Layout | null {
+  const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash, 3: heart run (no mark)
   for (const word of text.trim().split(/\s+/).filter(Boolean)) {
     // Existing compound/name hyphens and dashes are safe breaks, but a stutter's one-letter prefix stays attached.
     const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").replace(/([—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/);
-    for (let i = 0; i < parts.length; i += 2) { words.push(parts[i]!); joined.push(i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); }
+    for (let i = 0; i < parts.length; i += 2) {
+      (soft ? heartParts(parts[i]!) : [parts[i]!]).forEach((piece, k) => { words.push(piece); joined.push(k ? 3 : i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); });
+    }
   }
   if (!words.length) return null;
   const w = words.map((x) => m.measure(x) * size), sp = m.space * size, line = m.lh * size, hyphen = m.measure("-") * size;
@@ -249,7 +264,7 @@ function stack(text: string, m: Metrics, r: Region, size: number): Layout | null
     // a line costs a little (a one-word-per-line stack isn't free); a block shaped like the room (a wide oval takes a
     // squat stack, a tall box a tall one) beats a wide two-liner on a big bubble
     const cost = res.cost + 100 * L + 300 * Math.log(width / (L * line) / roomAspect) ** 2;
-    if (!best || cost < best.cost) best = { size, lines, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1) };
+    if (!best || cost < best.cost) best = { size, lines, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1 || joined[e] === 3) };
   }
   return best;
 }
@@ -284,11 +299,12 @@ const search = (at: (size: number) => Layout | null, min: number, max: number): 
 };
 
 /** Largest size in [min, max] at which `at` fits (feasibility is monotone in size), or null if even `min` doesn't. Where
- * that takes a cut word, whole words win if they fit at 70% of that size or more: a hyphen is for words that can't fit. */
-export function largest(at: (size: number) => Layout | null, min: number, max: number): Layout | null {
+ * that takes a cut word, whole words win if they fit at `keep` (70%) of that size or more: a hyphen is for words that
+ * can't fit. */
+export function largest(at: (size: number) => Layout | null, min: number, max: number, keep = 0.7): Layout | null {
   const cut = search(at, min, max);
   if (!cut?.cut) return cut;
-  return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, Math.max(min, cut.size * 0.7), cut.size) ?? cut;
+  return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, Math.max(min, cut.size * keep), cut.size) ?? cut;
 }
 
 /** The layout near `size`: a slightly smaller size can break into much better lines (a one-word middle line at the

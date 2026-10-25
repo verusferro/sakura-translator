@@ -661,6 +661,24 @@ test("a box whose text ends its sentence closes the run, and the next box starts
   });
 });
 
+// A drawn sound effect the model romanized instead of leaving alone is dropped; real laughs and gasps keep their English
+test("English that is only the romaji of its own kana is dropped, interjections are kept", async () => {
+  const run = async (src: string, en: string, detect: Env["detect"]) => {
+    const env: Env = { settings: config("clinepass", { clinepass: "k" }), detect, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? `japanese\n${src}` : src, ruby: [] }) };
+    let units: Unit[] = [];
+    await withNetwork({ "api.cline.bot": () => completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en, same_as: null }] })) }, async () => { units = await (await analyzeImage(env, image())).translate(fresh()); });
+    return units.map((u) => u.en);
+  };
+  for (const detect of [freeText, inBubble]) {
+    expect(await run("ルツ", "Rutsu!", detect)).toEqual([]);
+    expect(await run("げんこ", "GENKO", detect)).toEqual([]);
+    expect(await run("シャッ", "Sha", detect)).toEqual([]);
+    expect(await run("ハッ", "Ha!", detect)).toEqual(["Ha!"]);
+    expect(await run("ハハハ", "Ha ha ha", detect)).toEqual(["Ha ha ha"]);
+    expect(await run("ルツ", "Sorry", detect)).toEqual(["Sorry"]);
+  }
+});
+
 // runs are for caption boxes: a rectangular frame joins one, an elliptical balloon never does, and nor does a fragment under 4 letters
 test("runs span rectangular caption boxes only, never round balloons or short fragments", async () => {
   const boxes = [[60, 60, 300, 200], [60, 300, 300, 440]], texts = [[100, 100, 240, 160], [100, 340, 240, 400]];

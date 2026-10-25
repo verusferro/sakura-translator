@@ -175,6 +175,24 @@ test("ready: a page counts once its translation returned units, for the current 
   expect(await ready(2, 4)).toEqual(["failed", "failed"]); // replies belong to the old model and nothing runs for the new one
 });
 
+test("clear-pages drops every cached page row and the memory of replies, but keeps settings, series context and running jobs", async () => {
+  const b = background({ settings: { rev: 2 }, font: "comic", ahead: 5, "ctx1:old:series": { previous: ["x"], glossary: {} }, "tl1:old:https://images.test/9": [], "story1:old:https://images.test/9": {} });
+  await b.translate(1);
+  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k) && k.endsWith("/1")).length === 1);
+  const ready = () => b.send({ type: "ready", srcs: ["https://images.test/1"] });
+  expect(await ready()).toEqual(["ready"]);
+  b.hold("provider", 2);
+  await b.prefetch(2);
+  await until(() => !!b.counts[2]?.provider);
+  await b.send({ type: "clear-pages" });
+  expect(Object.keys(b.data).filter((k) => /^(?:tl|story)\d*:/.test(k))).toEqual([]);
+  expect(Object.keys(b.data).sort()).toEqual(expect.arrayContaining(["settings", "font", "ahead"]));
+  expect(Object.keys(b.data).some((k) => k.startsWith("ctx"))).toBe(true);
+  expect(await ready()).toEqual(["failed"]); // no reply remembered, nothing running for it
+  expect(await b.send({ type: "ready", srcs: ["https://images.test/2"] })).toEqual(["pending"]); // the running job is left alone
+  b.release("provider", 2);
+});
+
 test("pause cancels queued local work, foreground navigation can retry it, and speculative failures do not poison normal translation", async () => {
   const b = background();
   b.hold("analysis", 2);

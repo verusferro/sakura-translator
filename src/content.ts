@@ -3,7 +3,7 @@ import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
 import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
-import { DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
+import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, readerImage } from "./reader";
 
 type State = "working" | "done" | "error";
@@ -17,8 +17,9 @@ const working = new Map<HTMLImageElement, { src: string }>();
 let currentPage = location.href.split("#")[0];
 let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
 let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, done = 0, lastError = "";
-// The lettering font has its own storage key: the content script never reads the settings (provider keys).
+// The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 const fontOf = (v: unknown): FontId => FONT_IDS.find((id) => id === v) ?? DEFAULTS.font;
+let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
 
 // Line-height ratios live in FONTS, settings.ts: typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
 // built detached and joined to the page by paint() once its site is enabled: on other pages nothing shows the extension is there.
@@ -228,32 +229,43 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
       const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
       return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
     };
-    let stroke = !!u.stroke, fit = largest(at(region), min, Math.max(min, cap));
-    // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
-    if (narrowDialogue || shared) {
-      // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
-      // interior, on its midline at the block's rows (typeset.ts `centred`).
-      // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
-      // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
-      const c = centred(region, (r) => largest(at(r), min, Math.max(min, cap)), shared ? 0.15 : 0.05);
-      if (c) { region = c.region; fit = c.fit; }
-    }
-    // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
-    if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
-      const b = u.box;
-      if (!own.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
-        const r = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = largest(at(r), min, Math.max(min, cap));
-        if (f) { region = r; fit = f; }
+    // `keep`: how much of the hyphenated size whole words must keep (typeset.ts `largest`)
+    const solve = (keep: number) => {
+      let r = region, fit = largest(at(r), min, Math.max(min, cap), keep);
+      // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
+      if (narrowDialogue || shared) {
+        // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
+        // interior, on its midline at the block's rows (typeset.ts `centred`).
+        // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
+        // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
+        const c = centred(r, (q) => largest(at(q), min, Math.max(min, cap), keep), shared ? 0.15 : 0.05);
+        if (c) { r = c.region; fit = c.fit; }
       }
-    }
-    fit ??= largest(at(region), 0.1, min)!; // impossible at readable size: keep all text inside the region
-    return { u, text, region, fit, at: at(region), stroke, loud, tall, narrowDialogue, shared };
+      // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
+      if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
+        const b = u.box;
+        if (!own.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
+          const q = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = largest(at(q), min, Math.max(min, cap), keep);
+          if (f) { r = q; fit = f; }
+        }
+      }
+      fit ??= largest(at(r), 0.1, min)!; // impossible at readable size: keep all text inside the region
+      return { region: r, fit };
+    };
+    return { u, text, ...solve(0.7), solve, at, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
   });
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
   const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
   const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
-  const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
+  // A unit held below the page's size by a whole word that hyphenating would let grow by 18% or more is hyphenated after all.
+  for (const it of items) {
+    if (it.u.chat || it.fit.size >= 0.9 * target) continue;
+    const again = it.solve(0.85);
+    if (again.fit.size > it.fit.size) Object.assign(it, again);
+  }
+  const placed = items.map(({ u, region, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
+    const at = atIn(region);
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
     // and caption boxes (one lettering style) barely vary. The lobes of a balloon take the size of the one that fits least.
     const size = Math.min(...(group.get(i) ?? [i]).map((j) => { const o = items[j]!; return o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }));
@@ -388,8 +400,8 @@ const small = new Set<string>();
 let readerFetch: AbortController | undefined, readerAttempt = "", readerOwner = "";
 const readerQueue: { src: string; page: string; owner: string }[] = [];
 const sentAhead = new Set<string>();
-// The pill's `n(m)`: of the m pages ahead of the reader, n have a translation reply (see refreshAhead). `chain` are the linked next pages walked so far.
-const chainLimit = 3, chain: string[] = [];
+// The pill's `(n)`: of the pages ahead of the reader (at most `lookahead`, the "Pre-translate ahead" setting), n have a translation reply (see refreshAhead). `chain` are the linked next pages walked so far.
+const chain: string[] = [];
 let chainTarget = 0, aheadReady = 0, aheadTarget = 0, aheadBusy = false, settledAhead = "", settledReady = 0; // settledAhead: the look-ahead set whose pages each have a reply or failed for good at the last query (no more queries until it changes); settledReady: how many replied
 let readerSending = false, readerRetry = 0;
 function stopReader() {
@@ -432,7 +444,7 @@ function shownReader() {
 function readAhead() {
   const shown = shownReader();
   if (!shown || !auto || paused || document.hidden || lastError || nextReader(document, currentPage)) return;
-  const ahead = hiddenAhead(shown, document.images).map(srcOf);
+  const ahead = hiddenAhead(shown, document.images, lookahead).map(srcOf);
   readerQueue.splice(0, readerQueue.length, ...readerQueue.filter((q) => ahead.includes(q.src))); // after a jump, queued pages no longer ahead stay unsent
   const owner = readerOwner ||= newOwner();
   for (const src of ahead) if (!sentAhead.has(src)) { sentAhead.add(src); readerQueue.push({ src, page: currentPage, owner }); }
@@ -440,7 +452,7 @@ function readAhead() {
 }
 /**
  * Look-ahead shown in the pill. Ahead = a long strip's reading-sized images below the screen within the 8 screens translated ahead (ready = overlay present;
- * unreadable ones are not counted); else a linked reader's next pages, up to `chainLimit` (ready = the background has the reply); else a single-page reader's
+ * unreadable ones are not counted); else a linked reader's next pages, up to `lookahead` (ready = the background has the reply); else a single-page reader's
  * `hiddenAhead` pages (same). A failed page is not ready. Where nothing is ahead the target is 0 and the pill shows no count.
  */
 async function refreshAhead() {
@@ -449,13 +461,10 @@ async function refreshAhead() {
   try {
     let target = 0, ready = 0, srcs: string[] = [];
     if (auto && !paused && !document.hidden && !lastError) {
-      const below = [...document.images].filter((img) => {
-        const { top } = img.getBoundingClientRect();
-        return top >= innerHeight && top < innerHeight * 8 && state.get(img) !== "error" && pageSized(img);
-      });
+      const below = stripAhead();
       if (below.length) { target = below.length; ready = below.filter((img) => layers.has(img)).length; }
-      else if (nextReader(document, currentPage)) { srcs = [...chain]; target = chainTarget; }
-      else { const shown = shownReader(); if (shown) target = (srcs = hiddenAhead(shown, document.images).map(srcOf)).length; }
+      else if (nextReader(document, currentPage)) { srcs = chain.slice(0, lookahead); target = Math.min(chainTarget, lookahead); }
+      else { const shown = shownReader(); if (shown) target = (srcs = hiddenAhead(shown, document.images, lookahead).map(srcOf)).length; }
       const key = srcs.join("\n");
       if (srcs.length && key === settledAhead) ready = settledReady;
       else if (srcs.length) {
@@ -480,10 +489,10 @@ async function pretranslateReader() {
   if (!next) return;
   const controller = new AbortController(), owner = newOwner();
   readerFetch = controller; readerOwner = owner;
-  chainTarget = chainLimit;
+  chainTarget = lookahead;
   const visited = new Set([page]);
   try {
-    for (let i = 0; i < chainLimit && next && !visited.has(next); i++) {
+    for (let i = 0; i < lookahead && next && !visited.has(next); i++) {
       visited.add(next);
       const response = await fetch(next, { credentials: "same-origin", redirect: "error", signal: controller.signal });
       if (!response.ok || response.url !== next || !response.headers.get("content-type")?.includes("text/html")) return;
@@ -506,13 +515,20 @@ function pageSized(img: HTMLImageElement) {
   const src = srcOf(img);
   return /^https?:/.test(src) && !small.has(src) && img.clientWidth >= Math.min(400, document.documentElement.clientWidth * 0.6) && !(img.naturalWidth && img.naturalWidth < 400);
 }
+/** Strips: the reading-sized images below the screen, within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
+function stripAhead() {
+  return [...document.images]
+    .filter((img) => pageSized(img) && state.get(img) !== "error" && img.getBoundingClientRect().top >= innerHeight && img.getBoundingClientRect().top < innerHeight * 8)
+    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+    .slice(0, lookahead);
+}
 function candidates() {
+  const ahead = new Set(stripAhead());
   return [...document.images]
     .filter((img) => {
       if ((state.has(img) && sources.get(img) === srcOf(img)) || !pageSized(img)) return false;
       const { top, bottom } = img.getBoundingClientRect();
-      // ~8 screens ahead keeps translation (6–17 s per image) in front of normal reading without chasing the far end
-      return bottom > 0 && top < innerHeight * 8;
+      return (bottom > 0 && top < innerHeight) || ahead.has(img);
     })
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 }
@@ -657,19 +673,21 @@ browser.storage.onChanged.addListener((changes, area) => {
     paint();
     if (auto) tick();
   }
-  if (changes.settings) stopReader(); // another provider or model: what was read ahead belongs to the old one
+  if (changes.ahead) lookahead = aheadOf(changes.ahead.newValue);
+  if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating
   if (changes.font) {
     font = fontOf(changes.font.newValue);
     if (layers.size) void loadFonts(font).then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
-browser.storage.local.get([initialKey, "font"]).then((s) => {
+browser.storage.local.get([initialKey, "font", "ahead"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
     paint();
   }
   font = fontOf(s.font);
+  lookahead = aheadOf(s.ahead);
   tick();
 });

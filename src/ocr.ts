@@ -10,18 +10,23 @@ export type Lang = "korean" | "latin" | "japanese" | "chinese";
 /** `text`: lines joined with \n (with `"auto"`: the language id, then optionally \n and the text). `ruby`: the boxes, in
  * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
  * lettering the translation replaces, so its erase must take them too. */
-export type OcrResult = { text: string; ruby: Box[]; weak?: true };
-/** A vertical bar in a Japanese column: the prolonged-sound mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー),
- * but never at the start of a column (a line can't begin with it) or after a digit: there it is the numeral, 1 before another
- * digit (width as that digit's), 一 otherwise. `before`: the column's text so far, `after`: the next cell's reading. */
+export type OcrResult = { text: string; ruby: Box[]; weak?: true; vertical?: true };
+/** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
+ * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
+ * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
+ * column's text so far, `after`: the next cell's reading. */
 export function barGlyph(before: string, after: string): string {
+  const prev = /[A-Za-zＡ-Ｚａ-ｚ]$/.exec(before)?.[0];
+  if (prev && /^[A-Za-zＡ-Ｚａ-ｚ]/.test(after)) return prev > "~" ? "Ｉ" : "I";
   if (before && !/[0-9０-９]$/.test(before)) return "ー";
   const digit = /^[0-9０-９]/.exec(after)?.[0];
   return digit ? (digit > "9" ? "１" : "1") : "一";
 }
-/** A vertical Japanese reading whose weakest glyph is below this probability is flagged `weak`: background.ts re-reads it with manga-ocr
- * when "Better Japanese OCR" is on (0.4: chosen on 35 hand-picked bubbles, ~27% of bubbles; see manga-ocr.ts). */
+/** A reading by the vertical-column path is flagged `vertical` (Japanese only, see `flagged`); `weak` when its weakest glyph is below this
+ * probability. background.ts re-reads `weak` crops with manga-ocr under "Better Japanese OCR" (0.4: chosen on 35 hand-picked bubbles,
+ * ~27% of bubbles; see manga-ocr.ts) and every `vertical` one under "Best Japanese OCR". */
 const WEAK = 0.4;
+const flagged = (v: OcrResult, min: number | undefined): OcrResult => (v.text ? { ...v, vertical: true, ...((min ?? 1) < WEAK ? { weak: true as const } : {}) } : v);
 type Stat = { sum: number; n: number; min?: number }; // confidence mass and weakest emitted glyph
 type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
 type Row = [number, number, number, number][];
@@ -648,24 +653,65 @@ export function createOcr(base: string) {
     // Tight vertical columns can merge into a wide blob at the detector's usual scale. Retry only an empty CJK read.
     return back(r.text || scale !== 1 || !cjk(lang) ? r : await read(img, lang, stat, 0.5));
   }
+  // the Korean and Latin readings of one crop (language probe) look for the same hearts
+  const heartMemo = new WeakMap<Rgba, [number, Row]>();
+  const heartsOf = (img: Rgba, r: number): Row => {
+    const known = heartMemo.get(img);
+    if (known && known[0] === r) return known[1];
+    const found = heartBoxes(img, r);
+    heartMemo.set(img, [r, found]);
+    return found;
+  };
   async function readRows(img: Rgba, rows: Row[], boxes: Row, lang: Lang, stat?: Stat): Promise<OcrResult> {
     if (cjk(lang)) {
       const own: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, own);
       if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
-      if (v !== undefined) return lang === "japanese" && v.text && (own.min ?? 1) < WEAK ? { ...v, weak: true } : v;
+      if (v !== undefined) return lang === "japanese" ? flagged(v, own.min) : v;
     }
     const out: string[] = [], own: Stat = { sum: 0, n: 0 };
-    for (const row of rows) {
-      const [x1, y1, x2, y2] = [Math.min(...row.map((b) => b[0])), Math.min(...row.map((b) => b[1])), Math.max(...row.map((b) => b[2])), Math.max(...row.map((b) => b[3]))].map(Math.round) as [number, number, number, number];
+    // The Latin and Korean dictionaries have no ♥ (a heart reads as O, or as nothing): hearts are found by shape, blanked out of
+    // the line and written back where they stood. A heart belongs to the row it sits on (or ends).
+    const spans = rows.map((row) => [Math.min(...row.map((b) => b[0])), Math.min(...row.map((b) => b[1])), Math.max(...row.map((b) => b[2])), Math.max(...row.map((b) => b[3]))].map(Math.round) as [number, number, number, number]);
+    const heights = spans.map((s) => s[3] - s[1]).sort((a, b) => a - b);
+    const hearts = cjk(lang) || !heights.length ? [] : heartsOf(img, Math.max(2, Math.round(0.12 * heights[heights.length >> 1]!)));
+    const owner = hearts.map((b) => {
+      const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+      let best = -1, near = Infinity;
+      for (const [i, [x1, y1, x2, y2]] of spans.entries()) {
+        const h = y2 - y1, d = Math.abs(cy - (y1 + y2) / 2);
+        if (d <= 0.6 * h && cx >= x1 - 1.5 * h && cx <= x2 + 1.5 * h && d < near) { best = i; near = d; }
+      }
+      return best;
+    });
+    for (const [ri, row] of rows.entries()) {
+      const [x1, y1, x2, y2] = spans[ri]!;
       if (x2 - x1 < 4 || y2 - y1 < 4) continue;
       const gaps = row.slice(1).map((b, i) => ((row[i]![2] + b[0]) / 2 - x1) / (x2 - x1));
-      let text = "", g = 0;
-      for (const [c, x] of await recognize(cut(img, x1, y1, x2, y2), lang, own)) {
+      const line = cut(img, x1, y1, x2, y2), mine = hearts.filter((_, i) => owner[i] === ri), at: number[] = [];
+      if (mine.length) {
+        const edge: number[] = [];
+        for (let x = 0; x < line.w; x++) for (const y of [0, line.h - 1]) edge.push((line.d[(y * line.w + x) * 4]! + line.d[(y * line.w + x) * 4 + 1]! + line.d[(y * line.w + x) * 4 + 2]!) / 3);
+        const bg = edge.sort((a, b) => a - b)[edge.length >> 1]!;
+        for (const b of mine) {
+          at.push(((b[0] + b[2]) / 2 - x1) / (x2 - x1));
+          const pad = Math.max(2, Math.round(0.2 * (b[3] - b[1]))); // a glow round the heart reads as a letter too
+          for (let y = Math.max(0, b[1] - y1 - pad); y < Math.min(line.h, b[3] - y1 + pad); y++) for (let x = Math.max(0, b[0] - x1 - pad); x < Math.min(line.w, b[2] - x1 + pad); x++) line.d.fill(bg, (y * line.w + x) * 4, (y * line.w + x) * 4 + 3);
+        }
+        at.sort((a, b) => a - b);
+      }
+      let text = "", g = 0, h = 0, afterHeart = false;
+      const put = (c: string) => { if (afterHeart && text && !text.endsWith(" ") && c !== " ") text += " "; afterHeart = false; text += c; };
+      const heart = () => { text += "♥"; afterHeart = true; h++; };
+      // a row that is just the heart (and its glow) holds no letters
+      const covered = mine.reduce((s, b) => s + (b[2] - b[0]) * (b[3] - b[1]), 0) >= 0.5 * (x2 - x1) * (y2 - y1);
+      for (const [c, x] of covered ? [] : await recognize(line, lang, own)) {
+        while (h < at.length && at[h]! < x) heart();
         let crossed = false;
         while (g < gaps.length && x > gaps[g]!) { g++; crossed = true; }
         if (crossed && !cjk(lang) && text && !text.endsWith(" ") && c !== " ") text += " ";
-        text += c;
+        put(c);
       }
+      while (h < at.length) heart();
       if (text.trim()) out.push(text.trim());
     }
     const result: OcrResult = { text: out.join("\n"), ruby: [] };
@@ -676,7 +722,7 @@ export function createOcr(base: string) {
       if (own.n && own.sum / own.n >= 0.93 && (own.min ?? 1) >= 0.5) return undefined;
       const alt: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, alt, true);
       if (!v?.text || alt.n < 2 * v.text.split("\n").length || alt.sum < own.sum || alt.sum / alt.n < own.sum / Math.max(1, own.n) + 0.05) return undefined;
-      return { r: lang === "japanese" && (alt.min ?? 1) < WEAK ? { ...v, weak: true as const } : v, stat: alt };
+      return { r: lang === "japanese" ? flagged(v, alt.min) : v, stat: alt };
     });
     if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
     return result;
@@ -693,7 +739,7 @@ export function createOcr(base: string) {
     const source = img;
     let [rows, slant, boxes] = await lines(img, scale);
     if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
-    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true }>;
+    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; vertical?: true }>;
     let redo: (() => Promise<{ r: OcrResult; stat: Stat } | undefined>) | undefined;
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
@@ -706,7 +752,7 @@ export function createOcr(base: string) {
     if (!lang && scale === 1) return back(await script(img, 0.5));
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [] };
     const r = reads[lang === "japanese" ? "cjk" : lang], again = lang === "japanese" ? await redo?.() : undefined, text = again?.r ?? r;
-    return back({ text: `${lang}\n${text.text}`, ruby: text.ruby, ...(lang === "japanese" && text.weak ? { weak: true as const } : {}) });
+    return back({ text: `${lang}\n${text.text}`, ruby: text.ruby, ...(lang === "japanese" && text.vertical ? { vertical: true as const } : {}), ...(lang === "japanese" && text.weak ? { weak: true as const } : {}) });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.

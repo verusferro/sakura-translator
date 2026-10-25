@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { inpaint, LAMA_MIN, segMask, seeThrough, wantsLama, type Inpainter, type Route } from "../src/inpaint";
 import type { SegFn } from "../src/seg";
 import { createPool, type PoolHost } from "../src/pool";
+import { createEraseStatus, ensureModel } from "../src/erase-status";
+import type { Store } from "../src/models";
 import { extractSeg } from "../src/seg";
 import { unfix } from "../src/lama";
 import type { Mask } from "../src/pixels";
@@ -256,4 +258,40 @@ test("a worker that never answers is killed after the deadline, its job rejects,
   expect((await next).id).toBe(job.id);
   await Bun.sleep(60);
   expect(made[1]!.terminated).toBe(false); // idle: no clock runs
+});
+
+test("the erase status goes downloading, ready, then the text-mask line on its own; failures and a stored model are reported too", async () => {
+  const bytes = new Uint8Array(1000).fill(3), sha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (x) => x.toString(16).padStart(2, "0")).join("");
+  const f = { name: "t", url: "https://models.test/t.onnx", sha256: sha, size: 1000 };
+  const kv = new Map<string, Uint8Array>();
+  const store: Store = { has: async (k) => kv.has(k), get: async (k) => kv.get(k), put: async (k, v) => void kv.set(k, v), delete: async (k) => void kv.delete(k) };
+  const real = globalThis.fetch;
+  const chunks = (body: Uint8Array) => new Response(new ReadableStream({ start(c) { for (let i = 0; i < body.length; i += 250) c.enqueue(body.slice(i, i + 250)); c.close(); } }));
+  let clock = 0;
+  const written: unknown[] = [], status = createEraseStatus((v) => written.push(structuredClone(v)), () => (clock += 100)); // 100 ms per call: progress is throttled to every 3rd
+  try {
+    globalThis.fetch = (async () => chunks(bytes)) as typeof fetch;
+    await ensureModel(f, status.lama, store);
+    expect(written.map((w) => (w as { state: string }).state)).toEqual(["downloading", "ready"]);
+    expect(written[0]).toEqual({ state: "downloading", done: 750, total: 1000 }); // the 250 and 500 ticks fell inside the 250 ms window
+    // already stored (a restart with the switch on): ready at once, no download
+    written.length = 0;
+    globalThis.fetch = (async () => { throw new Error("must not download"); }) as typeof fetch;
+    await ensureModel(f, status.lama, store);
+    expect(written).toEqual([{ state: "ready" }]);
+    // the text-mask model is its own line next to LaMa's state
+    written.length = 0;
+    status.text({ state: "downloading", done: 500, total: 1000 });
+    status.text({ state: "ready" });
+    expect(written.at(-1)).toEqual({ state: "ready", text: { state: "ready" } });
+    // a failed (wrong hash) download: error, nothing stored, rejects
+    kv.clear(); written.length = 0; clock += 10_000;
+    globalThis.fetch = (async () => chunks(new Uint8Array(1000).fill(4))) as typeof fetch;
+    await expect(ensureModel(f, status.lama, store)).rejects.toThrow(/sha256/);
+    expect(written.at(-1)).toEqual({ state: "error", error: expect.stringContaining("sha256"), text: { state: "ready" } });
+    expect(kv.size).toBe(0);
+    // switched off: forgotten, nothing is written until a status arrives again
+    status.clear(); written.length = 0;
+    expect(written).toEqual([]);
+  } finally { globalThis.fetch = real; }
 });

@@ -99,3 +99,13 @@ test("a frame side between two overlapping bubbles keeps them separate", async (
   expect((await analyzeImage(env(det, text), page(glyphs))).sources).toEqual(["うふふふふ\nそもそも"]);
   expect((await analyzeImage(env(det, text), page(framed))).sources.sort()).toEqual(["そもそも", "うふふふふ"].sort());
 });
+
+// The join is for one sentence cut in two. A part read first that already ends an utterance (♥, 。, ？) is a separate
+// utterance in the same balloon: it keeps its own part.
+test("a first column ending in ♥ is a separate utterance, not joined", async () => {
+  const det = { labels: [0, 0, 1, 1], boxes: [100, 100, 260, 400, 210, 90, 330, 260, 120, 120, 200, 380, 225, 110, 255, 250], scores: [0.9, 0.9, 0.9, 0.9] };
+  const glyphs: [number, number, number, number, number][] = [[140, 140, 160, 360, 0], [238, 130, 250, 230, 0]];
+  const texts = (first: string) => (img: Img) => (img.width < 60 ? first : "そもそも");
+  expect((await analyzeImage(env(det, texts("うふふ…")), page(glyphs))).sources).toEqual(["うふふ…\nそもそも"]);
+  expect((await analyzeImage(env(det, texts("うふふ♥")), page(glyphs))).sources.sort()).toEqual(["そもそも", "うふふ♥"].sort());
+});

@@ -1,7 +1,7 @@
 // Image → translated text units. Environment-agnostic: runs in the extension background page and under Bun.
 // detect (on-device model) → drop watermarks → read crops with on-device OCR → translate and label with the chosen
 // provider (rolling context; drops credits, watermarks, sound effects and OCR noise) → colors + cleaned patches.
-import { gutterRows, planCuts } from "./strip";
+import { gutterRows, planCuts, quietRow } from "./strip";
 import { clean, type Interior } from "./clean";
 import { growBlock, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
@@ -133,6 +133,31 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
 /** Kinds that get no lettering. A bubble holds dialogue even when it is a lone sound ("아!", "아흣♥"): only a drawn sfx is junk. */
 const blank = (kind: string, free: boolean) => kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && free);
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const KANA = "あa いi うu えe おo かka きki くku けke こko さsa しshi すsu せse そso たta ちchi つtsu てte とto なna にni ぬnu ねne のno はha ひhi ふfu へhe ほho まma みmi むmu めme もmo やya ゆyu よyo らra りri るru れre ろro わwa をo んn がga ぎgi ぐgu げge ごgo ざza じji ずzu ぜze ぞzo だda ぢji づzu でde どdo ばba びbi ぶbu べbe ぼbo ぱpa ぴpi ぷpu ぺpe ぽpo ゔvu ぁa ぃi ぅu ぇe ぉo";
+const kanaRoman = new Map(KANA.split(" ").map((s) => [s[0]!, s.slice(1)]));
+/** Hepburn spelling of kana-only text (marks, sokuon and long marks ignored); null when src holds anything else. */
+const romajiOf = (src: string) => {
+  const out: string[] = [];
+  for (const c of src.normalize("NFKC")) {
+    const h = c >= "ァ" && c <= "ヶ" ? String.fromCharCode(c.charCodeAt(0) - 0x60) : c, small = "ゃゅょ".indexOf(h), last = out.pop();
+    if (small >= 0 && last) out.push(/(sh|ch|j)i$/.test(last) ? last.slice(0, -1) + "aou"[small] : last.replace(/i$/, "y") + "aou"[small]);
+    else {
+      if (last) out.push(last);
+      if (kanaRoman.has(h)) out.push(kanaRoman.get(h)!);
+      else if (!/[っー\s\p{P}\p{S}]/u.test(h)) return null;
+    }
+  }
+  return out.join("");
+};
+/**
+ * English that is only the Hepburn spelling of its own kana ("ルツ" → "Rutsu") is a drawn sound effect that was
+ * romanized, not translated. Spellings made only of voiced-interjection letters (h a e i o u n m: Ha, Haa, Nn, Hehe)
+ * are kept: those are real laughs and gasps.
+ */
+const romanized = (src: string, en: string) => {
+  const flat = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "").replace(/(.)\1+/g, "$1"), r = flat(romajiOf(src) ?? "");
+  return r.length >= 2 && r === flat(en) && /[^haeionum]/.test(r);
+};
 /**
  * A rectangular frame (a caption box) fills its detector box into the corners; an elliptical balloon leaves them to the
  * panel (an ellipse covers at most π/4 of its box), and a tilted frame leaves them too. True when all four corner
@@ -192,11 +217,11 @@ async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] =
 - "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably. Letters the OCR separated by spaces, dots or ・ belong to one word (S・E X is "SEX"): never copy the separators.
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
   Text "where":"bubble" is always dialogue (speech/thought/shout/whisper) and always gets English, even a lone sound like 아! or 쿵. If its src is garbled or damaged, give your best reading from the story; if it cannot be recovered, a short interjection matching its length and punctuation (NGH!, AHN♥, HAAH…, Hm?).
-  sfx: a sound effect drawn in the art outside bubbles. credit: scanlation group credits, recruiting, donation or site ads, series promos. watermark: a site name or URL stamped on the page.
+  sfx: a sound effect drawn in the art outside bubbles, never translated or romanized (not "Rutsu", "Genko"). credit: scanlation group credits, recruiting, donation or site ads, series promos. watermark: a site name or URL stamped on the page.
   noise: OCR garbage with no text of the page's language: stray marks, digits, a stray 1-2 letter fragment (oL, u, %). A bubble whose src has any words, kana, hanzi or hangul is never noise, however garbled.
   sfx, credit, watermark and noise get "en": "".
 - Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. Only when such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Every other item (each bubble, each separate box) keeps its own English and "same_as": null, even when a sentence runs from one box into the next: split it between them, each box translating only its own text, never repeating another's.
-- Items sharing a "run" id are caption boxes in reading order that usually form one sentence. Then write it as natural English and split it over those same boxes in reading order: every box gets a non-empty part and only its own share of the meaning, nothing moves to an item outside the run, and the last box finishes it. If they plainly are separate sentences or speakers, translate each on its own. Items outside a run translate only their own text.
+- Items sharing a "run" id are consecutive caption boxes of one sentence: each box still translates only its own words, so a part may be a fragment that continues in the next box.
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
   const run = runsOf(parts);
@@ -213,7 +238,7 @@ Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],
  */
 export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const W = img.width, H = img.height;
-  const cuts = planCuts(gutterRows(img.data, W, H), H);
+  const cuts = planCuts(gutterRows(img.data, W, H), H, undefined, undefined, (from, to, want) => quietRow(img.data, W, from, to, want));
   const chunks: B[] = [];
   for (let k = 0; k < cuts.length - 1; k++) chunks.push([0, cuts[k]!, W, cuts[k + 1]!]);
   const dets = await Promise.all(chunks.map((c) => detectChunk(env, img, c[1], c[3])));
@@ -407,8 +432,14 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     };
     const owner = regions[k]!.map((d) => { const h = bubbleOf(d.box, bubbles); return h ? bubbles.indexOf(h) : -1; });
     const texted = regions[k]!.flatMap((_, i) => (read[k]![i]!.trim() && owner[i]! >= 0 ? [i] : []));
+    // …and only one sentence cut in two: when the part read first (the right column) already ends an utterance (。？♥~ or a
+    // closing bracket), the next column is a new utterance in the same balloon and keeps its own part and box.
+    const ended = (i: number, j: number) => {
+      const first = regions[k]![i]!.box[0] + regions[k]![i]!.box[2] > regions[k]![j]!.box[0] + regions[k]![j]!.box[2] ? i : j;
+      return /[。？?♥♡~～」』）)]$/.test(read[k]![first]!.trim());
+    };
     for (const i of texted) for (const j of texted)
-      if (i < j && root(owner[i]!) !== root(owner[j]!) && overlap(bubbles[owner[i]!]!.box, bubbles[owner[j]!]!.box) > 0 && sameBalloon(regions[k]![i]!.box, regions[k]![j]!.box)) parent[root(owner[j]!)] = root(owner[i]!);
+      if (i < j && root(owner[i]!) !== root(owner[j]!) && overlap(bubbles[owner[i]!]!.box, bubbles[owner[j]!]!.box) > 0 && !ended(i, j) && sameBalloon(regions[k]![i]!.box, regions[k]![j]!.box)) parent[root(owner[j]!)] = root(owner[i]!);
     // the cleaner fills inside a bubble's box: a joined balloon needs one box over both halves
     for (const g of new Set(bubbles.map((_, i) => root(i)))) {
       const members = bubbles.filter((_, i) => root(i) === g);
@@ -544,8 +575,9 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         for (const p of parts) {
           const t = byId[p.id], kind = t?.kind ?? p.kind;
           p.kind = kind === "sfx" ? "shout" : kind;
-          p.en = blank(kind, p.free) ? "" : (t?.en ?? "");
-          if (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src))) junk.add(p);
+          const roman = !!t && romanized(p.src, t.en);
+          p.en = blank(kind, p.free) || roman ? "" : (t?.en ?? "");
+          if (roman || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);
         }
         // a run is one sentence over several boxes: a member still empty takes the second half of the member above, so no box keeps its Japanese
         const merged = new Set(merges.map(([, p]) => p));

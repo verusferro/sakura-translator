@@ -53,7 +53,7 @@ export function hiddenAhead(shown: HTMLImageElement, images: Iterable<HTMLImageE
     && i.naturalWidth <= shown.naturalWidth * 2 && i.naturalHeight >= i.naturalWidth * 0.6 && !i.closest("a[href]");
   const all = [...images], from = all.indexOf(shown), hidden = all.filter((i) => i !== shown && sameBox(i) && !i.clientWidth && !i.clientHeight);
   const ahead: HTMLImageElement[] = [];
-  if (from < 0 || hidden.filter(page).length < 2) return ahead;
+  if (from < 0 || limit <= 0 || hidden.filter(page).length < 2) return ahead;
   for (const i of hidden.filter((h) => all.indexOf(h) > from)) {
     if (!i.complete) break;
     if (page(i)) ahead.push(i);

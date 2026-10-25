@@ -141,3 +141,16 @@ test("owner ids work on plain-http pages, where crypto.randomUUID does not exist
     expect(a).not.toBe(b);
   } finally { Object.defineProperty(globalThis, "crypto", { value: real, configurable: true }); }
 });
+
+test("the 'Pre-translate ahead' limit bounds look-ahead: 0 sends nothing and shows no bracket, 1 and 10 follow the setting", () => {
+  const box = el(), shown = shownOf(box), rest = Array.from({ length: 12 }, (_, i) => page(box, i + 2));
+  const all = [shown, ...rest];
+  expect(urls(shown, all, 0)).toEqual([]);
+  expect(urls(shown, all, 1)).toEqual(["2.png"]);
+  expect(urls(shown, all, 10)).toEqual(["2.png", "3.png", "4.png", "5.png", "6.png", "7.png", "8.png", "9.png", "10.png", "11.png"]);
+  expect(urls(shown, all.slice(0, 4), 10)).toEqual(["2.png", "3.png", "4.png"]); // fewer pages than the limit: all of them
+  const label = (limit: number) => { const ahead = urls(shown, all, limit); return aheadLabel(ahead.length, ahead.length); };
+  expect(label(0)).toBe("");
+  expect(label(1)).toBe("(1)");
+  expect(label(10)).toBe("(10)");
+});

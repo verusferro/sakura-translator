@@ -2,8 +2,11 @@
 // ChatGPT sign-in and the Test call, so tokens never reach this page.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
+import { aheadOf, FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
 import type { MangaStatus } from "./manga-ocr";
+import type { EraseStatus } from "./erase-status";
+import { storedModelBytes } from "./models";
+import { pageKeys } from "./pagecache";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
 const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
@@ -19,7 +22,7 @@ let enabledKey: string | undefined, errorKey: string | undefined;
 // --- saving: every edit persists immediately so closing the popup cannot drop a pending change
 let shown = 0;
 async function save() {
-  await browser.storage.local.set({ settings: s, font: s.font }); // the content script reads only `font`, never the settings (provider keys)
+  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead }); // the content script reads only `font` and `ahead`, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
@@ -94,34 +97,43 @@ custom.oninput = () => { s.providers[s.provider].model = custom.value.trim(); co
 $("show").onclick = () => { key.type = key.type === "password" ? "text" : "password"; $("show").textContent = key.type === "password" ? "Show" : "Hide"; };
 $("fallback").onchange = () => { s.fallback = $("fallback").checked; commit(); };
 $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
+$("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 
-// --- quality: the background page downloads a model when its switch turns on (settings change) and reports under the `jocr` key
-let jocr: MangaStatus | undefined;
-function showJocr() {
-  const el = $("jocr-status"), on = s.betterJapaneseOcr;
-  const mb = (n: number) => (n / 1e6).toFixed(0);
-  const text = jocr?.state === "ready" ? "Downloaded; sessions load when a bubble needs them and are released after a minute idle."
-    : jocr?.state === "downloading" ? `Downloading ${mb(jocr.done)} of ${mb(jocr.total)} MB…`
-    : jocr?.state === "removed" ? (on ? "Starting the download…" : "Downloaded model removed.")
-    : jocr?.state === "error" ? `Download failed: ${jocr.error}. Switch it off and on to try again.`
+// --- quality: the background page downloads a model when its switch turns on (settings change) and reports under the `jocr` / `erase` key
+const mb = (n: number) => (n / 1e6).toFixed(0);
+/** One status line under a switch: `ready` says what a downloaded model does; `more` follows it (a second model's line). */
+function showModel(id: string, status: MangaStatus | undefined, on: boolean, ready: string, more = "") {
+  const el = $(id);
+  const text = status?.state === "ready" ? ready + more
+    : status?.state === "downloading" ? `Downloading ${mb(status.done)} of ${mb(status.total)} MB…`
+    : status?.state === "removed" ? (on ? "Starting the download…" : "Downloaded model removed.")
+    : status?.state === "error" ? `Download failed: ${status.error}. Switch it off and on to try again.`
     : on ? "Starting the download…" : "";
   el.textContent = text;
-  el.hidden = !text || (!on && jocr?.state !== "ready" && jocr?.state !== "removed");
-  el.classList.toggle("bad", jocr?.state === "error");
+  el.hidden = !text || (!on && status?.state !== "ready" && status?.state !== "removed");
+  el.classList.toggle("bad", status?.state === "error");
 }
-$("jocr").onchange = () => { s.betterJapaneseOcr = $("jocr").checked; if (s.betterJapaneseOcr && jocr?.state === "error") jocr = undefined; showJocr(); commit(); };
+let jocr: MangaStatus | undefined;
+const showJocr = () => showModel("jocr-status", jocr, s.betterJapaneseOcr, "Downloaded; sessions load when a bubble needs them and are released after a minute idle.");
+$("jocr").onchange = () => {
+  s.betterJapaneseOcr = $("jocr").checked;
+  if (!s.betterJapaneseOcr) { s.bestJapaneseOcr = false; $("bjocr").checked = false; } // the sub-switch needs the model
+  $("bjocr").disabled = !s.betterJapaneseOcr;
+  if (s.betterJapaneseOcr && jocr?.state === "error") jocr = undefined;
+  showJocr(); commit();
+};
+$("bjocr").onchange = () => { s.bestJapaneseOcr = s.betterJapaneseOcr && $("bjocr").checked; commit(); };
 $("erase").onchange = () => { s.betterErase = $("erase").checked; if (s.betterErase && erase?.state === "error") erase = undefined; showErase(); commit(); };
-// the background writes `erase` when a LaMa or glyph-model download fails or its files were removed (switch off)
-type EraseStatus = { state: "removed" } | { state: "error"; error: string };
+// the second model of Better erase (text mask) downloads only when the first see-through caption needs it
 let erase: EraseStatus | undefined;
-function showErase() {
-  const el = $("erase-status"), on = s.betterErase;
-  const text = erase?.state === "error" ? (on ? `Download failed: ${erase.error}. Switch it off and on to try again.` : "")
-    : erase?.state === "removed" && !on ? "Downloaded models removed." : "";
-  el.textContent = text;
-  el.hidden = !text;
-  el.classList.toggle("bad", erase?.state === "error" && on);
-}
+const showErase = () => {
+  const t = erase?.text;
+  const more = t?.state === "downloading" ? ` Text-mask model: downloading ${mb(t.done)} of ${mb(t.total)} MB…`
+    : t?.state === "ready" ? " Text-mask model: downloaded."
+    : t?.state === "error" ? ` Text-mask model failed: ${t.error}.`
+    : " Text-mask model: downloads when first needed.";
+  showModel("erase-status", erase, s.betterErase, "Downloaded; cleans up text over art with LaMa, released after a minute idle.", more);
+};
 
 // --- display: one radio per font, each previewed in its own face (a <select> can't style its options on Android)
 document.head.append(Object.assign(document.createElement("style"), {
@@ -184,7 +196,11 @@ async function load() {
   const data = await browser.storage.local.get(enabledKey ? ["settings", "jocr", "erase", enabledKey, errorKey!] : ["settings", "jocr", "erase"]);
   s = normalize(data.settings);
   $("fallback").checked = s.fallback;
+  $("ahead").value = String(s.ahead);
+  $("ahead-value").textContent = String(s.ahead);
   $("jocr").checked = s.betterJapaneseOcr;
+  $("bjocr").checked = s.bestJapaneseOcr;
+  $("bjocr").disabled = !s.betterJapaneseOcr;
   $("erase").checked = s.betterErase;
   jocr = data.jocr as MangaStatus | undefined;
   showJocr();
@@ -196,6 +212,34 @@ async function load() {
   await refreshChatgpt();
 }
 void load().catch((e) => showError(String(e)));
+
+// --- storage: the cached page translations (storage.local rows with their patches) and the downloaded models (IndexedDB)
+const mb1 = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
+let sizing = false, sizeAgain = false;
+async function refreshSizes() {
+  if (sizing) { sizeAgain = true; return; }
+  sizing = true;
+  try {
+    do {
+      sizeAgain = false;
+      const local = browser.storage.local, keys = pageKeys(local.getKeys ? await local.getKeys() : Object.keys(await local.get(null)));
+      // getBytesInUse is not on every Firefox: without it the size is the JSON length of the page rows
+      const bytes = !keys.length ? 0 : local.getBytesInUse ? await local.getBytesInUse(keys) : JSON.stringify(await local.get(keys)).length;
+      $("pages-size").textContent = `Translated pages: ${mb1(bytes)}`;
+      $("models-size").textContent = `Downloaded models: ${mb1(await storedModelBytes())}`;
+    } while (sizeAgain);
+  } catch { $("pages-size").textContent = "Translated pages: size unavailable"; }
+  finally { sizing = false; }
+}
+void refreshSizes();
+$("clear-pages").onclick = async () => {
+  if (!confirm("Delete all saved page translations? Those pages are translated again when you open them.")) return;
+  const button = $("clear-pages");
+  button.disabled = true;
+  try { await ask({ type: "clear-pages" }); } catch (e) { showError(String(e)); }
+  button.disabled = false;
+  await refreshSizes();
+};
 
 enabled.onchange = async () => {
   if (!enabledKey) return;
@@ -209,4 +253,5 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.chatgpt || changes.chatgptSignedIn || changes.chatgptLoginError) void refreshChatgpt();
   if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
   if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
+  if (changes.erase || changes.jocr) void refreshSizes(); // a model finished downloading or was removed
 });

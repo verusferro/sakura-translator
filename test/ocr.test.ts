@@ -27,6 +27,9 @@ test("a vertical bar is the long-vowel mark unless it starts a column or follows
   expect(barGlyph("", "名")).toBe("一");
   expect(barGlyph("１０", "０")).toBe("１");
   expect(barGlyph("１", "")).toBe("一");
+  expect(barGlyph("Ｖ", "Ｐ")).toBe("Ｉ");
+  expect(barGlyph("V", "P")).toBe("I");
+  expect(barGlyph("Ｖ", "")).toBe("ー");
 });
 
 test("single-page readers share context without mixing works", () => {

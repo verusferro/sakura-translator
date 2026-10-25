@@ -127,3 +127,53 @@ test("thin strokes in a wider white halo on grey: black face, white outline", ()
   const column = measureStyle(f.px, W, g!.mask, bg, g!.ink, 1000);
   expect(column?.outline?.width).toBe(style?.outline?.width);
 });
+
+test("white lettering in an outline that shades from salmon to deep pink keeps a white face and a pink outline", () => {
+  const bg: Rgb = [255, 255, 255], f = image(bg);
+  for (const left of [20, 60, 100]) for (let y = 25; y < 75; y++) for (let x = left; x < left + 30; x++) {
+    const edge = x < left + 8 || x >= left + 22 || y < 33 || y >= 67;
+    // hue shifts along the line: no single colour matches the whole band
+    const t = (x - 20) / 110, band: Rgb = [Math.round(250 - 50 * t), Math.round(170 - 125 * t), Math.round(170 - 60 * t)];
+    f.put(x, y, edge ? band : bg);
+    f.mask.m[y * W + x] = edge ? 1 : 0;
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, [205, 50, 110], 50);
+  expect(style?.fill).toEqual([255, 255, 255]);
+  expect(style?.outline?.color[0]).toBeGreaterThan(200);
+  expect(style?.outline?.color[1]).toBeLessThan(170);
+  expect(style?.outline?.width).toBeGreaterThanOrEqual(5);
+});
+
+test("solid pink lettering with a few counters is not read as a white face in a pink outline", () => {
+  const bg: Rgb = [255, 255, 255], f = image(bg);
+  // a bar ("I") and a ring ("O") in graded pinks: only the O encloses anything
+  for (const [left, ring] of [[20, false], [70, true]] as const) for (let y = 25; y < 75; y++) for (let x = left; x < left + 30; x++) {
+    const hole = ring && x >= left + 9 && x < left + 21 && y >= 34 && y < 66;
+    if (hole) continue;
+    const t = (x - 20) / 80, c: Rgb = [Math.round(250 - 50 * t), Math.round(170 - 125 * t), Math.round(170 - 60 * t)];
+    f.put(x, y, c);
+    f.mask.m[y * W + x] = 1;
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, [205, 50, 110], 50);
+  expect(style?.outline).toBeUndefined();
+  expect(style?.glow).toBeUndefined();
+});
+
+test("plain coloured lettering is coloured as it averages, not as the darker half of a bucket split", () => {
+  const bg: Rgb = [253, 253, 253], f = image(bg);
+  // a bar whose red runs 176..224 across one 32-level boundary; the caller's ink is the darker bucket's median
+  for (let y = 25; y < 75; y++) for (let x = 30; x < 130; x++) {
+    f.put(x, y, [176 + Math.round(((x - 30) / 100) * 48), 40, 90]);
+    f.mask.m[y * W + x] = 1;
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, [177, 43, 85], 50);
+  expect(style?.outline).toBeUndefined();
+  expect(style?.fill[0]).toBeGreaterThan(190);
+  expect(style?.fill[0]).toBeLessThan(210);
+  // black and grey lettering is untouched
+  for (const ink of [[4, 4, 4], [119, 119, 119]] as Rgb[]) {
+    const g = image(bg);
+    for (let y = 25; y < 75; y++) for (let x = 30; x < 130; x++) { g.put(x, y, ink); g.mask.m[y * W + x] = 1; }
+    expect(measureStyle(g.px, W, g.mask, bg, ink, 50)).toBeUndefined();
+  }
+});

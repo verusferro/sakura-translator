@@ -104,6 +104,11 @@
     <div class="row" style="margin-top: 12px"><button id="test">Test</button><span id="result" class="result" role="status"></span></div>
 
     <label class="switch sep"><span><b>Fall back to other providers</b><small id="fallback-hint"></small></span><input id="fallback" type="checkbox" role="switch" /></label>
+
+    <label class="field sep" for="ahead">Pre-translate ahead</label>
+    <div class="row"><input id="ahead" type="range" min="0" max="10" step="1" value="3" aria-describedby="ahead-hint" /><output id="ahead-value" for="ahead">3</output></div>
+    <p class="hint" id="ahead-hint">Pages translated before you reach them (0 = only the page you are on). More pages use more of your provider's quota and device memory.</p>
+    <p class="hint" id="pill-hint"><b>The TL button on the page.</b> TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on.</p>
   </section>
 
   <section class="card">
@@ -115,8 +120,17 @@
     <h2>Quality</h2>
     <label class="switch"><span><b>Better Japanese OCR</b><small>Downloads 117 MB once, slower, uses more memory. Re-reads vertical Japanese bubbles the default reader is unsure of.</small></span><input id="jocr" type="checkbox" role="switch" /></label>
     <p class="hint" id="jocr-status" role="status" hidden></p>
+    <label class="switch sep"><span><b>Best Japanese OCR (slowest)</b><small>Reads every vertical Japanese bubble with it first and keeps the default reading only where it is unsure. Slower (about 2 to 3 times the OCR time per page), best accuracy. Needs Better Japanese OCR.</small></span><input id="bjocr" type="checkbox" role="switch" disabled /></label>
     <label class="switch sep"><span><b>Better erase over art</b><small>Downloads up to ~155 MB once (about 60 MB now, about 95 MB more the first time a see-through caption needs it), slower clean-up, more memory.</small></span><input id="erase" type="checkbox" role="switch" /></label>
     <p class="hint" id="erase-status" role="status" hidden>Downloaded models removed.</p>
+  </section>
+
+  <section class="card">
+    <h2>Storage</h2>
+    <p id="pages-size" style="margin:0">Translated pages: …</p>
+    <p id="models-size" style="margin:4px 0 0">Downloaded models: …</p>
+    <div class="row" style="margin-top: 12px"><button id="clear-pages" type="button">Clear translated pages</button></div>
+    <p class="hint" id="clear-hint">Deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them. Your settings, series glossary and downloaded models stay. Pages already open keep their translation until you reload them.</p>
   </section>
   <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Better erase model notice</a>. Better Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
 </main>

@@ -101,3 +101,16 @@ export async function removeModels(files: ModelFile[], store: Store = idbStore):
     await store.delete(keyOf(f));
   }
 }
+
+/** Total bytes of every downloaded model file in the store (sizes only: no file is read into memory). */
+export async function storedModelBytes(): Promise<number> {
+  const d = await db();
+  try {
+    return await new Promise<number>((ok, bad) => {
+      let total = 0;
+      const r = d.transaction("files").objectStore("files").openCursor();
+      r.onsuccess = () => { const c = r.result; if (!c) return ok(total); if (c.value instanceof Blob) total += c.value.size; c.continue(); };
+      r.onerror = () => bad(r.error);
+    });
+  } finally { d.close(); }
+}

@@ -100,7 +100,7 @@ export function escalator(open: () => Promise<Backend>, log: (msg: string) => vo
     backend = undefined;
     void b?.then((x) => x.close(), () => undefined);
   };
-  return (img: Img): Promise<string | undefined> => {
+  return (img: Img, minP = 0): Promise<string | undefined> => {
     const run = queue.then(async () => {
       if (Date.now() - failedAt < t.retryMs) return undefined;
       clearTimeout(idle);
@@ -109,7 +109,7 @@ export function escalator(open: () => Promise<Backend>, log: (msg: string) => vo
         const b = await (backend ??= open());
         const r = await Promise.race([b.read(img), new Promise<never>((_, bad) => { timer = setTimeout(() => bad(new Error(`no answer in ${t.readMs} ms`)), t.readMs); })]);
         idle = setTimeout(drop, t.idleMs);
-        return r.text || undefined;
+        return r.minP >= minP ? r.text || undefined : undefined; // a reading the model itself doubts is left to the caller's
       } catch (e) {
         failedAt = Date.now();
         log(`manga-ocr skipped: ${e instanceof Error ? e.message : e}`);
@@ -122,15 +122,19 @@ export function escalator(open: () => Promise<Backend>, log: (msg: string) => vo
   };
 }
 
-/** `ocr` that re-reads the crops it reports `weak` (Japanese, vertical, a glyph under 0.4) with `read`; its other results stay as they are. */
-export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<string | undefined>): Env["ocr"] {
+/** Weakest-token probability under which "Best Japanese OCR" keeps PP-OCR's reading of a bubble (the bake-off's hybrid B). */
+export const BEST_MIN_P = 0.4;
+/** `ocr` that re-reads Japanese crops with `read`: the ones it reports `weak` (Japanese, vertical, a glyph under 0.4: "Better"), or with
+ * `best` every `vertical` one, taking manga-ocr's text only if its own weakest token is at least BEST_MIN_P. Horizontal crops, other
+ * languages, a failed or doubtful read all keep PP-OCR's result as it is. */
+export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) => Promise<string | undefined>, best = false): Env["ocr"] {
   return async (img, lang) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
     const copy = { data: img.data.slice(), width: img.width, height: img.height }; // `ocr` transfers the pixels away
     const r = await ocr(img, lang);
-    if (!r.weak) return r;
-    const text = await read(copy);
-    const { weak: _, ...rest } = r;
+    if (!(best ? r.vertical : r.weak)) return r;
+    const text = await read(copy, best ? BEST_MIN_P : 0);
+    const { weak: _, vertical: __, ...rest } = r;
     return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : rest;
   };
 }

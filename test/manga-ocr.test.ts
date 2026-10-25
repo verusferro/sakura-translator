@@ -183,3 +183,41 @@ test("downloadManga stops between files when the switch goes off, removes what i
     expect(kept.map.size).toBe(2);
   } finally { globalThis.fetch = real; }
 });
+
+test("Best Japanese OCR: every vertical bubble is read first, kept only if manga-ocr's weakest token is >= 0.4; horizontal and other languages stay on PP-OCR", async () => {
+  const calls: (number | undefined)[] = [];
+  // a fake backend through the real escalator: minP decides
+  const run = (minP: number) => escalator(async () => backend([], async () => ({ text: "新", minP })), undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
+  const base = (extra: object) => async (_i: unknown, lang: string) => ({ text: lang === "auto" ? "japanese\n旧" : "旧", ruby: [], ...extra });
+  const wrap = (reader: ReturnType<typeof run>, extra: object, best: boolean) => withMangaOcr(base(extra) as never, (i, m) => { calls.push(m); return reader(i, m); }, best);
+  const vertical = { vertical: true as const };
+  // confident manga-ocr read replaces a vertical bubble that PP-OCR was NOT unsure of
+  expect((await wrap(run(0.9), vertical, true)(img(), "japanese")).text).toBe("新");
+  expect(calls).toEqual([0.4]);
+  // exactly 0.4 is kept, 0.39 is not; the probe's language line stays
+  expect((await wrap(run(0.4), vertical, true)(img(), "auto")).text).toBe("japanese\n新");
+  const doubtful = await wrap(run(0.39), vertical, true)(img(), "japanese");
+  expect(doubtful.text).toBe("旧");
+  expect(doubtful.vertical).toBeUndefined();
+  // horizontal (no vertical flag) and non-Japanese never reach manga-ocr; Better (not Best) ignores a merely vertical read
+  calls.length = 0;
+  expect((await wrap(run(0.9), {}, true)(img(), "japanese")).text).toBe("旧");
+  expect((await wrap(run(0.9), vertical, true)(img(), "korean")).text).toBe("旧");
+  expect((await wrap(run(0.9), vertical, false)(img(), "japanese")).text).toBe("旧");
+  expect(calls).toEqual([]);
+  // Better still takes a weak read whatever manga-ocr's own confidence (previous behaviour)
+  expect((await wrap(run(0.1), { ...vertical, weak: true as const }, false)(img(), "japanese")).text).toBe("新");
+  expect(calls).toEqual([0]);
+  // a failing backend keeps PP-OCR's reading
+  const broken = escalator(async () => { throw new Error("no model"); }, undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
+  expect((await wrap(broken, vertical, true)(img(), "japanese")).text).toBe("旧");
+});
+
+test("settings: Best Japanese OCR needs Better, is off by default and changes the cache tag only when on", () => {
+  expect(normalize(undefined).bestJapaneseOcr).toBe(false);
+  expect(normalize({ bestJapaneseOcr: true }).bestJapaneseOcr).toBe(false);
+  const best = normalize({ betterJapaneseOcr: true, bestJapaneseOcr: true }), better = normalize({ betterJapaneseOcr: true });
+  expect(best.bestJapaneseOcr).toBe(true);
+  expect(modelTag(best)).not.toBe(modelTag(better));
+  expect(modelTag(normalize({ bestJapaneseOcr: true }))).toBe(modelTag(normalize(undefined)));
+});
