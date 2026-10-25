@@ -1,0 +1,79 @@
+// The per-series glossary: source term → English (the model writes "spelling; gender; how others address them"), kept under its own
+// storage key `gloss:<series>`: not versioned and not per model, so a cache version bump, another provider or "Clear translated pages"
+// never loses it. The user can edit it on the page; what they set is pinned.
+//   pinned[term] = "English"  the user's spelling: the model's glossary_add never replaces it
+//   pinned[term] = null       the user deleted the term: the model never adds it back (re-adding it by hand lifts the tombstone)
+export type Pins = Record<string, string | null>;
+export type Glossary = { glossary: Record<string, string>; pinned: Pins };
+export type Rename = [from: string, to: string];
+
+export const LIMITS = { entries: 300, term: 80, english: 200 } as const;
+export const glossaryKey = (series: string) => `gloss:${series}`;
+export const isGlossaryKey = (key: string) => key.startsWith("gloss:");
+
+export const isPinned = (pinned: Pins | undefined, term: string) => !!pinned && Object.hasOwn(pinned, term);
+
+/** Model-written entries into `target`, except the terms the user pinned or deleted. */
+export function mergeGlossary(target: { glossary: Record<string, string>; pinned?: Pins }, add: Record<string, string>) {
+  for (const [term, english] of Object.entries(add)) if (!isPinned(target.pinned, term)) target.glossary[term] = english;
+}
+
+/** The spelling of a glossary value ("Gongi; female; called unnie by Mina" → "Gongi"): what appears in the English text. */
+export const spellingOf = (value: string) => value.split(";")[0]!.trim();
+
+const control = /[\u0000-\u001f\u007f]/;
+/** A list of edited rows from a page: at most LIMITS.entries rows of non-empty strings within the length caps, no control characters, no repeated term. */
+export function cleanEntries(raw: unknown): { entries: [term: string, english: string][] } | { error: string } {
+  if (!Array.isArray(raw)) return { error: "The glossary must be a list" };
+  if (raw.length > LIMITS.entries) return { error: `At most ${LIMITS.entries} glossary entries` };
+  const seen = new Set<string>(), entries: [string, string][] = [];
+  for (const row of raw) {
+    const term = (row as { src?: unknown } | null)?.src, english = (row as { en?: unknown } | null)?.en;
+    if (typeof term !== "string" || typeof english !== "string") return { error: "Every entry needs an original term and an English spelling" };
+    const t = term.trim(), e = english.trim();
+    if (!t || !e) return { error: "Entries cannot be empty" };
+    if (t.length > LIMITS.term) return { error: `A term is at most ${LIMITS.term} characters` };
+    if (e.length > LIMITS.english) return { error: `An English spelling is at most ${LIMITS.english} characters` };
+    if (control.test(t) || control.test(e)) return { error: "Entries cannot contain control characters" };
+    if (seen.has(t)) return { error: `"${t}" is listed twice` };
+    seen.add(t);
+    entries.push([t, e]);
+  }
+  return { entries };
+}
+
+/**
+ * The user's edited list replaces the glossary, in place (running translations hold this object). A new or changed entry is pinned
+ * to the user's text; a term missing from the list is deleted and pinned as deleted; untouched entries keep their state. Returns the
+ * spelling changes to apply to text already on screen.
+ */
+export function applyEdit(g: Glossary, entries: [string, string][]): Rename[] {
+  const before = { ...g.glossary }, kept = new Set(entries.map(([term]) => term)), renames: Rename[] = [];
+  for (const term of Object.keys(before)) if (!kept.has(term)) g.pinned[term] = null;
+  for (const term of Object.keys(g.glossary)) delete g.glossary[term];
+  for (const [term, english] of entries) {
+    g.glossary[term] = english;
+    if (before[term] === english) continue;
+    g.pinned[term] = english;
+    const from = before[term] === undefined ? "" : spellingOf(before[term]), to = spellingOf(english);
+    if (from && to && from !== to) renames.push([from, to]);
+  }
+  return renames;
+}
+
+/** First-run merge of the glossaries found in the old per-version `ctx` rows (oldest version first) into the series glossary: what is already there, pinned or not, wins, and deleted terms stay deleted. */
+export function migrate(existing: Glossary | undefined, old: Record<string, string>[]): Glossary {
+  const g: Glossary = { glossary: {}, pinned: { ...existing?.pinned } };
+  for (const o of old) Object.assign(g.glossary, o);
+  Object.assign(g.glossary, existing?.glossary);
+  for (const [term, pin] of Object.entries(g.pinned)) if (pin === null) delete g.glossary[term];
+  return g;
+}
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** `from` → `to` where `from` stands as a whole word (a letter or digit on either side blocks it: "Gong Gi" is not in "Gong Gill"); spaces match any whitespace. */
+export function renameWord(text: string, from: string, to: string): string {
+  const pattern = from.trim().split(/\s+/).map(escape).join("\\s+");
+  return pattern ? text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${pattern}(?![\\p{L}\\p{N}_])`, "gu"), () => to) : text;
+}
+export const renameAll = (text: string, renames: Rename[]) => renames.reduce((t, [from, to]) => renameWord(t, from, to), text);

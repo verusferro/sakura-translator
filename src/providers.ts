@@ -10,7 +10,7 @@ export class ProviderError extends Error {
   constructor(message: string, readonly kind: Kind, readonly status = 0) { super(message); }
 }
 /** `onText` (optional) runs whenever reply text arrives and asks the server to stream the reply, so `complete()` can tell a slow reply from a dead one; without it the reply is requested whole. `onOpen` runs when the server starts answering (response headers), before any text. */
-export type Opts = { signal?: AbortSignal; onText?: () => void; onOpen?: () => void };
+export type Opts = { signal?: AbortSignal; onText?: () => void; onOpen?: () => void; /** sampling temperature of the OpenAI-style providers (default 0); the others ignore it */ temperature?: number };
 export interface Provider { chat(system: string, user: string, opts?: Opts): Promise<string> }
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
@@ -76,7 +76,7 @@ function chunks(label: string, onText: () => void): (e: unknown) => string | und
 async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts): Promise<string> {
   const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}) },
     // temperature 0: the same OCR text must give the same English on every reload, not a fresh sample
-    { model: c.model, temperature: 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
+    { model: c.model, temperature: o.temperature ?? 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
   if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
   // Cline wraps the completion as {data: …}; the others return it bare.
   const body = await r.json() as Completion & InBody;
@@ -300,7 +300,7 @@ function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () =>
  * filtered, truncated) is not mistaken for a dead stream and restarted. It gets one more ask without a fallback, none with
  * one. Throws a ProviderError whose message names every provider that failed.
  */
-export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}): Promise<T> {
+export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, temperature?: number): Promise<T> {
   const ids = await usable(s);
   if (!ids.length) throw new ProviderError(`${PROVIDERS[s.provider].label} isn't set up: open the extension's options`, "auth");
   const failures: string[] = [];
@@ -312,7 +312,7 @@ export async function complete<T>(s: Settings, system: string, user: string, par
     // An OpenRouter Free duplicate spends the 50-a-day free quota (and the three free models are slow to answer at times): never send one.
     const free = id === "openrouter" && s.providers[id].model === OPENROUTER_FREE;
     const hedge = free ? Infinity : id === "chatgpt" ? 6_000 : 4_000;
-    const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen }).catch((e) => { throw asProviderError(e, label); });
+    const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen, temperature }).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0, unusable = 0; ; attempt++) {
         if (attempt) await sleep(2_000 * 2 ** attempt);

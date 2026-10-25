@@ -3,6 +3,7 @@
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
 import { aheadOf, FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
+import { isGlossaryKey } from "./glossary";
 import type { MangaStatus } from "./manga-ocr";
 import type { EraseStatus } from "./erase-status";
 import { storedModelBytes } from "./models";
@@ -22,7 +23,7 @@ let enabledKey: string | undefined, errorKey: string | undefined;
 // --- saving: every edit persists immediately so closing the popup cannot drop a pending change
 let shown = 0;
 async function save() {
-  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead }); // the content script reads only `font` and `ahead`, never the settings (provider keys)
+  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary }); // the content script reads only `font`, `ahead` and `editGlossary`, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
@@ -98,6 +99,7 @@ $("show").onclick = () => { key.type = key.type === "password" ? "text" : "passw
 $("fallback").onchange = () => { s.fallback = $("fallback").checked; commit(); };
 $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
+$("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
 
 // --- quality: the background page downloads a model when its switch turns on (settings change) and reports under the `jocr` / `erase` key
 const mb = (n: number) => (n / 1e6).toFixed(0);
@@ -198,6 +200,7 @@ async function load() {
   $("fallback").checked = s.fallback;
   $("ahead").value = String(s.ahead);
   $("ahead-value").textContent = String(s.ahead);
+  $("glossary-edit").checked = s.editGlossary;
   $("jocr").checked = s.betterJapaneseOcr;
   $("bjocr").checked = s.bestJapaneseOcr;
   $("bjocr").disabled = !s.betterJapaneseOcr;
@@ -213,7 +216,7 @@ async function load() {
 }
 void load().catch((e) => showError(String(e)));
 
-// --- storage: the cached page translations (storage.local rows with their patches) and the downloaded models (IndexedDB)
+// --- storage: the cached page translations (storage.local rows with their patches), the glossaries (`gloss:` rows) and the downloaded models (IndexedDB)
 const mb1 = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
 let sizing = false, sizeAgain = false;
 async function refreshSizes() {
@@ -222,10 +225,12 @@ async function refreshSizes() {
   try {
     do {
       sizeAgain = false;
-      const local = browser.storage.local, keys = pageKeys(local.getKeys ? await local.getKeys() : Object.keys(await local.get(null)));
-      // getBytesInUse is not on every Firefox: without it the size is the JSON length of the page rows
-      const bytes = !keys.length ? 0 : local.getBytesInUse ? await local.getBytesInUse(keys) : JSON.stringify(await local.get(keys)).length;
-      $("pages-size").textContent = `Translated pages: ${mb1(bytes)}`;
+      const local = browser.storage.local, all = local.getKeys ? await local.getKeys() : Object.keys(await local.get(null));
+      // getBytesInUse is not on every Firefox: without it the size is the JSON length of the rows
+      const usage = async (keys: string[]) => !keys.length ? 0 : local.getBytesInUse ? await local.getBytesInUse(keys) : JSON.stringify(await local.get(keys)).length;
+      const glossaries = all.filter(isGlossaryKey);
+      $("pages-size").textContent = `Translated pages: ${mb1(await usage(pageKeys(all)))}`;
+      $("glossary-size").textContent = `Glossaries: ${glossaries.length} series, ${((await usage(glossaries)) / 1e3).toFixed(1)} KB`;
       $("models-size").textContent = `Downloaded models: ${mb1(await storedModelBytes())}`;
     } while (sizeAgain);
   } catch { $("pages-size").textContent = "Translated pages: size unavailable"; }
@@ -233,10 +238,18 @@ async function refreshSizes() {
 }
 void refreshSizes();
 $("clear-pages").onclick = async () => {
-  if (!confirm("Delete all saved page translations? Those pages are translated again when you open them.")) return;
+  if (!confirm("Delete all saved page translations? Those pages are translated again when you open them. Your glossaries stay.")) return;
   const button = $("clear-pages");
   button.disabled = true;
   try { await ask({ type: "clear-pages" }); } catch (e) { showError(String(e)); }
+  button.disabled = false;
+  await refreshSizes();
+};
+$("clear-glossaries").onclick = async () => {
+  if (!confirm("Delete the glossaries of all series, including the names you fixed? New pages start with an empty glossary.")) return;
+  const button = $("clear-glossaries");
+  button.disabled = true;
+  try { await ask({ type: "clear-glossaries" }); } catch (e) { showError(String(e)); }
   button.disabled = false;
   await refreshSizes();
 };

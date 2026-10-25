@@ -108,12 +108,13 @@
     <label class="field sep" for="ahead">Pre-translate ahead</label>
     <div class="row"><input id="ahead" type="range" min="0" max="10" step="1" value="3" aria-describedby="ahead-hint" /><output id="ahead-value" for="ahead">3</output></div>
     <p class="hint" id="ahead-hint">Pages translated before you reach them (0 = only the page you are on). More pages use more of your provider's quota and device memory.</p>
-    <p class="hint" id="pill-hint"><b>The TL button on the page.</b> TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on.</p>
+    <p class="hint" id="pill-hint"><b>The TL button on the page.</b> TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone.</p>
   </section>
 
   <section class="card">
     <h2>Display</h2>
     <div id="fonts" role="radiogroup" aria-label="Lettering font"></div>
+    <label class="switch sep"><span><b>Edit glossary on pages</b><small>Adds a book button next to Original on translated pages to fix the names the translator picked for a series.</small></span><input id="glossary-edit" type="checkbox" role="switch" /></label>
   </section>
 
   <section class="card">
@@ -128,9 +129,10 @@
   <section class="card">
     <h2>Storage</h2>
     <p id="pages-size" style="margin:0">Translated pages: …</p>
+    <p id="glossary-size" style="margin:4px 0 0">Glossaries: …</p>
     <p id="models-size" style="margin:4px 0 0">Downloaded models: …</p>
-    <div class="row" style="margin-top: 12px"><button id="clear-pages" type="button">Clear translated pages</button></div>
-    <p class="hint" id="clear-hint">Deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them. Your settings, series glossary and downloaded models stay. Pages already open keep their translation until you reload them.</p>
+    <div class="row wrap" style="margin-top: 12px"><button id="clear-pages" type="button">Clear translated pages</button><button id="clear-glossaries" type="button">Clear glossaries</button></div>
+    <p class="hint" id="clear-hint">Clearing translated pages deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them; pages already open keep their translation until you reload them. Glossaries (the names of each series, including the ones you fixed) and downloaded models stay until you clear them.</p>
   </section>
   <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Better erase model notice</a>. Better Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
 </main>

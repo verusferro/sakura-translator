@@ -177,3 +177,16 @@ test("plain coloured lettering is coloured as it averages, not as the darker hal
     expect(measureStyle(g.px, W, g.mask, bg, ink, 50)).toBeUndefined();
   }
 });
+
+test("solid black glyphs with light halos and grey counters never become a white face in an outline", () => {
+  const bg: Rgb = [255, 255, 255], f = image(bg);
+  // bold black bars, each with a lighter patch inside (a recompressed highlight) so the glyphs enclose paper-ish pixels
+  for (const left of [20, 60, 100]) for (let y = 25; y < 75; y++) for (let x = left; x < left + 30; x++) {
+    const patch = x >= left + 9 && x < left + 21 && y >= 34 && y < 66;
+    f.put(x, y, patch ? [150, 150, 150] : [10, 10, 10]);
+    f.mask.m[y * W + x] = patch ? 0 : 1;
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, [10, 10, 10], 50);
+  expect(style?.outline).toBeUndefined();
+  expect(style?.fill ?? [10, 10, 10]).toEqual([10, 10, 10]);
+});

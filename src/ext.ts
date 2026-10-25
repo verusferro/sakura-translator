@@ -5,13 +5,16 @@ import type { ProviderId } from "./settings";
 /** A page the background cannot fetch (a canvas, a blob: image): its PNG bytes, made by the content script; `src` is then `px:` + size and hash of them. */
 export type Pixels = { png: ArrayBuffer };
 export type Msg =
-  | { type: "translate"; src: string; page: string; pixels?: Pixels }
+  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true }
   | { type: "prefetch"; src: string; page: string; owner: string }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; src: string }
   | { type: "ready"; srcs: string[] }
   | { type: "patches"; key: string }
   | { type: "clear-pages" }
+  | { type: "glossary-get" }
+  | { type: "glossary-save"; entries: { src: string; en: string }[] }
+  | { type: "clear-glossaries" }
   | { type: "status" }
   | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
   | { type: "test"; provider: ProviderId };
@@ -23,7 +26,7 @@ export type PatchReply = { patches: Record<number, string | null> };
 /** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */
 export type OptionsReply = { error?: string; signedIn?: boolean; planUsage?: boolean; reauthorize?: boolean; waiting?: boolean; trail?: string; email?: string; models?: string[]; ms?: number; text?: string };
 
-type Listener = (msg: Msg, sender: unknown) => Promise<unknown> | undefined;
+type Listener = (msg: Msg, sender: { tab?: { url?: string } }) => Promise<unknown> | undefined;
 type Event<F> = { addListener(fn: F): void; removeListener(fn: F): void };
 declare global {
   const browser: {

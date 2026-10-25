@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Rows } from "../src/typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -257,4 +257,28 @@ test("the lobes of a balloon share a size, but a roomy lobe is not cut below 1.2
   same(sharedSizes([30, 12, 14]), [14.4, 12, 14]);
   same(sharedSizes([20]), [20]);
   same(sharedSizes([17.5, 21.7], 1), [17.5, 17.5]); // ratio 1: one size, the smallest's
+});
+
+test("a long word joined to the next by a dash is hyphenated before the block shrinks to fit it whole", () => {
+  const text = "It's your own responsibility—it's all your fault, right!?", box = rectRegion(0, 0, 120, 250);
+  expect(englishBreaks(text)).toContain("respon\u00adsi\u00adbil\u00adity—it's"); // each word of the token on its own
+  const plain = largest((s) => layoutAt(text, m, box, s), 6, 60)!, broken = largest((s) => layoutAt(englishBreaks(text), m, box, s), 6, 60)!;
+  expect(broken.cut).toBe(true);
+  expect(broken.size).toBeGreaterThan(plain.size * 1.5);
+  expect(broken.lines.join("").replaceAll("-", "").replace(/\s/g, "")).toBe(text.replaceAll("-", "").replace(/\s/g, ""));
+  // wide enough for the whole word at a fair size: no hyphen
+  const wide = largest((s) => layoutAt(englishBreaks(text), m, rectRegion(0, 0, 150, 250), s), 6, 60)!;
+  expect(wide.cut).toBe(false);
+  expect(wide.lines).toContain("responsibility—");
+  // names and compounds stay whole
+  expect(englishBreaks("Setatoki-sensei")).toBe("Setatoki-sensei");
+});
+
+test("a short text in a narrow bubble may sit closer to the outline than the 6 px floor, other text may not", () => {
+  expect(airFor(0.06, 44, 44)).toBe(6); // the usual floor
+  expect(airFor(0.06, 44, 44, true)).toBeCloseTo(2.64, 6); // the share (6% of 44) is all it keeps
+  expect(airFor(0.01, 44, 44, true)).toBeCloseTo(1.98, 6); // else 4.5% of the width
+  expect(airFor(0.01, 200, 200, true)).toBe(6); // never above the floor
+  expect(airFor(0.06, 200, 200, true)).toBe(12); // roomy bubbles: the share decides
+  expect(airFor(0.1, 900, 900, true)).toBe(36);
 });

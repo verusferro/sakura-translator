@@ -9,11 +9,12 @@ import type { LetterStyle } from "./style";
 import { complete } from "./providers";
 import type { Settings } from "./settings";
 import type { Lang, OcrResult } from "./ocr";
+import { isPinned, type Pins } from "./glossary";
 
 export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 /** Story so far for the translator: original-language lines of earlier pages (available as soon as they are read, so
  * pages translate in parallel) and the series glossary. */
-export type Context = { previous: string[]; glossary: Record<string, string>; lang?: Lang };
+export type Context = { previous: string[]; glossary: Record<string, string>; pinned?: Pins; lang?: Lang };
 /** A detected and read image: its original text, and the step that translates it and builds the overlay units.
  * `regions` are the detector's text boxes (image px) with what OCR read in each, before merging into parts. */
 export type Analysis = {
@@ -30,7 +31,7 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; text?: Box; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean; style?: LetterStyle };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
   detect: DetectFn;
@@ -47,6 +48,8 @@ export interface Env {
   /** diagnostics: receives every mask the cleaning paints */
   trace?: Mask[];
   settings: Settings;
+  /** sampling temperature of this page's translation request (absent: 0); "translate again" asks with a higher one */
+  temperature?: number;
   log(msg: string): void;
 }
 
@@ -206,16 +209,17 @@ async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] =
 - Sentence case, never ALL CAPS (interjections excepted). Preserve names and address terms, including unnie/eonni, hyung/hyeong, noona/nuna, oppa, sunbae, senpai and honorific suffixes (-ssi, -san, -kun, -chan, -sama). Never replace an uncertain address term with a guessed name, referent or exclamation. Keep its source spelling when the story does not establish a referent; genuine exclamations still translate normally.
 - Japanese manga/book dialogue: preserve each speaker's register (rough, teasing, hesitant, formal) consistently. Sentence-final particles express attitude, not extra literal words; avoid stiff literal syntax and invented subjects. Translate meaningful onomatopoeia spoken inside bubbles naturally; drawn sound effects outside bubbles remain sfx. Read vertical columns top-to-bottom, right-to-left (OCR has already ordered them).
 - Sexual and body terms keep the vulgarity of the source word, in any language: never soften, censor or upgrade. Clinical words stay clinical (肛門 → "anus", 性器 → "genitals"), crude slang stays crude (ちんぽ → "cock", ケツの穴 in dirty talk → "asshole"), filthy coinages stay filthy (ケツマンコ → "ass-pussy").
+- A bare duration (N秒, N分, N時間) says how long something lasts ("next round: 5 seconds"); write "in N seconds" only when the source has an after/within word (後, で, 以内, 経ったら).
 - Chinese names normally use pinyin, surname first, unless the glossary or a Japanese work's established names indicate otherwise. Chinese book scanlations may retain Japanese names/honorifics: preserve that setting, not an invented Chinese relocation. Do not invent explanatory translation notes or missing story details.
 - Chat messages: one message per line (separate lines with \n). Keep usernames, @handles and emotes unchanged; translate only the message.
 - Never add chat usernames, handles, groups, sites, or credits to the glossary.
 - Narration must be especially concise so it fits the original line.
 - Keep it short enough to fit the original space.
-- Moans, gasps, laughs and other voiced sounds, in any language (아앙, 흐읏, 헉, あっ, んっ, はぁ, ¡HNNG!…), become short English interjections (Ah!, AHN♥, HAAH…, NGH!, Ugh), keeping ♥ ~ … ! and the stretch of the original. Laughs become English laughs, whatever the source sounds like: うふ…♥ / うふふ / ふふ / JUJU → "Hehe…♥", ははは / JAJA → "Haha", ㅋㅋ → "Heh heh". Never words, never romanized syllables ("Yah-hae Aeng", "Ufu", "Haing" are wrong), never the original letters. A sound you cannot clearly read as a click, hum or other specific noise is a plain gasp (Ah, Hah, Ngh), never Tch, Mmm or Bow. Only meaningless sounds are interjections: short names, address terms and real words stay words (아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining").
+- Moans, gasps, laughs and other voiced sounds, in any language (아앙, 흐읏, 헉, あっ, んっ, はぁ, ¡HNNG!…), become short English interjections (Ah!, AHN♥, HAAH…, NGH!, Ugh), keeping the stretch of the original. Laughs become English laughs, whatever the source sounds like: うふ…♥ / うふふ / ふふ / JUJU → "Hehe…♥", ははは / JAJA → "Haha", ㅋㅋ → "Heh heh", and a trailing w / ww / ｗ / 草 after Japanese text → "lol" (or "haha"), never a kept letter w. Never words, never romanized syllables ("Yah-hae Aeng", "Ufu", "Haing" are wrong), never the original letters. A sound you cannot clearly read as a click, hum or other specific noise is a plain gasp (Ah, Hah, Ngh), never Tch, Mmm or Bow. Only meaningless sounds are interjections: short names, address terms and real words stay words (아니 is "No", 네/응 "Yes/Yeah", 비다 "It's raining").
 - Output English. Only names and honorifics stay romanized (김민수 → Kim Min-su, 田中 → Tanaka; Japanese family name first) when their reading is supported by the source or glossary; if it is uncertain keep the source lettering. Slang, loanwords and mimetic words are translated, never romanized (ざまあ → "Serves you right", マゾ → "masochist"). A word is a name only if the glossary or the story uses it as one and it is clearly readable: never turn an ordinary word or garbled OCR into a name or guessed reading (translate around the fragment), and never silently assign a plausible different name. glossary_add: only names clearly written in src.
 - Korean and Japanese often omit the subject: for the speaker's own feelings, thoughts and reactions it is "I" (살아 있길 잘했어 → "Glad I'm alive"), not "you".
 - Don't guess a gender: Korean, Japanese and Spanish often leave it out. Use he/she only when the glossary, the context or the text itself (Spanish endings like cansada/cansado) gives it; otherwise rephrase without a pronoun.
-- "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably. Letters the OCR separated by spaces, dots or ・ belong to one word (S・E X is "SEX"): never copy the separators.
+- "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably. Real decorative symbols (♪ ♫ ☆ ★ ♡ ♥ ※ ~ …) are part of the line: keep each in the English at the matching place (usually the end), and never add one the src lacks. Letters the OCR separated by spaces, dots or ・ belong to one word (S・E X is "SEX"): never copy the separators.
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
   Text "where":"bubble" is always dialogue (speech/thought/shout/whisper) and always gets English, even a lone sound like 아! or 쿵. If its src is garbled or damaged, give your best reading from the story; if it cannot be recovered, a short interjection matching its length and punctuation (NGH!, AHN♥, HAAH…, Hm?).
   sfx: a sound effect drawn in the art outside bubbles, never translated or romanized (not "Rutsu", "Genko"). credit: scanlation group credits, recruiting, donation or site ads, series promos. watermark: a site name or URL stamped on the page.
@@ -228,7 +232,7 @@ Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],
   const run = runsOf(parts);
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
-  const out = await complete(env.settings, system, user, json, env.log);
+  const out = await complete(env.settings, system, user, json, env.log, env.temperature);
   return { items: (out.items ?? []) as TlItem[], glossary_add: (out.glossary_add ?? {}) as Record<string, string> };
 }
 
@@ -589,7 +593,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
           for (const [k, w] of words.slice(0, -1).entries()) { at += w.length + 1; const off = Math.abs(at - words.join(" ").length / 2); if (off < best) { best = off; cut = k + 1; } }
           q.en = words.slice(0, cut).join(" "); p.en = words.slice(cut).join(" ");
         }
-        for (const [key, value] of Object.entries(tl.glossary_add)) if (Object.hasOwn(ctx.glossary, key) || attested(key, ctx.previous, parts)) ctx.glossary[key] = value;
+        for (const [key, value] of Object.entries(tl.glossary_add)) if (!isPinned(ctx.pinned, key) && (Object.hasOwn(ctx.glossary, key) || attested(key, ctx.previous, parts))) ctx.glossary[key] = value; // a term the user fixed or deleted is theirs (glossary.ts)
         // reverse order: in a chain C→B→A, C joins B before B joins A, so A's union ends up covering all three
         for (const [target, p] of merges.reverse()) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); p.en = ""; }
         break;
@@ -618,7 +622,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
           ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
           : p.free ? c.box : toBox(p.layout);
         // the patch covers whatever was painted, which can poke past the text box
-        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke, style: c.style });
+        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, text: toBox(p.text), kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke, style: c.style });
       }
       // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's
       // original glyphs back on top. Units whose box touches a pending one wait for the inpainting too; the rest are cut now.

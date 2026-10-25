@@ -2,6 +2,7 @@
 import "./ext";
 import type { Msg, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
 import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
+import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, mergeGlossary, migrate, type Glossary, type Rename } from "./glossary";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
@@ -17,7 +18,7 @@ import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 48; // explicit-word register rule, grouped lobe sizes, canvas/blob reader pages: older cached pages are stale.
+const CACHE_VERSION = 49; // symbol, laughter and duration prompt rules, lettering size uplift, dash-word breaks, outline mode needs a coloured outline: older cached pages are stale.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -231,14 +232,15 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
         ctx.lang = a.lang;
         job.story.lang = a.lang;
         if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
-        const previous = ctx.previous.slice(-40);
-        ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
+        // translated again: this page's own lines are already in the story (they are not history for themselves, and not added twice)
+        const previous = (job.again ? ctx.previous.filter((s) => !a.sources.includes(s)) : ctx.previous).slice(-40);
+        if (!job.again) ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
         // Record only this page's provider writes, never the whole speculative context (which later pages also edit).
         const glossary = new Proxy(ctx.glossary, { set(target, name, value: string) {
           if (typeof name === "string") job.story.glossary[name] = value;
           return Reflect.set(target, name, value);
         } });
-        return { sources: a.sources, translate: () => a.translate({ previous, glossary }), patches: () => a.patches() };
+        return { sources: a.sources, translate: () => a.translate({ previous, glossary, pinned: ctx.pinned }), patches: () => a.patches() };
       }, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
       windows.push({ top, height, sources: analysis.then((a) => a.sources), units: analysis.then((a) => network(a.translate, () => !job.foreground)), patches: () => analysis.then((a) => a.patches()) });
       if (top + height >= bmp.height) break;
@@ -251,7 +253,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
     const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
     for (const [i, u] of (await local).entries())
       if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to) {
-        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top } });
+        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, text: u.text && { ...u.text, y1: u.text.y1 + top, y2: u.text.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top } });
         owners.push([w, i]);
       }
   }
@@ -273,13 +275,44 @@ async function patch(img: Img, b: Box, masks: Mask[]): Promise<string> {
   return btoa(s);
 }
 
-// per-series context, loaded once and shared, so glossary entries from parallel translations land in one object
+// Per series: the story so far (`ctx<version>:<model tag>:<series>`, original-language lines and language: versioned, per model) and the glossary
+// (`gloss:<series>`: never versioned, never per model; see glossary.ts). Both are loaded once and shared, so entries from parallel translations land in
+// one object. The Context handed out holds the series' one glossary object: every model tag and every running job sees the same entries and pins.
 const contexts = new Map<string, Promise<Context>>();
-const contextOf = (key: string) => {
+const glossaries = new Map<string, Promise<Glossary>>();
+/** First run only: the glossaries in the old `ctx` rows (by version, oldest first) join the series' `gloss:` rows. Waits before any glossary is read, and before the old-version cleanup deletes the rows. */
+const glossariesMoved = (async () => {
+  const local = browser.storage.local;
+  if ((await local.get("glossMigrated")).glossMigrated === true) return;
+  const keys = (local.getKeys ? await local.getKeys() : Object.keys(await local.get(null))).filter((k) => /^ctx\d*:/.test(k));
+  const rows = await local.get(keys), bySeries = new Map<string, { version: number; glossary: Record<string, string> }[]>();
+  for (const k of keys) {
+    const m = /^ctx(\d*):.*?:(https?:\/\/.*)$/.exec(k), row = rows[k] as Partial<Context> | undefined, g = row?.glossary; // rows of the old shape carry their glossary
+    if (m && g && Object.keys(g).length) bySeries.set(m[2]!, [...(bySeries.get(m[2]!) ?? []), { version: Number(m[1]), glossary: g }]);
+  }
+  const existing = await local.get([...bySeries.keys()].map(glossaryKey));
+  const merged: Record<string, Glossary> = {};
+  for (const [s, old] of bySeries) merged[glossaryKey(s)] = migrate(existing[glossaryKey(s)] as Glossary | undefined, old.sort((a, b) => a.version - b.version).map((o) => o.glossary));
+  await local.set({ ...merged, glossMigrated: true });
+})().catch((e) => console.warn("[translator] glossary migration failed:", e));
+const glossaryOf = (key: string) => {
+  let g = glossaries.get(key);
+  if (!g) glossaries.set(key, (g = glossariesMoved.then(() => browser.storage.local.get(key)).then((r): Glossary => {
+    const saved = r[key] as Partial<Glossary> | undefined;
+    return { glossary: { ...saved?.glossary }, pinned: { ...saved?.pinned } };
+  })));
+  return g;
+};
+const contextOf = (key: string, glossKey: string) => {
   let c = contexts.get(key);
-  if (!c) contexts.set(key, (c = browser.storage.local.get(key).then((r) => (r[key] as Context | undefined) ?? { previous: [], glossary: {} })));
+  if (!c) contexts.set(key, (c = Promise.all([browser.storage.local.get(key), glossaryOf(glossKey)]).then(([r, g]): Context => {
+    const row = r[key] as Partial<Context> | undefined;
+    return { previous: row?.previous ?? [], lang: row?.lang, glossary: g.glossary, pinned: g.pinned };
+  })));
   return c;
 };
+/** Both rows of a series' context: the story (without the glossary) and the glossary. */
+const saveContext = (key: string, glossKey: string, ctx: Context) => browser.storage.local.set({ [key]: { previous: ctx.previous, lang: ctx.lang }, [glossKey]: { glossary: ctx.glossary, pinned: ctx.pinned ?? {} } });
 type PrefetchOwner = { cancelled: boolean; contexts: Map<string, Promise<Context>> };
 const prefetchOwners = new Map<string, PrefetchOwner>();
 
@@ -292,13 +325,15 @@ const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
 type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
 /** Keys of images whose translation returned units (a page still inpainting counts): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
-type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner };
+type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean };
+/** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
+const RETRANSLATE_TEMPERATURE = 0.7;
 const translations = new Map<string, Translation>();
 let prefetching = 0;
 /** Images with a translate() call still running (any caller): what the pill's `ready` query calls pending; no reply and not in flight means failed. */
 type ReadyState = "ready" | "pending" | "failed";
 const inFlight = new Map<string, number>();
-async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels): Promise<TranslateReply> {
+async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false): Promise<TranslateReply> {
   if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const ahead = owner !== undefined;
   let preparing = !ahead;
@@ -308,11 +343,12 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     const settings = await loadSettings();
     if (owner?.cancelled) return { error: "Prefetch cancelled" };
     const tag = modelTag(settings);
-    const key = `tl${CACHE_VERSION}:${tag}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${tag}:${series(page)}`, storyKey = `story${CACHE_VERSION}:${tag}:${src}`;
+    const key = `tl${CACHE_VERSION}:${tag}:${src}`, ctxKey = `ctx${CACHE_VERSION}:${tag}:${series(page)}`, storyKey = `story${CACHE_VERSION}:${tag}:${src}`, gKey = glossaryKey(series(page));
+    if (again) await patchJobs.get(key)?.catch(() => undefined); // an earlier job still writing its inpainted row must not land after the new one
     let job = translations.get(key);
-    if (!job || job.cancelled) {
+    if (again || !job || job.cancelled) { // "translate again" never joins a running or finished job
       const sources = Promise.withResolvers<string[]>();
-      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner };
+      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again };
       job = entry;
       entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).then((r) => { if ("units" in r) replied.add(key); return r; }).finally(() => entry.sourceReady([]));
       translations.set(key, entry);
@@ -327,7 +363,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       // Replenishing after navigation may join pages analysed under the previous document's owner.
       const previous = owner.contexts.get(ctxKey), joined = job;
       owner.contexts.set(ctxKey, job.sources.then(async (lines) => {
-        const ctx = previous ? await previous : structuredClone(await contextOf(ctxKey));
+        const ctx = previous ? await previous : structuredClone(await contextOf(ctxKey, gKey));
         ctx.previous = [...ctx.previous, ...lines.filter((s) => !ctx.previous.includes(s))].slice(-40);
         if (joined.story.lang) ctx.lang = joined.story.lang;
         return ctx;
@@ -335,44 +371,44 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       void joined.promise.then(async () => {
         if (owner.cancelled) return;
         const ctx = await owner.contexts.get(ctxKey)!;
-        Object.assign(ctx.glossary, joined.story.glossary);
+        mergeGlossary(ctx, joined.story.glossary);
       }).catch(() => undefined);
     }
     if (!ahead) {
       job.waiters++; // released by `abandon` (nothing awaits between joining the job here and this line)
       // Navigation adopts already-read OCR immediately, without waiting for its provider or importing future pages.
       const lines = await job.sources;
-      const ctx = await contextOf(ctxKey), fresh = lines.filter((s) => !ctx.previous.includes(s));
+      const ctx = await contextOf(ctxKey, gKey), fresh = lines.filter((s) => !ctx.previous.includes(s));
       if (fresh.length || (job.story.lang && ctx.lang !== job.story.lang)) {
         ctx.previous = [...ctx.previous, ...fresh].slice(-40);
         if (job.story.lang) ctx.lang = job.story.lang;
-        await browser.storage.local.set({ [ctxKey]: ctx });
+        await saveContext(ctxKey, gKey, ctx);
       }
       foregroundPreparing--; preparing = false;
       analyses.wake(); upcomingDownloads.wake();
     }
     const reply = await job.promise;
     if (!ahead && "units" in reply) {
-      const ctx = await contextOf(ctxKey);
-      Object.assign(ctx.glossary, job.story.glossary);
-      await browser.storage.local.set({ [ctxKey]: ctx });
+      const ctx = await contextOf(ctxKey, gKey);
+      mergeGlossary(ctx, job.story.glossary);
+      await saveContext(ctxKey, gKey, ctx);
     }
     return reply;
     async function run(entry: Translation): Promise<TranslateReply> {
       const context = () => {
-        const current = contextOf(ctxKey);
+        const current = contextOf(ctxKey, gKey);
         if (!owner) return current;
         if (!owner.contexts.has(ctxKey)) owner.contexts.set(ctxKey, current.then((ctx) => structuredClone(ctx)));
         return owner.contexts.get(ctxKey)!;
       };
       const saved = await browser.storage.local.get([key, storyKey]), hit = saved[key];
-      if (hit) {
+      if (hit && !again) { // "translate again" skips the cached reply
         if (saved[storyKey]) Object.assign(entry.story, saved[storyKey] as PageStory);
         entry.sourceReady((hit as Unit[]).map((u) => u.src));
         if (owner) await analyses(async () => {
           const ctx = await context(), fresh = (hit as Unit[]).map((u) => u.src).filter((s) => !ctx.previous.includes(s));
           ctx.previous = [...ctx.previous, ...fresh].slice(-40);
-          Object.assign(ctx.glossary, entry.story.glossary);
+          mergeGlossary(ctx, entry.story.glossary);
           if (entry.story.lang) ctx.lang = entry.story.lang;
         }, () => !entry.foreground, () => entry.cancelled);
         return { units: hit as Unit[], key };
@@ -381,7 +417,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         return { error: settings.provider === "chatgpt" ? (await status()).signedIn
           ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
           : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
-      const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga, settings.bestJapaneseOcr) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga, settings.bestJapaneseOcr) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const { units, patches } = await translateUrl(src, env, context, entry, pixels);
@@ -424,6 +460,39 @@ async function options(msg: Msg & { type: "chatgpt" | "test" }): Promise<Options
   }
 }
 
+/** The glossary of the page the sender tab shows. The series comes from the tab's own URL, never from what the page script says; the edit switch must be on. */
+async function senderGlossary(sender: { tab?: { url?: string } }): Promise<{ series: string; key: string; g: Glossary } | { error: string }> {
+  const url = sender.tab?.url;
+  if (!url || !/^https?:/.test(url)) return { error: "No web page to edit the glossary of" };
+  if (!(await loadSettings()).editGlossary) return { error: "Glossary editing is off in the options" };
+  try {
+    const name = series(url), key = glossaryKey(name);
+    return { series: name, key, g: await glossaryOf(key) };
+  } catch { return { error: "Not a page address" }; }
+}
+async function getGlossary(sender: { tab?: { url?: string } }): Promise<{ entries: [string, string][] } | { error: string }> {
+  const at = await senderGlossary(sender);
+  return "error" in at ? at : { entries: Object.entries(at.g.glossary) };
+}
+const replace = <T extends object>(into: T, from: T) => { for (const k of Object.keys(into)) delete (into as Record<string, unknown>)[k]; Object.assign(into, from); };
+/** The page's edited list becomes the series glossary (pinned, see glossary.ts); `renames` are the spelling changes for text already on screen. Prefetches running for this series take it too. */
+async function saveGlossary(sender: { tab?: { url?: string } }, raw: unknown): Promise<{ renames: Rename[] } | { error: string }> {
+  const clean = cleanEntries(raw);
+  if ("error" in clean) return clean;
+  const at = await senderGlossary(sender);
+  if ("error" in at) return at;
+  const renames = applyEdit(at.g, clean.entries);
+  await browser.storage.local.set({ [at.key]: at.g });
+  for (const owner of prefetchOwners.values()) for (const [ctxKey, copy] of owner.contexts) if (ctxKey.endsWith(`:${at.series}`)) { const c = await copy; replace(c.glossary, at.g.glossary); replace(c.pinned ??= {}, at.g.pinned); }
+  return { renames };
+}
+/** "Clear glossaries": every `gloss:` row, and the shared in-memory glossaries emptied in place (running translations hold them). */
+async function clearGlossaries(): Promise<void> {
+  const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
+  await browser.storage.local.remove(keys.filter(isGlossaryKey));
+  for (const loaded of glossaries.values()) { const g = await loaded; replace(g.glossary, {}); replace(g.pinned, {}); }
+}
+
 /** "Clear translated pages": every cached page and its patches, all versions, and the in-memory copies (the pill's replies, finished jobs); settings and `ctx` rows stay. Jobs still running finish and cache normally. */
 async function clearPages(): Promise<void> {
   const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
@@ -458,6 +527,7 @@ browser.tabs.onUpdated.addListener((_id, info, tab) => {
 // ponytail: current-version rows are kept forever (no size-based eviction); evict least-recently-read rows if storage use ever matters.
 // getKeys() (Firefox 143+) reads no values; before it, `get(null)` loads every row once.
 void (async () => {
+  await glossariesMoved; // the old ctx rows hold glossaries until they are merged into `gloss:` rows
   const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
   const old = keys.filter((k) => { const m = /^(?:tl|ctx|story)(\d*):/.exec(k); return m ? m[1] !== String(CACHE_VERSION) : k.startsWith("error:"); });
   if (old.length) await browser.storage.local.remove(old);
@@ -466,10 +536,13 @@ void (async () => {
 void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) => (font === undefined && settings ? browser.storage.local.set({ font: normalize(settings).font }) : undefined))
   .catch((e) => console.warn("[translator] font migration failed:", e));
 
-browser.runtime.onMessage.addListener((msg: Msg) => {
-  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels);
+browser.runtime.onMessage.addListener((msg: Msg, sender) => {
+  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels, msg.again === true);
   if (msg.type === "patches") return patchesOf(msg.key);
   if (msg.type === "clear-pages") return clearPages();
+  if (msg.type === "glossary-get") return getGlossary(sender);
+  if (msg.type === "glossary-save") return saveGlossary(sender, msg.entries);
+  if (msg.type === "clear-glossaries") return clearGlossaries();
   if (msg.type === "ready") return (readyTag ??= loadSettings().then(modelTag)).then((tag) => msg.srcs.map((src): ReadyState => replied.has(`tl${CACHE_VERSION}:${tag}:${src}`) ? "ready" : inFlight.has(src) ? "pending" : "failed"));
   if (msg.type === "prefetch") {
     // Three speculative pipelines overlap network waits; local analyses remain serial and foreground-first.

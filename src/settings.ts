@@ -57,6 +57,8 @@ export type Settings = {
   betterErase: boolean;
   /** pages pre-translated ahead of the one being read (0 = none), see `aheadOf` */
   ahead: number;
+  /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
+  editGlossary: boolean;
   /** `key` is unused for chatgpt: its tokens come from "Sign in with ChatGPT" and live under the `chatgpt` storage key */
   providers: Record<ProviderId, ProviderConfig>;
   /** the REV these settings were normalized under */
@@ -123,6 +125,7 @@ export const DEFAULTS: Settings = {
   bestJapaneseOcr: false,
   betterErase: false,
   ahead: 3,
+  editGlossary: false,
   rev: REV,
 };
 
@@ -164,6 +167,7 @@ export function normalize(saved: unknown): Settings {
     bestJapaneseOcr: s.bestJapaneseOcr === true && s.betterJapaneseOcr === true,
     betterErase: typeof s.betterErase === "boolean" ? s.betterErase : DEFAULTS.betterErase,
     ahead: aheadOf(s.ahead),
+    editGlossary: s.editGlossary === true,
     rev: REV,
   };
 }

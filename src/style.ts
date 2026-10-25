@@ -129,7 +129,9 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     // Achromatic counters enclose background too; require chromatic evidence in that ambiguous case.
     const v = band.map((c, i) => c - bg[i]!);
     const chromatic = Math.max(...v) - Math.min(...v) > 45;
-    if (delta(fill, band) <= 65 || consistent / enclosed <= 0.7 || (delta(fill, bg) <= 35 && !chromatic)) return undefined;
+    // A band that shades from one hue to another is chromatic by nature: solid black or grey glyphs whose counters or halo
+    // hold paper-ish pixels are not an outlined light face, however they read after recompression.
+    if (delta(fill, band) <= 65 || consistent / enclosed <= 0.7 || (delta(fill, bg) <= 35 && !chromatic) || (kind === "mask" && !chromatic)) return undefined;
     const solid = outside.map((v) => 1 - v), depth = distance(solid, w, h, 0), widths: number[] = [];
     for (let p = 0; p < m.length; p++) if (inside[p]) widths.push(depth[p]!);
     widths.sort((a, b) => a - b);

@@ -2,9 +2,12 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, letteringEm, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
+import { renameAll, type Rename } from "./glossary";
+import { pressGesture } from "./press";
+import { glossaryCss, glossaryUi } from "./glossary-panel";
 
 // A page of the comic: an <img>, or a <canvas> a viewer draws its pages on.
 type PageEl = HTMLImageElement | HTMLCanvasElement;
@@ -21,9 +24,12 @@ const working = new Map<PageEl, { src: string }>();
 let currentPage = location.href.split("#")[0]!;
 let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
 let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, done = 0, lastError = "";
+// "translate again" (long press on TL): "run" from the press until the new overlay is up, "done" for about 2 s after (see work(), settleRedo)
+let redo: "" | "run" | "done" = "";
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 const fontOf = (v: unknown): FontId => FONT_IDS.find((id) => id === v) ?? DEFAULTS.font;
 let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
+let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key `editGlossary`, like the font and the look-ahead)
 
 // Line-height ratios live in FONTS, settings.ts: typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
 // built detached and joined to the page by paint() once its site is enabled: on other pages nothing shows the extension is there.
@@ -36,9 +42,10 @@ style.textContent = `
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
-.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums}
+.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 .tl-bar button.tl-on{background:#c2185bdd}
 `;
+style.textContent += glossaryCss;
 
 // Shown only after the popup enables this site. TL pauses this tab; Original hides existing overlays.
 const bar = document.createElement("div");
@@ -46,17 +53,31 @@ bar.className = "tl-bar";
 const autoBtn = document.createElement("button"), origBtn = document.createElement("button");
 autoBtn.type = origBtn.type = "button";
 origBtn.textContent = "Original";
-bar.append(origBtn, autoBtn);
+// Spelling fixes saved from the glossary panel during this visit: applied at once to the text on screen (whole words, then every page is lettered afresh)
+// and to pages that arrive later. Pages cached earlier keep their old spelling in storage until they are translated again.
+const renames: Rename[] = [];
+function respell(units: Unit[]) {
+  let changed = false;
+  for (const u of units) { const en = renameAll(u.en, renames); if (en !== u.en) { u.en = en; changed = true; } }
+  return changed;
+}
+const glossary = glossaryUi((saved) => {
+  renames.push(...saved);
+  if (saved.length) for (const layer of layers.values()) if (respell(layerUnits.get(layer)!.units)) lettering(layer);
+});
+bar.append(glossary.button, origBtn, autoBtn);
 function paint() {
   if (!auto || paused || document.hidden) stopReader();
-  if (!auto) bar.remove(); else if (!bar.isConnected) document.documentElement.append(style, bar);
+  if (!auto) { bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) document.documentElement.append(style, bar, glossary.panel);
   autoBtn.className = auto && !paused ? "tl-on" : "";
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
   const ahead = aheadLabel(aheadReady, aheadTarget);
-  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : busy ? `TL … ${done}${ahead}` : `TL ✓ ${done}${ahead}`;
+  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : redo === "run" ? "TL ↻ Retranslating…" : redo === "done" ? "TL ✓ Retranslated" : busy ? `TL … ${done}${ahead}` : `TL ✓ ${done}${ahead}`;
   autoBtn.title = lastError || (paused ? "Resume translation on this page" : "Pause translation on this page");
   autoBtn.setAttribute("aria-pressed", String(auto && !paused));
+  glossary.button.hidden = !glossaryOn;
+  if (!glossaryOn) glossary.hide();
   origBtn.classList.toggle("tl-on", original);
   origBtn.setAttribute("aria-pressed", String(original));
   for (const layer of layers.values()) layer.classList.toggle("tl-hidden", !auto || paused || original);
@@ -71,7 +92,34 @@ function setPaused(value: boolean) {
   paused = value;
   try { if (value) sessionStorage.setItem(pauseKey(enabledKey), "1"); else sessionStorage.removeItem(pauseKey(enabledKey)); } catch { /* per document only */ }
 }
+// Long press on TL translates the page most in view again (`work(img, true)`); the pill says so at once, before any network work.
+function retranslate() {
+  if (!auto || paused || lastError || redo === "run") return;
+  let best: PageEl | undefined, most = 0;
+  for (const img of layers.keys()) {
+    if (state.get(img) !== "done" || sources.get(img) !== srcOf(img)) continue;
+    const r = img.getBoundingClientRect(), seen = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0)) * Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+    if (seen > most) { most = seen; best = img; }
+  }
+  if (!best) return;
+  redo = "run";
+  paint();
+  void work(best, true);
+}
+/** The re-translation is over: its new overlay is up (ok: "Retranslated" stays about 2 s) or it failed (the normal ⚠ text or count). */
+function settleRedo(ok: boolean) {
+  redo = ok ? "done" : "";
+  if (ok) setTimeout(() => { if (redo === "done") { redo = ""; paint(); } }, 2000);
+  paint();
+}
+// Pointer events: the same code serves a finger and a mouse. A touch long press may also arrive as a contextmenu event; it is never shown.
+const press = pressGesture(retranslate);
+let touching = false;
+autoBtn.addEventListener("pointerdown", (e) => { touching = e.pointerType === "touch"; if (e.button === 0) press.down(); });
+for (const type of ["pointerup", "pointercancel", "pointerleave"]) autoBtn.addEventListener(type, press.cancel);
+autoBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); if (touching) press.fire(); });
 autoBtn.onclick = () => {
+  if (!press.tap()) return; // the click that ends a long press is not a tap
   if (lastError && !paused) {
     alert(`Translator: ${lastError}`);
     lastError = "";
@@ -130,7 +178,7 @@ function extent(u: Unit, W: number, H: number, grow: number) {
   const hw = Math.max((b.x2 - b.x1) / 2, Math.min(cx - a.x1, a.x2 - cx)) * grow, hh = Math.max((b.y2 - b.y1) / 2, Math.min(cy - a.y1, a.y2 - cy)) * grow;
   return { cx, cy, hw: Math.min(hw, cx, W - cx), hh: Math.min(hh, cy, H - cy) };
 }
-function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): Region {
+function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, shortText = false): Region {
   if (u.interior && grow === 1) {
     const { y0, step, spans } = u.interior;
     let sw = 0, sx = 0, sy = 0, widest = 0, rows = 0;
@@ -141,7 +189,7 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): 
     });
     if (sw) {
       // breathing room off the outline, a share of the bubble's smaller side
-      const air = clamp(airShare * Math.min(widest, rows * step), 6, 36);
+      const air = airFor(airShare, Math.min(widest, rows * step), widest, shortText);
       let cx = sx / sw, cy = sy / sw, region = spanRegion(y0, step, spans, cx, cy, air);
       // A concave/joined interior's centroid can lie outside its spans. Centre in its longest roomy band instead.
       if (!region.half(cy, cy)) {
@@ -221,14 +269,18 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     // A lone exclamation still follows the page size, rather than filling a tall balloon.
     const narrowDialogue = (tall || shared) && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text));
     if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
-    // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%
-    else if (tall || shared) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06);
+    // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%; a short
+    // text in a narrow bubble (under ~85 px: its few short lines never get near the outline) keeps 4.5% of the width instead
+    // of the floor, as a column's whole width is what it has
+    else if (tall || shared) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06, text.length <= 24);
     if (!u.chat) text = englishBreaks(text); // a last resort: `layoutAt` breaks a word only where no stack of whole words fits
-    const at = (r: Region) => (s: number) => {
+    // `fill`: the block may take 94% of the region's height instead of the usual whitespace (see "Bubbles whose original
+    // lettering fills them" below)
+    const at = (r: Region, fill = false) => (s: number) => {
       const pad = effectShare(u) * s, room = r.bottom - r.top;
       // Limit the available height before breaking lines: rejecting the preferred stack afterward can discard a
       // perfectly fitting, shorter stack at the same size. Tall captions keep the same 20% breathing room as dialogue.
-      const blockH = tall || shared ? room * 0.8 : u.glyphH && sourceLines.length >= 2 ? clamp(sourceLines.length * u.glyphH * 1.5, room * 0.35, room * 0.8) : room * 0.75;
+      const blockH = fill ? room * 0.94 : tall || shared ? room * 0.8 : u.glyphH && sourceLines.length >= 2 ? clamp(sourceLines.length * u.glyphH * 1.5, room * 0.35, room * 0.8) : room * 0.75;
       const limit = longDialogue || tall ? blockH : room;
       const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
       return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
@@ -237,7 +289,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     const solve = (keep: number) => {
       let r = region, fit = largest(at(r), min, Math.max(min, cap), keep);
       // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
-      if (narrowDialogue || shared) {
+      if (narrowDialogue || shared || tall) {
         // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
         // interior, on its midline at the block's rows (typeset.ts `centred`).
         // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
@@ -256,7 +308,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
       fit ??= largest(at(r), 0.1, min)!; // impossible at readable size: keep all text inside the region
       return { region: r, fit };
     };
-    return { u, text, ...solve(0.7), solve, at, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
+    return { u, text, ...solve(0.7), solve, at, cap, up: 0, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
   });
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
@@ -268,14 +320,24 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     const again = it.solve(0.85);
     if (again.fit.size > it.fit.size) Object.assign(it, again);
   }
+  // Bubbles whose original lettering fills them fill them too: a unit may go past the whitespace limits (a block at most
+  // 75 to 80% of its region's height, the page's typical size) up to what fits the whole region and no further than the
+  // source lettering's own size. Small lettering keeps its whitespace: nothing here is below the unit's size otherwise.
+  for (const it of items) {
+    if (it.u.chat) continue;
+    const src = it.u.src.split("\n").filter((l) => l.trim()), cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(it.u.src);
+    // vertical lettering has no usable glyph height: its size comes from the OCR text box (typeset.ts `letteringEm`)
+    const orig = it.tall || it.shared ? (it.u.text && cjk ? clamp(letteringEm(it.u.text, src) * 1.4, min, W * 0.08) : 0) : it.cap;
+    if (orig > it.fit.size * 1.02) it.up = largest(it.at(it.region, true), min, Math.max(min, orig))?.size ?? 0;
+  }
   const placed = items.map(({ u, region, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
-    const at = atIn(region);
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
     // and caption boxes (one lettering style) barely vary. The lobes of a balloon share a size (typeset.ts `sharedSizes`).
     const members = group.get(i) ?? [i];
-    const size = sharedSizes(members.map((j) => { const o = items[j]!; return o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }))[members.indexOf(i)]!;
+    const size = sharedSizes(members.map((j) => { const o = items[j]!; return Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud))); }))[members.indexOf(i)]!;
+    const at = atIn(region, size > fit.size + 0.01);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat ? fit : narrowDialogue ? (size < fit.size ? at(size) ?? fit : fit) : settle(at, size, tall || shared ? 9000 : undefined) ?? fit;
+    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size, tall || shared ? 9000 : undefined) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
   });
   // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down
@@ -602,7 +664,7 @@ function abandon(img: PageEl) {
   void browser.runtime.sendMessage({ type: "abandon", src: flight.src }).catch(() => undefined);
   paint();
 }
-async function work(img: PageEl) {
+async function work(img: PageEl, again = false) {
   const page = location.href, activePage = currentPage, activeErrorKey = errorKey, src = srcOf(img);
   const png = src.startsWith("px:") ? seen.get(img)?.png : undefined; // set together with the id
   if (src.startsWith("px:") && !png) return;
@@ -611,6 +673,8 @@ async function work(img: PageEl) {
   working.set(img, flight);
   state.set(img, "working");
   if (!isCanvas(img)) img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
+  let later = false, redoOpen = again;
+  const endRedo = (ok: boolean) => { if (redoOpen) { redoOpen = false; settleRedo(ok); } };
   paint();
   try {
     const ready = (async () => {
@@ -624,7 +688,7 @@ async function work(img: PageEl) {
       await loadFonts(font);
     })();
     void ready.catch(() => undefined); // a translation error need not wait for image readiness
-    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }) });
+    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }) });
     if (!candidates().length) void pretranslateReader();
     const r = (await translation) as TranslateReply;
     if (stale()) return;
@@ -638,21 +702,23 @@ async function work(img: PageEl) {
     await ready;
     if (stale()) return;
     // Text over art waits for its inpainting (a unit is never up without its erase); the rest is up now.
+    respell(r.units); // spellings fixed in the glossary panel this visit also reach pages that were translated or cached before
     const layer = newLayer(img, r.units), now: [number, string | undefined][] = [], pending: number[] = [];
     for (const [i, u] of r.units.entries()) if (u.pending) pending.push(i); else now.push([i, u.patch]);
     const failed = await show(layer, now);
     const finish = async (unsafe: boolean) => {
-      if (currentPage !== activePage || layers.get(img) !== layer) return;
+      if (currentPage !== activePage || layers.get(img) !== layer) return endRedo(false);
       // A bubble that could not be erased safely keeps its original lettering. That is local to this image: later pages
       // (often the same <img> on single-page readers, without a URL change) must keep translating.
       if (unsafe) { layer.dataset.error = "1"; console.warn(`[translator] kept original text in some bubbles of ${src}: no safe erase`); }
       state.set(img, "done");
       layer.dataset.done = "1";
-      done++;
+      if (again) endRedo(true); else done++; // translated again: the page was counted the first time
       paint();
       tick();
       if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
     };
+    later = pending.length > 0;
     if (pending.length) void showInpainted(activePage, layer, pending, r.key)
       .catch((e) => { console.error("[translator] inpainting failed:", e); return true; })
       .then((unsafe) => finish(failed || unsafe)).catch(console.error);
@@ -664,6 +730,7 @@ async function work(img: PageEl) {
     lastError = String(e);
     await browser.storage.local.set({ [activeErrorKey]: String(e) });
   } finally {
+    if (!later) endRedo(false); // with pending erase patches `finish` ends it
     if (working.get(img) === flight) {
       working.delete(img);
       // The reply came while a placeholder was shown: nothing was drawn, so when this src returns it is asked again (the background kept the job or its result).
@@ -687,7 +754,7 @@ function tick() {
     currentPage = page;
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
-    lastError = ""; paused = pausedFor(key); original = false; done = 0;
+    lastError = ""; paused = pausedFor(key); original = false; done = 0; redo = "";
     for (const [img, layer] of layers) { resized.unobserve(img); layer.remove(); }
     layers.clear(); state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });
@@ -738,6 +805,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (auto) tick();
   }
   if (changes.ahead) lookahead = aheadOf(changes.ahead.newValue);
+  if (changes.editGlossary) { glossaryOn = changes.editGlossary.newValue === true; paint(); }
   if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating
   if (changes.font) {
     font = fontOf(changes.font.newValue);
@@ -745,7 +813,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
-browser.storage.local.get([initialKey, "font", "ahead"]).then((s) => {
+browser.storage.local.get([initialKey, "font", "ahead", "editGlossary"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
@@ -753,5 +821,7 @@ browser.storage.local.get([initialKey, "font", "ahead"]).then((s) => {
   }
   font = fontOf(s.font);
   lookahead = aheadOf(s.ahead);
+  glossaryOn = s.editGlossary === true;
+  paint();
   tick();
 });

@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import type { Msg, TranslateReply } from "../src/ext";
+import { isPinned, type Pins } from "../src/glossary";
 
 let code: string;
 beforeAll(async () => {
@@ -24,20 +25,23 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   const analysisFailures = new Set<number>(), fetched: string[] = [];
   const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
   const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string> = {};
-  let listener: (m: Msg) => Promise<unknown>;
+  const glossSeen: Record<number, Record<string, string>> = {}, temps: Record<number, (number | undefined)[]> = {}, replyEn: Record<number, string> = {};
+  let listener: (m: Msg, sender: { tab?: { url?: string } }) => Promise<unknown>;
   const wait = async (stage: string, id: number) => { await gates.get(`${stage}:${id}`)?.promise; };
-  const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } } }, img: { data: Uint8ClampedArray }) {
+  const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } }; temperature?: number }, img: { data: Uint8ClampedArray }) {
     const id = img.data[0]!, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 };
     count.ocr++;
+    (temps[id] ??= []).push(env.temperature);
     if (analysisFailures.delete(id)) throw new Error("ocr worker died");
     await wait("analysis", id);
     return { lang: langs[id] ?? "spanish", sources: [`source ${id}`],
-      translate: async (ctx: { previous: string[]; glossary: Record<string, string> }) => {
+      translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }) => {
         count.provider++; previous[id] = ctx.previous;
         await wait("provider", id);
         if (failures.delete(id)) throw new Error("controlled provider failure");
-        Object.assign(ctx.glossary, glossaryAdds[id]);
-        return [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: env.settings.providers.chatgpt.model, pending: true }];
+        for (const [term, english] of Object.entries(glossaryAdds[id] ?? {})) if (!isPinned(ctx.pinned, term)) ctx.glossary[term] = english; // the pipeline's own rule
+        glossSeen[id] = { ...ctx.glossary };
+        return [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.chatgpt.model, pending: true }];
       },
       patches: async () => {
         count.inpaint++;
@@ -75,10 +79,11 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
       }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } }, tabs: { onUpdated: { addListener() {} } },
     },
   });
-  const send = (m: Msg) => listener(m);
-  return { data, counts, previous, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send,
+  const send = (m: Msg, url?: string) => listener(m, url ? { tab: { url } } : {});
+  return { data, counts, previous, glossSeen, temps, replyEn, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
     translate: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>,
+    again: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>,
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
     hold: (stage: string, id: number) => { gates.set(`${stage}:${id}`, Promise.withResolvers<void>()); },
     release: (stage: string, id: number) => { gates.get(`${stage}:${id}`)!.resolve(); },
@@ -274,8 +279,8 @@ test("running prefetch adoption imports only that page's glossary and language, 
   await flush();
   b.release("provider", 2);
   await navigation;
-  const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { glossary: Record<string, string>; lang: string };
-  expect(ctx.glossary).toEqual({ "世田時": "Setaji" });
+  const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  expect((b.data["gloss:https://reader.test/g/123"] as { glossary: Record<string, string> }).glossary).toEqual({ "世田時": "Setaji" });
   expect(ctx.lang).toBe("japanese");
 });
 
@@ -288,8 +293,8 @@ test("completed cache adoption restores the page-local glossary and language aft
   await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 3);
   const restarted = background(b.data);
   await restarted.translate(2);
-  const ctx = Object.entries(restarted.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { glossary: Record<string, string>; lang: string };
-  expect(ctx.glossary).toEqual({ "世田時": "Setaji" });
+  const ctx = Object.entries(restarted.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  expect((restarted.data["gloss:https://reader.test/g/123"] as { glossary: Record<string, string> }).glossary).toEqual({ "世田時": "Setaji" });
   expect(ctx.lang).toBe("japanese");
   expect(restarted.counts).toEqual({});
 });
@@ -422,4 +427,91 @@ test("startup copies the lettering font of older settings to its own key (the on
   for (let i = 0; i < 5; i++) await flush();
   expect(kept.data.font).toBe("comic");
   expect("font" in fresh.data).toBe(false);
+});
+
+const SERIES = "gloss:https://reader.test/g/123";
+type Row = { glossary: Record<string, string>; pinned: Record<string, string | null> };
+
+test("the glossary lives in its own row: it survives another model and 'Clear translated pages', and only 'Clear glossaries' removes it", async () => {
+  const b = background();
+  b.glossaryAdds[1] = { 田: "Ta" };
+  await b.translate(1);
+  expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Ta" });
+  const stories = Object.entries(b.data).filter(([k]) => k.startsWith("ctx"));
+  expect(stories.length).toBe(1);
+  expect(stories[0]![1]).not.toHaveProperty("glossary"); // the versioned row keeps only the story lines
+  b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "other-model" } } };
+  b.changed("settings");
+  await b.translate(2);
+  expect(b.glossSeen[2]).toEqual({ 田: "Ta" }); // another model tag, same glossary
+  await b.send({ type: "clear-pages" });
+  expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Ta" });
+  await b.translate(3);
+  expect(b.glossSeen[3]).toEqual({ 田: "Ta" });
+  await b.send({ type: "clear-glossaries" });
+  expect(b.data[SERIES]).toBeUndefined();
+  await b.translate(4);
+  expect(b.glossSeen[4]).toEqual({});
+});
+
+test("first run: old ctx glossaries are merged into the series row before the old-version cleanup, keeping what is there and what was deleted, once", async () => {
+  const b = background({
+    "ctx1:tagA:https://reader.test/g/123": { previous: [], glossary: { A: "old", B: "older" } },
+    "ctx2:tagB:https://reader.test/g/123": { previous: [], glossary: { A: "newer" } },
+    [SERIES]: { glossary: { C: "mine" }, pinned: { C: "mine", B: null } },
+    "ctx3:tag:https://reader.test/other": { previous: [], glossary: { Z: "zed" } },
+  });
+  await until(() => b.data.glossMigrated === true);
+  expect(b.data[SERIES]).toEqual({ glossary: { A: "newer", C: "mine" }, pinned: { C: "mine", B: null } });
+  expect(b.data["gloss:https://reader.test/other"]).toEqual({ glossary: { Z: "zed" }, pinned: {} });
+  await until(() => !Object.keys(b.data).some((k) => /^ctx[123]:/.test(k))); // the old rows go only after the merge
+  const again = background({ glossMigrated: true, "ctx1:tagA:https://reader.test/g/123": { previous: [], glossary: { A: "stale" } } });
+  await flush(); await flush();
+  expect(again.data[SERIES]).toBeUndefined(); // already migrated: a cleared glossary does not come back
+});
+
+test("glossary editing: checked in the background, the series comes from the tab, edits are pinned and the model cannot undo them", async () => {
+  const b = background({ settings: { rev: 2, editGlossary: true }, [SERIES]: { glossary: { 田: "Ta Na; female", X: "Ex" }, pinned: {} } });
+  const page = "https://reader.test/g/123/7", get = (url?: string) => b.send({ type: "glossary-get" }, url);
+  expect(await get()).toEqual({ error: expect.stringContaining("No web page") });
+  expect(await get("about:blank")).toEqual({ error: expect.stringContaining("No web page") });
+  expect(await get(page)).toEqual({ entries: [["田", "Ta Na; female"], ["X", "Ex"]] });
+  expect(await get("https://reader.test/other/1/2")).toEqual({ entries: [] }); // another series: its own (empty) glossary
+  for (const entries of [undefined, "x", [{ src: "a" }], [{ src: "", en: "b" }], [{ src: "a", en: "x".repeat(201) }], [{ src: "a", en: "b" }, { src: "a", en: "c" }]])
+    expect(await b.send({ type: "glossary-save", entries: entries as never }, page)).toEqual({ error: expect.any(String) });
+  expect(await b.send({ type: "glossary-save", entries: [{ src: "a", en: "b" }] })).toEqual({ error: expect.stringContaining("No web page") });
+  expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Ta Na; female", X: "Ex" }); // nothing invalid was saved
+  expect(await b.send({ type: "glossary-save", entries: [{ src: "田", en: "Tana; female" }, { src: "新", en: "Shin" }] }, page)).toEqual({ renames: [["Ta Na", "Tana"]] });
+  expect(b.data[SERIES]).toEqual({ glossary: { 田: "Tana; female", 新: "Shin" }, pinned: { 田: "Tana; female", 新: "Shin", X: null } });
+  b.glossaryAdds[1] = { 田: "Wrong", X: "Back", 山: "Yama" };
+  await b.translate(1);
+  expect(b.glossSeen[1]).toEqual({ 田: "Tana; female", 新: "Shin", 山: "Yama" }); // the fix stays, the deleted name stays gone, a new name is still learned
+  expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Tana; female", 新: "Shin", 山: "Yama" });
+  b.data.settings = { rev: 2 };
+  expect(await get(page)).toEqual({ error: expect.stringContaining("off") });
+  expect(await b.send({ type: "glossary-save", entries: [] }, page)).toEqual({ error: expect.stringContaining("off") });
+});
+
+test("translate again skips the cached reply, asks with temperature 0.7 for that one request, redoes the analysis and replaces the cached row; other pages are untouched", async () => {
+  const b = background();
+  const row = (id: number) => (Object.entries(b.data).find(([k]) => /^tl\d+:/.test(k) && k.endsWith(`/${id}`))?.[1] as { en: string }[] | undefined)?.[0]?.en;
+  await b.translate(1);
+  await b.prefetch(2);
+  await until(() => row(1) !== undefined && row(2) !== undefined);
+  const model = row(1);
+  await b.translate(1);
+  expect(b.counts[1]).toEqual({ ocr: 1, provider: 1, inpaint: 1 }); // a normal reload is a cache hit
+  b.replyEn[1] = "another wording";
+  const again = await b.again(1);
+  expect("units" in again && again.units[0]!.en).toBe("another wording"); // not the cached reply
+  expect(b.counts[1]).toEqual({ ocr: 2, provider: 2, inpaint: 2 }); // analysed and asked again
+  expect(b.temps[1]).toEqual([undefined, 0.7]); // only the repeat carries a temperature
+  expect(b.previous[1]).toEqual([]); // its own lines are not history for itself
+  await until(() => row(1) === "another wording"); // the cached row is replaced once its patches are in
+  expect(row(2)).toBe(model); // an ahead page keeps its reply
+  await b.translate(1);
+  expect(b.counts[1]).toEqual({ ocr: 2, provider: 2, inpaint: 2 }); // later reloads read the new row
+  expect(b.temps[2]).toEqual([undefined]);
+  const story = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { previous: string[] };
+  expect(story.previous.filter((l) => l === "source 1")).toHaveLength(1); // not added twice
 });

@@ -6,23 +6,26 @@ import { hyphenateSync } from "hyphen/en-us";
 /** Discretionary English breaks, never names, stutters or existing compounds. Keep at least three letters at either end.
  * Seven-letter words break only where the dictionary allows; the balanced emergency cut is for words of eight or more.
  * A capital marks a name unless the word opens a sentence ("Masturbation" is a word, "Katsuragi" mid-sentence a name).
+ * Words joined by a dash ("responsibility—it's") are cut each on its own: a token is not one long word.
  * These are only offered: `layoutAt` breaks a word only when no stack of whole words fits. */
 export function englishBreaks(text: string): string {
   let opens = true;
   return text.split(/(\s+)/).map((token) => {
     const open = opens;
     if (token.trim()) opens = /[.!?…♥]["'”’)]*$/.test(token);
-    const match = /^([A-Za-z][a-z]{6,})([^\p{L}\s]*)$/u.exec(token);
-    if (!match || (!open && /^[A-Z]/.test(token))) return token;
-    const word = match[1]!;
-    let result = "", letters = 0;
-    for (const ch of hyphenateSync(word)) {
-      if (ch !== "\u00ad") { result += ch; letters++; }
-      else if (letters >= 3 && word.length - letters >= 3) result += ch;
-    }
-    // ponytail: a balanced emergency cut is not always syllabic; use a compound-aware dictionary if that matters.
-    if (result === word && word.length >= 8) { const cut = Math.floor(word.length / 2); result = word.slice(0, cut) + "\u00ad" + word.slice(cut); }
-    return result + match[2];
+    return token.split(/([—–-])/).map((part, k) => {
+      const match = /^([A-Za-z][a-z]{6,})([^\p{L}\s]*)$/u.exec(part);
+      if (!match || (!(open && k === 0 && token === part) && /^[A-Z]/.test(part))) return part; // "Setatoki-sensei" is a name even at a sentence's start
+      const word = match[1]!;
+      let result = "", letters = 0;
+      for (const ch of hyphenateSync(word)) {
+        if (ch !== "\u00ad") { result += ch; letters++; }
+        else if (letters >= 3 && word.length - letters >= 3) result += ch;
+      }
+      // ponytail: a balanced emergency cut is not always syllabic; use a compound-aware dictionary if that matters.
+      if (result === word && word.length >= 8) { const cut = Math.floor(word.length / 2); result = word.slice(0, cut) + "\u00ad" + word.slice(cut); }
+      return result + match[2];
+    }).join("");
   }).join("");
 }
 
@@ -314,6 +317,26 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
  * 1.2 to 1.4 times each other, and at 1.2 they still read as one lettering, while the roomy lobe regains most of its size.
  */
 export const sharedSizes = (own: number[], ratio = 1.2): number[] => own.map((s) => Math.min(s, ratio * Math.min(...own)));
+
+/**
+ * Breathing room (px) between lettering and a bubble's outline: `share` of the bubble's smaller side, at least 6 px and at
+ * most 36. A short text in a narrow bubble (its few short lines) gets 4.5% of the widest row where that is less than 6 px:
+ * a column's whole width is what such a bubble has, and 6 px each side was a fifth of a 60 px one.
+ */
+export const airFor = (share: number, smaller: number, widest: number, short = false): number =>
+  Math.min(36, Math.max(short ? Math.min(6, 0.045 * widest) : 6, share * smaller));
+
+/**
+ * The size of the source's glyphs (px) from the OCR text box and its lines (one per column when the lettering is vertical):
+ * the box is `lines` glyphs across and as many as the longest line holds along, so each dimension bounds the glyph. Tall
+ * boxes are read as vertical columns, the rest as horizontal lines. A measured glyph height is unreliable for vertical
+ * lettering (6 to 149 px on one page), the box is not.
+ */
+export function letteringEm(box: { x1: number; y1: number; x2: number; y2: number }, lines: string[]): number {
+  const w = box.x2 - box.x1, h = box.y2 - box.y1, real = lines.filter((l) => l.trim()), n = Math.max(1, real.length);
+  const along = Math.max(1, ...real.map((l) => [...l.replace(/\s+/g, "")].length));
+  return h > w ? Math.min(w / n, h / along) : Math.min(h / n, w / along);
+}
 
 /** The layout near `size`: a slightly smaller size can break into much better lines (a one-word middle line at the
  * larger one), so every step down is charged (`stepCost` per 100% of size) and the cheapest total wins. */
