@@ -25,5 +25,5 @@ for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
   const i = (y * W + x) * 4; px[i] = px[i + 1] = px[i + 2] = v; px[i + 3] = 255;
 }
 const ocr = createOcr(new URL("../models/ocr/", import.meta.url).href);
-assert.equal(await ocr({ d: px, w: W, h: H }, "japanese"), "日口田王工");
+assert.equal((await ocr({ d: px, w: W, h: H }, "japanese")).text, "日口田王工");
 console.log("Haloed vertical OCR: 日口田王工");

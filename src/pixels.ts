@@ -7,6 +7,9 @@ export type Rgb = [number, number, number];
 export type Box = { x1: number; y1: number; x2: number; y2: number };
 /** Pixels of the image rectangle at (x, y), w × h: m[(py - y) * w + px - x] is 1 where set. */
 export type Mask = { x: number; y: number; w: number; h: number; m: Uint8Array };
+/** A traced lettering. `ink`: the colour for English (the pen: the extreme end of thin strokes' antialiasing ramp). `base`: the
+ * commonest ink colour, which every tracing decision uses, so how the English is coloured never changes what is erased. */
+export type Traced = { ink: Rgb; lineH: number; mask: Mask; base?: Rgb };
 
 const dist = (p: Pixels, i: number, c: Rgb) => Math.abs(p[i]! - c[0]) + Math.abs(p[i + 1]! - c[1]) + Math.abs(p[i + 2]! - c[2]);
 const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1] ?? 0;
@@ -74,7 +77,7 @@ export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = 6
  * colour shallower than the commonest (the antialiasing round plain lettering, the outline of lettering whose face is
  * the commonest colour) or a solid patch of art (not thin).
  */
-function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: number) => number, bg: Rgb): Rgb | null {
+function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: number) => number, bg: Rgb, thin = true): Rgb | null {
   const offsets = ps.map(at), common = commonColor(px, offsets, bg);
   if (!common) return null;
   const set = new Uint8Array(w * h);
@@ -106,7 +109,26 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
     if (group.filter((p) => thick[p]! > 6).length > group.length * 0.1) continue;
     face = c; deepest = mean(group);
   }
-  return face;
+  if (face !== common || !thin) return face;
+  // Thin strokes never reach full coverage: antialiasing leaves a ramp from the surface toward the pen, and the commonest
+  // colour is only part-way along it. The pen is the extreme end of that ramp: among pixels on the surface→commonest axis
+  // (a coloured fill's own antialiasing lies on it, an outline of another colour does not) and at least as deep inside the
+  // ink as the commonest colour (the pen is the stroke's core; a darker rim or outline round a face is shallower), the
+  // strongest few. Flat lettering has no pixels well beyond its own colour, so it keeps the commonest colour.
+  const axis: Rgb = [common[0] - bg[0], common[1] - bg[1], common[2] - bg[2]], n2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+  if (!n2) return common;
+  const ramp: [number, number][] = [], core = mean(main);
+  for (const [k, i] of offsets.entries()) {
+    if (inside[ps[k]!]! < core) continue;
+    const d = [px[i]! - bg[0], px[i + 1]! - bg[1], px[i + 2]! - bg[2]], t = (d[0]! * axis[0] + d[1]! * axis[1] + d[2]! * axis[2]) / n2;
+    if (t >= 0.5 && Math.hypot(d[0]! - t * axis[0], d[1]! - t * axis[1], d[2]! - t * axis[2]) <= 40) ramp.push([t, i]);
+  }
+  ramp.sort((a, b) => b[0] - a[0]);
+  const end = ramp.slice(0, Math.max(3, Math.ceil(ramp.length * 0.05)));
+  if (end.length < 3 || end[end.length >> 1]![0] < 1.25) return common;
+  const pen: Rgb = [median(end.map(([, i]) => px[i]!)), median(end.map(([, i]) => px[i + 1]!)), median(end.map(([, i]) => px[i + 2]!))];
+  // a low-contrast colour's own jpeg noise stretches 25% along a short axis: the pen must also be clearly another colour
+  return Math.abs(pen[0] - common[0]) + Math.abs(pen[1] - common[1]) + Math.abs(pen[2] - common[2]) >= 150 ? pen : common;
 }
 
 /**
@@ -120,7 +142,7 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
  * Two candidate masks: pixels far from `bg`, then pixels close to the found ink colour, for the part of a bubble drawn
  * over a panel edge (grey behind "TE?" of "¿LO VISTE?": the grey reached the panel border, so its glyphs stayed).
  */
-export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60, margin = 24): { ink: Rgb; lineH: number; mask: Mask } | null {
+export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60, margin = 24): Traced | null {
   const ix1 = Math.max(0, b.x1), iy1 = Math.max(0, b.y1), ix2 = Math.min(w, b.x2), iy2 = Math.min(h, b.y2);
   if (ix2 <= ix1 || iy2 <= iy1) return null;
   const x1 = Math.max(0, ix1 - margin), y1 = Math.max(0, iy1 - margin), x2 = Math.min(w, ix2 + margin), y2 = Math.min(h, iy2 + margin);
@@ -190,14 +212,78 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
   glyphs(ink);
   const strong: number[] = [];
   for (let p = 0; p < ink.length; p++) if (ink[p]) strong.push(p);
-  const inkC = faceColor(px, bw, bh, strong, at, bg);
+  const inkC = faceColor(px, bw, bh, strong, at, bg, false);
   // ink barely unlike the surface: the real glyphs joined an outline or panel through their glow and were kept, only
   // the glow would be erased (pink streaks under near-white English)
   if (!inkC || Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < 2 * tol) return null;
-  // second pass: the ink colour itself, wherever the surface behind it changes
-  const more = glyphs(candidates((i) => dist(px, i, inkC) <= tol && dist(px, i, bg) > tol), true);
+  // second pass: the pen colour itself, wherever the surface behind it changes. The pen, not the commonest colour: thin
+  // lettering's commonest colour is mid-gray antialiasing, and pixels near it include a faint gray bubble outline, whose
+  // fragments inside the box were then erased as "lettering" and grown into the outline and the art beyond it.
+  const pen = faceColor(px, bw, bh, strong, at, bg) ?? inkC;
+  const more = glyphs(candidates((i) => dist(px, i, pen) <= tol && dist(px, i, bg) > tol), true);
   for (let p = 0; p < ink.length; p++) if (more[p]) ink[p] = 1;
-  return { ink: inkC, lineH: lineHeight(ink, bw, bh) || iy2 - iy1, mask: { x: x1, y: y1, w: bw, h: bh, m: ink } };
+  return { ink: pen, base: inkC, lineH: lineHeight(ink, bw, bh) || iy2 - iy1, mask: { x: x1, y: y1, w: bw, h: bh, m: ink } };
+}
+
+const luma = (r: number, g: number, b: number) => r * 0.3 + g * 0.59 + b * 0.11;
+
+/**
+ * Whether pixels of `b` outside `g.mask` (grown 2 px) are clearly more extreme than the traced ink, on its side of `ref`:
+ * black strokes left over by a "grey" ink mean the trace latched onto the wrong structure. Art darker than real black
+ * ink cannot exist, so correct traces of black or white lettering are never flagged. Judged by the commonest ink colour
+ * (`base`), not the pen: the decision to retrace must not depend on how the English will be coloured.
+ */
+function leavesExtremes(px: Pixels, w: number, h: number, b: Box, g: Traced, ref: Rgb, ignore: Box[], tol = 60): boolean {
+  const base = g.base ?? g.ink, covered = dilate(g.mask, 2), dark = luma(...base) < luma(...ref), ink = luma(...base);
+  let n = 0;
+  for (let y = Math.max(0, b.y1); y < Math.min(h, b.y2); y++)
+    for (let x = Math.max(0, b.x1); x < Math.min(w, b.x2); x++) {
+      const cx = x - covered.x, cy = y - covered.y;
+      if (cx >= 0 && cy >= 0 && cx < covered.w && cy < covered.h && covered.m[cy * covered.w + cx]) continue;
+      const i = (y * w + x) * 4, l = luma(px[i]!, px[i + 1]!, px[i + 2]!);
+      if ((dark ? l < ink - tol : l > ink + tol) && !inAny(x, y, ignore)) n++;
+    }
+  return n >= Math.max(24, 0.02 * (b.x2 - b.x1) * (b.y2 - b.y1));
+}
+
+/**
+ * Lettering with a halo over textured art: the ring around the box is a mix of tones, not a surface, and tracing against
+ * its median ties the dark face, its light halo and any dark art touching the halo into one blob that is dropped as art
+ * (no mask), or leaves only the halo's fragments read as an ink of the wrong colour. The halo is a surface of its own
+ * around the face, so trace against the box's lightest (then darkest) tone instead, and take the halo (pixels of that
+ * tone within a few px of the face) with it. `first` is the ordinary trace against `ring`: kept unless it is missing or
+ * leaves clearly more extreme pixels untraced, so lettering that already traces cleanly is unchanged.
+ */
+export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb, ignore: Box[], first: Traced | null, tol = 60): Traced | null {
+  if (first && !leavesExtremes(px, w, h, b, first, ring, ignore, tol)) return first;
+  const idx: number[] = [];
+  for (let y = Math.max(0, b.y1); y < Math.min(h, b.y2); y++)
+    for (let x = Math.max(0, b.x1); x < Math.min(w, b.x2); x++) if (!inAny(x, y, ignore)) idx.push((y * w + x) * 4);
+  idx.sort((p, q) => luma(px[p]!, px[p + 1]!, px[p + 2]!) - luma(px[q]!, px[q + 1]!, px[q + 2]!));
+  const part = (a: number[]): Rgb => [median(a.map((i) => px[i]!)), median(a.map((i) => px[i + 1]!)), median(a.map((i) => px[i + 2]!))], k = Math.floor(idx.length * 0.15);
+  if (!k) return first;
+  for (const tone of [part(idx.slice(-k)), part(idx.slice(0, k))]) {
+    if (Math.abs(tone[0] - ring[0]) + Math.abs(tone[1] - ring[1]) + Math.abs(tone[2] - ring[2]) <= 20) continue; // the ring already is that tone
+    const g = glyphMask(px, w, h, b, tone, ignore, tol);
+    if (!g || leavesExtremes(px, w, h, b, g, tone, ignore, tol)) continue;
+    // the halo: pixels of the tone that touch the face, up to about two stroke widths deep (a halo is a ring about a
+    // stroke wide; stroke width = 2 × area / perimeter of the traced face, scale-free and unaffected by the column layout)
+    let m = g.mask, area = 0, edge = 0;
+    for (let p = 0; p < m.m.length; p++) {
+      if (!m.m[p]) continue;
+      area++;
+      const x = p % m.w;
+      if (!m.m[p - 1] || !m.m[p + 1] || x === 0 || x === m.w - 1 || !m.m[p - m.w] || !m.m[p + m.w]) edge++;
+    }
+    const steps = Math.min(8, Math.max(3, Math.round((4 * area) / (edge || 1))));
+    for (let step = 0; step < steps; step++) {
+      const grown = dilate(m, 1), next = grown.m.slice();
+      for (let p = 0; p < next.length; p++) if (next[p] && !m.m[p] && dist(px, ((m.y + ((p / m.w) | 0)) * w + m.x + (p % m.w)) * 4, tone) > tol) next[p] = 0;
+      m = { ...m, m: next };
+    }
+    return { ...g, mask: m };
+  }
+  return first;
 }
 
 /** Line height from the row projection of a w × h mask: each run of inked rows is one text line. A row counts as a
@@ -239,7 +325,7 @@ function holes(m: Uint8Array, w: number, h: number): Uint8Array {
  * gaps (counters, the middle of thick strokes) are filled. Null if nothing, or most of the box, differs.
  * `bg`: the surface colour around the box, to pick the lettering's own colour out of the mask.
  */
-export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60): { ink: Rgb; lineH: number; mask: Mask } | null {
+export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = 60): Traced | null {
   const x1 = Math.max(0, b.x1 - 8), y1 = Math.max(0, b.y1 - 8), x2 = Math.min(w, b.x2 + 8), y2 = Math.min(h, b.y2 + 8), bw = x2 - x1, bh = y2 - y1;
   if (bw < 4 || bh < 4) return null;
   const r = Math.max(5, Math.min(20, Math.round(Math.min(bw, bh) * 0.3)));
@@ -312,6 +398,43 @@ export function bounds(s: Mask): Box | null {
   for (let p = 0; p < s.m.length; p++)
     if (s.m[p]) { const x = p % s.w, y = (p - x) / s.w; x1 = Math.min(x1, x); x2 = Math.max(x2, x); y1 = Math.min(y1, y); y2 = Math.max(y2, y); }
   return x2 < 0 ? null : { x1: s.x + x1, y1: s.y + y1, x2: s.x + x2 + 1, y2: s.y + y2 + 1 };
+}
+
+/** `s` without the pixels inside `ignore` (watermark stamps are never painted); `s` itself when none of them overlaps. */
+export function exclude(s: Mask, ignore: Box[]): Mask {
+  if (!ignore.some((g) => g.x1 < s.x + s.w && g.x2 > s.x && g.y1 < s.y + s.h && g.y2 > s.y)) return s;
+  return { ...s, m: s.m.map((v, p) => (v && !inAny(s.x + (p % s.w), s.y + ((p / s.w) | 0), ignore) ? 1 : 0)) };
+}
+
+/** The union of `a` and `b`, on the rectangle holding both. */
+export function unite(a: Mask, b: Mask): Mask {
+  const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y), w = Math.max(a.x + a.w, b.x + b.w) - x, h = Math.max(a.y + a.h, b.y + b.h) - y, m = new Uint8Array(w * h);
+  for (const s of [a, b]) for (let p = 0; p < s.m.length; p++) if (s.m[p]) m[(s.y + ((p / s.w) | 0) - y) * w + s.x + (p % s.w) - x] = 1;
+  return { x, y, w, h, m };
+}
+
+/**
+ * Furigana in `boxes` (OCR's ruby columns beside the lettering): the pixels inside a box on the pen's side of the
+ * surface `bg` (`pen` darker or lighter than it), plus up to 2 px of their own halo (pixels as far off the surface on the
+ * other side). Only the box's ink is taken, never art beyond it. Null if none.
+ */
+export function rubyInk(px: Pixels, w: number, h: number, boxes: Box[], bg: Rgb, pen: Rgb, ignore: Box[] = [], tol = 60): Mask | null {
+  if (!boxes.length) return null;
+  const x = Math.max(0, Math.min(...boxes.map((b) => b.x1)) - 2), y = Math.max(0, Math.min(...boxes.map((b) => b.y1)) - 2);
+  const mw = Math.min(w, Math.max(...boxes.map((b) => b.x2)) + 2) - x, mh = Math.min(h, Math.max(...boxes.map((b) => b.y2)) + 2) - y;
+  if (mw <= 0 || mh <= 0) return null;
+  const lbg = luma(...bg), dark = luma(...pen) < lbg, m = new Uint8Array(mw * mh), at = (p: number) => ((y + ((p / mw) | 0)) * w + x + (p % mw)) * 4;
+  const side = (p: number) => { const i = at(p); return dist(px, i, bg) > tol ? (luma(px[i]!, px[i + 1]!, px[i + 2]!) < lbg) === dark ? 1 : -1 : 0; };
+  const inBox = (p: number, r: number) => { const gx = x + (p % mw), gy = y + ((p / mw) | 0); return !inAny(gx, gy, ignore) && boxes.some((b) => gx >= b.x1 - r && gx < b.x2 + r && gy >= b.y1 - r && gy < b.y2 + r); };
+  for (let p = 0; p < m.length; p++) if (inBox(p, 0) && side(p) === 1) m[p] = 1;
+  if (!m.includes(1)) return null;
+  let s: Mask = { x, y, w: mw, h: mh, m };
+  for (let step = 0; step < 2; step++) {
+    const grown = dilate(s, 1).m;
+    for (let p = 0; p < grown.length; p++) if (grown[p] && !s.m[p] && !(inBox(p, 2) && side(p) === -1)) grown[p] = 0;
+    s = { ...s, m: grown };
+  }
+  return s;
 }
 
 /** Paint the set pixels of `s` with `c`. */
@@ -470,6 +593,15 @@ export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = 24): Mask {
   return { ...s, m };
 }
 
+/** A bounded flat rectangular caption's layout area, never an erase mask. Unbounded paper/art stays unconstrained. */
+export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | null {
+  // ponytail: search one text-sized margin; captions with more empty space keep the normal art layout.
+  const mx = Math.max(64, (text.x2 - text.x1) / 2), my = Math.max(64, (text.y2 - text.y1) / 2);
+  const search = { x1: Math.max(0, Math.floor(text.x1 - mx)), y1: Math.max(0, Math.floor(text.y1 - my)), x2: Math.min(w, Math.ceil(text.x2 + mx)), y2: Math.min(h, Math.ceil(text.y2 + my)) };
+  const interior = flatInterior(px, w, h, search, [text], [], 25, true);
+  return interior ? bounds(interior.mask) : null;
+}
+
 /**
  * The flat interior of a speech bubble, to be painted over in one colour: the bubble's colour is the commonest in
  * its lettering boxes `texts` (glyphs are the minority), flooded 4-connected from them within `tol` per channel and
@@ -484,6 +616,10 @@ export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = 24): Mask {
  * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
  */
 export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = 25): { mask: Mask; color: Rgb } | null {
+  return flatInterior(px, w, h, bubble, texts, others, tol);
+}
+
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false): { mask: Mask; color: Rgb } | null {
   const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   if (cw < 16 || ch < 16) return null;
@@ -534,7 +670,9 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
   };
   const count = (m: Uint8Array) => m.reduce((a, v) => a + v, 0);
   const reach = flood(tol), shut = holes(reach, cw, ch);
-  const loose = count(holes(flood(70), cw, ch)), area = count(shut);
+  // Caption boundaries can have less than 70 levels of contrast; their strict rectangular/flatness checks below
+  // provide the shape evidence, while a modestly looser flood still rejects shading within that shape.
+  const loose = count(holes(flood(rectangle ? tol + 10 : 70), cw, ch)), area = count(shut);
   if (loose > area * 1.2) return null;
   // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
   // is a gap in the outline, and the panel outside would be painted (with the outline's faint stretches, closed in
@@ -550,7 +688,13 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
   const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
   let inkPixels = 0;
   for (let p = 0; p < n; p++) if (inner[p] && Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol) inkPixels++;
-  if (beyond > box * 0.12 || left < box * 0.25 || left > box * 1.1 || inkPixels > area * 0.35) return null;
+  if ((!rectangle && (beyond > box * 0.12 || left < box * 0.25 || left > box * 1.1)) || inkPixels > area * 0.35) return null;
+  if (rectangle) {
+    const b = bounds({ x: x1, y: y1, w: cw, h: ch, m: inner });
+    // Closure at the search/page edge is not evidence of a caption boundary. A rectangular component must fill its
+    // bounds, not merely have a rectangular detector box (ellipses, jagged balloons and art must not constrain layout).
+    if (!b || b.x1 <= x1 + 2 || b.y1 <= y1 + 2 || b.x2 >= x2 - 2 || b.y2 >= y2 - 2 || count(inner) < (b.x2 - b.x1) * (b.y2 - b.y1) * 0.98) return null;
+  }
   // Every lettering box must lie inside the flooded interior, including its centre: ink joined to an outline/panel line
   // or a half-covered box leaves source characters behind and gives typesetting no room.
   for (const t of ts) {

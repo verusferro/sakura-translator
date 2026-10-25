@@ -3,20 +3,27 @@ import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
 import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
-import { DEFAULTS, FACES, faceCss, FONTS, normalize, siteKey, type FontId } from "./settings";
-import { nextReader, readerImage } from "./reader";
+import { DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
+import { hiddenAhead, newOwner, nextReader, readerImage } from "./reader";
 
 type State = "working" | "done" | "error";
 let state = new WeakMap<HTMLImageElement, State>();
 const layers = new Map<HTMLImageElement, HTMLDivElement>();
+// Single-page readers swap `src` on one <img> without a URL change: state, layers and replies belong to the source they were made for.
+const sources = new WeakMap<HTMLImageElement, string>();
+const unreadable = new Error("Reading image failed");
+// Foreground translations awaiting their reply, by image. An entry leaves when its reply is in or its image is abandoned (then the call is stale).
+const working = new Map<HTMLImageElement, { src: string }>();
 let currentPage = location.href.split("#")[0];
 let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
-let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, inFlight = 0, done = 0, lastError = "";
+let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, done = 0, lastError = "";
+// The lettering font has its own storage key: the content script never reads the settings (provider keys).
+const fontOf = (v: unknown): FontId => FONT_IDS.find((id) => id === v) ?? DEFAULTS.font;
 
-// line-height ratios (and the faces) live in FONTS, settings.ts: typeset.ts breaks lines for exactly the CSS pitch
+// Line-height ratios live in FONTS, settings.ts: typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
+// built detached and joined to the page by paint() once its site is enabled: on other pages nothing shows the extension is there.
 const style = document.createElement("style");
 style.textContent = `
-${Object.keys(FACES).map((name) => faceCss(name, browser.runtime.getURL(`fonts/${FACES[name]!.file}`))).join("\n")}
 .tl-layer{position:absolute;pointer-events:none;z-index:2147483000;overflow:hidden}
 .tl-layer.tl-hidden{display:none}
 .tl-patch{position:absolute;background-size:100% 100%}
@@ -24,38 +31,46 @@ ${Object.keys(FACES).map((name) => faceCss(name, browser.runtime.getURL(`fonts/$
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
-.tl-bar[hidden]{display:none}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006}
 .tl-bar button.tl-on{background:#c2185bdd}
 `;
-document.documentElement.append(style);
 
 // Shown only after the popup enables this site. TL pauses this tab; Original hides existing overlays.
 const bar = document.createElement("div");
 bar.className = "tl-bar";
-bar.hidden = true;
 const autoBtn = document.createElement("button"), origBtn = document.createElement("button");
 autoBtn.type = origBtn.type = "button";
 origBtn.textContent = "Original";
 bar.append(origBtn, autoBtn);
-document.documentElement.append(bar);
 function paint() {
   if (!auto || paused || document.hidden) stopReader();
-  bar.hidden = !auto;
+  if (!auto) bar.remove(); else if (!bar.isConnected) document.documentElement.append(style, bar);
   autoBtn.className = auto && !paused ? "tl-on" : "";
-  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : inFlight ? `TL … ${done}` : `TL ✓ ${done}`;
+  let busy = working.size > 0;
+  if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
+  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : busy ? `TL … ${done}` : `TL ✓ ${done}`;
   autoBtn.title = lastError || (paused ? "Resume translation on this page" : "Pause translation on this page");
   autoBtn.setAttribute("aria-pressed", String(auto && !paused));
   origBtn.classList.toggle("tl-on", original);
   origBtn.setAttribute("aria-pressed", String(original));
   for (const layer of layers.values()) layer.classList.toggle("tl-hidden", !auto || paused || original);
 }
+// TL off lasts for this tab's visit to the site: next-page URL changes and full page loads keep it (the page's own
+// sessionStorage is per tab and survives same-site navigation; storage may be blocked, then it lasts for this document).
+const pauseKey = (site: string) => `manhwa-translator-paused:${site}`;
+function pausedFor(site: string) {
+  try { return sessionStorage.getItem(pauseKey(site)) === "1"; } catch { return false; }
+}
+function setPaused(value: boolean) {
+  paused = value;
+  try { if (value) sessionStorage.setItem(pauseKey(enabledKey), "1"); else sessionStorage.removeItem(pauseKey(enabledKey)); } catch { /* per document only */ }
+}
 autoBtn.onclick = () => {
   if (lastError && !paused) {
     alert(`Translator: ${lastError}`);
     lastError = "";
     for (const img of document.images) if (state.get(img) === "error") state.delete(img);
-  } else paused = !paused;
+  } else setPaused(!paused);
   paint();
 };
 origBtn.onclick = () => { original = !original; paint(); };
@@ -84,12 +99,21 @@ function styleFont(layer: HTMLDivElement) {
   layer.style.setProperty("--fw", String(f.weight));
   layer.style.setProperty("--lh", String(f.lh));
 }
-// The faces load lazily (first use in the DOM); canvas measures the fallback font until they are in.
+// The faces go to the page as data (a @font-face url() would put this profile's moz-extension://<uuid> in a stylesheet any page
+// script can read) and only once a translation needs them. Canvas measures the fallback font until they are in.
+const faces = new Map<string, Promise<unknown>>();
+const face = (name: string) => faces.get(name) ?? faces.set(name, (async () => {
+  const { file, weight, range } = FACES[name]!, r = await fetch(browser.runtime.getURL(`fonts/${file}`));
+  if (!r.ok) throw new Error(`fonts/${file}: HTTP ${r.status}`);
+  document.fonts.add(await new FontFace(name, await r.arrayBuffer(), { weight: String(weight), ...(range && { unicodeRange: range }) }).load());
+})()).get(name)!;
 const fontsReady = new Map<FontId, Promise<unknown>>();
 function loadFonts(id: FontId) {
-  const f = FONTS[id], timeout = Promise.withResolvers<void>();
-  setTimeout(timeout.resolve, 3000); // a missing face (AnimeAce and WildWords are optional) must not stall lettering
-  if (!fontsReady.has(id)) fontsReady.set(id, Promise.race([Promise.allSettled(f.stack.split(",").map((face) => document.fonts.load(`${f.weight} 16px ${face}`))), timeout.promise]));
+  if (!fontsReady.has(id)) {
+    const timeout = Promise.withResolvers<void>();
+    setTimeout(timeout.resolve, 3000); // a missing face (AnimeAce and WildWords are optional) must not stall lettering
+    fontsReady.set(id, Promise.race([Promise.allSettled(FONTS[id].stack.split(",").map((name) => face(name))), timeout.promise]));
+  }
   return fontsReady.get(id)!;
 }
 
@@ -130,6 +154,12 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1): 
       return region;
     }
   }
+  // A caption's layout area is the container, not the (possibly larger) OCR/erase rectangle.
+  // Keep its full height and centre even when vertical source lettering sits off to one side.
+  if (!isBubble(u.kind) && !u.chat) {
+    const a = u.area, ax = (a.x2 - a.x1) * 0.04, ay = (a.y2 - a.y1) * 0.025;
+    return rectRegion(Math.max(0, a.x1 + ax), Math.max(0, a.y1 + ay), Math.min(W, a.x2 - ax), Math.min(H, a.y2 - ay));
+  }
   const { cx, cy, hw, hh } = extent(u, W, H, grow);
   // a speech bubble is an oval whose outline we can't see: letter inside the ellipse inscribed in its area (bigger would
   // leave rectangular captions, which are labelled speech too). Free text fills a rectangle, inset like the lettering
@@ -148,7 +178,7 @@ const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15
 // over art, nor thicker than 0.25 em.
 const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
 const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
-const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u));
+const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? 0.09 : !isBubble(u.kind) && !u.chat ? 0.035 : 0);
 function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
   // The lobes of a cloud balloon are separate units (each is erased on its own) of one speaker. Each keeps its own English,
@@ -171,42 +201,44 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     // A tall narrow bubble lettered in vertical CJK: its "glyph height" is a column's width or a fragment (6 to 149 px
     // measured on one page), no basis for a size, and the horizontal English takes the whole interior (the official
     // releases fill ~70% of its width). Size it from the interior alone.
-    const tall = cjk && isBubble(u.kind) && !u.chat && region.bottom - region.top > 2.6 * region.half(region.cy - 1, region.cy + 1);
+    const tall = cjk && !u.chat && region.bottom - region.top > 2.6 * region.half(region.cy - 1, region.cy + 1);
+    const shared = group.has(i);
     // scanlators set English about as tall as the source: a line's ink height (glyphH) is the em for CJK but only the
     // capital height (~0.7 em, set in capitals) for Spanish, so the Latin source gets the larger factor. Tiny readings
     // (furigana, one-glyph lines) get a floor so they don't shrink the text to a speck.
-    const cap = tall ? W * 0.08 : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? 1.5 : 1.4), floor, W * 0.08) : W * 0.055;
+    const cap = tall || shared ? W * 0.08 : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? 1.5 : 1.4), floor, W * 0.08) : W * 0.055;
     // A unit lettered much larger than the page's usual (a shout in big type) is sized from its own glyphs: its ceiling
     // grows with them and it gets less breathing room, instead of being held to the quiet bubbles' size.
     const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / 1.2, 1, 1.5) : 1;
     const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= 6;
     // Short phrases and existing name/honorific compounds need the same readable stack as long dialogue.
     // A lone exclamation still follows the page size, rather than filling a tall balloon.
-    const narrowDialogue = tall && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text));
+    const narrowDialogue = (tall || shared) && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text));
     if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
     // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%
-    else if (tall) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06);
+    else if (tall || shared) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06);
     if (narrowDialogue) text = englishBreaks(text);
     const at = (r: Region) => (s: number) => {
-      const pad = effectShare(u) * s;
-      const inkRegion: Region = pad ? { ...r, top: r.top + pad, bottom: r.bottom - pad, half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) } : r;
-      const lay = u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
-      // Long dialogue should retain the source's compact central block, not grow into a balloon-filling stack.
-      // Narration is excluded: narrow vertical Japanese captions need their full height for horizontal English.
-      const room = r.bottom - r.top;
-      const blockH = tall ? room * 0.8 : u.glyphH && sourceLines.length >= 2 ? clamp(sourceLines.length * u.glyphH * 1.5, room * 0.35, room * 0.8) : room * 0.75;
-      return longDialogue && lay && lay.h > blockH ? null : lay;
+      const pad = effectShare(u) * s, room = r.bottom - r.top;
+      // Limit the available height before breaking lines: rejecting the preferred stack afterward can discard a
+      // perfectly fitting, shorter stack at the same size. Tall captions keep the same 20% breathing room as dialogue.
+      const blockH = tall || shared ? room * 0.8 : u.glyphH && sourceLines.length >= 2 ? clamp(sourceLines.length * u.glyphH * 1.5, room * 0.35, room * 0.8) : room * 0.75;
+      const limit = longDialogue || tall ? blockH : room;
+      const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
+      return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
     };
     let stroke = !!u.stroke, fit = largest(at(region), min, Math.max(min, cap));
     // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
-    if (narrowDialogue || (tall && group.has(i))) {
+    if (narrowDialogue || shared) {
       // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
       // interior, on its midline at the block's rows (typeset.ts `centred`).
-      const c = centred(region, (r) => largest(at(r), min, Math.max(min, cap)));
+      // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
+      // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
+      const c = centred(region, (r) => largest(at(r), min, Math.max(min, cap)), shared ? 0.15 : 0.05);
       if (c) { region = c.region; fit = c.fit; }
     }
     // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
-    if (!fit && !u.interior && u.patch && !u.stroke) {
+    if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
       const b = u.box;
       if (!own.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
         const r = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = largest(at(r), min, Math.max(min, cap));
@@ -214,18 +246,18 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
       }
     }
     fit ??= largest(at(region), 0.1, min)!; // impossible at readable size: keep all text inside the region
-    return { u, text, region, fit, at: at(region), stroke, loud, tall, narrowDialogue };
+    return { u, text, region, fit, at: at(region), stroke, loud, tall, narrowDialogue, shared };
   });
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
   const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
   const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
-  const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue }, i): Placed => {
+  const placed = items.map(({ u, region, fit, at, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
     // and caption boxes (one lettering style) barely vary. The lobes of a balloon take the size of the one that fits least.
-    const size = Math.min(...(group.get(i) ?? [i]).map((j) => { const o = items[j]!; return o.narrowDialogue ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }));
+    const size = Math.min(...(group.get(i) ?? [i]).map((j) => { const o = items[j]!; return o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }));
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat ? fit : narrowDialogue ? (size < fit.size ? at(size) ?? fit : fit) : settle(at, size, tall ? 9000 : undefined) ?? fit;
+    const lay = u.chat ? fit : narrowDialogue ? (size < fit.size ? at(size) ?? fit : fit) : settle(at, size, tall || shared ? 9000 : undefined) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, stroke, at };
   });
   // cramped pages: a block never overprints an earlier one, the later one shrinks instead
@@ -282,16 +314,28 @@ function lettering(layer: HTMLDivElement) {
   s.placed = arrange(s.units, s.W, s.H, font).placed;
   for (const [i, p] of s.placed.entries()) if (s.shown.has(i)) layer.append(textEl(p, s.W, s.H));
 }
-function place(img: HTMLImageElement) {
-  const l = layers.get(img);
-  if (!l) return;
-  Object.assign(l.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.offsetWidth}px`, height: `${img.offsetHeight}px` });
-  l.style.setProperty("--u", `${img.offsetWidth / img.naturalWidth}px`); // layout is in image pixels: resizing only rescales
+// Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
+// it, a header collapsed) leaves its layer behind. Every layer is checked against its image on each document or image resize
+// and each tick: all reads before any write, and unmoved layers are not written, so many layers cost one layout.
+// ponytail: a shift that changes neither the document's height nor an image's size waits for the 1 s tick.
+const spot = new WeakMap<HTMLDivElement, string>();
+function place() {
+  const moved: [HTMLImageElement, HTMLDivElement, [x: number, y: number, w: number, h: number]][] = [];
+  for (const [img, layer] of layers) {
+    const at: [number, number, number, number] = [img.offsetLeft, img.offsetTop, img.offsetWidth, img.offsetHeight];
+    if (spot.get(layer) !== at.join()) moved.push([img, layer, at]);
+  }
+  for (const [img, layer, [x, y, w, h]] of moved) {
+    spot.set(layer, `${x},${y},${w},${h}`);
+    Object.assign(layer.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` });
+    layer.style.setProperty("--u", `${w / img.naturalWidth}px`); // layout is in image pixels: resizing only rescales
+  }
 }
-const resized = new ResizeObserver((entries) => { for (const e of entries) place(e.target as HTMLImageElement); });
+const resized = new ResizeObserver(place);
 
 /** The overlay of an image with all its units laid out together and none shown yet (see `show`). */
 function newLayer(img: HTMLImageElement, units: Unit[]): HTMLDivElement {
+  layers.get(img)?.remove();
   const layer = document.createElement("div"), W = img.naturalWidth, H = img.naturalHeight;
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
   styleFont(layer);
@@ -299,75 +343,98 @@ function newLayer(img: HTMLImageElement, units: Unit[]): HTMLDivElement {
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
-  place(img);
+  resized.observe(document.documentElement);
+  place();
   return layer;
 }
 // An image still decoding would show the English over the original for a few frames, so patches are decoded first.
 const decoded = (url: string) => { const i = new Image(); i.src = url; return i.decode().then(() => url, () => undefined); };
 /**
- * Put units on screen, each together with its erase: its `patch` (a data URL of the erased art) or, without one, a solid
- * box in the surface colour. Patches go in front of the earlier patches and under every text (a later unit's patch must
- * not cover an earlier unit's text).
+ * Reveal lettering only with a decoded erase patch. Missing or failed patches leave the original visible.
+ * Patches stay below every text, including lettering revealed by an earlier batch.
  */
-async function show(layer: HTMLDivElement, units: [index: number, patch: string | undefined][]) {
+async function show(layer: HTMLDivElement, units: [index: number, patch: string | undefined][]): Promise<boolean> {
   units = await Promise.all(units.map(async ([i, url]): Promise<[number, string | undefined]> => [i, url ? await decoded(url) : undefined]));
   const s = layerUnits.get(layer)!, firstText = layer.querySelector(".tl-text");
   for (const [i, url] of units) {
+    if (!url) continue;
     const u = s.units[i]!, patch = document.createElement("div");
     patch.className = "tl-patch";
-    Object.assign(patch.style, { left: pct(u.box.x1, s.W), top: pct(u.box.y1, s.H), width: pct(u.box.x2 - u.box.x1, s.W), height: pct(u.box.y2 - u.box.y1, s.H) });
-    if (url) patch.style.backgroundImage = `url("${url}")`; else solidPatch(patch, u);
+    Object.assign(patch.style, { left: pct(u.box.x1, s.W), top: pct(u.box.y1, s.H), width: pct(u.box.x2 - u.box.x1, s.W), height: pct(u.box.y2 - u.box.y1, s.H), backgroundImage: `url("${url}")` });
     layer.insertBefore(patch, firstText);
     s.shown.add(i);
   }
-  for (const [i] of units) layer.append(textEl(s.placed[i]!, s.W, s.H));
+  for (const [i, url] of units) if (url) layer.append(textEl(s.placed[i]!, s.W, s.H));
+  return units.some(([, url]) => !url);
 }
-function solidPatch(patch: HTMLDivElement, u: Unit) {
-  patch.style.setProperty("background", `rgb(${u.bg})`, "important");
-  patch.style.borderRadius = "6px";
-}
-/** Text over art appears once the background has inpainted it, each unit with its patch (a solid box where inpainting failed). */
-async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string) {
-  let patches: PatchReply["patches"] = {};
-  try { patches = ((await browser.runtime.sendMessage({ type: "patches", key })) as PatchReply).patches; } catch { /* solid boxes */ }
-  if (currentPage !== activePage) return;
-  await show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
-  layer.dataset.done = "1";
+/** Pending lettering follows the same erase-before-English rule as the initial batch. */
+async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string): Promise<boolean> {
+  const { patches } = (await browser.runtime.sendMessage({ type: "patches", key })) as PatchReply;
+  if (currentPage !== activePage) return false;
+  return show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
 }
 
 // --- queue: every second, visible/nearby images first
-const srcOf = (img: HTMLImageElement) => img.currentSrc || img.src || img.dataset.src || "";
+// `img.src` follows the attribute at once, `currentSrc` only after the browser has picked a candidate: an in-place swap is seen immediately.
+// With srcset or <picture> the candidate actually shown (currentSrc) stays authoritative.
+const srcOf = (img: HTMLImageElement) => (img.srcset || img.parentElement?.localName === "picture" ? img.currentSrc : "") || img.src || img.currentSrc || img.dataset.src || "";
+// Sources that loaded narrower than any comic page (spinners, placeholders): never sent, and a swap to one keeps the page's job (the same src may come back).
+const small = new Set<string>();
 let readerFetch: AbortController | undefined, readerAttempt = "", readerOwner = "";
 const readerQueue: { src: string; page: string; owner: string }[] = [];
-let readerSending = false;
+const sentAhead = new Set<string>();
+let readerSending = false, readerRetry = 0;
 function stopReader() {
   readerFetch?.abort();
   readerFetch = undefined;
   if (readerOwner) void browser.runtime.sendMessage({ type: "cancel-prefetch", owner: readerOwner }).catch(() => undefined);
   readerOwner = "";
   readerAttempt = "";
+  sentAhead.clear();
   readerQueue.length = 0;
 }
 async function sendUpcoming() {
-  if (readerSending) return;
+  if (readerSending || Date.now() < readerRetry) return;
   readerSending = true;
   try {
     while (readerQueue.length && auto && !paused && !document.hidden && !lastError && !candidates().length) {
       const item = readerQueue[0]!;
       const accepted = await browser.runtime.sendMessage({ type: "prefetch", ...item });
-      if (item.owner !== readerOwner || !accepted) return;
+      if (item.owner !== readerOwner) return;
+      if (!accepted) { readerRetry = Date.now() + 1000; return; } // the background is full: ask again next second, not at every nudge
       readerQueue.shift();
     }
   } catch { readerQueue.length = 0; }
   finally { readerSending = false; }
 }
+/** The reader's image on screen: the first rendered, reader-sized, loaded image in view. */
+function shownReader() {
+  const vw = document.documentElement.clientWidth;
+  return [...document.images].find((img) => {
+    const { top, bottom } = img.getBoundingClientRect();
+    return img.clientWidth >= Math.min(400, vw * 0.6) && img.naturalWidth >= 400 && bottom > 0 && top < innerHeight;
+  });
+}
+// Pages a single-page reader keeps loaded but hidden (see hiddenAhead) take the same speculative path as linked pages. They need no fetch, so
+// this runs on every tick while the visible page still works. Images may still be loading and such readers keep one URL: nothing is latched,
+// each call sends only the pages ahead of the page shown now that were not sent before.
+function readAhead() {
+  const shown = shownReader();
+  if (!shown || !auto || paused || document.hidden || lastError || nextReader(document, currentPage)) return;
+  const ahead = hiddenAhead(shown, document.images).map(srcOf);
+  readerQueue.splice(0, readerQueue.length, ...readerQueue.filter((q) => ahead.includes(q.src))); // after a jump, queued pages no longer ahead stay unsent
+  const owner = readerOwner ||= newOwner();
+  for (const src of ahead) if (!sentAhead.has(src)) { sentAhead.add(src); readerQueue.push({ src, page: currentPage, owner }); }
+  void sendUpcoming();
+}
 async function pretranslateReader() {
+  if (!nextReader(document, currentPage)) return readAhead();
   if (readerAttempt === currentPage) return;
   readerAttempt = currentPage;
   const page = currentPage;
   let doc = document, next = nextReader(doc, page);
   if (!next) return;
-  const controller = new AbortController(), owner = crypto.randomUUID();
+  const controller = new AbortController(), owner = newOwner();
   readerFetch = controller; readerOwner = owner;
   const visited = new Set([page]);
   try {
@@ -392,68 +459,107 @@ function candidates() {
   const vw = document.documentElement.clientWidth;
   return [...document.images]
     .filter((img) => {
-      if (state.has(img) || !/^https?:/.test(srcOf(img)) || img.clientWidth < Math.min(400, vw * 0.6)) return false;
+      if ((state.has(img) && sources.get(img) === srcOf(img)) || !/^https?:/.test(srcOf(img)) || small.has(srcOf(img)) || img.clientWidth < Math.min(400, vw * 0.6)) return false;
+      // Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least ~600 px wide.
+      if (img.naturalWidth && img.naturalWidth < 400) return false;
       const { top, bottom } = img.getBoundingClientRect();
       // ~8 screens ahead keeps translation (6–17 s per image) in front of normal reading without chasing the far end
       return bottom > 0 && top < innerHeight * 8;
     })
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 }
+/** The image no longer shows what its translation was asked for: free its slot and tell the background to drop work not yet started. */
+function abandon(img: HTMLImageElement) {
+  const flight = working.get(img);
+  if (!flight) return;
+  working.delete(img);
+  void browser.runtime.sendMessage({ type: "abandon", src: flight.src }).catch(() => undefined);
+  paint();
+}
 async function work(img: HTMLImageElement) {
-  const page = location.href, activePage = currentPage, activeErrorKey = errorKey;
+  const page = location.href, activePage = currentPage, activeErrorKey = errorKey, src = srcOf(img);
+  const flight = { src }, stale = () => currentPage !== activePage || working.get(img) !== flight || srcOf(img) !== src; // a placeholder on screen: this reply is not for it
+  sources.set(img, src);
+  working.set(img, flight);
   state.set(img, "working");
   img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
-  inFlight++;
   paint();
   try {
     const ready = (async () => {
       if (!img.complete) {
         const loaded = Promise.withResolvers<void>();
         img.addEventListener("load", () => loaded.resolve(), { once: true });
-        img.addEventListener("error", () => loaded.reject(new Error("Reading image failed")), { once: true });
+        img.addEventListener("error", () => loaded.reject(unreadable), { once: true });
         await loaded.promise;
       }
-      if (!img.naturalWidth) throw new Error("Reading image failed");
+      if (!img.naturalWidth) throw unreadable;
       await loadFonts(font);
     })();
     void ready.catch(() => undefined); // a translation error need not wait for image readiness
-    const translation = browser.runtime.sendMessage({ type: "translate", src: srcOf(img), page });
+    const translation = browser.runtime.sendMessage({ type: "translate", src, page });
     if (!candidates().length) void pretranslateReader();
     const r = (await translation) as TranslateReply;
-    if (currentPage !== activePage) return;
+    if (stale()) return;
     if ("error" in r) {
-      state.set(img, "error"); lastError = r.error;
+      state.set(img, "error");
+      if (r.image) { console.warn(`[translator] skipped unreadable image ${src}: ${r.error}`); return; }
+      lastError = r.error;
       await browser.storage.local.set({ [activeErrorKey]: r.error });
       return;
     }
     await ready;
-    if (currentPage !== activePage) return;
+    if (stale()) return;
     // Text over art waits for its inpainting (a unit is never up without its erase); the rest is up now.
     const layer = newLayer(img, r.units), now: [number, string | undefined][] = [], pending: number[] = [];
     for (const [i, u] of r.units.entries()) if (u.pending) pending.push(i); else now.push([i, u.patch]);
-    await show(layer, now);
-    if (pending.length) void showInpainted(activePage, layer, pending, r.key); else layer.dataset.done = "1";
-    state.set(img, "done");
-    done++;
-    if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
+    const failed = await show(layer, now);
+    const finish = async (unsafe: boolean) => {
+      if (currentPage !== activePage || layers.get(img) !== layer) return;
+      // A bubble that could not be erased safely keeps its original lettering. That is local to this image: later pages
+      // (often the same <img> on single-page readers, without a URL change) must keep translating.
+      if (unsafe) { layer.dataset.error = "1"; console.warn(`[translator] kept original text in some bubbles of ${src}: no safe erase`); }
+      state.set(img, "done");
+      layer.dataset.done = "1";
+      done++;
+      paint();
+      tick();
+      if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
+    };
+    if (pending.length) void showInpainted(activePage, layer, pending, r.key)
+      .catch((e) => { console.error("[translator] inpainting failed:", e); return true; })
+      .then((unsafe) => finish(failed || unsafe)).catch(console.error);
+    else await finish(failed);
   } catch (e) {
-    if (currentPage !== activePage) return;
-    state.set(img, "error"); lastError = String(e);
+    if (stale()) return;
+    state.set(img, "error");
+    if (e === unreadable) { console.warn(`[translator] skipped unreadable image ${src}`); return; }
+    lastError = String(e);
     await browser.storage.local.set({ [activeErrorKey]: String(e) });
   } finally {
-    inFlight--;
+    if (working.get(img) === flight) {
+      working.delete(img);
+      // The reply came while a placeholder was shown: nothing was drawn, so when this src returns it is asked again (the background kept the job or its result).
+      if (srcOf(img) !== src && state.get(img) === "working") { state.delete(img); sources.delete(img); }
+    }
     paint();
     tick();
   }
+}
+/** The reader showed another page in the same <img> (or dropped it): its old English must go now, even while paused, and a translation still waiting its turn in the
+ *  background is cancelled instead of delaying the new page. A swap to a known small placeholder keeps the job: the same src may come back. */
+function sync() {
+  for (const [img, { src }] of working) if (!img.isConnected || (src !== srcOf(img) && !small.has(srcOf(img)))) abandon(img);
+  for (const [img, layer] of layers) if (sources.get(img) !== srcOf(img) || !img.isConnected) { resized.unobserve(img); layer.remove(); layers.delete(img); }
 }
 function tick() {
   const page = location.href.split("#")[0];
   if (page !== currentPage) {
     stopReader();
+    for (const img of working.keys()) abandon(img);
     currentPage = page;
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
-    lastError = ""; paused = false; original = false; done = 0;
+    lastError = ""; paused = pausedFor(key); original = false; done = 0;
     for (const [img, layer] of layers) { resized.unobserve(img); layer.remove(); }
     layers.clear(); state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });
@@ -466,36 +572,55 @@ function tick() {
     paint();
     return;
   }
+  sync();
+  place();
   if (!auto || paused || document.hidden || lastError) return;
   // Pages translate in parallel in the background, with original-language context.
-  for (const img of candidates().slice(0, Math.max(0, 4 - inFlight))) void work(img);
-  if (!inFlight && done && !candidates().length) void pretranslateReader();
+  for (const img of candidates().slice(0, Math.max(0, 4 - working.size))) void work(img);
+  if (!working.size && done && !candidates().length) void pretranslateReader();
+  else if (!candidates().length) readAhead(); // hidden pages need no fetch: look ahead while the visible page still works
   if (readerQueue.length) void sendUpcoming();
 }
 setInterval(tick, 1000);
+// A reader flips pages by changing `src` or toggling display, and the next image arrives by `load`: react then, not on the next second.
+// The old English leaves in the mutation's own frame; the rest (abandon, new work, look-ahead) runs from a coalesced tick.
+let nudged = false;
+const nudge = () => { if (!nudged) { nudged = true; setTimeout(() => { nudged = false; tick(); }, 50); } };
+new MutationObserver((muts) => {
+  const imgs = muts.some((m) => m.type === "childList" ? [...m.addedNodes].some((n) => n.nodeName === "IMG" || (n as Element).querySelector?.("img")) : (m.target as Element).localName === "img");
+  if (!imgs) return;
+  sync();
+  nudge();
+}).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["src", "srcset", "style", "class", "hidden"] });
+document.addEventListener("load", (e) => {
+  const img = e.target as HTMLImageElement;
+  if (img.localName !== "img") return;
+  if (img.naturalWidth && img.naturalWidth < 400) small.add(srcOf(img));
+  nudge();
+}, true);
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes[enabledKey]) {
     auto = changes[enabledKey]!.newValue === true;
     if (auto) lastError = "";
-    else { paused = false; original = false; }
+    else { setPaused(false); original = false; }
     paint();
     if (auto) tick();
   }
-  if (changes.settings) {
-    stopReader();
-    font = normalize(changes.settings.newValue).font;
-    void loadFonts(font).then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
+  if (changes.settings) stopReader(); // another provider or model: what was read ahead belongs to the old one
+  if (changes.font) {
+    font = fontOf(changes.font.newValue);
+    if (layers.size) void loadFonts(font).then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
-browser.storage.local.get([initialKey, "settings"]).then((s) => {
+browser.storage.local.get([initialKey, "font"]).then((s) => {
   if (currentPage === initialPage) {
-    auto = s[initialKey] === true;
+    auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
     paint();
   }
-  font = normalize(s.settings).font;
+  font = fontOf(s.font);
   tick();
 });

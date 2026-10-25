@@ -15,16 +15,20 @@ beforeAll(async () => {
   code = await built.outputs[0]!.text();
 });
 
-function background(saved: Record<string, unknown> = {}) {
+function background(saved: Record<string, unknown> = {}, keysApi = true) {
   const data = structuredClone(saved), counts: Record<number, { ocr: number; provider: number; inpaint: number }> = {};
   const gates = new Map<string, PromiseWithResolvers<void>>(), previous: Record<number, string[]> = {};
   const failures = new Set<number>();
+  const patchFailures = new Set<number>();
+  const analysisFailures = new Set<number>(), fetched: string[] = [];
+  const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
   const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string> = {};
   let listener: (m: Msg) => Promise<unknown>;
   const wait = async (stage: string, id: number) => { await gates.get(`${stage}:${id}`)?.promise; };
   const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } } }, img: { data: Uint8ClampedArray }) {
     const id = img.data[0]!, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 };
     count.ocr++;
+    if (analysisFailures.delete(id)) throw new Error("ocr worker died");
     await wait("analysis", id);
     return { lang: langs[id] ?? "spanish", sources: [`source ${id}`],
       translate: async (ctx: { previous: string[]; glossary: Record<string, string> }) => {
@@ -34,7 +38,11 @@ function background(saved: Record<string, unknown> = {}) {
         Object.assign(ctx.glossary, glossaryAdds[id]);
         return [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: env.settings.providers.chatgpt.model, pending: true }];
       },
-      patches: async () => { count.inpaint++; await wait("patch", id); return { 0: null }; },
+      patches: async () => {
+        count.inpaint++;
+        await wait("patch", id);
+        return { 0: patchFailures.delete(id) ? null : "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3Cpath fill='white' d='M0 0h1v1H0z'/%3E%3C/svg%3E" };
+      },
     };
   } };
   class Canvas {
@@ -44,22 +52,30 @@ function background(saved: Record<string, unknown> = {}) {
   }
   runInNewContext(code, {
     fixture, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
-    OffscreenCanvas: Canvas, WebAssembly, URL, setTimeout, clearTimeout,
+    OffscreenCanvas: Canvas, WebAssembly, URL, setTimeout, clearTimeout, crypto, // crypto is a real background-page global (chatgpt.ts reads it at load)
     fetch: async (url: string) => {
+      if (!url.startsWith("asset:")) fetched.push(url);
+      const r = replies[url]?.(fetched.filter((u) => u === url).length), blob = async () => ({ id: Number(url.split("/").pop()) });
+      if (r) return { ok: r.status < 300, status: r.status, url: r.url, headers: { get: (h: string) => (h === "Retry-After" ? r.retryAfter ?? null : null) }, blob };
       if (!url.startsWith("https://images.test/")) throw new Error("No workers in controlled replay");
       await wait("fetch", Number(url.split("/").pop()));
-      return { ok: true, blob: async () => ({ id: Number(url.split("/").pop()) }) };
+      return { ok: true, blob };
     },
-    createImageBitmap: async (blob: { id: number }) => ({ id: blob.id, width: 720, height: 1000, close() {} }),
+    createImageBitmap: async (blob: { id: number }) => {
+      if (Number.isNaN(blob.id)) throw new Error("The image could not be decoded"); // an SVG logo
+      return { id: blob.id, width: 720, height: 1000, close() {} };
+    },
     browser: { runtime: { getURL: (p: string) => `asset:${p}`, onMessage: { addListener: (fn: typeof listener) => { listener = fn; } } },
       storage: { local: {
-        get: async (keys: string | string[]) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((key) => [key, structuredClone(data[key])])),
+        get: async (keys: string | string[] | null) => keys === null ? structuredClone(data) : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((key) => [key, structuredClone(data[key])])),
+        ...(keysApi ? { getKeys: async () => Object.keys(data) } : {}),
         set: async (values: Record<string, unknown>) => { Object.assign(data, structuredClone(values)); },
+        remove: async (keys: string | string[]) => { for (const k of [keys].flat()) delete data[k]; },
       }, onChanged: { addListener() {} } }, tabs: { onUpdated: { addListener() {} } },
     },
   });
   const send = (m: Msg) => listener(m);
-  return { data, counts, previous, failures, glossaryAdds, langs, send,
+  return { data, counts, previous, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send,
     translate: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>,
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
     hold: (stage: string, id: number) => { gates.set(`${stage}:${id}`, Promise.withResolvers<void>()); },
@@ -108,6 +124,36 @@ test("three future pages overlap providers, retain chronological context, and re
   expect(b.counts[2]).toEqual({ ocr: 2, provider: 2, inpaint: 2 }); // finished cache replay adds no work
   for (const id of [3, 4]) { b.release("provider", id); b.release("patch", id); }
   await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 5);
+});
+
+test("failed inpainting is not cached as a completed translation and a later attempt can recover", async () => {
+  const b = background();
+  b.patchFailures.add(7);
+  b.hold("patch", 7);
+  const first = await b.translate(7);
+  if (!("units" in first)) throw new Error(first.error);
+  const patches = b.send({ type: "patches", key: first.key });
+  b.release("patch", 7);
+  await patches;
+  await flush();
+  expect(b.data[first.key]).toBeUndefined();
+  const retry = await b.translate(7);
+  expect("units" in retry).toBe(true);
+  await until(() => b.data[first.key] !== undefined);
+  await b.translate(7);
+  expect(b.counts[7]).toEqual({ ocr: 2, provider: 2, inpaint: 2 });
+});
+
+test("an undecodable image fails only itself, a provider failure still fails the page", async () => {
+  const b = background();
+  const logo = await b.send({ type: "translate", src: "https://images.test/logo.svg", page: "https://reader.test/g/123/1" });
+  expect(logo).toEqual({ error: expect.stringContaining("could not be decoded"), image: true });
+  b.failures.add(8);
+  const provider = await b.translate(8);
+  expect(provider).toEqual({ error: expect.stringContaining("controlled provider failure") });
+  expect("image" in provider).toBe(false);
+  await flush(); // let the failed single-flight release
+  expect("units" in await b.translate(8)).toBe(true); // the page itself still translates
 });
 
 test("pause cancels queued local work, foreground navigation can retry it, and speculative failures do not poison normal translation", async () => {
@@ -240,4 +286,103 @@ test("cancelled queued downloads release speculative capacity even while an acti
   await b.send({ type: "cancel-prefetch", owner: "other-reader" });
   b.release("fetch", 2);
   await flush();
+});
+
+test("an image that answers 4xx fails at once; 5xx and one 429 (after Retry-After) are retried", async () => {
+  const b = background();
+  b.replies["https://images.test/404"] = () => ({ status: 404 });
+  expect(await b.translate(404)).toEqual({ error: "HTTP 404", image: true });
+  expect(b.fetched).toEqual(["https://images.test/404"]); // was 6 fetches over ~31 s
+  b.replies["https://images.test/6"] = (nth) => (nth === 1 ? { status: 503 } : undefined);
+  expect("units" in await b.translate(6)).toBe(true);
+  expect(b.fetched.filter((u) => u.endsWith("/6"))).toHaveLength(2);
+  b.replies["https://images.test/7"] = () => ({ status: 429, retryAfter: "1" });
+  expect(await b.translate(7)).toEqual({ error: "HTTP 429", image: true });
+  expect(b.fetched.filter((u) => u.endsWith("/7"))).toHaveLength(2); // one more try after Retry-After, then given up
+});
+
+test("page-controlled image URLs on private, loopback, link-local or .local hosts are refused before any fetch, redirects included", async () => {
+  const b = background(), page = "https://reader.test/g/1";
+  for (const host of ["192.168.1.5", "10.0.0.1", "127.0.0.1", "0.0.0.0", "2130706433", "0x7f.1", "172.16.0.9", "172.31.255.1", "169.254.169.254", "100.64.0.1", "224.0.0.1", "localhost", "app.localhost", "printer.local", "nas", "[::1]", "[fe80::1]", "[::ffff:7f00:1]"]) {
+    const src = `http://${host}/a.jpg`;
+    expect(await b.send({ type: "translate", src, page })).toEqual({ error: expect.stringContaining("public web address"), image: true });
+    expect(await b.send({ type: "prefetch", src, page, owner: "o" })).toBe(true);
+  }
+  expect(await b.send({ type: "translate", src: "file:///etc/passwd", page })).toMatchObject({ image: true });
+  await flush();
+  expect(b.fetched).toEqual([]);
+  for (const host of ["172.32.0.1", "100.128.0.1", "8.8.8.8"]) { // just outside the private ranges: they get as far as fetching
+    const src = `https://${host}/a.jpg`;
+    b.replies[src] = () => ({ status: 404 });
+    expect(await b.send({ type: "translate", src, page })).toEqual({ error: "HTTP 404", image: true });
+  }
+  b.replies["https://images.test/9"] = () => ({ status: 200, url: "http://10.0.0.1/x.png" }); // a public host that redirects into the LAN
+  expect(await b.translate(9)).toEqual({ error: "The image redirected to a non-public address", image: true });
+  expect("units" in await b.translate(1)).toBe(true);
+});
+
+test("startup drops cache rows of other CACHE_VERSIONs and stale error rows, keeps current ones", async () => {
+  const v = Number(/CACHE_VERSION = (\d+)/.exec(code)![1]);
+  const keep = { [`tl${v}:m:https://images.test/1`]: [], [`ctx${v}:m:https://reader.test/g/1`]: {}, [`story${v}:m:x`]: {}, settings: {}, "site:reader.test": true, lang: "korean" };
+  const stale = { [`tl${v - 1}:m:https://images.test/1`]: [], [`ctx${v - 1}:m:s`]: {}, [`story${v - 1}:m:x`]: {}, "tl:m:unversioned": [], [`tl${v + 1}:m:other`]: [], "error:https://reader.test/g/1": "boom" };
+  for (const keysApi of [true, false]) { // getKeys() (Firefox 143+) or the get(null) fallback
+    const b = background({ ...keep, ...stale }, keysApi);
+    await until(() => Object.keys(stale).every((k) => !(k in b.data)));
+    expect(Object.keys(keep).filter((k) => !(k in b.data))).toEqual([]); // every current row survives (other startup writes may add rows of their own)
+  }
+});
+
+test("a page whose OCR fails is reported and not cached as translated; the next attempt works", async () => {
+  const b = background();
+  b.analysisFailures.add(11);
+  expect(await b.translate(11)).toEqual({ error: expect.stringContaining("ocr worker died") });
+  await flush();
+  expect(Object.keys(b.data).filter((k) => /^(?:tl|story)\d+:/.test(k))).toEqual([]);
+  expect("units" in await b.translate(11)).toBe(true);
+});
+
+test("a page the reader moved past is cancelled before it starts, so the new page is next; a started page, or one another reader still waits for, is not", async () => {
+  const b = background(), src = (id: number) => `https://images.test/${id}`;
+  b.hold("analysis", 1); // page 1 is being analysed when the reader flips on
+  const first = b.translate(1);
+  await until(() => b.counts[1]?.ocr === 1);
+  const stale = [2, 3, 4].map((id) => b.translate(id));
+  await flush();
+  for (const id of [1, 2, 3, 4]) await b.send({ type: "abandon", src: src(id) });
+  const last = b.translate(5);
+  b.release("analysis", 1);
+  expect(await Promise.all(stale)).toEqual([2, 3, 4].map(() => ({ error: "Prefetch cancelled" })));
+  expect("units" in await last).toBe(true);
+  expect("units" in await first).toBe(true); // started work may finish
+  expect([2, 3, 4].map((id) => b.counts[id])).toEqual([undefined, undefined, undefined]); // no OCR, no provider call
+  expect(b.counts[5]).toMatchObject({ ocr: 1, provider: 1 });
+  // one image shown twice: abandoning it once leaves the other reader's request alive
+  b.hold("analysis", 6);
+  const busy = b.translate(6);
+  await until(() => b.counts[6]?.ocr === 1);
+  const [a, c] = [b.translate(7), b.translate(7)];
+  await flush();
+  await b.send({ type: "abandon", src: src(7) });
+  b.release("analysis", 6);
+  expect("units" in await busy && "units" in await a && "units" in await c).toBe(true);
+  expect(b.counts[7]).toMatchObject({ ocr: 1, provider: 1 });
+  // a prefetched page is not the reader's to abandon
+  b.hold("analysis", 8);
+  const holder = b.translate(8);
+  await until(() => b.counts[8]?.ocr === 1);
+  expect(await b.prefetch(9)).toBe(true);
+  await flush();
+  await b.send({ type: "abandon", src: src(9) });
+  b.release("analysis", 8);
+  await holder;
+  await until(() => b.counts[9]?.provider === 1);
+});
+
+test("startup copies the lettering font of older settings to its own key (the one the content script reads), never over an existing one", async () => {
+  const old = background({ settings: { rev: 2, provider: "chatgpt", font: "boogaloo", providers: { chatgpt: { key: "secret" } } } });
+  await until(() => old.data.font === "boogaloo");
+  const kept = background({ settings: { rev: 2, font: "boogaloo" }, font: "comic" }), fresh = background();
+  for (let i = 0; i < 5; i++) await flush();
+  expect(kept.data.font).toBe("comic");
+  expect("font" in fresh.data).toBe(false);
 });

@@ -5,8 +5,9 @@ declare const __WILD_WORDS__: boolean;
 const baked = typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" } : __BAKED_KEYS__;
 const wildWords = typeof __WILD_WORDS__ !== "undefined" && __WILD_WORDS__;
 
-/** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. */
-export const PROVIDER_IDS = ["chatgpt", "clinepass", "openrouter", "runinfra"] as const;
+/** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. `claude` sits after clinepass:
+ * a Max plan's monthly API credits are already paid for (spent by any key of the linked Console organization), so they are used before pay-per-token OpenRouter/RunInfra. */
+export const PROVIDER_IDS = ["chatgpt", "clinepass", "claude", "openrouter", "runinfra"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 /** @font-face names → file under fonts/. AnimeAce and WildWords are commercial: only a PERSONAL_BUILD=1 build with your own copy has them (see build.ts). */
 // Bubblegum Sans draws "~" as a hyphen-like dash, so its range stops short of it and "~" comes from the next face in the stack.
@@ -35,12 +36,12 @@ export const FONT_IDS = (Object.keys(FONTS) as FontId[]).filter((id) => id !== "
 
 export type ProviderConfig = { key: string; model: string };
 /**
- * Bumped whenever a provider's default model changes. Settings saved under an older REV that still hold a model in REPLACED move to
- * the current default; a model chosen under the current REV stays. Swapping a default: put the old one in REPLACED, bump REV, change
- * `PROVIDERS[id].model`.
+ * Bumped whenever a provider's default model changes. REPLACED maps each retired default to the REV that replaced it: settings saved
+ * under an older REV that still hold it move to the current default; a model chosen at or after that REV stays. Swapping a default: add
+ * the old one with the new REV, bump REV, change `PROVIDERS[id].model`.
  */
-const REV = 2;
-const REPLACED: Partial<Record<ProviderId, string[]>> = { clinepass: ["cline-pass/deepseek-v4.1-flash"] };
+const REV = 3;
+const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2 }, openrouter: { "deepseek/deepseek-v4.1-flash": 3 } };
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
@@ -54,7 +55,15 @@ export type Settings = {
   rev: number;
 };
 
-type Info = { label: string; model: string; models: [id: string, label: string][]; keyUrl?: string };
+/**
+ * OpenRouter's "Free" menu entry: stored as this one model value, sent as the FREE_MODELS fallback list (providers.ts), and expanded in
+ * `modelTag`, so changing the list changes the cache key. Primary first, then the two automatic fallbacks; every entry MUST be `:free`
+ * (OpenRouter bills a fallback to a paid model at its own price). Chosen from the 15 free models tried on 2026-10-25 (PLAN.md §3.5).
+ */
+export const OPENROUTER_FREE = "free";
+export const FREE_MODELS = ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free", "dots-studio/dots-3-note-preview:free"] as const;
+
+type Info = { label: string; model: string; models: [id: string, label: string][]; keyUrl?: string; /** shown after the key link in options */ note?: string };
 /** Display names, default (fast) models, the choices the model list offers (id, label), and where to get a key. */
 export const PROVIDERS: Record<ProviderId, Info> = {
   chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: [["gpt-6-luna", "GPT-6 Luna (default)"], ["gpt-6-luna-fast", "GPT-6 Luna Fast"], ["gpt-6.1-sol", "GPT-6.1 Sol"]] },
@@ -67,11 +76,22 @@ export const PROVIDERS: Record<ProviderId, Info> = {
     ["cline-pass/deepseek-v4-pro", "DeepSeek V4 Pro (more accurate, slow to start after idle)"],
     ["cline-pass/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (slow: hidden reasoning)"],
   ] },
-  openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash", keyUrl: "https://openrouter.ai/keys", models: [
-    ["deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (default)"],
+  // Verified against the docs 2026-10-25 (no live request): Haiku 5.5 is `claude-haiku-5-5` at $0.10/$0.50 per MTok, Sonnet 5.5 `claude-sonnet-5-5` at $2/$10.
+  // https://platform.claude.com/docs/en/models/overview. Max 5x/20x include $100/$200 of API credits a month, spent by any key of the linked Console organization.
+  claude: { label: "Claude (API key; Max plans include monthly API credits)", model: "claude-haiku-5-5", keyUrl: "https://platform.claude.com/settings/keys",
+    note: "A Max plan's monthly API credits are spent by keys from the Console organization linked to it (claude.ai, Settings, Billing); the plan login itself cannot be used here.", models: [
+    ["claude-haiku-5-5", "Claude Haiku 5.5 (default, fast)"],
+    ["claude-sonnet-5-5", "Claude Sonnet 5.5 (more accurate, slower, about 20x the price)"],
+  ] },
+  // 1017 with reasoning off: 0 reasoning tokens, first text 0.6-1.4 s, whole 7-bubble page 1.7-5.4 s at about $0.0002 on Sail fp4 (providers.ts sets the host preference).
+  openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash-1017", keyUrl: "https://openrouter.ai/keys",
+    note: "Free uses $0 models: 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Two of its three models are NVIDIA trial endpoints that may keep and train on the page text sent; if your OpenRouter privacy settings block that, they are skipped and only dots-3 (which does not train) answers.", models: [
+    ["deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017 (default, fast, cheap)"],
+    ["deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (September snapshot)"],
     ["google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
     ["openai/gpt-6-luna", "GPT-6 Luna"],
+    [OPENROUTER_FREE, "Free (rate-limited, may be slow)"],
   ] },
   runinfra: { label: "RunInfra", model: "deepseek-v4-1-flash-1017", keyUrl: "https://runinfra.ai", models: [
     ["deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017 (default)"],
@@ -87,6 +107,7 @@ export const DEFAULTS: Settings = {
   providers: {
     chatgpt: { key: "", model: model("chatgpt") },
     clinepass: { key: baked.clineKey, model: model("clinepass") },
+    claude: { key: "", model: model("claude") },
     openrouter: { key: baked.orKey, model: model("openrouter") },
     runinfra: { key: "", model: model("runinfra") },
   },
@@ -111,10 +132,10 @@ export function normalize(saved: unknown): Settings {
   }
   const given = (s.providers && typeof s.providers === "object" ? s.providers : {}) as Record<string, Partial<ProviderConfig> | undefined>;
   const providers = Object.fromEntries(PROVIDER_IDS.map((id) => {
-    const chosen = text(given[id]?.model, model(id));
+    const chosen = text(given[id]?.model, model(id)), since = REPLACED[id]?.[chosen];
     return [id, {
       key: typeof given[id]?.key === "string" ? given[id]!.key!.trim() : DEFAULTS.providers[id].key,
-      model: !(Number(s.rev) >= REV) && REPLACED[id]?.includes(chosen) ? model(id) : chosen,
+      model: since !== undefined && !(Number(s.rev) >= since) ? model(id) : chosen,
     }];
   })) as Settings["providers"];
   return {
@@ -128,10 +149,11 @@ export function normalize(saved: unknown): Settings {
   };
 }
 
-/** Cache identity includes every enabled fallback model, never credentials. */
+/** Cache identity includes every enabled fallback model, never credentials. The OpenRouter Free entry stands for its whole model list. */
+const tagged = (id: ProviderId, s: Settings): string => (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE ? FREE_MODELS.join("+") : s.providers[id].model);
 export const modelTag = (s: Settings) => JSON.stringify([
-  s.provider, s.providers[s.provider].model, s.fallback,
-  ...(s.fallback ? PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => [id, s.providers[id].model]) : []),
+  s.provider, tagged(s.provider, s), s.fallback,
+  ...(s.fallback ? PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => [id, tagged(id, s)]) : []),
 ]);
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.

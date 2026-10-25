@@ -3,8 +3,14 @@
 // 60 bubbles (Korean 11.7% vs 12.4% character error, Spanish 11.8% vs 11.2%) in 0.15–0.25 s per bubble instead of a
 // 1.1–3 s network round trip.
 import * as ort from "onnxruntime-web/wasm";
+import { exclusive } from "./ort-wasm";
+import type { Box } from "./pixels";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
+/** `text`: lines joined with \n (with `"auto"`: the language id, then optionally \n and the text). `ruby`: the boxes, in
+ * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
+ * lettering the translation replaces, so its erase must take them too. */
+export type OcrResult = { text: string; ruby: Box[] };
 type Stat = { sum: number; n: number; min?: number }; // confidence mass and weakest emitted glyph
 type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
 type Row = [number, number, number, number][];
@@ -15,6 +21,106 @@ export function rubyBeside(r: { x1: number; x2: number; y1: number; y2: number }
   const rw = r.x2 - r.x1, bw = b.x2 - b.x1;
   return rw >= 5 && rw <= 0.55 * bw && r.x1 >= b.x2 && r.x1 - b.x2 <= 0.7 * bw
     && r.y1 >= b.y1 - 0.25 * bw && r.y2 <= b.y2 + 0.25 * bw;
+}
+
+// Standard two-lobe heart curve, sampled once at a few rotations and normalized to each silhouette's tight bounds.
+const heartTemplates = [-0.4, -0.2, 0, 0.2, 0.4].map((angle) => {
+  const points = Array.from({ length: 80 }, (_, i) => {
+    const t = i * Math.PI / 40, x = 16 * Math.sin(t) ** 3, y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+    return [x * Math.cos(angle) - y * Math.sin(angle), x * Math.sin(angle) + y * Math.cos(angle)] as const;
+  });
+  const x1 = Math.min(...points.map((p) => p[0])), x2 = Math.max(...points.map((p) => p[0]));
+  const y1 = Math.min(...points.map((p) => p[1])), y2 = Math.max(...points.map((p) => p[1]));
+  return Uint8Array.from({ length: 24 * 24 }, (_, p) => {
+    const x = x1 + (p % 24 + 0.5) / 24 * (x2 - x1), y = y1 + (Math.floor(p / 24) + 0.5) / 24 * (y2 - y1);
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const a = points[i]!, b = points[j]!;
+      if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+    }
+    return inside ? 1 : 0;
+  });
+});
+
+/** Recognize a heart silhouette, including outline hearts. The mask is one connected glyph, tightly cropped.
+ * Compare normalized silhouettes rather than OCR characters: a heart is otherwise often decoded as small kana. */
+export function heartGlyph(mask: Uint8Array, w: number, h: number): boolean {
+  if (w < 5 || h < 5 || w / h < 0.65 || w / h > 1.8) return false;
+  // Fill enclosed holes, so filled and outline hearts have the same silhouette.
+  const outside = new Uint8Array(w * h), queue: number[] = [];
+  for (let x = 0; x < w; x++) queue.push(x, (h - 1) * w + x);
+  for (let y = 0; y < h; y++) queue.push(y * w, y * w + w - 1);
+  while (queue.length) {
+    const p = queue.pop()!;
+    if (outside[p] || mask[p]) continue;
+    outside[p] = 1;
+    const x = p % w, y = (p - x) / w;
+    if (x) queue.push(p - 1);
+    if (x + 1 < w) queue.push(p + 1);
+    if (y) queue.push(p - w);
+    if (y + 1 < h) queue.push(p + w);
+  }
+  let best = 0;
+  // Upright and modestly tilted hearts share the same shape. A circle lacks the notch and a kana stroke lacks the lobes.
+  for (const template of heartTemplates) {
+    let intersection = 0, union = 0;
+    for (let y = 0; y < 24; y++) for (let x = 0; x < 24; x++) {
+      const ink = !outside[Math.min(h - 1, Math.floor((y + 0.5) / 24 * h)) * w + Math.min(w - 1, Math.floor((x + 0.5) / 24 * w))];
+      if (ink && template[y * 24 + x]) intersection++;
+      if (ink || template[y * 24 + x]) union++;
+    }
+    best = Math.max(best, intersection / union);
+  }
+  return best >= 0.78;
+}
+
+function heartBoxes(img: Rgba, r: number): Row {
+  const hist = new Uint32Array(256);
+  for (let p = 0; p < img.d.length; p += 4) hist[Math.round((img.d[p]! + img.d[p + 1]! + img.d[p + 2]!) / 3)]!++;
+  let bg = 0;
+  for (let i = 1; i < hist.length; i++) if (hist[i]! > hist[bg]!) bg = i;
+  const ink = new Uint8Array(img.w * img.h);
+  for (let p = 0; p < ink.length; p++) ink[p] = Math.abs((img.d[p * 4]! + img.d[p * 4 + 1]! + img.d[p * 4 + 2]!) / 3 - bg) > 60 ? 1 : 0;
+  // A solid heart is far thicker than any stroke: eroding then dilating by `r` cuts it loose from strokes it touches
+  // (a heart set tight between two kana). Outline hearts are thinner than `r`, so the plain ink is searched as well.
+  const morph = (m: Uint8Array, grow: boolean) => {
+    const horizontal = new Uint8Array(m.length), out = new Uint8Array(m.length);
+    for (let y = 0; y < img.h; y++) for (let x = 0; x < img.w; x++) {
+      let v = grow ? 0 : 1;
+      for (let k = -r; k <= r; k++) { const n = x + k >= 0 && x + k < img.w ? m[y * img.w + x + k]! : 0; v = grow ? v | n : v & n; }
+      horizontal[y * img.w + x] = v;
+    }
+    for (let y = 0; y < img.h; y++) for (let x = 0; x < img.w; x++) {
+      let v = grow ? 0 : 1;
+      for (let k = -r; k <= r; k++) { const n = y + k >= 0 && y + k < img.h ? horizontal[(y + k) * img.w + x]! : 0; v = grow ? v | n : v & n; }
+      out[y * img.w + x] = v;
+    }
+    return out;
+  };
+  const boxes: Row = [];
+  for (const mask0 of [ink, morph(morph(ink, false), true)]) {
+    const seen = Uint8Array.from(mask0);
+    for (let p = 0; p < seen.length; p++) {
+      if (seen[p] !== 1) continue;
+      const stack = [p], pixels: number[] = [];
+      seen[p] = 2;
+      let x1 = img.w, y1 = img.h, x2 = 0, y2 = 0;
+      while (stack.length) {
+        const q = stack.pop()!, x = q % img.w, y = (q - x) / img.w;
+        pixels.push(q); x1 = Math.min(x1, x); x2 = Math.max(x2, x + 1); y1 = Math.min(y1, y); y2 = Math.max(y2, y + 1);
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy, n = ny * img.w + nx;
+          if (nx >= 0 && nx < img.w && ny >= 0 && ny < img.h && seen[n] === 1) { seen[n] = 2; stack.push(n); }
+        }
+      }
+      const w = x2 - x1, h = y2 - y1;
+      if (w < 5 || h < 5 || w / h < 0.65 || w / h > 1.8 || pixels.length < 0.15 * w * h) continue;
+      const glyph = new Uint8Array(w * h);
+      for (const q of pixels) { const x = q % img.w, y = (q - x) / img.w; glyph[(y - y1) * w + x - x1] = 1; }
+      if (heartGlyph(glyph, w, h) && !boxes.some((b) => Math.min(b[2], x2) > Math.max(b[0], x1) && Math.min(b[3], y2) > Math.max(b[1], y1))) boxes.push([x1, y1, x2, y2]);
+    }
+  }
+  return boxes;
 }
 
 function resize(s: Rgba, w: number, h: number): Rgba {
@@ -88,6 +194,15 @@ function level(s: Rgba, a: number): Rgba {
     }
   return { d, w, h };
 }
+/** `b`, a box in `lv` = level(`s`, `a`), as the box of its corners in `s` (the same mapping `level` samples through). */
+function unlevel(b: Box, s: Rgba, lv: Rgba, a: number): Box {
+  const c = Math.cos(a), n = Math.sin(a), xs: number[] = [], ys: number[] = [];
+  for (const [x, y] of [[b.x1, b.y1], [b.x2, b.y1], [b.x1, b.y2], [b.x2, b.y2]] as const) {
+    const u = x - lv.w / 2, v = y - lv.h / 2;
+    xs.push(s.w / 2 + u * c - v * n); ys.push(s.h / 2 + u * n + v * c);
+  }
+  return { x1: Math.max(0, Math.floor(Math.min(...xs))), y1: Math.max(0, Math.floor(Math.min(...ys))), x2: Math.min(s.w, Math.ceil(Math.max(...xs))), y2: Math.min(s.h, Math.ceil(Math.max(...ys))) };
+}
 // CHW float in BGR order (PaddleOCR trains on cv2 images)
 function tensor(s: Rgba, mean: number[], std: number[]): ort.Tensor {
   const f = new Float32Array(3 * s.w * s.h), n = s.w * s.h;
@@ -107,12 +222,12 @@ export function createOcr(base: string) {
 
   // text lines of a crop, grouped into rows (words of one line come back as separate boxes) read left to right, plus
   // the median slant of the elongated lines (radians, y down)
-  async function lines(img: Rgba): Promise<[Row[], number, Row]> {
+  async function lines(img: Rgba, scale = 1): Promise<[Row[], number, Row]> {
     const d = await (det ??= session("det.onnx"));
     // short side → 320 (small bubbles), long side ≤ 960, both multiples of 32
-    const k = Math.min(960 / Math.max(img.w, img.h), Math.max(1, 320 / Math.min(img.w, img.h)));
+    const k = Math.min(960 / Math.max(img.w, img.h), Math.max(1, 320 / Math.min(img.w, img.h))) * scale;
     const W = Math.max(32, Math.round((img.w * k) / 32) * 32), H = Math.max(32, Math.round((img.h * k) / 32) * 32);
-    const out = await d.run({ [d.inputNames[0]!]: tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]) });
+    const out = await exclusive(() => d.run({ [d.inputNames[0]!]: tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]) }));
     const prob = out[d.outputNames[0]!]!.data as Float32Array;
     const seen = new Uint8Array(W * H), boxes: Row = [], slants: number[] = [];
     for (let s = 0; s < W * H; s++) {
@@ -153,7 +268,7 @@ export function createOcr(base: string) {
   async function recognize(img: Rgba, lang: Lang, stat?: Stat): Promise<[string, number][]> {
     const [s, chars] = await recOf(lang);
     const W = Math.min(3200, Math.max(16, Math.round((48 * img.w) / img.h)));
-    const out = await s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, 48), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) });
+    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, 48), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) }));
     const o = out[s.outputNames[0]!]!, [, T, C] = o.dims as number[], p = o.data as Float32Array;
     // CTC greedy decode: index 0 is blank, the last extra index is a space
     const text: [string, number][] = [];
@@ -175,7 +290,7 @@ export function createOcr(base: string) {
    * or per row of a few columns) form a block; a block much taller than wide is vertical text, and the ink splits it
    * into columns. Small kana immediately right of a main column are read separately and attached as ruby, never speech.
    * Each main column becomes a strip of upright glyph cells separated by blank gaps (CTC merges repeated glyphs that touch). */
-  async function vertical(img: Rgba, boxes: Row, lang: Lang, stat?: Stat): Promise<string | undefined> {
+  async function vertical(img: Rgba, boxes: Row, lang: Lang, stat?: Stat): Promise<OcrResult | undefined> {
     type B = Row[number];
     const w = (b: B) => b[2] - b[0], h = (b: B) => b[3] - b[1];
     const blocks = boxes.map((b) => ({ u: [...b] as B, m: [b] }));
@@ -197,8 +312,11 @@ export function createOcr(base: string) {
     if (!tall.length || tall.reduce((s, k) => s + area(k.u), 0) <= blocks.reduce((s, k) => s + area(k.u), 0) / 2) return undefined;
     const grey = (x: number, y: number) => { const i = (y * img.w + x) * 4; return (img.d[i]! + img.d[i + 1]! + img.d[i + 2]!) / 3; };
     // ink touching the edge of a block is the bubble outline or art, not lettering (the blocks carry a margin of blank
-    // paper): flood it from the border so it neither shifts the glyph grid nor ends up inside a glyph cell
+    // paper): flood it from the border so it neither shifts the glyph grid nor ends up inside a glyph cell. Inflated boxes
+    // of neighbouring columns overlap, so a border can cross the next column's glyphs: ink inside the interior of another
+    // block (its box less the ≈¼ inflation margin) is that block's lettering and is never flooded.
     const dead = new Uint8Array(img.w * img.h);
+    const cores = blocks.map((k) => { const m = 0.25 * Math.min(w(k.u), h(k.u)); return [k.u[0] + m, k.u[1] + m, k.u[2] - m, k.u[3] - m]; });
     // `sign`: which side of the surface the lettering is on (-1 darker, 1 lighter, 0 either). Black lettering with a thick
     // white halo on grey (narration boxes, free text over art) has both sides far from the surface; the halo merged the
     // glyphs of a column (no blank rows to fit the pitch on) and read as garbage, so the stronger side alone is the ink.
@@ -206,49 +324,94 @@ export function createOcr(base: string) {
     // columns of every block. The detector's boxes are inflated by the DB unclip (≈ ½ glyph on each side), so glyph
     // size comes from the ink itself: the x-projection of the block splits into runs at blank columns; the glyph size
     // is the median width of the wide runs; Japanese slivers are retained for spatial ruby association below.
-    const cols: { x1: number; x2: number; y1: number; y2: number; bg: number; sign: number; g: number }[] = [];
+    const cols: { x1: number; x2: number; y1: number; y2: number; bg: number; sign: number; g: number; hearts: Row }[] = [];
     const slivers: typeof cols = [];
     // once the region is vertical, its short columns (a two-glyph column's box is nearly square) count too
-    for (const k of blocks.filter((k) => h(k.u) >= w(k.u) && !flat(k))) {
+    for (const [ki, k] of blocks.entries()) {
+      if (h(k.u) < w(k.u) || flat(k)) continue;
       const [x1, y1, x2, y2] = [Math.max(0, Math.floor(k.u[0])), Math.max(0, Math.floor(k.u[1])), Math.min(img.w, Math.ceil(k.u[2])), Math.min(img.h, Math.ceil(k.u[3]))];
+      const excluded = (x: number, y: number) => dead[y * img.w + x] === 1;
+      const foreign = (x: number, y: number) => cores.some((o, j) => j !== ki && x >= o[0]! && x < o[2]! && y >= o[1]! && y < o[3]!);
       const edge: number[] = [];
       for (let x = x1; x < x2; x++) edge.push(grey(x, y1), grey(x, y2 - 1));
       for (let y = y1; y < y2; y++) edge.push(grey(x1, y), grey(x2 - 1, y));
       const bg = edge.sort((p, q) => p - q)[edge.length >> 1] ?? 255;
       let dark = 0, light = 0;
       for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) { const v = grey(x, y) - bg; dark = Math.max(dark, -v); light = Math.max(light, v); }
-      const sign = dark > 60 && light > 60 ? (dark >= light ? -1 : 1) : 0;
+      // Both sides far from the surface means outlined lettering. The lettering is the side the other one wraps (its
+      // edge is next to the other side's ink), not the stronger side: black text with a white outline on dark art has the
+      // brighter outline, and reading that as ink gave garbage. Without a clear difference the stronger side stays.
+      const wrapped = (s: number) => {
+        const on = (x: number, y: number) => x >= x1 && x < x2 && y >= y1 && y < y2 && (grey(x, y) - bg) * s > 60;
+        let edge = 0, wrappedEdge = 0;
+        for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) {
+          if (!on(x, y) || (on(x - 1, y) && on(x + 1, y) && on(x, y - 1) && on(x, y + 1))) continue;
+          edge++;
+          let touches = false;
+          for (let dy = -2; dy <= 2 && !touches; dy++) for (let dx = -2; dx <= 2; dx++) if (x + dx >= x1 && x + dx < x2 && y + dy >= y1 && y + dy < y2 && (grey(x + dx, y + dy) - bg) * -s > 60) { touches = true; break; }
+          if (touches) wrappedEdge++;
+        }
+        return edge ? wrappedEdge / edge : 0;
+      };
+      let sign = 0;
+      if (dark > 60 && light > 60) {
+        const d = wrapped(-1), l = wrapped(1);
+        sign = Math.abs(d - l) > 0.2 ? (d > l ? -1 : 1) : dark >= light ? -1 : 1;
+      }
       const seeds: number[] = [];
       for (let x = x1; x < x2; x++) seeds.push(y1 * img.w + x, (y2 - 1) * img.w + x);
       for (let y = y1; y < y2; y++) seeds.push(y * img.w + x1, y * img.w + x2 - 1);
       while (seeds.length) {
         const p = seeds.pop()!, x = p % img.w, y = (p - x) / img.w;
-        if (x < x1 || x >= x2 || y < y1 || y >= y2 || dead[p] || !isInk(x, y, bg, sign)) continue;
-        dead[p] = 1;
+        if (x < x1 || x >= x2 || y < y1 || y >= y2 || dead[y * img.w + x] || foreign(x, y) || !isInk(x, y, bg, sign)) continue;
+        dead[y * img.w + x] = 1;
         for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) seeds.push((y + dy) * img.w + x + dx); // 5×5: JPEG leaves 1 px gaps in thin outline strokes
       }
       const runs: [number, number][] = [];
       let start = -1, end = 0, zero = 0;
       for (let x = x1; x <= x2; x++) {
         let ink = 0;
-        if (x < x2) for (let y = y1; y < y2; y++) if (!dead[y * img.w + x] && isInk(x, y, bg, sign)) ink++;
+        if (x < x2) for (let y = y1; y < y2; y++) if (!excluded(x, y) && isInk(x, y, bg, sign)) ink++;
         if (ink >= 2) { if (start < 0) start = x; end = x + 1; zero = 0; }
         else if (start >= 0 && (x === x2 || ++zero >= 2)) { runs.push([start, end]); start = -1; }
       }
       const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), wide = runs.map(([a, b]) => b - a).filter((r) => r >= 0.5 * widest).sort((p, q) => p - q);
       const g = Math.max(8, wide[wide.length >> 1] ?? 8);
       for (const [a, b] of runs) {
-        const c = { x1: a, x2: b, y1, y2, bg, sign, g };
+        const c = { x1: a, x2: b, y1, y2, bg, sign, g, hearts: [] as Row };
         if (b - a >= 0.5 * g) cols.push(c);
         else if (lang === "japanese") slivers.push({ ...c, g: b - a });
       }
     }
     if (!cols.length) return undefined;
+    // OCR's line detector commonly leaves a terminal symbol outside its text box. Only attach a heart aligned with
+    // a column and at normal glyph spacing; decorative hearts beside a balloon remain artwork.
+    const median = cols.map((c) => c.g).sort((a, b) => a - b)[cols.length >> 1]!;
+    for (const b of heartBoxes(img, Math.max(2, Math.round(0.12 * median))).sort((a, b) => a[1] - b[1])) {
+      const cx = (b[0] + b[2]) / 2;
+      const c = cols.filter((c) => Math.abs(cx - (c.x1 + c.x2) / 2) <= 0.45 * c.g
+        && b[2] - b[0] >= 0.4 * c.g && b[2] - b[0] <= 1.8 * c.g
+        && b[1] <= c.y2 + 1.5 * c.g && b[3] >= c.y1 - c.g)
+        .sort((a, b) => Math.abs(cx - (a.x1 + a.x2) / 2) - Math.abs(cx - (b.x1 + b.x2) / 2))[0];
+      if (!c) continue;
+      c.hearts.push(b);
+      c.y1 = Math.min(c.y1, b[1]); c.y2 = Math.max(c.y2, b[3]);
+    }
+    // a heart the detector's boxes cut through (or the flood took for outline) is lettering of its column
+    const deadFor = (c: { hearts: Row }, x: number, y: number) => dead[y * img.w + x] === 1 && !c.hearts.some((b) => x >= b[0] && x < b[2] && y >= b[1] && y < b[3]);
     const rubies = new Map<(typeof cols)[number], (typeof cols)[number][]>();
     const ruby = new Set<(typeof cols)[number]>();
     if (lang === "japanese") for (const r of [...cols, ...slivers]) {
       const base = cols.filter((b) => rubyBeside(r, b)).sort((a, b) => b.x2 - a.x2)[0];
       if (base) { ruby.add(r); const rs = rubies.get(base) ?? []; rs.push(r); rubies.set(base, rs); }
+    }
+    // each ruby column's own ink rows (its box spans the whole block it was split from)
+    const rubyBoxes: Box[] = [];
+    for (const r of ruby) {
+      let top = r.y2, bottom = r.y1;
+      for (let y = r.y1; y < r.y2; y++) for (let x = r.x1; x < r.x2; x++)
+        if (!deadFor(r, x, y) && isInk(x, y, r.bg, r.sign)) { top = Math.min(top, y); bottom = y + 1; break; }
+      if (top < bottom) rubyBoxes.push({ x1: r.x1, y1: top, x2: r.x2, y2: bottom });
     }
     // Polarity filtering may expose little isolated art/furigana blocks beside the actual lettering. Such slivers must
     // not outvote the glyph width when fitting the crop's common pitch (as within each DB block above).
@@ -261,7 +424,7 @@ export function createOcr(base: string) {
       const prof: number[] = [];
       for (let y = c.y1; y < c.y2; y++) {
         let ink = 0;
-        for (let x = c.x1; x < c.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, c.bg, c.sign)) ink++;
+        for (let x = c.x1; x < c.x2; x++) if (!deadFor(c, x, y) && isInk(x, y, c.bg, c.sign)) ink++;
         prof.push(ink);
       }
       return { ...c, source: c, order, ruby: rubies.get(c) ?? [], sm: [] as number[], med: 1, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= 2), last: prof.findLastIndex((p) => p >= 2) };
@@ -291,7 +454,8 @@ export function createOcr(base: string) {
     const pitch = boundaries(cw) >= 2 ? cands.find((c) => c[1] <= lowest + 0.15)![0] : cw, gap = Math.round(0.35 * pitch);
     const out: string[] = Array(infos.length).fill("");
     const cellW = Math.round(1.2 * cw), cellH = Math.round(1.1 * pitch);
-    // A geometrically small full column may be ordinary narrow kana. Suppress it only after accepted ruby annotation.
+    // A geometrically small full column may be ordinary narrow kana. It is left out only once accepted as ruby annotation
+    // or when it reads too weakly to be text (below).
     for (const c of [...main, ...pending]) {
       if (accepted.has(c.source)) continue;
       const phase = fit(c, pitch)[0], cuts: number[] = [];
@@ -304,14 +468,15 @@ export function createOcr(base: string) {
         const cell: Rgba = { d: new Uint8ClampedArray(cellW * cellH * 4).fill(Math.round(c.bg)), w: cellW, h: cellH };
         for (let p = 3; p < cell.d.length; p += 4) cell.d[p] = 255;
         const top = c.y1 + cuts[i]!, rows = Math.min(cuts[i + 1]! - cuts[i]!, cellH), dy = (cellH - rows) >> 1, sx = c.cx - (cellW >> 1);
+        const heart = c.hearts.some((b) => (b[1] + b[3]) / 2 >= top && (b[1] + b[3]) / 2 < top + rows);
         let ix1 = cellW, ix2 = -1, iy1 = rows, iy2 = -1, ink = 0, run = 0, longest = 0;
         for (let y = 0; y < rows; y++) {
           let any = false;
           for (let x = 0; x < cellW; x++) {
             const px = sx + x, py = top + y;
-            if (px < 0 || py < 0 || px >= img.w || py >= img.h || dead[py * img.w + px]) continue;
+            if (px < 0 || py < 0 || px >= img.w || py >= img.h || deadFor(c, px, py)) continue;
             // the other side of the surface (the halo round the lettering) stays blank: the recognizer reads plain glyphs better
-            if (!c.sign || (grey(px, py) - c.bg) * c.sign >= 0) cell.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + dy) * cellW + x) * 4);
+            if ((!c.sign || (grey(px, py) - c.bg) * c.sign >= 0) && !c.hearts.some((b) => px >= b[0] && px < b[2] && py >= b[1] && py < b[3])) cell.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + dy) * cellW + x) * 4);
             if (isInk(px, py, c.bg, c.sign)) { any = true; ink++; ix1 = Math.min(ix1, x); ix2 = Math.max(ix2, x); iy1 = Math.min(iy1, y); iy2 = Math.max(iy2, y); }
           }
           run = any ? run + 1 : 0;
@@ -319,7 +484,7 @@ export function createOcr(base: string) {
         }
         const bw = ix2 - ix1 + 1, bh = iy2 - iy1 + 1;
         // a bar is one unbroken stroke (unlike ！, a bar and a dot); dots are short specks spread down the cell
-        kinds.push(ink > 0 && bw <= 0.3 * cw && bh >= 0.5 * pitch && ink >= 0.5 * bw * bh && longest === bh ? "bar"
+        kinds.push(heart ? "heart" : ink > 0 && bw <= 0.3 * cw && bh >= 0.5 * pitch && ink >= 0.5 * bw * bh && longest === bh ? "bar"
           : ink > 0 && bw <= 0.45 * cw && bh >= 0.5 * pitch && longest <= 0.3 * pitch ? "dots" : "");
         cells.push(cell);
         inks.push(ink);
@@ -333,7 +498,8 @@ export function createOcr(base: string) {
         for (const [ch, x] of await recognize(strip, lang, s)) text[Math.max(0, Math.min(n - 1, Math.floor((x * sw - g / 2) / (cellW + g))))] += ch;
         return text;
       };
-      const cell = await decode(gap, stat);
+      const own: Stat = { sum: 0, n: 0 };
+      const cell = await decode(gap, own);
       // CTC drops a glyph now and then, depending on the exact strip width ("てめぇ" read "てえ" at a gap of 0.35 pitch, "てめえ"
       // at 0.5, 0.6 and 0.2): a cell with real ink and no character is taken from another reading with different spacing
       let lost = cell.flatMap((t, i) => (!t && !kinds[i] && inks[i]! >= 0.08 * cw * pitch ? [i] : []));
@@ -348,7 +514,7 @@ export function createOcr(base: string) {
         const bands: [number, number][] = [];
         for (let y = r.y1; y < r.y2; y++) {
           let ink = 0;
-          for (let x = r.x1; x < r.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, r.bg, r.sign)) ink++;
+          for (let x = r.x1; x < r.x2; x++) if (!deadFor(r, x, y) && isInk(x, y, r.bg, r.sign)) ink++;
           if (ink < 2) continue;
           const last = bands.at(-1);
           if (last && y - last[1] <= 0.25 * r.g) last[1] = y + 1; else bands.push([y, y + 1]);
@@ -369,10 +535,14 @@ export function createOcr(base: string) {
           accepted.add(r);
         }
       }
-      const text = cell.map((t, i) => (kinds[i] === "bar" ? (lang === "chinese" ? "—" : "ー") : kinds[i] === "dots" ? "…" : t)).join("").trim();
+      // Ruby the annotation check above rejected is read here as a column of its own, and unclear furigana comes out as
+      // unrelated kanji that was then translated as dialogue. Ordinary narrow kana reads as surely as an annotation must.
+      if (ruby.has(c.source) && !(own.n && own.sum / own.n >= 0.8 && (own.min ?? 0) >= 0.65)) continue;
+      if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
+      const text = cell.map((t, i) => (kinds[i] === "heart" ? "♥" : kinds[i] === "bar" ? (lang === "chinese" ? "—" : "ー") : kinds[i] === "dots" ? "…" : t)).join("").trim();
       if (text) out[c.order] = text;
     }
-    return out.filter(Boolean).join("\n");
+    return { text: out.filter(Boolean).join("\n"), ruby: rubyBoxes };
   }
 
   /** Text of one crop (RGBA), lines joined with \n. Each row is recognized as one strip (words of a row come back as
@@ -381,12 +551,16 @@ export function createOcr(base: string) {
    * text crosses the gap between two of the row's word boxes (never in Chinese or Japanese). Tilted text (stream chat,
    * phone UI) is rotated level and detected again first: upright crops of slanted lines overlap their neighbours and
    * read as nothing. */
-  async function read(img: Rgba, lang: Lang, stat?: Stat): Promise<string> {
-    let [rows, slant, boxes] = await lines(img);
-    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)));
-    return readRows(img, rows, boxes, lang, stat);
+  async function read(img: Rgba, lang: Lang, stat?: Stat, scale = 1): Promise<OcrResult> {
+    const source = img;
+    let [rows, slant, boxes] = await lines(img, scale);
+    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
+    const back = (r: OcrResult): OcrResult => img === source ? r : { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) };
+    const r = await readRows(img, rows, boxes, lang, stat);
+    // Tight vertical columns can merge into a wide blob at the detector's usual scale. Retry only an empty CJK read.
+    return back(r.text || scale !== 1 || !cjk(lang) ? r : await read(img, lang, stat, 0.5));
   }
-  async function readRows(img: Rgba, rows: Row[], boxes: Row, lang: Lang, stat?: Stat): Promise<string> {
+  async function readRows(img: Rgba, rows: Row[], boxes: Row, lang: Lang, stat?: Stat): Promise<OcrResult> {
     if (cjk(lang)) {
       const v = await vertical(img, boxes, lang, stat);
       if (v !== undefined) return v;
@@ -405,7 +579,7 @@ export function createOcr(base: string) {
       }
       if (text.trim()) out.push(text.trim());
     }
-    return out.join("\n");
+    return { text: out.join("\n"), ruby: [] };
   }
 
   /** Which language a crop is in: all three recognizers read it (the line detector runs once) and the one whose
@@ -415,16 +589,21 @@ export function createOcr(base: string) {
    * reading is the text `read` would return for that language, so it comes back with the id (`<lang>\n<text>`) and the
    * caller needn't read the crop again. Chinese is read with the Japanese settings here (the vertical-bar mark differs),
    * so it comes back as its bare id. */
-  async function script(img: Rgba): Promise<string> {
-    let [rows, slant, boxes] = await lines(img);
-    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)));
-    const reads = {} as Record<"korean" | "latin" | "cjk", Reading>;
+  async function script(img: Rgba, scale = 1): Promise<OcrResult> {
+    const source = img;
+    let [rows, slant, boxes] = await lines(img, scale);
+    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
+    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[] }>;
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
-      const stat = { sum: 0, n: 0 };
-      reads[model] = { text: await readRows(img, rows, boxes, lang, stat), score: stat.sum };
+      const stat: Stat = { sum: 0, n: 0 }, r = await readRows(img, rows, boxes, lang, stat);
+      reads[model] = { ...r, score: stat.sum, min: stat.min };
     }
     const lang = pickLang(reads);
-    return lang === "" || lang === "chinese" ? lang : `${lang}\n${reads[lang === "japanese" ? "cjk" : lang].text}`;
+    const back = (r: OcrResult): OcrResult => img === source ? r : { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) };
+    if (!lang && scale === 1) return back(await script(img, 0.5));
+    if (lang === "" || lang === "chinese") return { text: lang, ruby: [] };
+    const r = reads[lang === "japanese" ? "cjk" : lang];
+    return back({ text: `${lang}\n${r.text}`, ruby: r.ruby });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.
@@ -435,10 +614,10 @@ export function createOcr(base: string) {
     ...(lang ? [recOf(lang).catch((e) => { delete rec[cjk(lang) ? "cjk" : lang]; throw e; })] : []),
   ]).then(() => undefined);
   /** `lang: "auto"` returns the language id of the crop's text (or "") with its reading, instead of just its text, see `script`. */
-  return Object.assign((img: Rgba, lang: Lang | "auto"): Promise<string> => (lang === "auto" ? script(img) : read(img, lang)), { warm });
+  return Object.assign((img: Rgba, lang: Lang | "auto"): Promise<OcrResult> => (lang === "auto" ? script(img) : read(img, lang)), { warm });
 }
 
-export type Reading = { text: string; score: number };
+export type Reading = { text: string; score: number; min?: number };
 const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
 /** Language from the three recognizers' readings of one crop (`score`: sum of the probabilities of its characters);
  * "" when none reads as anything. Hangul wins only if the Korean model reads it best, kana make Japanese, Han
@@ -446,6 +625,17 @@ const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
  * Han garbage in the CJK model: that is why confidence, not character counts, decides). */
 export function pickLang(r: Record<"korean" | "latin" | "cjk", Reading>): Lang | "" {
   const best = Math.max(r.korean.score, r.latin.score, r.cjk.score);
+  // A single clearly recognized glyph cannot reach the two-character mass floor. Accept only an
+  // unambiguous script with high confidence and a decisive lead, not one-letter Latin/art guesses.
+  for (const [model, lang, script] of [
+    ["korean", "korean", /\p{Script=Hangul}/u],
+    ["cjk", "japanese", /[\p{Script=Hiragana}\p{Script=Katakana}]/u],
+    ["cjk", "chinese", /\p{Script=Han}/u],
+  ] as const) {
+    const candidate = r[model];
+    if (count(candidate.text, /\p{L}/gu) === 1 && script.test(candidate.text) && (candidate.min ?? candidate.score) >= 0.9
+      && Object.entries(r).every(([key, value]) => key === model || value.score <= candidate.score * 0.25)) return lang;
+  }
   if (best < 1.5) return "";
   if (count(r.korean.text, /\p{Script=Hangul}/gu) >= 2 && r.korean.score >= 0.8 * best) return "korean";
   if (r.cjk.score >= 0.8 * best && count(r.cjk.text, /[\p{Script=Hiragana}\p{Script=Katakana}]/gu) >= 2) return "japanese";

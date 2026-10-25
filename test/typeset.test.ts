@@ -158,7 +158,35 @@ test("short tall dialogue can form a readable stack with discretionary English b
   expect(englishBreaks("bathroom…")).toBe("bath\u00adroom…");
   expect(englishBreaks("something")).toBe("some\u00adthing");
   expect(englishBreaks("remember")).toBe("remem\u00adber"); // not the emergency midpoint reme-mber
+  expect(englishBreaks("members.")).toBe("mem\u00adbers.");
+  // a seven-letter word with no dictionary break stays whole (no sta-rted)
+  for (const word of ["started", "shorter"]) expect(englishBreaks(word).replaceAll("\u00ad", "")).toBe(word);
+  expect(englishBreaks("started")).toBe("started");
+  for (const dash of ["—", "–", "-"]) {
+    const broken = englishBreaks(`announcement${dash}`);
+    expect(broken).toContain("\u00ad");
+    expect(broken.replaceAll("\u00ad", "")).toBe(`announcement${dash}`);
+  }
   for (const token of ["Setatoki", "S-s-sensei?", "well-known", "Huh?"]) expect(englishBreaks(token)).toBe(token);
   const wide = layoutAt(englishBreaks(text), m, rectRegion(0, 0, 500, 100), 20)!;
   expect(wide.lines).toEqual([text]); // discretionary marks do not alter text when no break is needed
+});
+
+test("an off-centre caption cannot put a line box beyond its painted boundary", () => {
+  const r = { ...rectRegion(0, 0, 100, 40), cy: 9.7 };
+  // Checking only 94% of line pitch admitted this 20px line at y=-0.3.
+  expect(layoutAt("Hello", { ...m, lh: 1 }, r, 20)).toBeNull();
+  const lay = largest((s) => layoutAt("Hello", { ...m, lh: 1 }, r, s), 1, 20)!;
+  expect(r.cy - lay.h / 2).toBeGreaterThanOrEqual(r.top);
+  expect(r.cy + lay.h / 2).toBeLessThanOrEqual(r.bottom);
+});
+
+test("a reserved central block is fitted before choosing its line stack", () => {
+  const room = rectRegion(0, 0, 150, 300), block = { ...room, top: 90, bottom: 210 };
+  const text = "Please bring the papers to the office before the meeting";
+  const lay = largest((s) => layoutAt(text, m, block, s), 6, 60)!;
+  expect(lay.h).toBeLessThanOrEqual(120);
+  expect(block.cy - lay.h / 2).toBeGreaterThanOrEqual(block.top);
+  expect(block.cy + lay.h / 2).toBeLessThanOrEqual(block.bottom);
+  expect(lay.lines.join(" ")).toBe(text);
 });

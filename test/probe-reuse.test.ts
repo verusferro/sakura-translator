@@ -11,7 +11,7 @@ const run = async (auto: (n: number) => string, final: string) => {
   const env: Env = {
     settings: DEFAULTS, log() {}, patch: async () => "AA==",
     detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
-    ocr: async (_img, lang) => { asked.push(lang); return lang === "auto" ? auto(probes++) : `${lang}:read`; },
+    ocr: async (_img, lang) => { asked.push(lang); return { text: lang === "auto" ? auto(probes++) : `${lang}:read`, ruby: [] }; },
   };
   const a = await analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 });
   expect(a.lang).toBe(final);
@@ -29,4 +29,48 @@ test("probe readings of the big regions are used instead of reading them again",
 
   const bare = await run(() => "chinese", "chinese"); // no reading offered: all four are read
   expect(bare.asked.filter((l) => l === "chinese")).toHaveLength(4);
+});
+
+test("an empty minority-language region is recovered without changing the page language", async () => {
+  const asked: string[] = [];
+  const env: Env = {
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
+    ocr: async (img, lang) => {
+      asked.push(`${img.width}:${lang}`);
+      if (img.width === 112) return { text: lang === "auto" ? "japanese\nありがとう" : "", ruby: [] };
+      return { text: lang === "auto" ? "latin\nGood morning" : "Good morning", ruby: [] };
+    },
+  };
+  const a = await analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 });
+  expect(a.lang).toBe("latin");
+  expect(a.regions.at(-1)!.src).toBe("ありがとう");
+  expect(asked.filter((s) => s === "112:auto")).toHaveLength(1);
+});
+
+test("an OCR failure rejects analysis instead of being cached as an empty reading", async () => {
+  const env: Env = {
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2], boxes: boxes.slice(0, 4), scores: [0.9] }),
+    ocr: async () => { throw new Error("recognizer unavailable"); },
+  };
+  await expect(analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).rejects.toThrow("recognizer unavailable");
+});
+
+// 720×1000 is two detector tiles (tops 0 and 280): their seams are y=280 and y=720. Each tile reports its own view
+// (page y = tile y + top) of the same tall box, cut at the seam, so the two halves overlap in y.
+test("halves of one box cut by a tile seam become one region; neighbouring columns stay separate", async () => {
+  const run = async (second: number[]) => {
+    let call = 0;
+    const env: Env = {
+      settings: DEFAULTS, log() {}, patch: async () => "AA==",
+      detect: async () => ({ labels: [2], boxes: call++ === 0 ? [100, 500, 200, 720] : second, scores: [0.9] }),
+      ocr: async (_img, lang) => ({ text: lang === "auto" ? "japanese\nあ" : "あ", ruby: [] }),
+    };
+    return (await analyzeImage(env, { data: new Uint8ClampedArray(720 * 1000 * 4).fill(255), width: 720, height: 1000 })).regions;
+  };
+  const merged = await run([100, 400, 200, 600]); // page y 680..880: same x-extent, 40 px under the first half
+  expect(merged).toHaveLength(1);
+  expect(merged[0]!.box).toMatchObject({ x1: 100, y1: 500, x2: 200, y2: 880 });
+  expect(await run([230, 400, 330, 600])).toHaveLength(2); // beside it, not the same box
 });

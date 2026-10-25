@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { nextReader, readerImage } from "../src/reader";
+import { hiddenAhead, newOwner, nextReader, readerImage } from "../src/reader";
 import { queue } from "../src/queue";
 
 const doc = (links: string[], images = ["https://images.example/2.png"]) => ({
@@ -57,4 +57,69 @@ test("local analysis overlaps earlier provider waits but provider concurrency st
   release.resolve();
   await Promise.all(jobs);
   expect(order).toHaveLength(7);
+});
+
+// A fake <img> carrying only what hiddenAhead reads. `box` is the parent (same object = same parent); `wrap` makes sibling wrappers.
+type Fake = { parentElement: Fake | null; localName: string; className: string; clientWidth: number; clientHeight: number; complete: boolean; currentSrc: string; src: string; naturalWidth: number; naturalHeight: number; closest(sel: string): unknown };
+const el = (over: Partial<Fake> = {}, parent: Fake | null = null): Fake => ({ parentElement: parent, localName: "div", className: "", clientWidth: 0, clientHeight: 0, complete: true, currentSrc: "", src: "", naturalWidth: 0, naturalHeight: 0, closest: () => null, ...over });
+const page = (box: Fake, n: number, over: Partial<Fake> = {}) => el({ localName: "img", src: `https://cdn.example/${n}.png`, currentSrc: `https://cdn.example/${n}.png`, naturalWidth: 1200, naturalHeight: 1700, ...over }, box);
+const shownOf = (box: Fake) => page(box, 1, { clientWidth: 900, clientHeight: 1200 });
+const urls = (shown: Fake, all: Fake[], limit?: number) => hiddenAhead(shown as unknown as HTMLImageElement, all as unknown as HTMLImageElement[], limit).map((i) => i.src.split("/").pop());
+
+test("a reader's loaded but hidden pages after the shown one are its look-ahead, three at most, in document order", () => {
+  const box = el(), shown = shownOf(box), rest = [2, 3, 4, 5, 6].map((n) => page(box, n));
+  expect(urls(shown, [shown, ...rest])).toEqual(["2.png", "3.png", "4.png"]);
+  expect(urls(shown, [shown, ...rest], 2)).toEqual(["2.png", "3.png"]);
+  const later = shownOf(box); // flipped on to page 5: earlier pages are hidden again but only later ones count
+  expect(urls(later, [...rest.slice(0, 3), later, rest[3]!, rest[4]!])).toEqual(["5.png", "6.png"]);
+  expect(urls(rest[4]!, [shown, ...rest])).toEqual([]);
+});
+
+test("hidden images that are not the reader's pages are not look-ahead", () => {
+  const box = el(), shown = shownOf(box), good = [2, 3].map((n) => page(box, n));
+  const run = (bad: Fake[], keep = good) => urls(shown, [shown, ...bad, ...keep]);
+  expect(run([])).toEqual(["2.png", "3.png"]);
+  // a lone hidden image (lightbox, ad, preload) is no page list
+  expect(urls(shown, [shown, page(box, 2)])).toEqual([]);
+  // too small, a landscape banner, far from the shown size, not http(s), or already rendered (a still-loading image ends the list: see the order test below)
+  for (const bad of [{ naturalWidth: 300, naturalHeight: 450 }, { naturalWidth: 1200, naturalHeight: 300 }, { naturalWidth: 3000, naturalHeight: 4200 }, { naturalWidth: 400, naturalHeight: 560 }, { src: "data:image/png;base64,AA", currentSrc: "data:image/png;base64,AA" }, { clientWidth: 100, clientHeight: 140 }]) {
+    expect(urls(shown, [shown, page(box, 8, bad), page(box, 9, bad)])).toEqual([]);
+    expect(run([page(box, 8, bad)])).toEqual(["2.png", "3.png"]);
+  }
+  // linked slides (carousels, cover grids)
+  const linked = [4, 5].map((n) => page(box, n, { closest: () => ({}) }));
+  expect(run(linked)).toEqual(["2.png", "3.png"]);
+  expect(urls(shown, [shown, ...linked])).toEqual([]);
+});
+
+test("only pages in the shown image's own box count: a modal or menu elsewhere in the document does not", () => {
+  const box = el({ className: "reader" }), shown = shownOf(box);
+  const modal = el({ className: "modal" }), menu = el({ className: "menu" });
+  expect(urls(shown, [shown, ...[2, 3, 4].map((n) => page(modal, n)), ...[5, 6].map((n) => page(menu, n))])).toEqual([]);
+  // sibling wrappers of the same tag and class under one parent are one box (a reader that wraps each page)
+  const root = el(), wrap = () => el({ className: "page" }, root), wrapped = [2, 3, 4].map((n) => page(wrap(), n));
+  const first = page(wrap(), 1, { clientWidth: 900, clientHeight: 1200 });
+  expect(urls(first, [first, ...wrapped])).toEqual(["2.png", "3.png", "4.png"]);
+  const odd = [2, 3].map((n) => page(el({ className: "slide" }, root), n)); // other class under the same parent: not the page box
+  expect(urls(first, [first, ...odd])).toEqual([]);
+  // the shown image absent from the list: nothing
+  expect(urls(shown, [page(box, 2), page(box, 3)])).toEqual([]);
+});
+
+test("look-ahead keeps page order: a hidden page still loading ends the list instead of being skipped", () => {
+  const box = el(), shown = shownOf(box), p = (n: number, loaded = true) => page(box, n, { complete: loaded });
+  expect(urls(shown, [shown, p(2), p(3, false), p(4), p(5)])).toEqual(["2.png"]);
+  expect(urls(shown, [shown, p(2, false), p(3), p(4), p(5)])).toEqual([]);
+  expect(urls(shown, [shown, p(2), p(3), p(4, false), p(5)])).toEqual(["2.png", "3.png"]);
+  expect(urls(shown, [shown, p(2), p(3), p(4), p(5, false)])).toEqual(["2.png", "3.png", "4.png"]);
+});
+
+test("owner ids work on plain-http pages, where crypto.randomUUID does not exist (secure contexts only)", () => {
+  const real = globalThis.crypto;
+  Object.defineProperty(globalThis, "crypto", { value: { getRandomValues: real.getRandomValues.bind(real) }, configurable: true });
+  try {
+    const a = newOwner(), b = newOwner();
+    expect(a).toMatch(/^\d+(-\d+){3}$/);
+    expect(a).not.toBe(b);
+  } finally { Object.defineProperty(globalThis, "crypto", { value: real, configurable: true }); }
 });

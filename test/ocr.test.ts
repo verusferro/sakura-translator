@@ -9,6 +9,13 @@ test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
   expect(probe({ text: "", score: 0 }, { text: "あれなんか", score: 5 }, { text: "", score: 0 })).toBe("japanese");
   expect(probe({ text: "OPPA LEVANTATE", score: 46.4 }, { text: "OPPA LEVANTATE", score: 42.2 }, { text: "¡OPPA, LEVÁNTATE!", score: 47.1 })).toBe("latin");
   expect(probe({ text: "", score: 0 }, { text: "?", score: 0.6 }, { text: "", score: 0 })).toBe("");
+  expect(probe({ text: "", score: 0 }, { text: "あ", score: 0.98 }, { text: "", score: 0.1 })).toBe("japanese");
+  expect(probe({ text: "네", score: 0.98 }, { text: "", score: 0.1 }, { text: "", score: 0.1 })).toBe("korean");
+  expect(probe({ text: "", score: 0.1 }, { text: "好♥", score: 0.98 }, { text: "", score: 0.1 })).toBe("chinese");
+  expect(probe({ text: "", score: 0 }, { text: "あ", score: 0.89 }, { text: "", score: 0 })).toBe("");
+  expect(probe({ text: "한", score: 0.7 }, { text: "あ", score: 0.98 }, { text: "", score: 0 })).toBe("");
+  expect(probe({ text: "", score: 0 }, { text: "あ♥", score: 1.2, min: 0.3 }, { text: "", score: 0 })).toBe("");
+  expect(probe({ text: "", score: 0 }, { text: "", score: 0 }, { text: "V", score: 0.99 })).toBe("");
 });
 
 test("single-page readers share context without mixing works", () => {

@@ -8,7 +8,7 @@ import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
 import { complete } from "./providers";
 import type { Settings } from "./settings";
-import type { Lang } from "./ocr";
+import type { Lang, OcrResult } from "./ocr";
 
 export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 /** Story so far for the translator: original-language lines of earlier pages (available as soon as they are read, so
@@ -36,10 +36,10 @@ export interface Env {
   detect: DetectFn;
   /** Language of the previous pages of this series: used when a page has nothing readable to tell from */
   lang?: Lang;
-  /** text of a crop (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
-   * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). The
-   * image's pixels may be transferred away */
-  ocr(img: Img, lang: Lang | "auto"): Promise<string>;
+  /** `text`: the crop's text (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
+   * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). `ruby`:
+   * furigana columns beside it, in crop pixels. The image's pixels may be transferred away */
+  ocr(img: Img, lang: Lang | "auto"): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
   /** AOT inpainting for text over art; absent: such text gets a solid box */
@@ -52,7 +52,8 @@ export interface Env {
 
 type B = [number, number, number, number];
 type Det = { box: B; cls: number; score: number }; // cls 0 bubble, 1 text_bubble, 2 text_free
-type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; en?: string; continues?: boolean };
+/** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. */
+type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean };
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
 
 const overlap = (a: B, b: B) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
@@ -71,7 +72,18 @@ function json(s: string) {
   }
   throw new Error(`no JSON object in: ${s.slice(0, 80)}`);
 }
-const isCredit = (s: string) => /(?:https?:\/\/|www\.|\b[\w-]{3,}\.(?:com|net|org|co|io|me|xyz|gg|to|cc|site|online)\b|discord(?:\.gg)?|patreon|lee(?:lo)? (?:antes|primero) en|read (?:it )?(?:first|earlier|ahead) at|(?:link|enlace).{0,40}(?:navegador|browser)|mejor calidad|best quality|(?:translation|translator|traduc(?:ción|ido|tor)|scanlation|typeset|cleaner|proofread|raw provider)\s*:)/iu.test(s);
+// A credit/site stamp, never plain dialogue: a URL, a whole-line single-case domain ("Mira.To", "basta.Me voy" are
+// speech), a "read first at"/"visit" marker, or a credits label followed by a handle, domain, group word or name.
+const TLD = "com|net|org|co|io|me|xyz|gg|to|cc|site|online";
+const DOMAIN = new RegExp(`^\\W*(?:www\\.)?[a-z0-9-]{3,}(?:\\.[a-z0-9-]+)*\\.(?:${TLD})(?:/\\S*)?\\W*$`, "i");
+const MARKER = /https?:\/\/|www\.|discord\.gg\/|\b(?:lee(?:lo)? (?:antes|primero) en|read (?:it )?(?:first|earlier|ahead) at)\b|\b(?:link|enlace)\b.{0,40}\b(?:navegador|browser)\b|\b(?:visit|visita|lee|read)\b.{0,30}\b(?:mejor calidad|best quality)\b/iu;
+const LABEL = /^\W*(?:translation|translator|traduc(?:ción|ido|tor)|scanlation|typeset|cleaner|proofread|raw provider)\s*:\s*(.+)$/iu;
+const CREDITED = new RegExp(`^@\\S|\\.(?:${TLD})\\b|\\b(?:scans?|scanlations?|team|group|fansubs?|studios?|comics?)\\b`, "i");
+export const isCredit = (s: string) => MARKER.test(s) || s.split("\n").some((l) => {
+  l = l.trim();
+  const v = LABEL.exec(l)?.[1]?.trim();
+  return (/^[^\p{Ll}]*$|^[^\p{Lu}]*$/u.test(l) && DOMAIN.test(l)) || (v !== undefined && (CREDITED.test(v) || /^(?:\p{Lu}[\p{L}\d]*\s*){1,3}$/u.test(v)));
+});
 // Text entirely inside the outer 15% of the page width is a vertical site stamp (webtoon lettering is horizontal and
 // sits inward); stamps cut by a chunk edge slipped past the repeat check.
 const inEdgeStrip = (b: B, W: number) => b[2] <= W * 0.15 || b[0] >= W * 0.85;
@@ -109,7 +121,8 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
   const clipPair = (a: B, b: B) => (atSeam(a) || atSeam(b)) && Math.abs(a[0] - b[0]) + Math.abs(a[2] - b[2]) <= 0.25 * Math.max(a[2] - a[0], b[2] - b[0]);
   const kept: Det[] = [];
   for (const d of raw.filter((d) => d.score >= (d.cls === 0 ? 0.5 : 0.4)).sort((a, b) => b.score - a.score)) {
-    const same = kept.find((k) => k.cls === d.cls && (iou(k.box, d.box) > 0.4 || overlap(k.box, d.box) >= (clipPair(k.box, d.box) ? 0.55 : 0.8) * Math.min(area(k.box), area(d.box))));
+    // a seam-cut pair shares its x-extent and overlaps in y: two halves of one box, whatever share of each overlaps
+    const same = kept.find((k) => k.cls === d.cls && (iou(k.box, d.box) > 0.4 || (clipPair(k.box, d.box) ? overlap(k.box, d.box) > 0 : overlap(k.box, d.box) >= 0.8 * Math.min(area(k.box), area(d.box)))));
     if (same) { if (clipPair(same.box, d.box)) same.box = union(same.box, d.box); continue; }
     if (d.cls !== 0 && kept.some((k) => k.cls !== 0 && iou(k.box, d.box) > 0.7)) continue; // same line as both text_bubble and text_free
     kept.push(d);
@@ -206,14 +219,21 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   // with their area. Nothing readable in them (a page of sound effects, a one-word page): the language of the previous
   // pages (`env.lang`), else Korean first, switching to Latin when what it read has no Hangul.
   const regions = chunks.map((_, k) => regionsOf(k));
-  const crop = (d: Det): Img => {
+  const crop = (d: Det): [Img, number, number] => {
     const x1 = Math.max(0, Math.round(d.box[0]) - 6), y1 = Math.max(0, Math.round(d.box[1]) - 6);
     const x2 = Math.min(W, Math.round(d.box[2]) + 6), y2 = Math.min(H, Math.round(d.box[3]) + 6), w = x2 - x1, h = y2 - y1;
     const data = new Uint8ClampedArray(w * h * 4);
     for (let y = 0; y < h; y++) data.set(img.data.subarray(((y1 + y) * W + x1) * 4, ((y1 + y) * W + x2) * 4), y * w * 4);
-    return { data, width: w, height: h };
+    return [{ data, width: w, height: h }, x1, y1];
   };
-  const ocr = (d: Det, lang: Lang | "auto") => env.ocr(crop(d), lang).catch((e) => { env.log(`ocr failed: ${e}`); return ""; });
+  // furigana of each region's latest reading, by its box (a re-read region may change its box: the key follows the box read)
+  const rubyOf = new Map<string, B[]>();
+  const ocr = async (d: Det, lang: Lang | "auto") => {
+    const [crop1, ox, oy] = crop(d);
+    const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
+    rubyOf.set(d.box.join(), r.ruby.map((b): B => [b.x1 + ox, b.y1 + oy, b.x2 + ox, b.y2 + oy]));
+    return r.text;
+  };
   // a big region whose own language is the page's was read by its probe: it isn't read again
   const probed = new Map<Det, string>();
   const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => probed.get(d) ?? ocr(d, lang)))));
@@ -239,9 +259,16 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.match(/\p{L}{3,}/gu) ?? []).join("").length <= l * 0.6; };
   await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
     const b = bubbleOf(d.box, dets[k]!.filter((x) => x.cls === 0)), s = read[k]![i]!;
-    if (!b || !(final === "latin" ? fragmented(s) : letters(s) <= 2)) return;
-    const alt = await ocr({ box: inset(b.box), cls: 1, score: d.score }, final);
-    if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box) }; }
+    if (b && (final === "latin" ? fragmented(s) : letters(s) <= 2)) {
+      const alt = await ocr({ box: inset(b.box), cls: 1, score: d.score }, final);
+      if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box) }; }
+    }
+    // Still nothing in the page's language: the lettering may be another one (signs, borrowed words, a bubble in a
+    // second language), which a page-language vote must not discard. Only an identified different language counts.
+    if (!read[k]![i]!.trim()) {
+      const [l, ...text] = (await ocr(d, "auto")).split("\n");
+      if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) read[k]![i] = text.join("\n");
+    }
   })));
   const all: Part[] = [];
   for (let k = 0; k < chunks.length; k++) {
@@ -249,22 +276,23 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     // parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as)
     const parts: Part[] = [];
     const byBubble: Record<number, Part> = {};
-    const add = (text: B, src: string) => {
+    const add = (text: B, src: string, ruby: B[]) => {
       if (!src.trim() || isCredit(src) || (H > 3 * W && inEdgeStrip(text, W))) return;
       const hit = bubbleOf(text, bubbles), bi = hit ? bubbles.indexOf(hit) : -1;
       if (bi >= 0 && byBubble[bi]) {
         const p = byBubble[bi];
         // the same lines found as both text_bubble and text_free must not be translated twice
-        const dup = overlap(p.text, text) >= 0.6 * Math.min(area(p.text), area(text)) || p.src.replace(/\s/g, "").includes(src.replace(/\s/g, ""));
+        const dup = overlap(p.text, text) >= 0.6 * Math.min(area(p.text), area(text)); // never by text: a bubble may repeat a line
         if (!dup) p.src += "\n" + src;
         else if (src.length > p.src.length) p.src = src;
         p.text = union(p.text, text);
+        p.ruby.push(...ruby);
         return;
       }
       const b = bi >= 0 ? bubbles[bi]!.box : null;
       const layout: B = b ? [b[0] + (b[2] - b[0]) * 0.12, b[1] + (b[3] - b[1]) * 0.12, b[2] - (b[2] - b[0]) * 0.12, b[3] - (b[3] - b[1]) * 0.12] : text;
       // provisional kind; the translator labels the real one
-      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b };
+      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby] };
       parts.push(p);
       if (bi >= 0) byBubble[bi] = p;
     };
@@ -281,11 +309,12 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       }
       order.splice(0, order.length, ...bands.flatMap((band) => band.sort((a, b) => b[0].box[0] - a[0].box[0])));
     }
-    order.forEach(([d, i]) => add(d.box, read[k]![i]!));
+    order.forEach(([d, i]) => add(d.box, read[k]![i]!, rubyOf.get(d.box.join()) ?? []));
     // overlapping boxes for one block get read twice, not always identically: same block = boxes touch and either
     // ≥60% of the smaller is covered or ≥70% of the shorter reading's words appear in the longer; keep the longer
     const words = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
     const sameBlock = (x: Part, a: Part) => {
+      if (!x.free && !a.free) return false; // already grouped by bubble: separate bubbles remain separate IDs
       if (overlap(x.text, a.text) <= 0) return false;
       if (overlap(x.text, a.text) >= 0.6 * Math.min(area(x.text), area(a.text))) return true;
       const [short, long] = x.src.length < a.src.length ? [x, a] : [a, x];
@@ -298,7 +327,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       const a = parts[i]!, b = parts.find((x) => x !== a && sameBlock(x, a));
       if (!b) continue;
       if (a.src.length > b.src.length) { b.src = a.src; b.kind = a.kind; }
-      b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout);
+      b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby);
       parts.splice(i, 1);
     }
     // free text: grow over the rest of its block (a box covering one line of two left the other untouched). Growth past
@@ -333,22 +362,34 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     patches: () => later,
     translate: async (ctx) => {
       // translate; merges only along an unbroken "continues" chain (the translator once joined blocks on opposite
-      // sides of an art panel), otherwise retry once
+      // sides of an art panel). A defective reply is retried once; after that every valid item is kept and a defective
+      // one stays untranslated (omitted, unusable en) or independent (invalid same_as), never failing the whole window.
       for (let attempt = 0; parts.length && attempt < 2; attempt++) {
         const tl = await translate(env, parts, ctx);
         const byId: Record<number, TlItem> = {};
-        for (const t of tl.items) byId[t.id] = t;
-        const merges: [Part, Part][] = [];
-        let bad = false;
-        for (const [pi, p] of parts.entries()) {
-          const to = byId[p.id]?.same_as;
-          const target = to != null && to !== p.id ? parts.find((x) => x.id === to) : undefined;
-          if (!target) continue;
-          const ti = parts.indexOf(target);
-          if (ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues)) merges.push([target, p]);
-          else bad = true;
+        const issues: string[] = [];
+        for (const t of tl.items) {
+          if (typeof t?.en !== "string" || byId[t.id]) issues.push(`${byId[t?.id] ? "duplicate" : "unusable"} #${t?.id}`);
+          else byId[t.id] = t;
         }
-        if (bad && attempt === 0) { env.log("translation merged non-adjacent items, retranslating"); continue; }
+        const merges: [Part, Part][] = [];
+        for (const [pi, p] of parts.entries()) {
+          const t = byId[p.id];
+          if (!t) { issues.push(`omitted #${p.id}`); continue; }
+          const to = t.same_as;
+          if (to == null) continue;
+          const target = to !== p.id ? parts.find((x) => x.id === to) : undefined;
+          const ti = target ? parts.indexOf(target) : -1;
+          if (target && ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues)) merges.push([target, p]);
+          // A repeated phrase elsewhere is still a separate visible bubble, not a continuation.
+          else if (target && !p.free && !target.free && p.src === target.src && byId[target.id]?.en.trim()) t.en ||= byId[target.id]!.en;
+          else issues.push(`same_as #${p.id}->#${to}`);
+        }
+        if (issues.length) {
+          if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); continue; }
+          env.log(`translation reply still defective (${issues.join(", ")}): keeping the valid items`);
+        }
+        if (!Object.keys(byId).length) throw new Error("Translation returned no usable items");
         for (const p of parts) {
           const t = byId[p.id], kind = t?.kind ?? p.kind;
           // bubbles hold dialogue even when the text is a lone sound ("아!", "아흣♥")
@@ -359,7 +400,8 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         const story = parts.filter((p) => p.kind !== "chat").map((p) => p.src).join("\n");
         for (const [key, value] of Object.entries(tl.glossary_add))
           if (!/^@|^[\p{Lu}\d_.-]{3,}$/u.test(key) || story.includes(key)) ctx.glossary[key] = value;
-        for (const [target, p] of merges) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); p.en = ""; }
+        // reverse order: in a chain C→B→A, C joins B before B joins A, so A's union ends up covering all three
+        for (const [target, p] of merges.reverse()) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); p.en = ""; }
         break;
       }
 
@@ -367,21 +409,22 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       // translator echoes ("JUJU ♥") isn't left untranslated
       const todo = parts.filter((p) => p.en?.trim() && (!p.free || p.en.trim().toLowerCase() !== p.src.replace(/\s+/g, " ").trim().toLowerCase()));
       const painted: Mask[] = [];
-      const { cleaned, finished } = await clean(img, todo.map((p) => ({ text: toBox(p.text), free: p.free })), {
+      const { cleaned, finished } = await clean(img, todo.map((p) => ({ text: toBox(p.text), free: p.free, ruby: p.ruby.map(toBox) })), {
         bubbles: dets.flat().filter((d) => d.cls === 0).map((d) => toBox(d.box)), texts: texts.map(toBox), ignore, net: env.inpaint, log: env.log, trace: painted,
       });
       env.trace?.push(...painted);
+      // A job the cleaner rejected keeps its original lettering and gets no unit; `finished` still indexes every job.
+      const kept = todo.flatMap((_, i) => cleaned[i]!.rejected ? [] : [i]), cs = kept.map((i) => cleaned[i]!);
       const units: Unit[] = [];
-      for (const [i, p] of todo.entries()) {
-        const c = cleaned[i]!, chatKind = p.kind === "chat";
+      for (const [k, i] of kept.entries()) {
+        const p = todo[i]!, c = cs[k]!, chatKind = p.kind === "chat";
         if (chatKind) p.en = p.en!.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
         const en = p.en!, lines = en.split("\n");
         // left-aligned message layout only for text that is actually "name: message" lines; the translator sometimes calls
         // an ordinary bubble "chat" (seen: a gasp in a speech bubble rendered left-aligned and overflowing)
         const chat = (chatKind ? lines.length >= 2 : lines.length >= 3) && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
-        // free text on an erased surface may spread a little past the original (English runs longer);
-        // on a solid box it stays inside so it never covers art
-        const a = p.free && c.erased && !chat
+        // Validated caption containers bound the lettering; only unbounded erased art may grow.
+        const a = p.free && c.area ? c.area : p.free && c.erased && !chat
           ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
           : p.free ? c.box : toBox(p.layout);
         // the patch covers whatever was painted, which can poke past the text box
@@ -391,12 +434,12 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       // original glyphs back on top. Units whose box touches a pending one wait for the inpainting too; the rest are cut now.
       const cut = async (u: Unit) => `data:image/png;base64,${await env.patch(img, u.box, painted)}`;
       const touches = (a: Box, b: Box) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
-      const waiting = units.flatMap((u, i) => (u.patch && (cleaned[i]!.pending || units.some((o, j) => cleaned[j]!.pending && j !== i && touches(u.box, o.box))) ? [i] : []));
+      const waiting = units.flatMap((u, i) => (u.patch && (cs[i]!.pending || units.some((o, j) => cs[j]!.pending && j !== i && touches(u.box, o.box))) ? [i] : []));
       for (const i of waiting) { units[i]!.pending = true; units[i]!.patch = undefined; }
       for (const u of units) if (u.patch) u.patch = await cut(u);
       later = finished.then(async (ok) => {
         const out: Record<number, string | null> = {};
-        for (const i of waiting) out[i] = ok[i] ? await cut(units[i]!).catch(() => null) : null;
+        for (const i of waiting) out[i] = ok[kept[i]!] ? await cut(units[i]!).catch(() => null) : null;
         return out;
       });
       return units;

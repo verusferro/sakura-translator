@@ -7,10 +7,11 @@ import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
+import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 43; // Spatial ruby OCR and page-local story metadata require fresh translated units/context.
+const CACHE_VERSION = 45; // OCR results (hearts, ruby, retries), erase and unit shape changed: older cached pages are stale.
 // Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
 // SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
 // starts `eager` workers up front and grows to `size` only while every worker is busy.
@@ -74,7 +75,7 @@ let lastLang: string | undefined; // last value written to storage "lang"
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }));
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<{ text: string }>({ ocr: img, lang }, [img.data.buffer]).then((r) => r.text);
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby }) => ({ text, ruby }));
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
@@ -82,17 +83,39 @@ const android = /Android/i.test(navigator.userAgent);
 const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", android ? 1 : 2, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0);
 const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
 
-/** fetch with exponential backoff + jitter on network errors and 5xx (the manhwa site's Cloudflare 520s) */
+/**
+ * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved
+ * IPv4, any IPv6 literal, `.local`, or a dotless name (all LAN/loopback). A public name that resolves to a private address can't be seen from here.
+ * ponytail: every IPv6 literal is refused (no image host is one); parse the ranges if one ever is.
+ */
+function publicUrl(src: string): boolean {
+  let u: URL;
+  try { u = new URL(src); } catch { return false; }
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (!/^https?:$/.test(u.protocol) || host.startsWith("[") || !host.includes(".") || /\.local(?:host)?$/.test(host)) return false;
+  const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host); // the URL parser has already turned 2130706433, 0x7f.1, … into dotted decimal
+  if (!v4) return true;
+  const a = Number(v4[1]), b = Number(v4[2]);
+  return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168));
+}
+
+/**
+ * fetch with exponential backoff + jitter on network errors, 5xx and 408 (the manhwa site's Cloudflare 520s). A 429 gets one retry after its
+ * Retry-After (at most 10 s). Any other 4xx (hotlink 403, expired 404…) and a redirect to a non-public address fail at once.
+ */
 async function get(url: string, tries = 6): Promise<Response> {
+  let limited = false;
   for (let i = 0; ; i++) {
+    let wait = 1000 * 2 ** i * (0.75 + Math.random() / 2), failure: unknown, final = false;
     try {
       const r = await fetch(url);
-      if (r.ok) return r;
-      if (i >= tries - 1 || r.status < 500) throw new Error(`HTTP ${r.status}`);
-    } catch (e) {
-      if (i >= tries - 1) throw e;
-    }
-    await new Promise((res) => setTimeout(res, 1000 * 2 ** i * (0.75 + Math.random() / 2)));
+      if (r.ok && publicUrl(r.url || url)) return r;
+      failure = new Error(r.ok ? "The image redirected to a non-public address" : `HTTP ${r.status}`);
+      if (r.status === 429 && !limited) { limited = true; wait = Math.min(10_000, Number(r.headers.get("Retry-After")) * 1000 || wait); }
+      else final = r.ok || (r.status < 500 && r.status !== 408);
+    } catch (e) { failure = e; }
+    if (final || i >= tries - 1) throw failure;
+    await new Promise((res) => setTimeout(res, wait));
   }
 }
 
@@ -108,7 +131,9 @@ let foregroundPreparing = 0;
  */
 /** `patches`: once the units are returned, the inpainted patch of each `pending` unit by index (null = it failed). */
 async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
-  const download = async () => createImageBitmap(await (await get(url)).blob());
+  // A page's logo, spinner or ad may be an SVG or broken image: that failure belongs to the image, not the whole page.
+  const download = () => get(url).then((r) => r.blob()).then((b) => createImageBitmap(b))
+    .catch((e: unknown) => { throw Object.assign(new Error(e instanceof Error ? e.message : String(e)), { image: true }); });
   const bmp = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
   const H = bmp.height; // read after close() below would be 0
   // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
@@ -185,10 +210,11 @@ const loadSettings = async () => normalize((await browser.storage.local.get("set
 
 const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
 type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
-type Translation = { promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner };
+type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner };
 const translations = new Map<string, Translation>();
 let prefetching = 0;
 async function translate(src: string, page: string, owner?: PrefetchOwner): Promise<TranslateReply> {
+  if (!publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const ahead = owner !== undefined;
   let preparing = !ahead;
   if (preparing) foregroundPreparing++;
@@ -200,7 +226,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
     let job = translations.get(key);
     if (!job || job.cancelled) {
       const sources = Promise.withResolvers<string[]>();
-      const entry: Translation = { promise: undefined as unknown as Promise<TranslateReply>, sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner };
+      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner };
       job = entry;
       entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).finally(() => entry.sourceReady([]));
       translations.set(key, entry);
@@ -227,6 +253,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
       }).catch(() => undefined);
     }
     if (!ahead) {
+      job.waiters++; // released by `abandon` (nothing awaits between joining the job here and this line)
       // Navigation adopts already-read OCR immediately, without waiting for its provider or importing future pages.
       const lines = await job.sources;
       const ctx = await contextOf(ctxKey), fresh = lines.filter((s) => !ctx.previous.includes(s));
@@ -275,6 +302,10 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
         if (units.some((u) => u.pending)) {
           // Keep both single-flight and patches alive through the final cache write, not just through inpainting.
           const finished = patches.then(async (done) => {
+            if (units.some((u, i) => u.pending && !done[i])) {
+              console.warn("[translator] Inpainting failed; incomplete translation was not cached");
+              return done;
+            }
             await browser.storage.local.set({ [key]: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: done[i] ?? undefined } : u; }), [storyKey]: entry.story });
             return done;
           });
@@ -283,7 +314,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
         } else await browser.storage.local.set({ [key]: units, [storyKey]: entry.story });
         return { units, key };
       } catch (e) {
-        return { error: String(e instanceof Error ? e.message : e) };
+        return { error: String(e instanceof Error ? e.message : e), ...(e instanceof Error && "image" in e ? { image: true as const } : {}) };
       }
     }
   } catch (e) { return { error: String(e instanceof Error ? e.message : e) }; }
@@ -327,6 +358,18 @@ browser.tabs.onUpdated.addListener((_id, info, tab) => {
   void browser.storage.local.get(key).then((s) => { if (s[key] === true) void detectors.start().catch(() => undefined); });
 });
 
+// Rows of an older CACHE_VERSION are never read again (each holds base64 patches) and `error:` rows describe pages long gone: drop both at start.
+// ponytail: current-version rows are kept forever (no size-based eviction); evict least-recently-read rows if storage use ever matters.
+// getKeys() (Firefox 143+) reads no values; before it, `get(null)` loads every row once.
+void (async () => {
+  const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
+  const old = keys.filter((k) => { const m = /^(?:tl|ctx|story)(\d*):/.exec(k); return m ? m[1] !== String(CACHE_VERSION) : k.startsWith("error:"); });
+  if (old.length) await browser.storage.local.remove(old);
+})().catch((e) => console.warn("[translator] cache cleanup failed:", e));
+// The content script reads only the lettering font (own key `font`), never `settings` with its provider keys: settings saved before that carry it.
+void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) => (font === undefined && settings ? browser.storage.local.set({ font: normalize(settings).font }) : undefined))
+  .catch((e) => console.warn("[translator] font migration failed:", e));
+
 browser.runtime.onMessage.addListener((msg: Msg) => {
   if (msg.type === "translate") return translate(msg.src, msg.page);
   if (msg.type === "patches") return patchesOf(msg.key);
@@ -344,6 +387,13 @@ browser.runtime.onMessage.addListener((msg: Msg) => {
     if (owner) owner.cancelled = true;
     for (const job of translations.values()) if (job.owner === owner && !job.started && !job.foreground) job.cancelled = true;
     prefetchOwners.delete(msg.owner);
+    analyses.wake(); upcomingDownloads.wake();
+    return Promise.resolve();
+  }
+  if (msg.type === "abandon") {
+    // The reader moved past this image. Work not yet started is dropped (a started provider call may finish); a job another page still waits for stays.
+    // ponytail: only a job already registered is reached (a few ms after `translate` arrives); a whole strip with a started first window keeps its later windows queued.
+    for (const job of translations.values()) if (job.src === msg.src && job.foreground && !job.started && --job.waiters <= 0) job.cancelled = true;
     analyses.wake(); upcomingDownloads.wake();
     return Promise.resolve();
   }

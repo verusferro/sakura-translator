@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { logout } from "../src/chatgpt";
 import { complete } from "../src/providers";
-import { DEFAULTS, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
+import { DEFAULTS, OPENROUTER_FREE, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
 
 // Deterministic timelines of `complete()` against a scripted provider. Nothing waits for real: setTimeout and
 // AbortSignal.timeout (the 60 s request limit, native, so fake timers cannot reach it) run on a virtual clock in
@@ -27,7 +27,7 @@ type Run = { ok: boolean; text: string; end: number; sends: Send[]; sentAt(host:
 const enc = new TextEncoder();
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise<void>((res) => setImmediate(res)); };
 
-async function go(settings: Settings, script: (host: Host, n: number) => Plan): Promise<Run> {
+async function go(settings: Settings, script: (host: Host, n: number) => Plan, parse: (text: string) => string = (t) => t): Promise<Run> {
   const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, fetch: globalThis.fetch, timeout: AbortSignal.timeout };
   const timers = new Map<number, { at: number; fn: () => void }>(), sends: Send[] = [], counts = { cline: 0, openrouter: 0 };
   let now = 0, seq = 0, done = false;
@@ -63,7 +63,7 @@ async function go(settings: Settings, script: (host: Host, n: number) => Plan): 
   }) as typeof fetch;
   try {
     const out = { ok: false, text: "", end: -1 };
-    void complete(settings, "s", "u", (t) => t, () => {})
+    void complete(settings, "s", "u", parse, () => {})
       .then((v) => { out.ok = true; out.text = v; }, (e: Error) => { out.text = e.message; })
       .finally(() => { out.end = now; done = true; });
     await flush();
@@ -198,4 +198,84 @@ test("(e) a stream that goes silent after its first text is cut after 15 s and r
   expect(always.sentAt("cline")).toEqual([0, 16_000]);
   expect(always.sentAt("openrouter")).toEqual([32_000]);
   expect(always.end).toBe(33_250);
+});
+
+test("(f) a whole reply that cannot be parsed is not a dead leader: one retry without a fallback, none with one", async () => {
+  const refuses = (t: string) => { if (t !== "abcd") throw new Error("no JSON object in: " + t); return t; };
+  const junk: Plan = { after: 300, steps: [{ at: 1_000, text: "zz" }, { at: 1_100, end: true }] }; // streams, finishes, but is not usable
+  const solo1 = await go(solo, cline(junk), refuses);
+  note("(f) unusable reply every time, no fallback", solo1);
+  expect(solo1.ok).toBe(false);
+  expect(solo1.text).toContain("no JSON object");
+  expect(solo1.sentAt("cline")).toEqual([0, 5_100]); // the original and ONE retry (after the 4 s backoff): was 8 sends over 26 s, each round restarted as a "dead leader"
+
+  const fell = await go(both, cline(junk), refuses);
+  note("(f) unusable reply every time, fallback on", fell);
+  expect(fell.text).toBe("abcd");
+  expect(fell.sentAt("cline")).toEqual([0]); // moves on at once
+  expect(fell.sentAt("openrouter")).toEqual([1_100]);
+
+  const healed = await go(solo, cline((n) => (n === 1 ? junk : answer())), refuses);
+  note("(f) unusable reply once, no fallback", healed);
+  expect(healed.text).toBe("abcd");
+  expect(healed.sentAt("cline")).toEqual([0, 5_100]);
+});
+
+// OpenRouter "Free": every request spends the free quota (50 a day without purchased credits), so a page must cost exactly one request when nothing fails.
+const freeConfig = (fallback: boolean): Settings => { const c = config(fallback); return { ...c, provider: "openrouter", providers: { ...c.providers, openrouter: { key: "k", model: OPENROUTER_FREE } } }; };
+const freeBoth = freeConfig(true), freeSolo = freeConfig(false);
+/** OpenRouter follows `plan` (by the nth request it gets); ClinePass answers healthily. */
+const free = (plan: Plan | ((n: number) => Plan)) => (host: Host, n: number): Plan => host === "cline" ? answer() : typeof plan === "function" ? plan(n) : plan;
+
+test("(g) Free never sends a hedge duplicate, however late the headers or silent the request", async () => {
+  const late: Plan = { after: 10_000, steps: [{ at: 10_700, text: "ab" }, { at: 10_900, text: "cd" }, { at: 10_950, end: true }] };
+  const r = await go(freeSolo, free(late));
+  note("(g) Free, headers after 10 s", r);
+  expect(r.text).toBe("abcd");
+  expect(r.sentAt("openrouter")).toEqual([0]);
+  expect(r.end).toBe(10_950);
+  const paid = await go({ ...solo, provider: "openrouter" }, free(late)); // control: the same timeline on a paid OpenRouter model gets its duplicate at 4 s
+  expect(paid.sentAt("openrouter")).toEqual([0, 4_000]);
+
+  const hung = await go(freeSolo, free("hang")); // no answer at all: only the 60 s request limit and the backoff rounds, never a second request in flight
+  note("(g) Free, no answer at all, no fallback", hung);
+  expect(hung.ok).toBe(false);
+  expect(hung.sentAt("openrouter")).toEqual([0, 64_000, 132_000, 208_000]);
+  expect(hung.end).toBe(268_000);
+
+  const cut = await go(freeBoth, free("hang")); // with another provider the 30 s silence limit hands over, still after one request
+  note("(g) Free, no answer at all, fallback on", cut);
+  expect(cut.text).toBe("abcd");
+  expect(cut.sentAt("openrouter")).toEqual([0]);
+  expect(cut.sentAt("cline")).toEqual([30_000]);
+});
+
+test("(h) Free 429: one request, then the next provider at once; without one, the backoff rounds end with the free-limit message", async () => {
+  const fell = await go(freeBoth, free({ after: 200, status: 429 }));
+  note("(h) Free 429, fallback on", fell);
+  expect(fell.text).toBe("abcd");
+  expect(fell.sentAt("openrouter")).toEqual([0]);
+  expect(fell.sentAt("cline")).toEqual([200]);
+
+  const dry = await go(freeSolo, free({ after: 200, status: 429 }));
+  note("(h) Free 429, no fallback", dry);
+  expect(dry.ok).toBe(false);
+  expect(dry.text).toContain("OpenRouter free limit reached");
+  expect(dry.text).toContain("HTTP 429");
+  expect(dry.sentAt("openrouter")).toEqual([0, 4_200, 12_400, 28_600]);
+});
+
+test("(i) Free with an unusable reply: one more ask without a fallback (two requests), none with one", async () => {
+  let n = 0;
+  const healed = await go(freeSolo, free(answer()), (t) => { if (!n++) throw new Error("no JSON object in: " + t); return t; });
+  note("(i) Free, unusable reply once, no fallback", healed);
+  expect(healed.text).toBe("abcd");
+  expect(healed.sentAt("openrouter")).toEqual([0, 5_250]);
+
+  const junk: Plan = { after: 300, steps: [{ at: 1_000, text: "zz" }, { at: 1_100, end: true }] };
+  const moved = await go(freeBoth, free(junk), (t) => { if (t !== "abcd") throw new Error("no JSON object in: " + t); return t; });
+  note("(i) Free, unusable reply, fallback on", moved);
+  expect(moved.text).toBe("abcd");
+  expect(moved.sentAt("openrouter")).toEqual([0]);
+  expect(moved.sentAt("cline")).toEqual([1_100]);
 });

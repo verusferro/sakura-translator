@@ -2,7 +2,7 @@
 // hedged duplicate for answers slow to start, retries with backoff (only when nothing else can answer), and (when enabled) fallback to the other configured providers.
 // Environment-agnostic (fetch only), except chatgpt, which reads its tokens through ./chatgpt.
 import { accessToken, SignedOut, status as chatgptStatus } from "./chatgpt";
-import { PROVIDER_IDS, PROVIDERS, type ProviderConfig, type ProviderId, type Settings } from "./settings";
+import { FREE_MODELS, OPENROUTER_FREE, PROVIDER_IDS, PROVIDERS, type ProviderConfig, type ProviderId, type Settings } from "./settings";
 
 /** limit: quota/rate limit/no credit · auth: key or sign-in rejected · transient: network, timeout, 5xx · bad: the request itself is wrong (model id…) */
 export type Kind = "limit" | "auth" | "transient" | "bad";
@@ -30,7 +30,8 @@ function httpError(label: string, status: number, body: string): ProviderError {
   } catch { /* not JSON: the raw text is the detail */ }
   detail = detail.slice(0, 200);
   const kind = kindOf(status, detail);
-  const hint = /usage_limit/.test(detail) ? " (see chatgpt.com/settings/usage)" : "";
+  const hint = /usage_limit/.test(detail) ? " (see chatgpt.com/settings/usage)"
+    : label === "Claude" && /credit balance/i.test(detail) ? " (claim your Max plan's monthly API credits at claude.ai under Settings, Billing, or add credits at platform.claude.com/settings/billing)" : "";
   return new ProviderError(`${label} HTTP ${status}: ${detail}${hint}`, kind, status);
 }
 const asProviderError = (e: unknown, label: string) => e instanceof ProviderError ? e : new ProviderError(`${label}: ${e instanceof Error ? e.message : e}`, "transient");
@@ -74,7 +75,8 @@ function chunks(label: string, onText: () => void): (e: unknown) => string | und
 /** OpenAI-style chat completions (ClinePass, OpenRouter). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). */
 async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts): Promise<string> {
   const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}) },
-    { model: c.model, temperature: 0.2, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
+    // temperature 0: the same OCR text must give the same English on every reload, not a fresh sample
+    { model: c.model, temperature: 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
   if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
   // Cline wraps the completion as {data: …}; the others return it bare.
   const body = await r.json() as Completion & InBody;
@@ -144,16 +146,87 @@ function responses(onText?: () => void): (e: unknown) => string | undefined {
   };
 }
 
+/** Messages API error types → the HTTP status they carry outside a stream, so a mid-stream `error` event maps to the same Kind as the HTTP error. */
+const CLAUDE_STATUS: Record<string, number> = { authentication_error: 401, billing_error: 402, permission_error: 403, not_found_error: 404, rate_limit_error: 429, invalid_request_error: 400, timeout_error: 504, overloaded_error: 529 };
+const claudeError = (error: { type?: string; message?: string }) => httpError("Claude", CLAUDE_STATUS[error.type ?? ""] ?? 500, JSON.stringify({ error }));
+/** A reply cut at `max_tokens` is unusable JSON; a `refusal` (Haiku 5.5's safety classifiers) has no text. Both move on to the next provider. */
+function claudeReply(text: string, stop?: string): string {
+  if (stop === "max_tokens") throw emptyReply("Claude", "reply cut off at max_tokens");
+  if (!text.trim()) throw emptyReply("Claude", stop === "refusal" ? "the model declined to answer (refusal)" : undefined);
+  return text.trim();
+}
+/** Messages API stream → the reply, complete at `message_stop`. Thinking, ping and unknown events are ignored. */
+function claudeStream(onText: () => void): (e: unknown) => string | undefined {
+  let text = "", stop: string | undefined;
+  return (data) => {
+    const e = data as { type?: string; delta?: { type?: string; text?: string; stop_reason?: string }; error?: { type?: string; message?: string } };
+    if (e.type === "error") throw claudeError(e.error ?? {});
+    if (e.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) { text += e.delta.text; onText(); }
+    else if (e.type === "message_delta") stop = e.delta?.stop_reason ?? stop;
+    return e.type === "message_stop" ? claudeReply(text, stop) : undefined;
+  };
+}
+
+/**
+ * Claude Messages API with the user's own API key (a Max plan's monthly API credits are spent by keys of its linked Console organization; the
+ * plan login and Claude Code tokens are not used). Facts from the docs 2026-10-25, no live request yet: `x-api-key`, `anthropic-version: 2023-06-01`
+ * and `anthropic-dangerous-direct-browser-access: true` (the CORS opt-in); `max_tokens` is required (a cap, not a cost: the largest cached page reply
+ * is about 1.5k tokens, 8192 leaves room on the 30% larger tokenizer); `system` is top-level. Haiku 5.5 thinks (adaptive) unless `thinking:{type:"disabled"}`
+ * is sent (accepted at effort high or below; the default effort is medium). Sonnet 5.5 rejects "disabled" with 400 and takes `between_tools` instead;
+ * a model that takes neither (Opus 5.5) steps down to no field. No `temperature`: Haiku/Sonnet/Opus 5.5 answer 400 to any non-default value, so these
+ * replies are sampled at the default 1.0 and the same OCR text can come back worded differently on a reload.
+ */
+async function claude(c: ProviderConfig, system: string, user: string, o: Opts): Promise<string> {
+  return lenient(`claude:${c.model}`, [{ thinking: { type: "disabled" } }, { thinking: { type: "between_tools" } }, {}], async (x) => {
+    const r = await post("Claude", "https://api.anthropic.com/v1/messages",
+      { "x-api-key": c.key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true", ...(o.onText ? { Accept: "text/event-stream" } : {}) },
+      { model: c.model, max_tokens: 8192, system, messages: [{ role: "user", content: user }], ...x, ...(o.onText ? { stream: true } : {}) }, o);
+    if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, claudeStream(o.onText), "Claude");
+    const body = await r.json() as { content?: { type?: string; text?: string }[]; stop_reason?: string };
+    const text = claudeReply((body.content ?? []).map((b) => (b.type === "text" ? b.text ?? "" : "")).join(""), body.stop_reason);
+    o.onText?.();
+    return text;
+  });
+}
+
 const signedIn = (force: boolean) => accessToken(force).catch((e) => { throw e instanceof SignedOut ? new ProviderError(e.message, "auth") : e; });
+
+const OPENROUTER = "https://openrouter.ai/api/v1/chat/completions";
+/**
+ * OpenRouter "Free": one request with the `models` fallback list (docs: https://openrouter.ai/docs/guides/routing/model-fallbacks). OpenRouter itself moves to the
+ * next model on a rate limit, downtime or when the account's privacy settings leave no endpoint (verified live: a first model that answered 429, and a
+ * `data_collection:"deny"` request that skipped both NVIDIA models, were each served by the next one). It is one request to us whichever model answers.
+ * Reasoning off with `enabled:false`: all three models honoured it (0 reasoning tokens in 21 of 21 live requests); ultra left thinking on took 37 s for the same answers.
+ * A model that refuses the field steps down to none. The model value `free` is not an id, so `c.model` becomes the primary.
+ */
+const openrouterFree: Chat = (c, system, user, o) => {
+  const list = { models: FREE_MODELS };
+  return lenient("openrouter:free", [{ ...list, reasoning: { enabled: false } }, list],
+    (x) => completions("OpenRouter", OPENROUTER, { ...c, model: FREE_MODELS[0] }, system, user, x, o))
+    .catch((e) => {
+      // the 429 body only says which pool was busy; name the limits that decide whether waiting helps
+      throw e instanceof ProviderError && e.kind === "limit" && e.status === 429
+        ? new ProviderError(`OpenRouter free limit reached (free models allow 20 requests a minute and 50 a day, 1,000 once 10 credits were ever bought, and their upstream pools are shared and often busy): ${e.message}`, "limit", 429)
+        : e;
+    });
+};
 
 type Chat = (c: ProviderConfig, system: string, user: string, o: Opts) => Promise<string>;
 const CHAT: Record<ProviderId, Chat> = {
   // `reasoning.enabled:false` only hides the thinking text on deepseek-v4.1-flash (751 of 931 output tokens were reasoning, 7 s before the first
   // text); qwen3.7-plus accepts it and does not reason at all. Kept for models that honour it.
   clinepass: (c, system, user, o) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, o),
+  claude,
   runinfra: (c, system, user, o) => completions("RunInfra", "https://api.runinfra.ai/v1/chat/completions", c, system, user, { reasoning_effort: "none", ...(o.onText ? { stream_options: { include_usage: true } } : {}) }, o),
-  openrouter: (c, system, user, o) => lenient(`openrouter:${c.model}`, [{ reasoning: { enabled: false } }, {}],
-    (x) => completions("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", c, system, user, x, o)),
+  // `effort:"none"` verified on the wire to give 0 reasoning tokens on deepseek-v4.1-flash-1017; a model that refuses it steps down to no field.
+  // The 1017 snapshot is only fast and cheap on some hosts (Sail fp4, DeepInfra fp8: 2.9 s whole page, about $0.0002), so prefer them but allow any
+  // other host; `require_parameters` keeps a fallback host from ignoring reasoning-off (every listed 1017 endpoint supports `reasoning`).
+  openrouter: (c, system, user, o) => {
+    if (c.model === OPENROUTER_FREE) return openrouterFree(c, system, user, o);
+    const host = c.model === "deepseek/deepseek-v4.1-flash-1017" ? { provider: { order: ["sail-research/fp4", "deepinfra/fp8"], allow_fallbacks: true, require_parameters: true } } : {};
+    return lenient(`openrouter:${c.model}`, [{ reasoning: { effort: "none" }, ...host }, host],
+      (x) => completions("OpenRouter", OPENROUTER, c, system, user, x, o));
+  },
   // ChatGPT plan route (preview): store:false and stream:true are required; effort `none` may be refused → minimal → default
   chatgpt: (c, system, user, o) => lenient(`chatgpt:${c.model}`, [{ reasoning: { effort: "none" } }, { reasoning: { effort: "minimal" } }, {}], async (x) => {
     const call = async (force: boolean) => {
@@ -191,7 +264,7 @@ export const FIRST_TEXT = 30_000;
  * fails the round at once, without a duplicate: whether to retry or move on is the caller's. The attempt that produces
  * text first is the leader and the others are aborted at once; if it then fails, the next attempt starts immediately (it
  * has proven the provider alive). Attempts are also cut when silent: for `firstText` ms before their first text (if
- * given), then for STREAM_GAP between texts; the request's own 60 s limit still bounds the whole reply.
+ * given), then for STREAM_GAP between texts; the request's own 60 s limit still bounds the whole reply. `ms` of Infinity never sends a duplicate.
  */
 function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () => void) => Promise<T>, ms: number, firstText?: number): Promise<T> {
   const ctl: AbortController[] = [];
@@ -215,15 +288,17 @@ function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () =>
     return start().catch((e) => { if (leader !== me) throw e; leader = -1; return start(); });
   };
   const first = run();
+  if (!Number.isFinite(ms)) return first.finally(() => ctl.forEach((c) => c.abort()));
   void first.then(() => { settled = true; }, () => { settled = true; });
   const second = Promise.race([sleep(ms), first.catch(() => undefined)]).then(() => (open || settled ? first : run()));
   return Promise.any([first, second]).finally(() => ctl.forEach((c) => c.abort()));
 }
 
 /**
- * One translation call with the default provider, then the others if `fallback` is on. `parse` turns the reply into the
- * result and runs inside the retry, so an unusable reply is retried like a network error. Throws a ProviderError whose
- * message names every provider that failed.
+ * One translation call with the default provider, then the others if `fallback` is on. `parse` turns the whole reply into
+ * the result; it runs after the hedge, never inside it, so a reply that arrived complete but is unusable (not JSON, empty,
+ * filtered, truncated) is not mistaken for a dead stream and restarted. It gets one more ask without a fallback, none with
+ * one. Throws a ProviderError whose message names every provider that failed.
  */
 export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}): Promise<T> {
   const ids = await usable(s);
@@ -234,18 +309,27 @@ export async function complete<T>(s: Settings, system: string, user: string, par
     const label = PROVIDERS[id].label, next = ids[i + 1];
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
     // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone. A ChatGPT duplicate spends plan usage: wait longer.
-    const hedge = id === "chatgpt" ? 6_000 : 4_000;
-    const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen }).then(parse).catch((e) => { throw asProviderError(e, label); });
+    // An OpenRouter Free duplicate spends the 50-a-day free quota (and the three free models are slow to answer at times): never send one.
+    const free = id === "openrouter" && s.providers[id].model === OPENROUTER_FREE;
+    const hedge = free ? Infinity : id === "chatgpt" ? 6_000 : 4_000;
+    const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen }).catch((e) => { throw asProviderError(e, label); });
     try {
-      for (let attempt = 0; ; attempt++) {
+      for (let attempt = 0, unusable = 0; ; attempt++) {
         if (attempt) await sleep(2_000 * 2 ** attempt);
-        try { return await hedged(once, hedge, next ? FIRST_TEXT : undefined); } catch (e) {
+        let text: string;
+        try { text = await hedged(once, hedge, next ? FIRST_TEXT : undefined); } catch (e) {
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind);
           // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled
           // one already cost up to a minute) and the backoff rounds are only for a provider that has no alternative
           if (attempt >= 3 || next || error.kind === "auth" || error.kind === "bad") throw error;
           log(`${label} failed (${error.message.slice(0, 80)}), retrying`);
+          continue;
+        }
+        try { return parse(text); } catch (e) {
+          const error = asProviderError(e, label);
+          if (attempt >= 3 || next || unusable++) throw error;
+          log(`${label} reply unusable (${error.message.slice(0, 80)}), asking once more`);
         }
       }
     } catch (e) {

@@ -22,7 +22,7 @@ self.onmessage = async (e: MessageEvent) => {
   }
   const start = performance.now();
   try {
-    const result = m.ocr ? { text: await ocr!({ d: m.ocr.data, w: m.ocr.width, h: m.ocr.height }, m.lang) } : await (await detect!)(m.chw, m.w, m.h);
+    const result = m.ocr ? await ocr!({ d: m.ocr.data, w: m.ocr.width, h: m.ocr.height }, m.lang) : await (await detect!)(m.chw, m.w, m.h);
     postMessage({ id: m.id, ...result });
   } catch (err) {
     postMessage({ id: m.id, error: String(err instanceof Error ? err.message : err) });

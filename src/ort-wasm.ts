@@ -11,3 +11,13 @@ export function configureOrt(wasmPaths?: string, module?: WebAssembly.Module): v
     ort.env.wasm.wasmPaths = { mjs: new URL("../ort-loader.js", wasmPaths).href, wasm: `${wasmPaths}ort-wasm-simd-threaded.wasm` };
   } else if (wasmPaths) ort.env.wasm.wasmPaths = wasmPaths;
 }
+
+let runs: Promise<unknown> = Promise.resolve();
+/** One `session.run` at a time per wasm instance (a worker, or the Bun process). ORT-web's `run` awaits between putting
+ * its tensors on the wasm stack and reading the outputs back, so runs interleaved by concurrent callers, even on
+ * different sessions, corrupt each other: an output comes back `null` and `run` throws "null is not an object". */
+export function exclusive<T>(run: () => Promise<T>): Promise<T> {
+  const result = runs.then(run);
+  runs = result.catch(() => undefined);
+  return result;
+}

@@ -2,19 +2,21 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter } from "./inpaint";
-import { artMask, bounds, bubbleInterior, dilate, glyphMask, inkOf, interiorSpans, maskRing, paint, paintPlane, ringStats, smoothSurface, soak, type Box, type Mask, type Plane, type Rgb } from "./pixels";
+import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, interiorSpans, maskRing, paint, paintPlane, ringStats, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. */
 export type Interior = { y0: number; step: number; spans: [number, number][] };
-/** `text`: the lettering's box; `free`: it isn't inside a detected bubble. */
-export type Job = { text: Box; free: boolean };
+/** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it. */
+export type Job = { text: Box; free: boolean; ruby?: Box[] };
 /**
- * `box`: the rectangle to draw as the patch: everything painted, or the padded text box when nothing was
- * (`erased` false: the caller draws a solid `bg` box). `bg`: the surface colour; `fg`: the lettering's.
+ * `box`: the rectangle containing the validated erase patch. `bg`: the surface colour; `fg`: the lettering's.
  * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`.
+ * `area`: a pixel-validated bounded rectangular caption interior, for layout only, never an expanded erase.
+ * `rejected`: why no validated erase exists; nothing of the job was painted, so the caller keeps the original lettering
+ * and draws no English for it (`erased` is false).
  */
-export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; stroke?: boolean; pending?: boolean; style?: LetterStyle };
+export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; style?: LetterStyle; rejected?: string };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb };
 
@@ -86,14 +88,13 @@ const fringe = (a: Mask, b: Mask, r: number): Mask => {
     }),
   };
 };
-
 /**
  * Erases lettering from `img` in place, a job at a time. `plan` analyses a job on the page as it is now, so plan every
  * job that may be painted before painting the first (neighbouring bubbles overlap); `paint` paints plans (fills and
  * smooth surfaces); `finish` inpaints the art of the plans given, once everything else is painted. `bubbles`/`texts` are
  * the detector's boxes (to find each job's bubble and the other lettering in it), `ignore` the watermark stamps.
- * Without `net`, text over art is left for a solid box. `trace` receives every mask that gets painted (tests check that
- * no pixel outside them changes).
+ * Without `net`, lettering without a validated flat/smooth reconstruction is rejected before any painting.
+ * `trace` receives every mask that gets painted (tests check that no pixel outside them changes).
  */
 export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: { bubbles: Box[]; texts: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
   const { data, width: W, height: H } = img;
@@ -118,12 +119,14 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : matchBubble(text);
     const interior = bubble && bubbleInterior(data, W, H, bubble, [text, ...texts.filter((t) => matchBubble(t) === bubble)], bubbles.filter((b) => b !== bubble));
+    if (interior) interior.mask = exclude(interior.mask, ignore); // watermark stamps inside a bubble are never painted
     const surround = ringStats(data, W, H, text, ignore);
     const bg = interior?.color ?? surround.bg;
     // Lettering is traced against the surface colour. In a rejected bubble, ink attached to its outline/panel is dropped
     // by that trace (connected to the outside), so local-contrast pixels right beside the traced glyphs are added; local
     // contrast alone would take the outline and the art around it for lettering.
     let g = glyphMask(data, W, H, padded, bg, ignore);
+    if (!interior) g = haloedGlyphs(data, W, H, padded, bg, ignore, g);
     if (bubble && !interior) {
       const local = artMask(data, W, H, text, bg, ignore);
       if (g && local) {
@@ -138,10 +141,17 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     } else if (!g && !interior) g = artMask(data, W, H, text, bg, ignore);
     const light = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 > 128;
     const out: Cleaned = { box: padded, erased: false, bg, fg: g?.ink ?? inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]), glyphH: g?.lineH };
+    if (job.free) out.area = flatCaption(data, W, H, text) ?? undefined;
     if (g) {
       out.style = measureStyle(data, W, g.mask, bg, g.ink, g.lineH);
       if (out.style) out.fg = out.style.fill;
     }
+    // A job without a validated erase is rejected alone: nothing of it is painted (its fills and masks are dropped with the
+    // plan) and the caller keeps its original lettering and draws no English for it.
+    const reject = (why: string): Plan => {
+      log(`clean: kept original lettering at ${text.x1},${text.y1}-${text.x2},${text.y2} (${job.free ? "free" : "bubble"}): ${why}`);
+      return { out: { ...out, erased: false, rejected: why, interior: undefined, stroke: undefined }, padded, fills: [], planes: [] };
+    };
     const fills: [Mask, Rgb][] = [], planes: [Mask, Plane][] = [];
     let art: Mask | undefined, snap: Rgb | undefined, painted: Box | null = null, rest = g?.mask;
     if (interior) {
@@ -155,28 +165,35 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     if (rest && rest.m.reduce((a, v) => a + v, 0) >= (interior ? 8 : 1)) {
       // Scale expansion to the lettering's height (≈0.5–1 stroke width, 1–4 px), and inside a rejected bubble keep a
       // 3 px protected band around its contour so dilation cannot eat into the border.
-      const r = Math.max(1, Math.min(4, Math.round((g?.lineH ?? 20) * 0.1))), raw = dilate(rest, r);
-      const mask = bubble && !interior
+      const r = Math.max(1, Math.min(4, Math.round((g?.lineH ?? 20) * 0.1))), raw = exclude(dilate(rest, r), ignore);
+      const banded = bubble && !interior
         ? { ...raw, m: raw.m.map((v, p) => {
           const x = raw.x + p % raw.w, y = raw.y + Math.floor(p / raw.w);
           return v && x >= bubble.x1 + 3 && x < bubble.x2 - 3 && y >= bubble.y1 + 3 && y < bubble.y2 - 3 ? 1 : 0;
         }) }
         : raw;
+      // furigana beside the lettering: a ruby's halo is thinner than the trace's bridging, so the trace dropped it with
+      // the surface; OCR found its column, and that column's own ink goes with the lettering (never art outside it)
+      const ruby = !interior && g && job.ruby?.length ? rubyInk(data, W, H, job.ruby, bg, g.base ?? g.ink, ignore) : null;
+      const mask = ruby ? unite(banded, ruby) : banded;
       // faint halo/JPEG ringing of the lettering, on a flat surface only, bounded to the text's own region (+12 px)
-      const grown = bubble && !interior ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + 3), y1: Math.max(text.y1 - 12, bubble.y1 + 3), x2: Math.min(text.x2 + 12, bubble.x2 - 3), y2: Math.min(text.y2 + 12, bubble.y2 - 3) }) : mask;
+      const widened = bubble && !interior ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + 3), y1: Math.max(text.y1 - 12, bubble.y1 + 3), x2: Math.min(text.x2 + 12, bubble.x2 - 3), y2: Math.min(text.y2 + 12, bubble.y2 - 3) }) : mask;
+      const grown = widened === mask ? mask : exclude(widened, ignore);
       const ring = maskRing(data, W, grown, ignore);
       // The halo is on a flat surface by construction, so it takes a plain fill even where the lettering itself needs a
       // net or plane (a net leaves faint 1-level ghosts in what it repaints).
       const halo = grown === mask ? null : { ...grown, m: grown.m.map((v, p) => (v && !mask.m[p] ? 1 : 0)) };
       const addHalo = () => { if (halo) { fills.push([halo, bg]); painted = hull(painted, bounds(halo)); } };
       // a spatially uniform ring takes a plain fill (a net leaves ghosts there); a smooth gradient takes its plane
-      if (ring) { const flat = soak(data, W, grown, ring); fills.push([flat, ring]); painted = hull(painted, bounds(flat)); }
+      if (ring) { const flat = exclude(soak(data, W, grown, ring), ignore); fills.push([flat, ring]); painted = hull(painted, bounds(flat)); }
       else {
         const surface = smoothSurface(data, W, mask, ignore);
         if (surface) { planes.push([mask, surface]); painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); }
         else if (net) { art = mask; painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); if (halo) snap = bg; }
+        else return reject("no validated surface and no inpainter");
       }
     }
+    if (!painted) return reject("no validated interior or glyph mask");
     if (painted) {
       const b = art ? hull(painted, padded)! : painted;
       out.erased = true;
@@ -197,16 +214,20 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     spent += performance.now() - t;
   };
   // Inpainting is the slow part (~20 µs per crop pixel per worker), so callers return their units first and await this
-  // later. It never rejects: per plan, false = the net failed (the unit then gets a solid box instead of a patch).
+  // later. It never rejects: per plan, false = the net failed on its crops (the caller must preserve the original, not
+  // draw English); one plan's failure leaves the others' repaint in place.
   const finish = async (plans: Plan[]): Promise<boolean[]> => {
-    const arts = plans.flatMap((p) => p.art ?? []);
-    log(`clean: ${plans.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => !p.out.erased).length} solid; analyse+paint ${Math.round(spent)} ms`);
+    const arts: Mask[] = [], id = new Map<Plan, number>();
+    for (const p of plans) if (p.art) { id.set(p, arts.length); arts.push(p.art); }
+    log(`clean: ${plans.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => p.out.rejected).length} kept original; analyse+paint ${Math.round(spent)} ms`);
     if (!arts.length || !net) return plans.map(() => true);
     const t = performance.now();
     try {
-      const crops = await inpaint(data, W, H, arts, net);
+      const { crops, failed, errors } = await inpaint(data, W, H, arts, net);
+      for (const e of errors) log(`inpaint failed: ${e}`);
+      const ok = (p: Plan) => !p.art || !failed.has(id.get(p)!);
       // The net returns the flat surface it repaints as 252-254 instead of 255: pixels within 3 levels of that surface go back to it
-      for (const p of plans) if (p.art && p.snap) {
+      for (const p of plans) if (p.art && p.snap && ok(p)) {
         const { x, y, w, m } = p.art, c = p.snap;
         for (let q = 0; q < m.length; q++) {
           if (!m[q]) continue;
@@ -214,8 +235,8 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
           if (Math.abs(data[i]! - c[0]) <= 3 && Math.abs(data[i + 1]! - c[1]) <= 3 && Math.abs(data[i + 2]! - c[2]) <= 3) { data[i] = c[0]; data[i + 1] = c[1]; data[i + 2] = c[2]; }
         }
       }
-      log(`inpainted ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
-      return plans.map(() => true);
+      log(`inpainted ${arts.length - failed.size} of ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
+      return plans.map(ok);
     } catch (e) {
       log(`inpaint failed: ${e}`);
       return plans.map((p) => !p.art);

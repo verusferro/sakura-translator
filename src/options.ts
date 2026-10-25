@@ -18,7 +18,7 @@ let enabledKey: string | undefined, errorKey: string | undefined;
 // --- saving: every edit persists immediately so closing the popup cannot drop a pending change
 let shown = 0;
 async function save() {
-  await browser.storage.local.set({ settings: s });
+  await browser.storage.local.set({ settings: s, font: s.font }); // the content script reads only `font`, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
@@ -43,7 +43,7 @@ function render() {
   $("key-label").textContent = `${info.label} key`;
   const link = document.createElement("a");
   if (info.keyUrl) { link.href = info.keyUrl; link.target = "_blank"; link.rel = "noopener"; link.textContent = new URL(info.keyUrl).hostname; }
-  $("key-hint").replaceChildren("Get a key at ", link);
+  $("key-hint").replaceChildren("Get a key at ", link, info.note ? `. ${info.note}` : "");
   $("key-hint").hidden = !info.keyUrl;
   $("result").textContent = "";
   hint();
@@ -56,7 +56,7 @@ function hint() {
     : `If ${label} hits a limit or fails, it tries your other providers. None is set up yet: pick one above and add its key.`;
 }
 
-async function refreshChatgpt() {
+async function refreshChatgpt(error?: string) {
   const r = await ask({ type: "chatgpt", op: "status" }).catch(failed);
   signedIn = r.signedIn === true;
   planUsage = r.planUsage === true;
@@ -66,7 +66,10 @@ async function refreshChatgpt() {
   $("login").textContent = r.reauthorize ? "Sign in again" : signedIn ? "Enable ChatGPT plan usage" : "Continue with ChatGPT";
   $("logout").hidden = !signedIn;
   const usageError = signedIn && !planUsage ? "Signed in, but ChatGPT plan usage isn't enabled for this app. Enable it above or choose another provider. Account or workspace eligibility may limit access." : "";
-  message($("login-msg"), r.error ?? usageError, r.error || usageError ? "bad" : undefined);
+  const problem = r.error ?? error ?? usageError;
+  message($("login-msg"), problem || (r.waiting ? "A sign-in is waiting in another tab. Finish it there, or tap the button again to start over." : ""), problem ? "bad" : undefined);
+  $("login-trail").textContent = r.trail ? `Steps: ${r.trail}` : "";
+  $("login-trail").hidden = !r.trail;
   hint();
   if (planUsage && !r.reauthorize && s.provider === "chatgpt") {
     const m = await ask({ type: "chatgpt", op: "models" }).catch(failed);
@@ -119,13 +122,11 @@ $("login").onclick = async () => {
   message($("login-msg"), "Finish signing in in the tab that just opened. This page updates when you're done.");
   const r = await ask({ type: "chatgpt", op: "login" }).catch(failed);
   $("login").disabled = false;
-  message($("login-msg"), r.error ?? "", r.error ? "bad" : undefined);
-  await refreshChatgpt();
+  await refreshChatgpt(r.error); // the refresh would otherwise replace this error with the stored one, or with nothing
 };
 $("logout").onclick = async () => {
   const r = await ask({ type: "chatgpt", op: "logout" }).catch(failed);
-  message($("login-msg"), r.error ?? "", r.error ? "bad" : undefined);
-  await refreshChatgpt();
+  await refreshChatgpt(r.error);
 };
 $("test").onclick = async () => {
   $("test").disabled = true;

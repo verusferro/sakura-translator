@@ -6,16 +6,18 @@ export type Msg =
   | { type: "translate"; src: string; page: string }
   | { type: "prefetch"; src: string; page: string; owner: string }
   | { type: "cancel-prefetch"; owner: string }
+  | { type: "abandon"; src: string }
   | { type: "patches"; key: string }
   | { type: "status" }
   | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
   | { type: "test"; provider: ProviderId };
-/** The units of a translated image in page order (those still `pending` get their patches from a `patches` message), or why it failed. */
-export type TranslateReply = { units: Unit[]; key: string } | { error: string };
+/** The units of a translated image in page order (those still `pending` get their patches from a `patches` message), or why it failed.
+ * `image`: only this image could not be fetched or decoded (a logo, spinner or ad); other images on the page still translate. */
+export type TranslateReply = { units: Unit[]; key: string } | { error: string; image?: true };
 /** Inpainted patches (data URLs) of the `pending` units of a translated image, by unit index; null where inpainting failed. */
 export type PatchReply = { patches: Record<number, string | null> };
 /** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */
-export type OptionsReply = { error?: string; signedIn?: boolean; planUsage?: boolean; reauthorize?: boolean; email?: string; models?: string[]; ms?: number; text?: string };
+export type OptionsReply = { error?: string; signedIn?: boolean; planUsage?: boolean; reauthorize?: boolean; waiting?: boolean; trail?: string; email?: string; models?: string[]; ms?: number; text?: string };
 
 type Listener = (msg: Msg, sender: unknown) => Promise<unknown> | undefined;
 type Event<F> = { addListener(fn: F): void; removeListener(fn: F): void };
@@ -30,6 +32,7 @@ declare global {
     storage: {
       local: {
         get(keys: string | string[] | null): Promise<Record<string, unknown>>;
+        getKeys?(): Promise<string[]>; // Firefox 143+
         set(items: Record<string, unknown>): Promise<void>;
         remove(keys: string | string[]): Promise<void>;
       };
@@ -40,7 +43,7 @@ declare global {
       create(props: { url: string }): Promise<{ id: number }>;
       remove(id: number): Promise<void>;
       onRemoved: Event<(id: number) => void>;
-      onUpdated: Event<(id: number, info: { status?: string; url?: string }, tab: { url?: string }) => void>;
+      onUpdated: Event<(id: number, info: { status?: string; url?: string; title?: string }, tab: { url?: string }) => void>;
     };
     webRequest: {
       onBeforeRequest: {

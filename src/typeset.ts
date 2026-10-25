@@ -3,10 +3,11 @@
 // share it. All lengths are image pixels; text widths are per 1 px of font size (layout scales linearly).
 import { hyphenateSync } from "hyphen/en-us";
 
-/** Discretionary English breaks, never names, stutters or existing compounds. Keep at least three letters at either end. */
+/** Discretionary English breaks, never names, stutters or existing compounds. Keep at least three letters at either end.
+ * Seven-letter words break only where the dictionary allows; the balanced emergency cut is for words of eight or more. */
 export function englishBreaks(text: string): string {
   return text.split(/(\s+)/).map((token) => {
-    const match = /^([a-z]{8,})([.,!?…]*)$/.exec(token);
+    const match = /^([a-z]{7,})([-.,!?…—–]*)$/.exec(token);
     if (!match) return token;
     const word = match[1]!;
     let result = "", letters = 0;
@@ -15,7 +16,7 @@ export function englishBreaks(text: string): string {
       else if (letters >= 3 && word.length - letters >= 3) result += ch;
     }
     // ponytail: a balanced emergency cut is not always syllabic; use a compound-aware dictionary if that matters.
-    if (result === word) { const cut = Math.floor(word.length / 2); result = word.slice(0, cut) + "\u00ad" + word.slice(cut); }
+    if (result === word && word.length >= 8) { const cut = Math.floor(word.length / 2); result = word.slice(0, cut) + "\u00ad" + word.slice(cut); }
     return result + match[2];
   }).join("");
 }
@@ -218,6 +219,7 @@ export function layoutAt(text: string, m: Metrics, r: Region, size: number): Lay
   let best: (Layout & { cost: number }) | null = null;
   for (let L = 1; L <= words.length && L * line <= room; L++) {
     const top = r.cy - (L * line) / 2, limits: number[] = [];
+    if (top < r.top || top + L * line > r.bottom) continue;
     for (let k = 0; k < L; k++) {
       const yc = top + (k + 0.5) * line;
       limits.push(2 * r.half(yc - line * 0.47, yc + line * 0.47));

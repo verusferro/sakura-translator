@@ -3,6 +3,7 @@ import "fake-indexeddb/auto";
 import { accessToken, login, logout, models, status } from "../src/chatgpt";
 import { analyzeImage, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
+import { series } from "../src/series";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
 /** Settings with only the given providers set up (keys); the others have no key. */
@@ -38,7 +39,7 @@ test("pipeline with on-device OCR and translator labels", async () => {
   }) as typeof fetch;
   const env = (text: Partial<Record<string, string>>, detect = freeText): Env => ({
     settings, detect, log() {},
-    ocr: async (_img, lang) => text[lang] ?? "",
+    ocr: async (_img, lang) => ({ text: text[lang] ?? "", ruby: [] }),
     patch: async () => "AA==",
   });
   const run = async (e: Env, img = image(), ctx: Context = { previous: [], glossary: {} }) => (await analyzeImage(e, img)).translate(ctx);
@@ -104,11 +105,11 @@ test("pipeline translates through the default provider and its fallback", async 
       : new Response(JSON.stringify({ error: { code: status, message: status === 429 ? "Rate limit exceeded" : "Invalid API key" } }), { status });
     return response({ choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "speech", en: "OpenRouter", same_as: null }] }) } }] });
   }) as typeof fetch;
-  const run = async () => (await analyzeImage({ settings: config("clinepass", { clinepass: "cline-key", openrouter: orKey }, orKey !== ""), detect: freeText, ocr: async () => "안녕", patch: async () => "AA==", log() {} }, image())).translate({ previous: [], glossary: {} });
+  const run = async () => (await analyzeImage({ settings: config("clinepass", { clinepass: "cline-key", openrouter: orKey }, orKey !== ""), detect: freeText, ocr: async () => ({ text: "안녕", ruby: [] }), patch: async () => "AA==", log() {} }, image())).translate({ previous: [], glossary: {} });
   const viaCline = () => calls.every((c) => c.url.includes("api.cline.bot"));
   try {
     expect((await run())[0]?.en).toBe("OpenRouter"); // limit → the fallback, with its own model and key
-    expect(calls.filter((c) => c.url.includes("openrouter.ai")).every((c) => c.model === "deepseek/deepseek-v4.1-flash" && c.auth === "Bearer or-key")).toBe(true);
+    expect(calls.filter((c) => c.url.includes("openrouter.ai")).every((c) => c.model === PROVIDERS.openrouter.model && c.auth === "Bearer or-key")).toBe(true);
     calls.length = 0; status = 200;
     expect((await run())[0]?.en).toBe("Cline");
     expect(viaCline()).toBe(true);
@@ -127,10 +128,11 @@ test("pipeline translates through the default provider and its fallback", async 
 type Call = { host: string; path: string; headers: Record<string, string>; body: Record<string, any> };
 const store: Record<string, unknown> = {}; // browser.storage.local (content-script readable: must never keep OAuth tokens)
 let captureUrl: ((d: { url: string; tabId: number }) => { cancel?: boolean }) | undefined, createdTab = 0, openedUrl = "";
+let tabUpdated: ((id: number, info: { url?: string; title?: string }) => void) | undefined;
 let tabOpened = Promise.withResolvers<void>();
 Object.assign(globalThis, { browser: {
   storage: { local: {
-    get: async (k: string) => ({ [k]: store[k] }),
+    get: async (k: string | string[]) => Object.fromEntries([k].flat().map((key) => [key, store[key]])),
     set: async (items: Record<string, unknown>) => { Object.assign(store, items); },
     remove: async (k: string | string[]) => { for (const key of [k].flat()) delete store[key]; },
   } },
@@ -138,6 +140,7 @@ Object.assign(globalThis, { browser: {
   tabs: {
     create: async (p: { url: string }) => { openedUrl = p.url; queueMicrotask(tabOpened.resolve); return { id: ++createdTab }; },
     remove: async () => {}, onRemoved: { addListener() {}, removeListener() {} },
+    onUpdated: { addListener: (fn: typeof tabUpdated) => { tabUpdated = fn; }, removeListener() {} },
   },
 } });
 async function authDb(value?: object) {
@@ -192,9 +195,25 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
       return calls[0]!;
     };
     expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
-    expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash", messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
-    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "openrouter", "runinfra"]); // RunInfra is selectable, not a new default
+    expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash-1017", reasoning: { effort: "none" }, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
+    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "claude", "openrouter", "runinfra"]); // Claude's plan-included credits come before pay-per-token; RunInfra is selectable, not a new default
     expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
+  });
+});
+
+test("OpenRouter: 1017 asks for reasoning off and a preferred host order; another model gets reasoning off only", async () => {
+  await withNetwork({ "openrouter.ai": () => completion("ok") }, async (calls) => {
+    const sent = async (model: string) => {
+      calls.length = 0;
+      const c = config("openrouter", { openrouter: "k" });
+      await complete({ ...c, providers: { ...c.providers, openrouter: { key: "k", model } } }, "s", "u", (t) => t);
+      return calls[0]!.body;
+    };
+    expect(await sent("deepseek/deepseek-v4.1-flash-1017")).toMatchObject({ reasoning: { effort: "none" }, provider: { order: ["sail-research/fp4", "deepinfra/fp8"], allow_fallbacks: true, require_parameters: true } });
+    const other = await sent("google/gemini-3.5-flash-lite");
+    expect(other.reasoning).toEqual({ effort: "none" });
+    expect(other.provider).toBeUndefined();
+    expect((await sent("deepseek/deepseek-v4.1-flash")).provider).toBeUndefined();
   });
 });
 
@@ -206,6 +225,7 @@ test("a request field the model refuses is dropped and the call still succeeds",
     expect(await complete(config("openrouter", { openrouter: "k" }), "s", "u", (t) => t)).toBe("ok");
     expect(bodies.some((b) => b.reasoning)).toBe(true);
     expect(bodies.at(-1)!.reasoning).toBeUndefined();
+    expect(bodies.at(-1)!.provider.order).toEqual(["sail-research/fp4", "deepinfra/fp8"]); // the 1017 host preference survives the step-down
   });
 });
 
@@ -282,14 +302,19 @@ test("ChatGPT tokens live in IndexedDB, refresh safely across logout, and guard 
     expect(await authDb()).toEqual({ hostId: "urn:uuid:x", clientId: "oaiapp_x" });
     await expect(ask()).rejects.toThrow("isn't set up"); // signed out until the next sign-in
 
-    // Concurrent login() is rejected synchronously before opening a second tab.
+    // A second login() replaces one still waiting for its callback (abandoned tab, lost callback) instead of locking the user out,
+    // and the replaced attempt must not overwrite its successor's state.
     tabOpened = Promise.withResolvers<void>();
     const firstLogin = login().catch((e: Error) => e.message);
-    await expect(login()).rejects.toThrow("already open");
     await tabOpened.promise;
+    tabOpened = Promise.withResolvers<void>();
+    const secondLogin = login().catch((e: Error) => e.message);
+    expect(await firstLogin).toBe("Sign-in was replaced by a newer attempt");
+    await tabOpened.promise;
+    expect(store.chatgptLoginError).toBe("");
     const redirectUri = new URL(openedUrl).searchParams.get("redirect_uri")!;
     captureUrl!({ url: `${redirectUri}?${new URLSearchParams({ error: "access_denied", state: new URL(openedUrl).searchParams.get("state")! })}`, tabId: createdTab });
-    expect(await firstLogin).toBe("Sign-in was cancelled");
+    expect(await secondLogin).toBe("Sign-in was cancelled");
   });
 });
 
@@ -367,6 +392,7 @@ test("OAuth uses token grants, accepts optional callback scope and preserves cre
     await authDb({ ...await authDb(), expiresAt: Date.now() - 1 });
     await expect(accessToken()).rejects.toThrow("Sign in again");
     expect(await status()).toMatchObject({ signedIn: true, planUsage: true, reauthorize: true });
+    await expect(complete(config("chatgpt", {}), "s", "u", (t) => t)).rejects.toMatchObject({ kind: "auth" }); // a deterministic sign-in error is not backed off as transient
     expect((await authDb()).idToken).toBeTruthy();
     omitRefresh = false;
     await (await begin()).result;
@@ -409,6 +435,87 @@ test("OAuth uses token grants, accepts optional callback scope and preserves cre
   });
 });
 
+test("a sign-in that fails, stalls or loses its callback explains itself with redacted steps", async () => {
+  const keys = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  const publicKey = { ...await crypto.subtle.exportKey("jwk", keys.publicKey), kid: "fixture", alg: "RS256", use: "sig" };
+  const encode = (s: string | Uint8Array) => btoa(typeof s === "string" ? s : String.fromCharCode(...s)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  let mode = "ok";
+  const steps = () => (store.chatgptLoginTrail as { steps: string[] }).steps.join(" › ");
+  const begin = async (callbackQuery: Record<string, string> = {}) => {
+    tabOpened = Promise.withResolvers<void>();
+    const result = login();
+    await tabOpened.promise;
+    const url = new URL(openedUrl);
+    const callback = `${url.searchParams.get("redirect_uri")}?${new URLSearchParams({ code: "SECRET-CODE", state: url.searchParams.get("state")!, client_id: "oaiapp_trail", ...callbackQuery })}`;
+    return { result, callback };
+  };
+  await authDb({ hostId: "urn:uuid:trail" });
+  delete store.chatgptLoginError; delete store.chatgptLoginTrail;
+  await withNetwork({
+    "auth.openai.com": async (c) => {
+      if (c.path.endsWith("/jwks.json")) return response({ keys: [publicKey] });
+      if (mode === "html") return new Response("<html>Just a moment...</html>", { status: 403 });
+      const now = Date.now() / 1000;
+      const id = { iss: "https://auth.openai.com", aud: "oaiapp_trail", nonce: new URL(openedUrl).searchParams.get("nonce"), sub: "trail-user", exp: now + 7200, iat: mode === "clock" ? now + 3600 : now };
+      const signed = `${encode(JSON.stringify({ alg: "RS256", kid: "fixture" }))}.${encode(JSON.stringify(id))}`;
+      const signature = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(signed)));
+      return response({ access_token: "fixture-access", refresh_token: "fixture-refresh", expires_in: 3600, id_token: `${signed}.${encode(signature)}`,
+        scope: mode === "noplan" ? "openid profile email" : "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct" });
+    },
+  }, async () => {
+    // Where the sign-in tab went is logged without query values; other tabs are not logged; the callback arrives through the blocking listener.
+    let s = await begin();
+    tabUpdated!(createdTab, { url: "https://auth.openai.com/log-in?tracking=SECRET-QUERY" });
+    tabUpdated!(createdTab, { title: "Welcome back - OpenAI" });
+    tabUpdated!(createdTab + 99, { url: "https://other.test/elsewhere" });
+    expect(captureUrl!({ url: s.callback, tabId: createdTab })).toEqual({ cancel: true });
+    await s.result;
+    expect(steps()).toBe('started › tab opened › auth.openai.com/log-in › "Welcome back - OpenAI" › callback via webRequest › state ok › token exchange HTTP 200 › id token ok › plan permission yes, refresh token yes › stored');
+    expect(await status()).toEqual({ signedIn: true, planUsage: true, email: undefined }); // a clean success shows no trail
+
+    // Another tab may deliver the callback only with this attempt's own state; the status says a sign-in is waiting.
+    s = await begin();
+    expect(await status()).toMatchObject({ signedIn: true, waiting: true, trail: "started › tab opened" });
+    expect(captureUrl!({ url: s.callback.replace(/state=[^&]+/, "state=wrong"), tabId: createdTab + 50 })).toEqual({});
+    expect(captureUrl!({ url: s.callback, tabId: createdTab + 50 })).toEqual({ cancel: true });
+    await s.result;
+    expect(steps()).toContain("callback via webRequest in another tab");
+
+    // A Cloudflare page instead of the token JSON names the HTTP status.
+    mode = "html";
+    s = await begin();
+    captureUrl!({ url: s.callback, tabId: createdTab });
+    await expect(s.result).rejects.toThrow("token exchange (HTTP 403)");
+    expect(await status()).toMatchObject({ signedIn: true, error: expect.stringContaining("HTTP 403"), trail: expect.stringContaining("token exchange HTTP 403 › stopped") });
+
+    // A phone clock far behind OpenAI's is named, not reported as a bad token.
+    mode = "clock";
+    s = await begin();
+    captureUrl!({ url: s.callback, tabId: createdTab });
+    await expect(s.result).rejects.toThrow(/could not be verified \(device clock 3[56]\d\d s behind OpenAI\)/);
+
+    // OpenAI's own explanation of a refusal is kept, with URLs and token-like runs removed.
+    mode = "ok";
+    s = await begin({ error: "access_denied", error_description: "Plan not eligible for kerem@example.com, see https://x.test/?code=LEAK-ME and abcdefghijklmnopqrstuvwxyz0123" });
+    captureUrl!({ url: s.callback, tabId: createdTab });
+    await expect(s.result).rejects.toThrow("Sign-in was cancelled: Plan not eligible for <email>, see <url> and …");
+    expect(steps()).toContain("callback error access_denied");
+
+    // A sign-in without plan permission lists what OpenAI granted.
+    mode = "noplan";
+    s = await begin();
+    captureUrl!({ url: s.callback, tabId: createdTab });
+    await s.result;
+    expect(await status()).toMatchObject({ signedIn: true, planUsage: false, trail: expect.stringContaining("plan permission no (granted: openid profile email), refresh token yes › stored") });
+
+    // The extension restarted mid sign-in (Android can kill its process): the lost attempt is reported once the options page asks.
+    store.chatgptLoginTrail = { boot: "previous-run", running: true, steps: ["started", "tab opened", "auth.openai.com/log-in"] };
+    delete store.chatgptLoginError;
+    expect(await status()).toMatchObject({ error: expect.stringContaining("interrupted"), trail: "started › tab opened › auth.openai.com/log-in › extension restarted" });
+    expect(JSON.stringify(store)).not.toMatch(/SECRET|LEAK-ME|fixture-(access|refresh)/);
+  });
+});
+
 test("refusal-only or empty completions fail instead of caching an empty translation", async () => {
   await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "tok", refresh: "r", expiresAt: Date.now() + 3_600_000 });
   await withNetwork({
@@ -417,7 +524,7 @@ test("refusal-only or empty completions fail instead of caching an empty transla
   }, async () => {
     const env = (fallback: boolean): Env => ({
       settings: config("chatgpt", { openrouter: "or-key" }, fallback),
-      detect: freeText, ocr: async () => "안녕", patch: async () => "AA==", log() {},
+      detect: freeText, ocr: async () => ({ text: "안녕", ruby: [] }), patch: async () => "AA==", log() {},
     });
     await expect((await analyzeImage(env(false), image())).translate({ previous: [], glossary: {} })).rejects.toThrow("I cannot translate that.");
     const units = await (await analyzeImage(env(true), image())).translate({ previous: [], glossary: {} });
@@ -429,7 +536,7 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   const old = normalize({ orKey: "or", clineKey: "cl", translator: "cline-pass/deepseek-v4.1-flash", caps: true });
   expect(old).toMatchObject({
     provider: "clinepass", fallback: true, font: "scanlation",
-    providers: { clinepass: { key: "cl", model: PROVIDERS.clinepass.model }, openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } },
+    providers: { clinepass: { key: "cl", model: PROVIDERS.clinepass.model }, openrouter: { key: "or", model: PROVIDERS.openrouter.model } },
   });
   expect(normalize({ orKey: "", clineKey: "cl", translator: "whatever" })).toMatchObject({ provider: "clinepass", fallback: false });
   expect(normalize(old)).toEqual(old); // the new shape is stable
@@ -439,6 +546,16 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   expect(normalize(normalize(saved)).providers.clinepass.model).toBe(PROVIDERS.clinepass.model);
   const chosen = { ...saved, rev: normalize(saved).rev, providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" } } };
   expect(normalize(chosen).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
+  // ClinePass settings saved under rev 2 (that model chosen after its swap) are not moved by the OpenRouter bump
+  expect(normalize({ rev: 2, providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" } } }).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
+  // OpenRouter: the old default (September snapshot) moves to 1017 once; the same model chosen since, or any other, stays
+  const orOld = { rev: 2, providers: { openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } } };
+  expect(PROVIDERS.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
+  expect(normalize(orOld).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
+  expect(normalize({ providers: orOld.providers }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017"); // no rev: pre-REV settings
+  expect(normalize(normalize(orOld)).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
+  expect(normalize({ ...orOld, rev: 3 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash");
+  expect(normalize({ rev: 2, providers: { openrouter: { key: "or", model: "google/gemini-3.5-flash-lite" } } }).providers.openrouter.model).toBe("google/gemini-3.5-flash-lite");
   expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);
   expect(DEFAULTS.font).toBe("scanlation"); // no __WILD_WORDS__ define under bun test: a PERSONAL_BUILD=1 build defaults to "wildwords"
@@ -449,10 +566,10 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   expect(normalize({ font: "boogaloo", caps: true }).font).toBe("boogaloo");
   expect(normalize({ font: "nope" }).font).toBe("scanlation");
   // removed API-key-only providers: the saved default falls back to the build's default and their configs are dropped
-  const dropped = normalize({ provider: "gemini", providers: { gemini: { key: "g", model: "m" }, claude: { key: "k", model: "m" }, openrouter: { key: "or", model: "" } } });
+  const dropped = normalize({ provider: "gemini", providers: { gemini: { key: "g", model: "m" }, openrouter: { key: "or", model: "" } } });
   expect(dropped.provider).toBe(DEFAULTS.provider);
   expect(Object.keys(dropped.providers)).toEqual([...PROVIDER_IDS]);
-  expect(dropped.providers.openrouter).toEqual({ key: "or", model: "deepseek/deepseek-v4.1-flash" });
+  expect(dropped.providers.openrouter).toEqual({ key: "or", model: PROVIDERS.openrouter.model });
   const withFallback = config("chatgpt", { openrouter: "secret-a" }, true);
   const renamedFallback = { ...withFallback, providers: { ...withFallback.providers, openrouter: { key: "secret-a", model: "google/gemini-3.5-flash-lite" } } };
   const rekeyedFallback = { ...withFallback, providers: { ...withFallback.providers, openrouter: { key: "secret-b", model: withFallback.providers.openrouter.model } } };
@@ -484,7 +601,7 @@ const stacked = (): Img => {
   return { data, width, height };
 };
 const threeLines = async () => ({ labels: [2, 2, 2], boxes: [100, 100, 240, 130, 100, 134, 240, 164, 100, 400, 240, 430], scores: [0.9, 0.9, 0.9] });
-const page = (settings: Settings) => analyzeImage({ settings, detect: threeLines, ocr: async () => "안녕하세요", patch: async () => "AA==", log() {} }, stacked());
+const page = (settings: Settings) => analyzeImage({ settings, detect: threeLines, ocr: async () => ({ text: "안녕하세요", ruby: [] }), patch: async () => "AA==", log() {} }, stacked());
 const fresh = (): Context => ({ previous: [], glossary: {} });
 const items = (en: [string, string]) => [
   { id: 1, kind: "speech", en: en[0], same_as: null }, { id: 2, kind: "speech", en: "", same_as: 1 }, { id: 3, kind: "speech", en: en[1], same_as: null },
@@ -536,7 +653,7 @@ test("a free vertical CJK column keeps its own box instead of growing over the a
   const env: Env = {
     settings, log() {}, patch: async () => "AA==",
     detect: async () => ({ labels: [2], boxes: [110, 200, 150, 400], scores: [0.9] }),
-    ocr: async (_img, lang) => (lang === "auto" ? "japanese\n誰…なんだろ" : "誰…なんだろ"),
+    ocr: async (_img, lang) => ({ text: lang === "auto" ? "japanese\n誰…なんだろ" : "誰…なんだろ", ruby: [] }),
   };
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
@@ -550,4 +667,9 @@ test("a free vertical CJK column keeps its own box instead of growing over the a
     expect(y1).toBeGreaterThan(110); // never above the art's bottom edge region: the box was not grown upward
     expect(Math.abs((y1 + y2) / 2 - 300)).toBeLessThan(4); // centred on the column
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("series() keeps a `p` query that identifies the work, and still ignores page-number params", () => {
+  expect(series("https://s.example/read/?p=10")).not.toBe(series("https://s.example/read/?p=11")); // a post/work id: two works must not share a glossary or previous lines
+  expect(series("https://reader.test/viewer?book=7&page=1")).toBe(series("https://reader.test/viewer?page=8&book=7"));
 });

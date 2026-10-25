@@ -1,4 +1,6 @@
 // Only explicit, same-chapter reader navigation; never guess page numbers or crawl a gallery.
+/** Opaque id of one page's pretranslation owner. `crypto.randomUUID` exists only in secure contexts, so it threw on plain-http reader sites; `getRandomValues` does not. */
+export const newOwner = (): string => crypto.getRandomValues(new Uint32Array(4)).join("-");
 function chapter(url: URL): string {
   const u = new URL(url);
   u.hash = "";
@@ -33,4 +35,29 @@ export function readerImage(doc: Document, page: string): string | undefined {
     const u = new URL(img.getAttribute("src") || img.getAttribute("data-src") || "", page);
     if (/^https?:$/.test(u.protocol) && (img.getAttribute("src") || img.getAttribute("data-src"))) return u.href;
   } catch { /* malformed image */ }
+}
+
+/**
+ * Pages a reader has already loaded but keeps hidden while it shows one (a single-page reader that flips by toggling display).
+ * Structure only: images after `shown` (document order) that sit in its page box (same parent, or sibling wrappers of the same
+ * tag and class), are not rendered, are loaded, at least 400 px wide, within 2x of the shown width, not landscape banners and not
+ * links (carousels and cover grids link away, pages do not). A reader keeps many pages hidden, so fewer than two such images in the
+ * box (a lone lightbox, ad or preload) is not a page list. At most `limit` come back, the next ones in order: a hidden image still
+ * loading ends the list (an unknown page is never skipped to reach a later one).
+ * ponytail: an unlinked slideshow of big portrait images is structurally a reader; its slides cost one speculative analysis each.
+ */
+export function hiddenAhead(shown: HTMLImageElement, images: Iterable<HTMLImageElement>, limit = 3): HTMLImageElement[] {
+  const box = shown.parentElement, wrapper = (i: HTMLImageElement) => i.parentElement;
+  const sameBox = (i: HTMLImageElement) => wrapper(i) === box || (!!box && !!wrapper(i) && box.parentElement === wrapper(i)!.parentElement && box.localName === wrapper(i)!.localName && box.className === wrapper(i)!.className);
+  const page = (i: HTMLImageElement) => i.complete && /^https?:/.test(i.currentSrc || i.src) && i.naturalWidth >= 400 && i.naturalWidth >= shown.naturalWidth / 2
+    && i.naturalWidth <= shown.naturalWidth * 2 && i.naturalHeight >= i.naturalWidth * 0.6 && !i.closest("a[href]");
+  const all = [...images], from = all.indexOf(shown), hidden = all.filter((i) => i !== shown && sameBox(i) && !i.clientWidth && !i.clientHeight);
+  const ahead: HTMLImageElement[] = [];
+  if (from < 0 || hidden.filter(page).length < 2) return ahead;
+  for (const i of hidden.filter((h) => all.indexOf(h) > from)) {
+    if (!i.complete) break;
+    if (page(i)) ahead.push(i);
+    if (ahead.length === limit) break;
+  }
+  return ahead;
 }

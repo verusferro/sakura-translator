@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import * as ort from "onnxruntime-web/wasm";
 import { createOcr } from "../src/ocr";
 import { runShared, type Config, type Factory } from "../src/ort-loader";
-import { configureOrt } from "../src/ort-wasm";
+import { configureOrt, exclusive } from "../src/ort-wasm";
 
 // hand-written wasm: an empty module, `f() -> 42`, and one importing env.x
 const HEAD = [0, 97, 115, 109, 1, 0, 0, 0];
@@ -82,3 +82,25 @@ test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-latin.
     await ocr.warm("latin");
   } finally { globalThis.fetch = real; }
 }, 30_000);
+
+test("exclusive starts a job only after the previous one settles, and a rejected job does not block the next", async () => {
+  const log: string[] = [], gates = [1, 2, 3].map(() => Promise.withResolvers<void>());
+  const flush = async () => { for (let i = 0; i < 8; i++) await null; };
+  const job = (n: number) => exclusive(async () => {
+    log.push(`start ${n}`);
+    await gates[n - 1]!.promise;
+    log.push(`end ${n}`);
+    if (n === 1) throw new Error("job 1");
+    return n;
+  });
+  const settled = Promise.allSettled([job(1), job(2), job(3)]);
+  await flush();
+  expect(log).toEqual(["start 1"]);
+  gates[0]!.resolve();
+  await flush();
+  expect(log).toEqual(["start 1", "end 1", "start 2"]);
+  gates[1]!.resolve(); gates[2]!.resolve();
+  const results = await settled;
+  expect(log).toEqual(["start 1", "end 1", "start 2", "end 2", "start 3", "end 3"]);
+  expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled", "fulfilled"]);
+});
