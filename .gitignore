@@ -8,10 +8,15 @@ dist
 *.xpi
 models/
 
-# commercial fonts (personal copy) and spike artifacts
+# commercial fonts (personal copy)
 fonts/WildWords-*
 fonts/AnimeAce-*
-spike/out
+
+# research spikes and local review/fixture tooling (needs the uncommitted corpus)
+spike/
+review-server.ts
+review.html
+fixtures-*
 
 # code coverage
 coverage
@@ -35,7 +40,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # Finder (MacOS) folder config
 .DS_Store
 translated/
-spike/ocr/
 signed/
 
 # local test corpus (copyrighted pages, never commit)
@@ -44,6 +48,9 @@ fixtures/
 # Local test artifacts and Windows download metadata
 /bugs/
 /*.zip
+/*.png
+/*.jpg
+/*.webp
 *.rgba
 *:Zone.Identifier
 /59
