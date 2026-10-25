@@ -1,6 +1,6 @@
 // Persistent background: fetch and translate images, cache results by model, and keep per-series context.
 import "./ext";
-import type { Msg, OptionsReply, PatchReply, TranslateReply } from "./ext";
+import type { Msg, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
 import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
@@ -17,7 +17,7 @@ import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 47; // caption runs per box, romanized-SFX guard, balloon split, bar/I/1 OCR rules, layout sizes: older cached pages are stale.
+const CACHE_VERSION = 48; // explicit-word register rule, grouped lobe sizes, canvas/blob reader pages: older cached pages are stale.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -207,9 +207,9 @@ let foregroundPreparing = 0;
  * parallel instead of waiting for the previous page's English.
  */
 /** `patches`: once the units are returned, the inpainted patch of each `pending` unit by index (null = it failed). */
-async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
+async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation, pixels?: Pixels): Promise<{ units: Unit[]; patches: Promise<Record<number, string | null>> }> {
   // A page's logo, spinner or ad may be an SVG or broken image: that failure belongs to the image, not the whole page.
-  const download = () => get(url).then((r) => r.blob()).then((b) => createImageBitmap(b))
+  const download = () => (pixels ? createImageBitmap(new Blob([pixels.png])) : get(url).then((r) => r.blob()).then((b) => createImageBitmap(b)))
     .catch((e: unknown) => { throw Object.assign(new Error(e instanceof Error ? e.message : String(e)), { image: true }); });
   const bmp = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
   const H = bmp.height; // read after close() below would be 0
@@ -266,7 +266,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
 async function patch(img: Img, b: Box, masks: Mask[]): Promise<string> {
   const pixels = patchPixels(img, b, masks);
   const cv = new OffscreenCanvas(pixels.width, pixels.height);
-  cv.getContext("2d")!.putImageData(new ImageData(pixels.data, pixels.width, pixels.height), 0, 0);
+  cv.getContext("2d")!.putImageData(new ImageData(pixels.data as Uint8ClampedArray<ArrayBuffer>, pixels.width, pixels.height), 0, 0);
   const bytes = new Uint8Array(await (await cv.convertToBlob({ type: "image/png" })).arrayBuffer());
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -298,8 +298,8 @@ let prefetching = 0;
 /** Images with a translate() call still running (any caller): what the pill's `ready` query calls pending; no reply and not in flight means failed. */
 type ReadyState = "ready" | "pending" | "failed";
 const inFlight = new Map<string, number>();
-async function translate(src: string, page: string, owner?: PrefetchOwner): Promise<TranslateReply> {
-  if (!publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
+async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels): Promise<TranslateReply> {
+  if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const ahead = owner !== undefined;
   let preparing = !ahead;
   if (preparing) foregroundPreparing++;
@@ -384,7 +384,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner): Prom
       const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga, settings.bestJapaneseOcr) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
-        const { units, patches } = await translateUrl(src, env, context, entry);
+        const { units, patches } = await translateUrl(src, env, context, entry, pixels);
         if (units.some((u) => u.pending)) {
           // Keep both single-flight and patches alive through the final cache write, not just through inpainting.
           const finished = patches.then(async (done) => {
@@ -467,7 +467,7 @@ void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) =
   .catch((e) => console.warn("[translator] font migration failed:", e));
 
 browser.runtime.onMessage.addListener((msg: Msg) => {
-  if (msg.type === "translate") return translate(msg.src, msg.page);
+  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels);
   if (msg.type === "patches") return patchesOf(msg.key);
   if (msg.type === "clear-pages") return clearPages();
   if (msg.type === "ready") return (readyTag ??= loadSettings().then(modelTag)).then((tag) => msg.srcs.map((src): ReadyState => replied.has(`tl${CACHE_VERSION}:${tag}:${src}`) ? "ready" : inFlight.has(src) ? "pending" : "failed"));

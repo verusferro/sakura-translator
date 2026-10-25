@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Rows } from "../src/typeset";
+import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -248,4 +248,13 @@ test("a trailing run of 2+ hearts may leave its word, only where whole words don
   // so the word, not its hearts, sets the size: at 16 only the cut fits 40 px
   const box = rectRegion(0, 0, 40, 400);
   expect(layoutAt("my kitty♥♥", m, box, 16)?.lines).toEqual(["my", "kitty", "♥♥"]);
+});
+
+test("the lobes of a balloon share a size, but a roomy lobe is not cut below 1.2x the tight one", () => {
+  const same = (got: number[], want: number[]) => got.forEach((v, i) => expect(v).toBeCloseTo(want[i]!, 6));
+  same(sharedSizes([17.5, 21.7]), [17.5, 21]); // 21.7 would be 1.24x the tight lobe's
+  same(sharedSizes([17.5, 20]), [17.5, 20]); // within the ratio: own size
+  same(sharedSizes([30, 12, 14]), [14.4, 12, 14]);
+  same(sharedSizes([20]), [20]);
+  same(sharedSizes([17.5, 21.7], 1), [17.5, 17.5]); // ratio 1: one size, the smallest's
 });

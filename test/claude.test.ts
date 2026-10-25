@@ -1,8 +1,9 @@
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { logout } from "../src/chatgpt";
-import { complete, FIRST_TEXT, ping, provider, STREAM_GAP, usable, type ProviderError } from "../src/providers";
+import { complete, FIRST_TEXT, ping, provider, STREAM_GAP, usable, type Kind, type ProviderError } from "../src/providers";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
+import { asFetch } from "./fetch-mock";
 
 // No live request was made (no key available): the bodies below follow the shapes in the Messages API streaming and errors docs.
 if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } } }); // chatgpt.ts reads it while checking sign-in
@@ -10,7 +11,7 @@ if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: 
 beforeAll(async () => {
   // another test file may leave a ChatGPT sign-in in the shared IndexedDB; it would be tried first and call api.openai.com
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (() => Promise.reject(new Error("offline"))) as typeof fetch;
+  globalThis.fetch = asFetch(() => Promise.reject(new Error("offline")));
   try { await logout(); } finally { globalThis.fetch = realFetch; }
 });
 
@@ -107,7 +108,7 @@ test("Claude stream: text deltas across events and chunk boundaries are joined; 
 });
 
 test("Claude HTTP errors: 401 auth, 403 auth, 429 limit, 529 and 500 transient, 400 bad", async () => {
-  const kinds: [number, string, string, string][] = [
+  const kinds: [number, string, string, Kind][] = [
     [401, "authentication_error", "invalid x-api-key", "auth"], [403, "permission_error", "no access", "auth"], [429, "rate_limit_error", "This request would exceed your rate limit", "limit"],
     [529, "overloaded_error", "Overloaded", "transient"], [500, "api_error", "Internal server error", "transient"], [400, "invalid_request_error", "model: not found", "bad"],
   ];

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { aheadLabel, hiddenAhead, newOwner, nextReader, readerImage } from "../src/reader";
+import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingDirection, readingOrder, sourceKind, type Box, type Page } from "../src/reader";
 import { queue } from "../src/queue";
 
 const doc = (links: string[], images = ["https://images.example/2.png"]) => ({
@@ -153,4 +153,54 @@ test("the 'Pre-translate ahead' limit bounds look-ahead: 0 sends nothing and sho
   expect(label(0)).toBe("");
   expect(label(1)).toBe("(1)");
   expect(label(10)).toBe("(10)");
+});
+
+test("page sources: http(s) images are fetched by URL, canvases and blob:/data: images are read as pixels, everything else is no page", () => {
+  expect(sourceKind("img", "https://cdn.example/1.png")).toBe("url");
+  expect(sourceKind("img", "http://cdn.example/1.png")).toBe("url");
+  expect(sourceKind("img", "blob:https://reader.example/0f1e")).toBe("pixels");
+  expect(sourceKind("img", "data:image/webp;base64,AAAA")).toBe("pixels");
+  expect(sourceKind("canvas", "")).toBe("pixels");
+  expect(sourceKind("img", "")).toBeUndefined();
+  expect(sourceKind("img", "javascript:alert(1)")).toBeUndefined();
+  expect(sourceKind("video", "https://cdn.example/1.mp4")).toBeUndefined();
+});
+
+// page boxes of a 538 x 765 page at the given left/top
+const box = (left: number, top = 0): Box => ({ left, top, right: left + 538, bottom: top + 765 });
+const at = (...lefts: number[]): Page<number>[] => lefts.map((left, el) => ({ el, box: box(left) }));
+const view = { width: 1280, height: 900 };
+
+test("reading direction comes from where the next page lies: leftward is right-to-left whatever `dir` says, a column is down", () => {
+  expect(readingDirection([box(96), box(-634), box(-1172)])).toBe("rtl");
+  expect(readingDirection([box(96), box(634), box(1172)])).toBe("ltr");
+  expect(readingDirection([0, 800, 1600].map((top) => box(0, top)))).toBe("down");
+  expect(readingDirection([box(96)])).toBe("down"); // a lone page: the strip default
+  expect(readingDirection([box(0, 0), box(0, 780), box(-538, 780), box(0, 1560)])).toBe("down"); // a stray sideways step does not outvote the column
+  expect(readingDirection([box(1364), box(634), box(96), box(-634), box(-1172)])).toBe("rtl"); // a spread and the pages around it
+  const thumb = { left: 16, top: 960, right: 384, bottom: 1190 }; // a differently sized image further down the document is no step of the reader's
+  expect(readingDirection([box(0), box(-538), thumb])).toBe("rtl");
+  expect(readingDirection([box(0), box(538), thumb, { ...thumb, top: 1200, bottom: 1430 }])).toBe("ltr");
+});
+
+test("reading order follows the layout direction, so nodes a viewer recycles out of order still read in order", () => {
+  const order = (pages: Page<number>[]) => readingOrder(pages).map((p) => p.el);
+  expect(order(at(1364, 634, 96, -634))).toEqual([0, 1, 2, 3]); // right-to-left in document order
+  expect(order(at(634, 96, -634, 1364))).toEqual([3, 0, 1, 2]); // a node recycled to the end of the document sorts back in front
+  expect(order(at(0, 538, 1076))).toEqual([0, 1, 2]);
+  expect(order([2, 0, 1].map((n) => ({ el: n, box: box(0, n * 800) })))).toEqual([0, 1, 2]);
+});
+
+test("pages ahead are the ones beyond the viewport in the reading direction, nearest first: leftward in a right-to-left viewer", () => {
+  // a spread on screen (634, 96); pages 0 and 1 behind it to the right, 4.. ahead to the left
+  const rtl = at(1902, 1364, 634, 96, -634, -1172, -1710, -2248);
+  expect(pagesAhead(rtl, view, 3)).toEqual([4, 5, 6]);
+  expect(pagesAhead(rtl, view, 0)).toEqual([]);
+  expect(pagesAhead(rtl, view, 10)).toEqual([4, 5, 6, 7]);
+  expect(pagesAhead(at(634, 96, -634, 1902, 1364, -1172), view, 2)).toEqual([2, 5]); // recycled nodes: still the nearest ones on the left first
+  expect(pagesAhead(at(96, -634, -1172), view, 3)).toEqual([1, 2]); // the first page alone on screen: both others are ahead, none behind
+  expect(pagesAhead(at(96, 634, 1172, 1710, 2248), view, 2)).toEqual([3, 4]); // left-to-right: to the right
+  const strip = [0, 700, 1400, 2100, 20000].map((top, el) => ({ el, box: box(0, top) }));
+  expect(pagesAhead(strip, view, 3)).toEqual([2, 3]); // a strip: below the screen, not as far as 8 screens, none above
+  expect(pagesAhead(at(96, -634, -1172), view, 3).includes(0)).toBe(false); // the shown page is never ahead of itself
 });

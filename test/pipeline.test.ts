@@ -356,7 +356,7 @@ test("OAuth uses token grants, accepts optional callback scope and preserves cre
       if (invalid === "sub") id.sub = "different-user";
       const signed = `${encode(JSON.stringify({ alg: "RS256", kid: "fixture" }))}.${encode(JSON.stringify(id))}`;
       const signature = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(signed)));
-      if (invalid === "signature") signature[0] ^= 1;
+      if (invalid === "signature") signature[0]! ^= 1;
       return response({ ...(omitAccess ? {} : { access_token: "fixture-access" }), ...(omitRefresh ? {} : { refresh_token: "fixture-refresh" }), expires_in: 3600, scope, id_token: `${signed}.${encode(signature)}` });
     },
     "api.openai.com": (c) => {

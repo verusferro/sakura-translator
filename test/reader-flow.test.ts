@@ -160,7 +160,7 @@ test("an undecodable image fails only itself, a provider failure still fails the
 
 test("ready: a page counts once its translation returned units, for the current settings only; a failed page never does", async () => {
   const b = background();
-  const ready = (...ids: number[]) => b.send({ type: "ready", srcs: ids.map((id) => `https://images.test/${id}`) });
+  const ready = (...ids: number[]) => b.send({ type: "ready", srcs: ids.map((id) => `https://images.test/${id}`) }) as Promise<string[]>;
   b.hold("provider", 2); b.failures.add(3);
   await b.prefetch(2); await b.prefetch(3); await b.prefetch(4);
   await until(() => !!b.counts[4]?.provider);

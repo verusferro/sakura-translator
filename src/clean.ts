@@ -2,7 +2,7 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter, type Route } from "./inpaint";
-import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, interiorSpans, maskRing, paint, paintPlane, ringStats, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
+import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, interiorSpans, maskRing, outlinedLetters, paint, paintPlane, ringStats, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. */
@@ -153,6 +153,12 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     // contrast alone would take the outline and the art around it for lettering.
     let g = glyphMask(data, W, H, padded, bg, ignore);
     if (!interior) g = haloedGlyphs(data, W, H, padded, bg, ignore, g);
+    // Faces in a thick contrasting outline over busy art trace as scraps of art against any one surface (a handful of dark
+    // pixels in a column of white letters): when the faces-and-outline trace finds far more, it is the lettering.
+    if (!interior && surround.flat < 0.8) {
+      const outlined = outlinedLetters(data, W, H, padded, ignore), pixels = (t: { mask: Mask } | null) => t?.mask.m.reduce((a, v) => a + v, 0) ?? 0;
+      if (outlined && pixels(outlined) > 2 * pixels(g)) g = outlined;
+    }
     if (bubble && !interior) {
       const local = artMask(data, W, H, text, bg, ignore);
       if (g && local) {

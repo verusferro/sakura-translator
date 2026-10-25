@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { analyzeImage, isCredit, type Env, type Img } from '../src/pipeline';
 import { DEFAULTS } from '../src/settings';
+import { asFetch } from "./fetch-mock";
 
 // Abstract balloons only: no supplied story pixels or network calls.
 const fixture = (): { img: Img; env: Env; patches: number[] } => {
@@ -53,7 +54,7 @@ test('neutral repeated black balloons and short edge bubble retain IDs and separ
 test('a reply with no usable items retries once and fails explicitly before any erase', async () => {
   const realFetch = globalThis.fetch;
   let calls = 0;
-  globalThis.fetch = (async () => { calls++; return new Response(JSON.stringify({ data: { choices: [{ message: { content: '{"items":[]}' } }] } })); }) as typeof fetch;
+  globalThis.fetch = asFetch(async () => { calls++; return new Response(JSON.stringify({ data: { choices: [{ message: { content: '{"items":[]}' } }] } })); });
   try {
     const { env, img, patches } = fixture();
     await expect((await analyzeImage(env, img)).translate({ previous: [], glossary: {} })).rejects.toThrow('Translation returned no usable items');
@@ -111,7 +112,7 @@ test('validated gray caption bounds reach Unit.area instead of expanded OCR boun
   const { env } = fixture(), realFetch = globalThis.fetch;
   env.detect = async () => ({ labels: [2], boxes: [150, 80, 180, 230], scores: [.99] });
   env.ocr = async (_img, lang) => ({ text: lang === 'auto' ? 'japanese\n写真です' : '写真です', ruby: [] });
-  globalThis.fetch = (async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: 'narration', en: 'The office sent a photograph yesterday.' }] }) } }] } }))) as typeof fetch;
+  globalThis.fetch = asFetch(async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: 'narration', en: 'The office sent a photograph yesterday.' }] }) } }] } })));
   try {
     const units = await (await analyzeImage(env, { data, width, height })).translate({ previous: [], glossary: {} });
     expect(units).toHaveLength(1);
@@ -136,8 +137,8 @@ test('a same_as chain C→B→A joins all three boxes and leaves none unerased',
   for (const y of [100, 150, 200]) for (let yy = y + 8; yy < y + 22; yy++) for (let x = 140; x < 260; x++) { const p = (yy * width + x) * 4; data[p] = data[p + 1] = data[p + 2] = 0; }
   const { env, patches } = fixture();
   env.detect = async () => ({ labels: [2, 2, 2], scores: [.95, .95, .95], boxes: [130, 100, 270, 130, 130, 150, 270, 180, 130, 200, 270, 230] });
-  globalThis.fetch = (async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [
-    { id: 1, kind: 'narration', en: 'All three lines.', same_as: null }, { id: 2, kind: 'narration', en: '', same_as: 1 }, { id: 3, kind: 'narration', en: '', same_as: 2 }] }) } }] } }))) as typeof fetch;
+  globalThis.fetch = asFetch(async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [
+    { id: 1, kind: 'narration', en: 'All three lines.', same_as: null }, { id: 2, kind: 'narration', en: '', same_as: 1 }, { id: 3, kind: 'narration', en: '', same_as: 2 }] }) } }] } })));
   try {
     const a = await analyzeImage(env, { data, width, height });
     expect(a.sources).toHaveLength(3);

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { cachedModel, removeModels, type ModelFile, type Store } from "../src/models";
 import { downloadManga, escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, withMangaOcr, type Backend, type MangaStatus } from "../src/manga-ocr";
 import { normalize, DEFAULTS, modelTag } from "../src/settings";
+import { asFetch } from "./fetch-mock";
 
 const crop = (w: number, h: number, v: (x: number, y: number) => number) => {
   const data = new Uint8ClampedArray(w * h * 4);
@@ -126,7 +127,7 @@ test("cachedModel: downloads with progress, checks size and sha256, stores, then
   const file: ModelFile = { name: "t", url: "https://models.test/t.bin", size: 1000, sha256: sha(body) };
   const real = globalThis.fetch;
   let fetches = 0;
-  globalThis.fetch = (async () => { fetches++; return new Response(new ReadableStream({ start(c) { c.enqueue(body.slice(0, 400)); c.enqueue(body.slice(400)); c.close(); } })); }) as typeof fetch;
+  globalThis.fetch = asFetch(async () => { fetches++; return new Response(new ReadableStream({ start(c) { c.enqueue(body.slice(0, 400)); c.enqueue(body.slice(400)); c.close(); } })); });
   try {
     const store = mapStore(), progress: number[] = [];
     expect(await cachedModel(file, (n) => progress.push(n), store)).toEqual(body);
@@ -142,7 +143,7 @@ test("cachedModel: downloads with progress, checks size and sha256, stores, then
     await expect(cachedModel({ ...file, size: 1001 }, undefined, tampered)).rejects.toThrow(/expected 1001/);
     expect(tampered.map.size).toBe(0);
 
-    globalThis.fetch = (async () => new Response("no", { status: 503 })) as typeof fetch;
+    globalThis.fetch = asFetch(async () => new Response("no", { status: 503 }));
     await expect(cachedModel({ ...file, name: "u" }, undefined, mapStore())).rejects.toThrow(/HTTP 503/);
   } finally { globalThis.fetch = real; }
 });
@@ -152,7 +153,7 @@ test("removeModels deletes the stored files (another file stays) and a later cac
   const a: ModelFile = { name: "a", url: "https://models.test/a", size: 10, sha256: sha(body) }, b: ModelFile = { ...a, name: "b" };
   const real = globalThis.fetch;
   let fetches = 0;
-  globalThis.fetch = (async () => { fetches++; return new Response(body); }) as typeof fetch;
+  globalThis.fetch = asFetch(async () => { fetches++; return new Response(body); });
   try {
     const store = mapStore();
     await cachedModel(a, undefined, store);

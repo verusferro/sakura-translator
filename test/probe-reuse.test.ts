@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { analyzeImage, type Env } from "../src/pipeline";
 import { DEFAULTS } from "../src/settings";
+import type { Lang } from "../src/ocr";
 
 // Four text boxes: the three biggest are probed ("auto" answers `<lang>\n<text>`); only the fourth is read on its own.
 // The probe of a region whose language lost the vote (or Chinese, or a bare id) is read again.
 const boxes = [100, 100, 300, 160, 100, 200, 280, 240, 100, 280, 260, 310, 100, 350, 200, 370];
-const run = async (auto: (n: number) => string, final: string) => {
+const run = async (auto: (n: number) => string, final: Lang) => {
   const asked: string[] = [];
   let probes = 0;
   const env: Env = {

@@ -2,8 +2,10 @@
 import type { Unit } from "./pipeline";
 import type { ProviderId } from "./settings";
 
+/** A page the background cannot fetch (a canvas, a blob: image): its PNG bytes, made by the content script; `src` is then `px:` + size and hash of them. */
+export type Pixels = { png: ArrayBuffer };
 export type Msg =
-  | { type: "translate"; src: string; page: string }
+  | { type: "translate"; src: string; page: string; pixels?: Pixels }
   | { type: "prefetch"; src: string; page: string; owner: string }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; src: string }

@@ -2,19 +2,23 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
+import { balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
-import { aheadLabel, hiddenAhead, newOwner, nextReader, readerImage } from "./reader";
+import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 
+// A page of the comic: an <img>, or a <canvas> a viewer draws its pages on.
+type PageEl = HTMLImageElement | HTMLCanvasElement;
+const isCanvas = (el: PageEl): el is HTMLCanvasElement => el.localName === "canvas";
+const widthOf = (el: PageEl) => isCanvas(el) ? el.width : el.naturalWidth, heightOf = (el: PageEl) => isCanvas(el) ? el.height : el.naturalHeight;
 type State = "working" | "done" | "error";
-let state = new WeakMap<HTMLImageElement, State>();
-const layers = new Map<HTMLImageElement, HTMLDivElement>();
+let state = new WeakMap<PageEl, State>();
+const layers = new Map<PageEl, HTMLDivElement>();
 // Single-page readers swap `src` on one <img> without a URL change: state, layers and replies belong to the source they were made for.
-const sources = new WeakMap<HTMLImageElement, string>();
+const sources = new WeakMap<PageEl, string>();
 const unreadable = new Error("Reading image failed");
 // Foreground translations awaiting their reply, by image. An entry leaves when its reply is in or its image is abandoned (then the call is stale).
-const working = new Map<HTMLImageElement, { src: string }>();
-let currentPage = location.href.split("#")[0];
+const working = new Map<PageEl, { src: string }>();
+let currentPage = location.href.split("#")[0]!;
 let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
 let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, done = 0, lastError = "";
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
@@ -71,7 +75,7 @@ autoBtn.onclick = () => {
   if (lastError && !paused) {
     alert(`Translator: ${lastError}`);
     lastError = "";
-    for (const img of document.images) if (state.get(img) === "error") state.delete(img);
+    for (const img of document.querySelectorAll<PageEl>("img, canvas")) if (state.get(img) === "error") state.delete(img);
   } else setPaused(!paused);
   paint();
 };
@@ -267,8 +271,9 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
   const placed = items.map(({ u, region, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
     const at = atIn(region);
     // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
-    // and caption boxes (one lettering style) barely vary. The lobes of a balloon take the size of the one that fits least.
-    const size = Math.min(...(group.get(i) ?? [i]).map((j) => { const o = items[j]!; return o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }));
+    // and caption boxes (one lettering style) barely vary. The lobes of a balloon share a size (typeset.ts `sharedSizes`).
+    const members = group.get(i) ?? [i];
+    const size = sharedSizes(members.map((j) => { const o = items[j]!; return o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud)); }))[members.indexOf(i)]!;
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
     const lay = u.chat ? fit : narrowDialogue ? (size < fit.size ? at(size) ?? fit : fit) : settle(at, size, tall || shared ? 9000 : undefined) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
@@ -337,7 +342,7 @@ function lettering(layer: HTMLDivElement) {
 // ponytail: a shift that changes neither the document's height nor an image's size waits for the 1 s tick.
 const spot = new WeakMap<HTMLDivElement, string>();
 function place() {
-  const moved: [HTMLImageElement, HTMLDivElement, [x: number, y: number, w: number, h: number]][] = [];
+  const moved: [PageEl, HTMLDivElement, [x: number, y: number, w: number, h: number]][] = [];
   for (const [img, layer] of layers) {
     const at: [number, number, number, number] = [img.offsetLeft, img.offsetTop, img.offsetWidth, img.offsetHeight];
     if (spot.get(layer) !== at.join()) moved.push([img, layer, at]);
@@ -345,15 +350,15 @@ function place() {
   for (const [img, layer, [x, y, w, h]] of moved) {
     spot.set(layer, `${x},${y},${w},${h}`);
     Object.assign(layer.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` });
-    layer.style.setProperty("--u", `${w / img.naturalWidth}px`); // layout is in image pixels: resizing only rescales
+    layer.style.setProperty("--u", `${w / widthOf(img)}px`); // layout is in image pixels: resizing only rescales
   }
 }
 const resized = new ResizeObserver(place);
 
 /** The overlay of an image with all its units laid out together and none shown yet (see `show`). */
-function newLayer(img: HTMLImageElement, units: Unit[]): HTMLDivElement {
+function newLayer(img: PageEl, units: Unit[]): HTMLDivElement {
   layers.get(img)?.remove();
-  const layer = document.createElement("div"), W = img.naturalWidth, H = img.naturalHeight;
+  const layer = document.createElement("div"), W = widthOf(img), H = heightOf(img);
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
   styleFont(layer);
   layerUnits.set(layer, { units, W, H, placed: arrange(units, W, H, font).placed, shown: new Set() });
@@ -391,10 +396,75 @@ async function showInpainted(activePage: string, layer: HTMLDivElement, pending:
   return show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
 }
 
-// --- queue: every second, visible/nearby images first
+// --- pixel sources: a <canvas>, or an <img> showing a blob:/data: URL. The background has nothing to fetch for them: the page is encoded to a PNG here and
+// sent along, and its id is its size and a hash of those bytes (a reload gives the same page a new blob URL, but the same id: a cache hit).
+// A canvas is never given a context by us (that could block the viewer's own later getContext): its pixels leave through toBlob/toDataURL, which
+// this script may call on a canvas the page tainted, while drawing it onto a copy and reading the copy back (getImageData) is refused.
+type Pixel = { sig: string; id: string; png?: ArrayBuffer; at: number };
+const seen = new WeakMap<PageEl, Pixel>();
+const thumb = document.createElement("canvas");
+thumb.width = 64; thumb.height = 96;
+const blankThumb = thumb.toDataURL();
+/** The whole page as PNG bytes. */
+async function pngOf(el: PageEl): Promise<ArrayBuffer | undefined> {
+  try {
+    let from = el as HTMLCanvasElement;
+    if (!isCanvas(el)) {
+      from = document.createElement("canvas");
+      from.width = el.naturalWidth; from.height = el.naturalHeight;
+      from.getContext("2d")!.drawImage(el, 0, 0);
+    }
+    const encoded = Promise.withResolvers<Blob | null>();
+    from.toBlob(encoded.resolve, "image/png");
+    return await (await encoded.promise)?.arrayBuffer();
+  } catch { return undefined; }
+}
+function pixelId(png: ArrayBuffer, width: number, height: number) {
+  const words = new Uint32Array(png, 0, png.byteLength >> 2), tail = new Uint8Array(png, words.length * 4);
+  let a = 0x811c9dc5, b = 0x9e3779b9;
+  for (let i = 0; i < words.length; i++) { a = Math.imul(a ^ words[i]!, 0x01000193); b = Math.imul(b + words[i]! | 0, 0x85ebca6b) ^ (b >>> 15); }
+  for (const v of tail) { a = Math.imul(a ^ v, 0x01000193); b = Math.imul(b + v | 0, 0x85ebca6b) ^ (b >>> 15); }
+  return `px:${width}x${height}:${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`;
+}
+/** A cheap stand-in for the pixels, to notice a page changing without encoding all of it every second: an <img>'s src, a 64x96 thumbnail of a canvas. "" = nothing to translate yet (not loaded, not drawn: transparent). */
+function sigOf(el: PageEl): string {
+  if (!isCanvas(el)) return el.complete && el.naturalWidth ? el.currentSrc || el.src : "";
+  if (!el.width || !el.height) return "";
+  try {
+    const cx = thumb.getContext("2d")!;
+    cx.clearRect(0, 0, 64, 96);
+    cx.drawImage(el, 0, 0, 64, 96);
+    const url = thumb.toDataURL();
+    return url === blankThumb ? "" : `${el.width}x${el.height}:${url}`;
+  } catch { return ""; }
+}
+/**
+ * The id of a pixel source, "" while it has nothing to translate or is still being encoded (the encoding finishes within a few tens of ms and nudges the
+ * tick). The signature is checked at most every 400 ms; the page is encoded again only when it changed, and a changed page has no id until then.
+ */
+function pixelSrc(el: PageEl): string {
+  const known = seen.get(el), now = performance.now();
+  if (known && now - known.at < 400) return known.id;
+  const sig = sigOf(el);
+  if (known?.sig === sig) { known.at = now; return known.id; }
+  const entry: Pixel = { sig, id: "", at: now };
+  seen.set(el, entry);
+  if (sig) void pngOf(el).then((png) => {
+    if (!png || seen.get(el) !== entry) return; // unreadable (stays no page), or changed meanwhile
+    entry.png = png;
+    entry.id = pixelId(png, widthOf(el), heightOf(el));
+    nudge();
+  });
+  return "";
+}
 // `img.src` follows the attribute at once, `currentSrc` only after the browser has picked a candidate: an in-place swap is seen immediately.
 // With srcset or <picture> the candidate actually shown (currentSrc) stays authoritative.
-const srcOf = (img: HTMLImageElement) => (img.srcset || img.parentElement?.localName === "picture" ? img.currentSrc : "") || img.src || img.currentSrc || img.dataset.src || "";
+const srcOf = (el: PageEl): string => {
+  if (isCanvas(el)) return pixelSrc(el);
+  const src = (el.srcset || el.parentElement?.localName === "picture" ? el.currentSrc : "") || el.src || el.currentSrc || el.dataset.src || "";
+  return sourceKind("img", src) === "pixels" ? pixelSrc(el) : src;
+};
+// --- queue: every second, visible/nearby images first
 // Sources that loaded narrower than any comic page (spinners, placeholders): never sent, and a swap to one keeps the page's job (the same src may come back).
 const small = new Set<string>();
 let readerFetch: AbortController | undefined, readerAttempt = "", readerOwner = "";
@@ -433,10 +503,7 @@ async function sendUpcoming() {
 /** The reader's image on screen: the first rendered, reader-sized, loaded image in view. */
 function shownReader() {
   const vw = document.documentElement.clientWidth;
-  return [...document.images].find((img) => {
-    const { top, bottom } = img.getBoundingClientRect();
-    return img.clientWidth >= Math.min(400, vw * 0.6) && img.naturalWidth >= 400 && bottom > 0 && top < innerHeight;
-  });
+  return [...document.images].find((img) => img.clientWidth >= Math.min(400, vw * 0.6) && img.naturalWidth >= 400 && onScreen(img.getBoundingClientRect()));
 }
 // Pages a single-page reader keeps loaded but hidden (see hiddenAhead) take the same speculative path as linked pages. They need no fetch, so
 // this runs on every tick while the visible page still works. Images may still be loading and such readers keep one URL: nothing is latched,
@@ -461,8 +528,8 @@ async function refreshAhead() {
   try {
     let target = 0, ready = 0, srcs: string[] = [];
     if (auto && !paused && !document.hidden && !lastError) {
-      const below = stripAhead();
-      if (below.length) { target = below.length; ready = below.filter((img) => layers.has(img)).length; }
+      const below = readingAhead();
+      if (below.length) { target = below.length; ready = below.filter((el) => layers.has(el)).length; }
       else if (nextReader(document, currentPage)) { srcs = chain.slice(0, lookahead); target = Math.min(chainTarget, lookahead); }
       else { const shown = shownReader(); if (shown) target = (srcs = hiddenAhead(shown, document.images, lookahead).map(srcOf)).length; }
       const key = srcs.join("\n");
@@ -511,56 +578,53 @@ async function pretranslateReader() {
 addEventListener("pagehide", stopReader);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopReader(); });
 /** Reading-sized and not a known placeholder: what the translator takes for a comic page. Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least ~600 px wide. */
-function pageSized(img: HTMLImageElement) {
-  const src = srcOf(img);
-  return /^https?:/.test(src) && !small.has(src) && img.clientWidth >= Math.min(400, document.documentElement.clientWidth * 0.6) && !(img.naturalWidth && img.naturalWidth < 400);
+function pageSized(el: PageEl) {
+  const w = widthOf(el);
+  if (el.clientWidth < Math.min(400, document.documentElement.clientWidth * 0.6) || (w && w < 400)) return false; // cheap checks first: a canvas is read only once it is page-sized
+  const src = srcOf(el);
+  return /^(?:https?:|px:)/.test(src) && !small.has(src);
 }
-/** Strips: the reading-sized images below the screen, within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
-function stripAhead() {
-  return [...document.images]
-    .filter((img) => pageSized(img) && state.get(img) !== "error" && img.getBoundingClientRect().top >= innerHeight && img.getBoundingClientRect().top < innerHeight * 8)
-    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
-    .slice(0, lookahead);
+const onScreen = ({ left, top, right, bottom }: Box) => right > 0 && left < document.documentElement.clientWidth && bottom > 0 && top < innerHeight;
+const pagesOnPage = () => [...document.querySelectorAll<PageEl>("img, canvas")].filter(pageSized).map((el) => ({ el, box: el.getBoundingClientRect() }));
+/** The pages not yet reached: below the screen, or past its side in the reading direction (left, in a right-to-left viewer; see pagesAhead), within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
+function readingAhead() {
+  return pagesAhead(pagesOnPage().filter((p) => state.get(p.el) !== "error"), { width: document.documentElement.clientWidth, height: innerHeight }, lookahead);
 }
 function candidates() {
-  const ahead = new Set(stripAhead());
-  return [...document.images]
-    .filter((img) => {
-      if ((state.has(img) && sources.get(img) === srcOf(img)) || !pageSized(img)) return false;
-      const { top, bottom } = img.getBoundingClientRect();
-      return (bottom > 0 && top < innerHeight) || ahead.has(img);
-    })
-    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  const ahead = new Set(readingAhead());
+  return readingOrder(pagesOnPage()).filter(({ el, box }) => !(state.has(el) && sources.get(el) === srcOf(el)) && (onScreen(box) || ahead.has(el))).map((p) => p.el);
 }
 /** The image no longer shows what its translation was asked for: free its slot and tell the background to drop work not yet started. */
-function abandon(img: HTMLImageElement) {
+function abandon(img: PageEl) {
   const flight = working.get(img);
   if (!flight) return;
   working.delete(img);
   void browser.runtime.sendMessage({ type: "abandon", src: flight.src }).catch(() => undefined);
   paint();
 }
-async function work(img: HTMLImageElement) {
+async function work(img: PageEl) {
   const page = location.href, activePage = currentPage, activeErrorKey = errorKey, src = srcOf(img);
+  const png = src.startsWith("px:") ? seen.get(img)?.png : undefined; // set together with the id
+  if (src.startsWith("px:") && !png) return;
   const flight = { src }, stale = () => currentPage !== activePage || working.get(img) !== flight || srcOf(img) !== src; // a placeholder on screen: this reply is not for it
   sources.set(img, src);
   working.set(img, flight);
   state.set(img, "working");
-  img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
+  if (!isCanvas(img)) img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
   paint();
   try {
     const ready = (async () => {
-      if (!img.complete) {
+      if (!isCanvas(img) && !img.complete) {
         const loaded = Promise.withResolvers<void>();
         img.addEventListener("load", () => loaded.resolve(), { once: true });
         img.addEventListener("error", () => loaded.reject(unreadable), { once: true });
         await loaded.promise;
       }
-      if (!img.naturalWidth) throw unreadable;
+      if (!widthOf(img)) throw unreadable;
       await loadFonts(font);
     })();
     void ready.catch(() => undefined); // a translation error need not wait for image readiness
-    const translation = browser.runtime.sendMessage({ type: "translate", src, page });
+    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }) });
     if (!candidates().length) void pretranslateReader();
     const r = (await translation) as TranslateReply;
     if (stale()) return;
@@ -616,7 +680,7 @@ function sync() {
   for (const [img, layer] of layers) if (sources.get(img) !== srcOf(img) || !img.isConnected) { resized.unobserve(img); layer.remove(); layers.delete(img); }
 }
 function tick() {
-  const page = location.href.split("#")[0];
+  const page = location.href.split("#")[0]!;
   if (page !== currentPage) {
     stopReader();
     for (const img of working.keys()) abandon(img);
@@ -652,7 +716,7 @@ setInterval(tick, 1000);
 let nudged = false;
 const nudge = () => { if (!nudged) { nudged = true; setTimeout(() => { nudged = false; tick(); }, 50); } };
 new MutationObserver((muts) => {
-  const imgs = muts.some((m) => m.type === "childList" ? [...m.addedNodes].some((n) => n.nodeName === "IMG" || (n as Element).querySelector?.("img")) : (m.target as Element).localName === "img");
+  const imgs = muts.some((m) => m.type === "childList" ? [...m.addedNodes].some((n) => n.nodeName === "IMG" || n.nodeName === "CANVAS" || (n as Element).querySelector?.("img, canvas")) : /^(?:img|canvas)$/.test((m.target as Element).localName));
   if (!imgs) return;
   sync();
   nudge();

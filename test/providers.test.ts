@@ -3,6 +3,7 @@ import "fake-indexeddb/auto";
 import { logout } from "../src/chatgpt";
 import { complete } from "../src/providers";
 import { DEFAULTS, OPENROUTER_FREE, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
+import { asFetch } from "./fetch-mock";
 
 // Deterministic timelines of `complete()` against a scripted provider. Nothing waits for real: setTimeout and
 // AbortSignal.timeout (the 60 s request limit, native, so fake timers cannot reach it) run on a virtual clock in
@@ -11,7 +12,7 @@ if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: 
 
 beforeAll(async () => {
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (() => Promise.reject(new Error("offline"))) as typeof fetch;
+  globalThis.fetch = asFetch(() => Promise.reject(new Error("offline")));
   try { await logout(); } finally { globalThis.fetch = realFetch; } // a ChatGPT sign-in left by another test file would be tried between ClinePass and OpenRouter
 });
 

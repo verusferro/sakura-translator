@@ -8,8 +8,9 @@ export type Box = { x1: number; y1: number; x2: number; y2: number };
 /** Pixels of the image rectangle at (x, y), w × h: m[(py - y) * w + px - x] is 1 where set. */
 export type Mask = { x: number; y: number; w: number; h: number; m: Uint8Array };
 /** A traced lettering. `ink`: the colour for English (the pen: the extreme end of thin strokes' antialiasing ramp). `base`: the
- * commonest ink colour, which every tracing decision uses, so how the English is coloured never changes what is erased. */
-export type Traced = { ink: Rgb; lineH: number; mask: Mask; base?: Rgb };
+ * commonest ink colour, which every tracing decision uses, so how the English is coloured never changes what is erased.
+ * `faces`: for outlined lettering, the letter faces alone (`mask` also holds their outline). */
+export type Traced = { ink: Rgb; lineH: number; mask: Mask; base?: Rgb; faces?: Mask };
 
 const dist = (p: Pixels, i: number, c: Rgb) => Math.abs(p[i]! - c[0]) + Math.abs(p[i + 1]! - c[1]) + Math.abs(p[i + 2]! - c[2]);
 const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1] ?? 0;
@@ -284,6 +285,98 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
     return { ...g, mask: m };
   }
   return first;
+}
+
+/**
+ * Lettering drawn as a plain face inside a thick contrasting outline (white letters in a black outline, or the reverse) over
+ * busy art, where there is no surface to compare with: the faces are the connected pieces of the light (or dark) tone, not
+ * touching the box's edge, a few px thick (hairlines and big areas are art), whose surround 2-4 px out is the opposite tone
+ * (the outline; art lines and panes have no such ring). Returns the faces plus their outline (the opposite tone within the
+ * outline's own measured thickness), or null when fewer than a handful of face pixels qualify. Tried for both polarities;
+ * the larger wins.
+ */
+export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = []): Traced | null {
+  const x1 = Math.max(0, b.x1 - 6), y1 = Math.max(0, b.y1 - 6), x2 = Math.min(w, b.x2 + 6), y2 = Math.min(h, b.y2 + 6), bw = x2 - x1, bh = y2 - y1;
+  if (bw < 8 || bh < 8) return null;
+  const lum = new Uint8Array(bw * bh);
+  for (let p = 0; p < lum.length; p++) { const i = ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4; lum[p] = luma(px[i]!, px[i + 1]!, px[i + 2]!); }
+  const shortSide = Math.min(b.x2 - b.x1, b.y2 - b.y1);
+  let best: { faces: Uint8Array; halo: Uint8Array; n: number; light: boolean } | null = null;
+  for (const light of [true, false]) {
+    const face = (v: number) => (light ? v > 170 : v < 85), ring = (v: number) => (light ? v < 85 : v > 170);
+    const label = new Int32Array(bw * bh), faces = new Uint8Array(bw * bh);
+    let total = 0;
+    for (let s0 = 0; s0 < lum.length; s0++) {
+      if (label[s0] || !face(lum[s0]!)) continue;
+      const comp = [s0];
+      label[s0] = 1;
+      let cx1 = bw, cy1 = bh, cx2 = 0, cy2 = 0, edge = 0, border = false;
+      for (let i = 0; i < comp.length; i++) {
+        const p = comp[i]!, x = p % bw, y = (p - x) / bw;
+        cx1 = Math.min(cx1, x); cx2 = Math.max(cx2, x); cy1 = Math.min(cy1, y); cy2 = Math.max(cy2, y);
+        if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1) border = true;
+        let open = false;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= bw || ny >= bh || !face(lum[ny * bw + nx]!)) { open = true; continue; }
+          if (!label[ny * bw + nx]) { label[ny * bw + nx] = 1; comp.push(ny * bw + nx); }
+        }
+        if (open) edge++;
+      }
+      // stroke width of the piece: twice area over perimeter
+      const stroke = (2 * comp.length) / Math.max(1, edge);
+      if (border || stroke < 2.5 || stroke > 0.3 * shortSide || comp.length < 12) continue;
+      const inComp = new Set(comp);
+      let dark = 0, seen = 0;
+      for (let y = Math.max(0, cy1 - 4); y <= Math.min(bh - 1, cy2 + 4); y++)
+        for (let x = Math.max(0, cx1 - 4); x <= Math.min(bw - 1, cx2 + 4); x++) {
+          const p = y * bw + x;
+          if (inComp.has(p)) continue;
+          // Chebyshev distance 2..4 from the piece: its own outline, not the antialiasing next to it
+          let d = 5;
+          for (let r = 1; r <= 4 && d === 5; r++) for (let dy = -r; dy <= r && d === 5; dy++) for (let dx = -r; dx <= r; dx++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+            const nx = x + dx, ny = y + dy;
+            if (nx >= 0 && ny >= 0 && nx < bw && ny < bh && inComp.has(ny * bw + nx)) { d = r; break; }
+          }
+          if (d < 2 || d > 4) continue;
+          seen++;
+          if (ring(lum[p]!)) dark++;
+        }
+      if (seen && dark >= 0.75 * seen) { for (const p of comp) faces[p] = 1; total += comp.length; }
+    }
+    if (total >= 24 && (!best || total > best.n)) best = { faces, halo: new Uint8Array(0), n: total, light };
+  }
+  if (!best) return null;
+  const { faces, light } = best, ring = (v: number) => (light ? v < 140 : v > 115);
+  // the outline's thickness: how far the opposite tone runs out from the faces' edge (runs that end within 12 px; a run into a
+  // black band of the art never ends)
+  const runs: number[] = [];
+  for (let p = 0; p < faces.length; p++) {
+    if (!faces[p]) continue;
+    const x = p % bw, y = (p - x) / bw;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= bw || ny >= bh || faces[ny * bw + nx]) continue;
+      let r = 0;
+      while (r < 12) { const qx = x + dx * (r + 1), qy = y + dy * (r + 1); if (qx < 0 || qy < 0 || qx >= bw || qy >= bh || !ring(lum[qy * bw + qx]!)) break; r++; }
+      if (r < 12) runs.push(r);
+    }
+  }
+  const thick = Math.max(2, median(runs));
+  const mask = new Uint8Array(bw * bh);
+  let s: Mask = { x: x1, y: y1, w: bw, h: bh, m: faces };
+  mask.set(faces);
+  for (let step = 0; step < thick + 1; step++) {
+    const grown = dilate(s, 1).m;
+    for (let p = 0; p < grown.length; p++) if (grown[p] && !s.m[p] && !ring(lum[p]!)) grown[p] = 0;
+    s = { ...s, m: grown };
+  }
+  for (let p = 0; p < mask.length; p++) if (s.m[p] && !inAny(x1 + (p % bw), y1 + ((p / bw) | 0), ignore)) mask[p] = 1;
+  const at = (p: number) => ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4, idx: number[] = [];
+  for (let p = 0; p < faces.length; p++) if (faces[p]) idx.push(at(p));
+  const ink: Rgb = [median(idx.map((i) => px[i]!)), median(idx.map((i) => px[i + 1]!)), median(idx.map((i) => px[i + 2]!))];
+  return { ink, lineH: lineHeight(faces, bw, bh) || b.y2 - b.y1, mask: { x: x1, y: y1, w: bw, h: bh, m: mask }, faces: { x: x1, y: y1, w: bw, h: bh, m: faces } };
 }
 
 /** Line height from the row projection of a w × h mask: each run of inked rows is one text line. A row counts as a

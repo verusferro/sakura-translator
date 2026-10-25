@@ -177,7 +177,7 @@ test("caption layout bounds require a closed flat rectangle, not OCR bounds, unb
       expect(area!.x1).toBeLessThan(text.x1);
       expect(area!.x2).toBeGreaterThan(text.x2);
       const out = cleaner({ data, width: w, height: h }, { bubbles: [], texts: [text], ignore: [], log: () => {} }).plan({ text, free: true }).out;
-      expect(out.area).toEqual(area);
+      expect(out.area).toEqual(area!);
       expect(out.box).not.toEqual(area); // layout discovery must not enlarge the erasure patch
     } else expect(area).toBeNull();
   }
@@ -391,4 +391,22 @@ test("flecks of a bubble's outline just past the fill are left alone, not sent t
     if (!blob) { expect(calls).toBe(0); for (let y = 62; y < 135; y += 6) expect(px(35, y)).toBe(0); } // flecks stay, the net never runs
     else expect(px(37, 142)).toBe(255); // the blob is repainted
   }
+});
+
+test("white letters in a thick black outline over busy art are traced as faces plus outline, not as scraps of the art", async () => {
+  const w = 220, h = 320, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+  for (let y = 0; y < h; y += 12) rect(0, y, w, y + 1, 0); // art: a grid of 11 px white panes,
+  for (let x = 0; x < w; x += 12) rect(x, 0, x + 1, h, 0);
+  rect(0, 100, w, 140, 0); // and a black band
+  const faces: [number, number, number, number][] = [[100, 40, 108, 90], [100, 100, 108, 150], [100, 160, 124, 168], [100, 200, 108, 260]]; // 8 px strokes
+  for (const [x1, y1, x2, y2] of faces) rect(x1 - 4, y1 - 4, x2 + 4, y2 + 4, 0); // 4 px outline
+  for (const [x1, y1, x2, y2] of faces) rect(x1, y1, x2, y2, 255);
+  const text = { x1: 88, y1: 30, x2: 136, y2: 272 }, before = data.slice(), trace: Mask[] = [];
+  const result = await clean({ data, width: w, height: h }, [{ text, free: true }], { bubbles: [], texts: [text], ignore: [], log: () => {}, trace, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(128) } });
+  expect(await result.finished).toEqual([true]);
+  const m = trace.at(-1)!, set = (x: number, y: number) => x >= m.x && y >= m.y && x < m.x + m.w && y < m.y + m.h && m.m[(y - m.y) * m.w + x - m.x] === 1;
+  for (const [x1, y1, x2, y2] of faces) { expect(set((x1 + x2) >> 1, (y1 + y2) >> 1)).toBe(true); expect(set(x1 - 3, (y1 + y2) >> 1)).toBe(true); } // face and outline
+  expect(result.cleaned[0]!.fg).toEqual([255, 255, 255]); // the pen is the white face
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (x < 70 || x > 160 || y < 20 || y > 285) expect(data[(y * w + x) * 4]).toBe(before[(y * w + x) * 4]!); // the art far from the lettering is untouched
 });

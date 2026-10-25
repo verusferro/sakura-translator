@@ -7,6 +7,7 @@ import type { Store } from "../src/models";
 import { extractSeg } from "../src/seg";
 import { unfix } from "../src/lama";
 import type { Mask } from "../src/pixels";
+import { asFetch } from "./fetch-mock";
 
 // ---- a tiny protobuf encoder for synthetic ONNX graphs ----
 const varint = (n: number) => { const o: number[] = []; for (; n > 127; n = Math.floor(n / 128)) o.push((n % 128) | 128); o.push(n); return o; };
@@ -270,13 +271,13 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
   let clock = 0;
   const written: unknown[] = [], status = createEraseStatus((v) => written.push(structuredClone(v)), () => (clock += 100)); // 100 ms per call: progress is throttled to every 3rd
   try {
-    globalThis.fetch = (async () => chunks(bytes)) as typeof fetch;
+    globalThis.fetch = asFetch(async () => chunks(bytes));
     await ensureModel(f, status.lama, store);
     expect(written.map((w) => (w as { state: string }).state)).toEqual(["downloading", "ready"]);
     expect(written[0]).toEqual({ state: "downloading", done: 750, total: 1000 }); // the 250 and 500 ticks fell inside the 250 ms window
     // already stored (a restart with the switch on): ready at once, no download
     written.length = 0;
-    globalThis.fetch = (async () => { throw new Error("must not download"); }) as typeof fetch;
+    globalThis.fetch = asFetch(async () => { throw new Error("must not download"); });
     await ensureModel(f, status.lama, store);
     expect(written).toEqual([{ state: "ready" }]);
     // the text-mask model is its own line next to LaMa's state
@@ -286,7 +287,7 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
     expect(written.at(-1)).toEqual({ state: "ready", text: { state: "ready" } });
     // a failed (wrong hash) download: error, nothing stored, rejects
     kv.clear(); written.length = 0; clock += 10_000;
-    globalThis.fetch = (async () => chunks(new Uint8Array(1000).fill(4))) as typeof fetch;
+    globalThis.fetch = asFetch(async () => chunks(new Uint8Array(1000).fill(4)));
     await expect(ensureModel(f, status.lama, store)).rejects.toThrow(/sha256/);
     expect(written.at(-1)).toEqual({ state: "error", error: expect.stringContaining("sha256"), text: { state: "ready" } });
     expect(kv.size).toBe(0);

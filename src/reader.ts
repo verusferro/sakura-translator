@@ -61,5 +61,45 @@ export function hiddenAhead(shown: HTMLImageElement, images: Iterable<HTMLImageE
   }
   return ahead;
 }
+
+/** Where a page element's pixels come from: `url` = an http(s) <img> the background fetches; `pixels` = a <canvas> or a blob:/data: <img>, whose pixels only the page can read. */
+export function sourceKind(tag: string, src: string): "url" | "pixels" | undefined {
+  if (tag === "canvas") return "pixels";
+  if (tag !== "img") return;
+  return /^https?:/.test(src) ? "url" : /^(?:blob|data):/.test(src) ? "pixels" : undefined;
+}
+
+export type Box = { left: number; top: number; right: number; bottom: number };
+export type Page<T> = { el: T; box: Box };
+export type Direction = "rtl" | "ltr" | "down";
+/**
+ * Which way reading runs through page boxes given in document order: the commonest step from one page to the next (sideways to the left,
+ * to the right, or down). Right-to-left viewers lay their pages out leftward whatever `dir` says (it is `ltr` on all of their ancestors).
+ * Only steps between pages of one size count (sideways: width and height, down: width): a thumbnail or banner elsewhere on the page is
+ * no step of the reader's. A tie between sideways and down goes sideways: a strip has many down steps, a viewer never has a column of stray ones.
+ */
+export function readingDirection(boxes: Box[]): Direction {
+  const n = { rtl: 0, ltr: 0, down: 0 }, w = (b: Box) => b.right - b.left, h = (b: Box) => b.bottom - b.top;
+  for (let i = 1; i < boxes.length; i++) {
+    const a = boxes[i - 1]!, b = boxes[i]!, dx = b.left - a.left, dy = b.top - a.top;
+    if (Math.abs(w(a) - w(b)) > 2) continue;
+    if (Math.abs(dx) > Math.abs(dy)) { if (Math.abs(h(a) - h(b)) <= 2) n[dx < 0 ? "rtl" : "ltr"]++; } else if (dy > 0) n.down++;
+  }
+  return n.rtl > n.ltr && n.rtl >= n.down ? "rtl" : n.ltr > n.rtl && n.ltr >= n.down ? "ltr" : "down";
+}
+/** Pages (document order in) in reading order: along the detected direction, so a viewer that recycles nodes out of order still reads in order. */
+export function readingOrder<T>(pages: Page<T>[]): Page<T>[] {
+  const dir = readingDirection(pages.map((p) => p.box));
+  return pages.toSorted((a, b) => dir === "rtl" ? b.box.left - a.box.left : dir === "ltr" ? a.box.left - b.box.left : a.box.top - b.box.top);
+}
+/**
+ * Pages the reader has not reached yet: wholly beyond the viewport in the reading direction (below, or to the left in a right-to-left
+ * viewer), within `screens` viewport sizes of it, nearest first, at most `limit`. Pages behind the reader are never ahead.
+ */
+export function pagesAhead<T>(pages: Page<T>[], view: { width: number; height: number }, limit: number, screens = 8): T[] {
+  const dir = readingDirection(pages.map((p) => p.box));
+  const beyond = ({ left, top, right }: Box) => dir === "rtl" ? right <= 0 && -right < view.width * screens : dir === "ltr" ? left >= view.width && left < view.width * screens : top >= view.height && top < view.height * screens;
+  return readingOrder(pages).filter((p) => beyond(p.box)).slice(0, limit).map((p) => p.el);
+}
 /** The pill's look-ahead part: `(ready)` pages ahead already have a translation reply; no page ahead (target 0), no bracket. */
 export const aheadLabel = (ready: number, target: number) => (target ? `(${ready})` : "");

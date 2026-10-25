@@ -307,6 +307,14 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
   return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, Math.max(min, cut.size * keep), cut.size) ?? cut;
 }
 
+/**
+ * One size for the lobes of a balloon so they read as one lettering, given what each lobe takes on its own. The shared size
+ * is the smallest one's, but a lobe with room is never cut below `ratio` times it: a tight lobe (a long word, a narrow neck)
+ * must not shrink its roomy sibling to a fraction of its own height. 1.2: the lobes of the book's peanut balloons fit at
+ * 1.2 to 1.4 times each other, and at 1.2 they still read as one lettering, while the roomy lobe regains most of its size.
+ */
+export const sharedSizes = (own: number[], ratio = 1.2): number[] => own.map((s) => Math.min(s, ratio * Math.min(...own)));
+
 /** The layout near `size`: a slightly smaller size can break into much better lines (a one-word middle line at the
  * larger one), so every step down is charged (`stepCost` per 100% of size) and the cheapest total wins. */
 export function settle(at: (size: number) => Layout | null, size: number, stepCost = 3500): Layout | null {

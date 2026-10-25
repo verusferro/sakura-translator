@@ -4,7 +4,7 @@
 // 1.1–3 s network round trip.
 import * as ort from "onnxruntime-web/wasm";
 import { exclusive } from "./ort-wasm";
-import type { Box } from "./pixels";
+import { outlinedLetters, type Box } from "./pixels";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
 /** `text`: lines joined with \n (with `"auto"`: the language id, then optionally \n and the text). `ruby`: the boxes, in
@@ -197,6 +197,19 @@ const cut = (s: Rgba, x1: number, y1: number, x2: number, y2: number): Rgba => {
   for (let y = 0; y < h; y++) d.set(s.d.subarray(((y1 + y) * s.w + x1) * 4, ((y1 + y) * s.w + x2) * 4), y * w * 4);
   return { d, w, h };
 };
+/** The faces of outlined lettering (see `outlinedLetters`: light letters in a thick dark outline, or the reverse, over busy art) drawn
+ * black on white, the rest of the crop blank; undefined when the crop has no such lettering. */
+function outlinedFaces(s: Rgba): Rgba | undefined {
+  const faces = outlinedLetters(s.d, s.w, s.h, { x1: 0, y1: 0, x2: s.w, y2: s.h })?.faces;
+  if (!faces) return undefined;
+  const d = new Uint8ClampedArray(s.w * s.h * 4).fill(255);
+  for (let p = 0; p < faces.m.length; p++) {
+    if (!faces.m[p]) continue;
+    const i = ((faces.y + ((p / faces.w) | 0)) * s.w + faces.x + (p % faces.w)) * 4;
+    d[i] = d[i + 1] = d[i + 2] = 0;
+  }
+  return { d, w: s.w, h: s.h };
+}
 // rotate so that direction `a` (radians, y down) becomes horizontal; canvas grows to fit, edges clamp
 function level(s: Rgba, a: number): Rgba {
   const c = Math.cos(a), n = Math.sin(a), w = Math.ceil(s.w * Math.abs(c) + s.h * Math.abs(n)), h = Math.ceil(s.w * Math.abs(n) + s.h * Math.abs(c));
@@ -626,15 +639,30 @@ export function createOcr(base: string) {
   /** CJK reading of the crop. Columns that lean (see `columnTilt`) are read stood upright as well, and the more confident reading
    * wins: a leaning column's boxes stagger and its cells take in the neighbouring glyphs (a narration box set at an angle read
    * as nothing), while a lean that isn't there reads worse upright. `levelled`: the crop was already levelled for its slant. */
-  async function readLeaning(img: Rgba, rows: Row[], boxes: Row, lang: Lang, scale: number, stat: Stat | undefined, levelled: boolean): Promise<OcrResult> {
+  async function readLeaning(img: Rgba, rows: Row[], boxes: Row, lang: Lang, scale: number, stat: Stat | undefined, levelled: boolean, clean = true): Promise<OcrResult> {
     const own: Stat = { sum: 0, n: 0 }, flat = await readRows(img, rows, boxes, lang, own), lean = levelled ? 0 : columnTilt(img, boxes);
     let won = flat, kept = own;
     if (lean) {
       const lv = level(img, lean), [lrows, , lboxes] = await lines(lv, scale), s: Stat = { sum: 0, n: 0 }, r = await readRows(lv, lrows, lboxes, lang, s);
       if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => unlevel(b, img, lv, lean)) }; kept = s; }
     }
+    if (clean) {
+      const again = await cleanRead(img, lang, scale, levelled, kept);
+      if (again) { won = again.r; kept = again.stat; }
+    }
     if (stat) { stat.sum += kept.sum; stat.n += kept.n; if (kept.min !== undefined) stat.min = Math.min(stat.min ?? 1, kept.min); }
     return won;
+  }
+
+  /** Outlined lettering (light faces in a thick dark outline, or the reverse, over busy art) that reads as garbage (`kept`: the
+   * reading's confidence, under 0.6 on average) is read again from the faces alone, drawn dark on white: the binarized art
+   * around them is what the first reading choked on. The faces' reading replaces it when it is the more confident one. */
+  async function cleanRead(img: Rgba, lang: Lang, scale: number, levelled: boolean, kept: Stat): Promise<{ r: OcrResult; stat: Stat } | undefined> {
+    if (kept.n && kept.sum / kept.n >= 0.6) return undefined;
+    const faces = outlinedFaces(img);
+    if (!faces) return undefined;
+    const [rows, , boxes] = await lines(faces, scale), s: Stat = { sum: 0, n: 0 }, r = await readLeaning(faces, rows, boxes, lang, scale, s, levelled, false);
+    return s.sum > kept.sum && s.sum / Math.max(1, s.n) >= 0.55 ? { r, stat: s } : undefined;
   }
 
   /** Text of one crop (RGBA), lines joined with \n. Each row is recognized as one strip (words of a row come back as
@@ -740,18 +768,25 @@ export function createOcr(base: string) {
     let [rows, slant, boxes] = await lines(img, scale);
     if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
     const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; vertical?: true }>;
-    let redo: (() => Promise<{ r: OcrResult; stat: Stat } | undefined>) | undefined;
+    let redo: (() => Promise<{ r: OcrResult; stat: Stat } | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
-      const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, Math.abs(slant) > 0.05) : await readRows(img, rows, boxes, lang, stat);
-      if (model === "cjk") redo = rowsRead.get(r);
+      const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, Math.abs(slant) > 0.05, false) : await readRows(img, rows, boxes, lang, stat);
+      if (model === "cjk") { redo = rowsRead.get(r); cjkStat = stat; }
       reads[model] = { ...r, score: stat.sum, min: stat.min };
     }
-    const lang = pickLang(reads);
+    let lang = pickLang(reads), cleaned: { r: OcrResult; stat: Stat } | undefined;
+    // the faces-only reading (see `cleanRead`) is tried when the CJK reading is the one that could win: its lettering may be what
+    // made the crop read as nothing, so the language is decided again with it
+    if (lang === "" || lang === "japanese") {
+      cleaned = await cleanRead(img, "japanese", scale, Math.abs(slant) > 0.05, cjkStat);
+      if (cleaned) { reads.cjk = { ...cleaned.r, score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
+    }
     const back = (r: OcrResult): OcrResult => img === source ? r : { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) };
     if (!lang && scale === 1) return back(await script(img, 0.5));
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [] };
-    const r = reads[lang === "japanese" ? "cjk" : lang], again = lang === "japanese" ? await redo?.() : undefined, text = again?.r ?? r;
+    const r = reads[lang === "japanese" ? "cjk" : lang];
+    const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, text = again?.r ?? r;
     return back({ text: `${lang}\n${text.text}`, ruby: text.ruby, ...(lang === "japanese" && text.vertical ? { vertical: true as const } : {}), ...(lang === "japanese" && text.weak ? { weak: true as const } : {}) });
   }
 
