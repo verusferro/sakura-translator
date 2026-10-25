@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bubbleInterior, flatCaption, glyphMask, maskRing, paint, paintPlane, rubyInk, smoothSurface } from "../src/pixels";
+import { bubbleInterior, flatCaption, glyphMask, interiorSpans, maskRing, paint, paintPlane, rubyInk, smoothSurface } from "../src/pixels";
 import type { Mask } from "../src/pixels";
 import { inpaint } from "../src/inpaint";
 import { clean, cleaner, haloMask, patchPixels } from "../src/clean";
@@ -409,4 +409,41 @@ test("white letters in a thick black outline over busy art are traced as faces p
   for (const [x1, y1, x2, y2] of faces) { expect(set((x1 + x2) >> 1, (y1 + y2) >> 1)).toBe(true); expect(set(x1 - 3, (y1 + y2) >> 1)).toBe(true); } // face and outline
   expect(result.cleaned[0]!.fg).toEqual([255, 255, 255]); // the pen is the white face
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (x < 70 || x > 160 || y < 20 || y > 285) expect(data[(y * w + x) * 4]).toBe(before[(y * w + x) * 4]!); // the art far from the lettering is untouched
+});
+
+test("a closed bubble whose paper is not one flat colour gives its shape for layout only, flat paper gives the fill", () => {
+  const w = 192, h = 160, bubble = { x1: 20, y1: 20, x2: 172, y2: 140 }, text = { x1: 50, y1: 50, x2: 140, y2: 110 };
+  const make = (shade: boolean) => {
+    const data = new Uint8Array(w * h * 4).fill(255);
+    for (let y = 20; y < 140; y++) for (let x = 20; x < 172; x++) {
+      const edge = x < 23 || x >= 169 || y < 23 || y >= 137;
+      // a faint top-to-bottom gradient (253 to 230 down the paper): within the flood tolerance, far above the flatness test
+      const v = edge ? 0 : shade ? 253 - Math.floor((y - 23) / 5) : 253;
+      for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v;
+    }
+    for (let x = 60; x < 125; x += 15) for (let y = 60; y < 80; y++) for (let dx = 0; dx < 5; dx++) for (let c = 0; c < 3; c++) data[(y * w + x + dx) * 4 + c] = 0;
+    return data;
+  };
+  const flat = bubbleInterior(make(false), w, h, bubble, [text]);
+  expect(flat).not.toBeNull();
+  expect(flat!.shape).toBeUndefined();
+  const shaded = bubbleInterior(make(true), w, h, bubble, [text]);
+  expect(shaded).not.toBeNull();
+  expect(shaded!.shape).toBe(true);
+  // same flooded shape either way: inside the outline, glyphs included, never the outline
+  const at = (r: NonNullable<typeof shaded>, x: number, y: number) => r.mask.m[(y - r.mask.y) * r.mask.w + x - r.mask.x];
+  expect(at(shaded!, 70, 70)).toBe(1);
+  expect(at(shaded!, 21, 70)).toBe(0);
+  expect(shaded!.mask.m.reduce((a, v) => a + v, 0)).toBe(flat!.mask.m.reduce((a, v) => a + v, 0));
+  // a rectangular caption (`flatCaption`) never takes the shape fallback
+  expect(flatCaption(make(true), w, h, text)).toBeNull();
+});
+
+test("a row of a bubble's interior is one run across a speck gap, two runs across a real one", () => {
+  const w = 60, row = (gap: number) => { const m = new Uint8Array(w * 8); for (let y = 0; y < 8; y++) for (let x = 5; x < 55; x++) if (x < 25 || x >= 25 + gap) m[y * w + x] = 1; return { x: 0, y: 0, w, h: 8, m }; };
+  const clip = { x1: 0, y1: 0, x2: w, y2: 8 };
+  expect(interiorSpans(row(4), clip, 40)!.spans[0]).toEqual([5, 55]); // a glyph's antialiasing the flood left out
+  expect(interiorSpans(row(4), clip, 10)!.spans[0]).toEqual([5, 55]); // whichever side the centre is on
+  expect(interiorSpans(row(20), clip, 40)!.spans[0]).toEqual([45, 55]); // a neck between joined lobes stays a gap
+  expect(interiorSpans(row(20), clip, 10)!.spans[0]).toEqual([5, 25]);
 });

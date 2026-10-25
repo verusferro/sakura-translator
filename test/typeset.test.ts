@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Rows } from "../src/typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -281,4 +281,28 @@ test("a short text in a narrow bubble may sit closer to the outline than the 6 p
   expect(airFor(0.01, 200, 200, true)).toBe(6); // never above the floor
   expect(airFor(0.06, 200, 200, true)).toBe(12); // roomy bubbles: the share decides
   expect(airFor(0.1, 900, 900, true)).toBe(36);
+});
+
+test("size rule: fill at 0.95 of the largest fit, unless the source lettering is under 0.6 of it", () => {
+  expect(fillSize(40, 40)).toBeCloseTo(38, 6); // lettering as big as the bubble: fill it
+  expect(fillSize(40, 24)).toBeCloseTo(38, 6); // exactly 0.6: still fills
+  expect(fillSize(40, 23.9)).toBeUndefined(); // clearly small lettering keeps its whitespace
+  expect(fillSize(60, 12)).toBeUndefined();
+  expect(fillSize(40, 30, 0.9, 0.8)).toBeUndefined(); // parameters
+  // against a real layout: the filled size lays out inside the region at 94% of its height
+  const r = rectRegion(0, 0, 200, 300), text = "Please stop pushing me around like this every single day";
+  const full = largest((s) => layoutAt(text, m, r, s), 6, 80)!, size = fillSize(full.size, full.size)!;
+  const lay = layoutAt(text, m, r, size)!;
+  expect(lay.h).toBeLessThanOrEqual(300);
+  expect(size / full.size).toBeCloseTo(0.95, 6);
+});
+
+test("tighter leading (an all-caps face's cap height plus a small gap) fits more size into a box that is short for its text", () => {
+  const box = rectRegion(0, 0, 400, 140), text = "Are you trying to make me feel this miserable?!";
+  const loose = largest((s) => layoutAt(text, { ...m, lh: 1.05 }, box, s), 6, 80)!, tight = largest((s) => layoutAt(text, { ...m, lh: 0.83 }, box, s), 6, 80)!;
+  expect(tight.size).toBeGreaterThan(loose.size * 1.04);
+  expect(tight.h).toBeLessThanOrEqual(140);
+  // a width-limited stack gains nothing but shrinks in height: same size, shorter block
+  const wide = rectRegion(0, 0, 150, 600), a = largest((s) => layoutAt("Wide words here", { ...m, lh: 1.05 }, wide, s), 6, 80)!, b = largest((s) => layoutAt("Wide words here", { ...m, lh: 0.83 }, wide, s), 6, 80)!;
+  expect(b.size).toBeGreaterThanOrEqual(a.size);
 });

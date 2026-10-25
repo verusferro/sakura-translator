@@ -144,7 +144,8 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     const text = job.text;
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : matchBubble(text);
-    const interior = bubble && bubbleInterior(data, W, H, bubble, [text, ...texts.filter((t) => matchBubble(t) === bubble)], bubbles.filter((b) => b !== bubble));
+    const found = bubble && bubbleInterior(data, W, H, bubble, [text, ...texts.filter((t) => matchBubble(t) === bubble)], bubbles.filter((b) => b !== bubble));
+    const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
     if (interior) interior.mask = exclude(interior.mask, ignore); // watermark stamps inside a bubble are never painted
     const surround = ringStats(data, W, H, text, ignore);
     const bg = interior?.color ?? surround.bg;
@@ -186,6 +187,11 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     };
     const fills: [Mask, Rgb][] = [], planes: [Mask, Plane][] = [];
     let art: Mask | undefined, snap: Rgb | undefined, painted: Box | null = null, rest = g?.mask;
+    if (shape) {
+      // the paper is not flat (nothing is painted over it): its shape still says where the English goes
+      const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
+      out.interior = interiorSpans(exclude(shape.mask, ignore), clip, centre(text)[0]) ?? undefined;
+    }
     if (interior) {
       fills.push([interior.mask, interior.color]);
       painted = bounds(interior.mask);

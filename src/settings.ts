@@ -22,13 +22,17 @@ export const faceCss = (name: string, url: string) => `@font-face{font-family:${
  * the layout breaks lines for. scanlation = the look of the official English release (Blambot Anime Ace, ALL CAPS); its fallback
  * is Bubblegum Sans, the closest free (OFL) face we tested. Wild Words' lowercase letters are alternate capital glyphs, so
  * `caps` is false for it: the translation is set as written, never forced to uppercase.
+ * Leading: an all-caps face sets its lines a letterer's distance apart, its measured cap height (canvas `actualBoundingBoxAscent`
+ * of "H": Wild Words 0.82 em, Boogaloo 0.73, Patrick Hand 0.66) plus 0.17 em, so the visible lines fill the room the layout gives
+ * them; the CSS line box does not matter for ink. Official look (Anime Ace, not bundled, so unmeasured) and Comic Neue (lowercase
+ * with descenders) keep the looser 1.05 and 1.1.
  */
 export const FONTS = {
   scanlation: { label: "Official look", stack: "TLAA,TLBG,TLPH", caps: true, weight: 400, lh: 1.05 },
-  boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 1.05 },
-  patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 1.05 },
+  boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 0.9 },
+  patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 0.83 },
   comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 1.1 },
-  wildwords: { label: "Wild Words", stack: "TLWW", caps: false, weight: 400, lh: 1.05 },
+  wildwords: { label: "Wild Words", stack: "TLWW", caps: false, weight: 400, lh: 0.99 },
 } as const;
 export type FontId = keyof typeof FONTS;
 /** The fonts this build offers: Wild Words only when it is bundled (its stack has no fallback, so it can never render as lowercase Bubblegum Sans). */

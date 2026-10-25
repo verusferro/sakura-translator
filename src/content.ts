@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, largest, layoutAt, layoutChat, letteringEm, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { renameAll, type Rename } from "./glossary";
@@ -233,6 +233,8 @@ const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15
 const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
 const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
 const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? 0.09 : !isBubble(u.kind) && !u.chat ? 0.035 : 0);
+// Size rule (see `arrange`): fill the bubble at FILL of the largest fitting size, unless the source lettering is under SMALL of it
+const FILL = 0.95, SMALL = 0.6;
 function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
   // The lobes of a cloud balloon are separate units (each is erased on its own) of one speaker. Each keeps its own English,
@@ -308,7 +310,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
       fit ??= largest(at(r), 0.1, min)!; // impossible at readable size: keep all text inside the region
       return { region: r, fit };
     };
-    return { u, text, ...solve(0.7), solve, at, cap, up: 0, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
+    return { u, text, ...solve(0.7), solve, at, cap, up: 0, fill: undefined as number | undefined, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
   });
   // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
   // width-limited, so a short line in one must not blow up next to them)
@@ -320,24 +322,31 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     const again = it.solve(0.85);
     if (again.fit.size > it.fit.size) Object.assign(it, again);
   }
-  // Bubbles whose original lettering fills them fill them too: a unit may go past the whitespace limits (a block at most
-  // 75 to 80% of its region's height, the page's typical size) up to what fits the whole region and no further than the
-  // source lettering's own size. Small lettering keeps its whitespace: nothing here is below the unit's size otherwise.
+  // Size rule: a unit fills its bubble by default, at `FILL` of the largest size that fits the whole region (edge margins as
+  // laid out). Only lettering that is clearly small for its bubble (the source's size under `SMALL` of that fit) keeps the
+  // whitespace it had: the unit's own size above, raised toward the source's size where that fits (`up`).
+  // The source's size: the lettering's own glyph height, or for vertical lettering (no usable glyph height) the OCR text box
+  // (typeset.ts `letteringEm`).
   for (const it of items) {
     if (it.u.chat) continue;
     const src = it.u.src.split("\n").filter((l) => l.trim()), cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(it.u.src);
-    // vertical lettering has no usable glyph height: its size comes from the OCR text box (typeset.ts `letteringEm`)
     const orig = it.tall || it.shared ? (it.u.text && cjk ? clamp(letteringEm(it.u.text, src) * 1.4, min, W * 0.08) : 0) : it.cap;
-    if (orig > it.fit.size * 1.02) it.up = largest(it.at(it.region, true), min, Math.max(min, orig))?.size ?? 0;
+    // the unit's own fit may have hyphenated (a second pass): the largest fit is never below it. A short text in a roomy
+    // bubble stops at 1.3 times the source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px)
+    const full = largest(it.at(it.region, true), min, Math.max(min, W * 0.08)), fullSize = Math.max(full?.size ?? 0, it.fit.size);
+    const filled = fillSize(fullSize, orig, FILL, SMALL);
+    if (filled) it.fill = Math.min(filled, Math.max(1.3 * orig, it.fit.size));
+    else if (orig > it.fit.size * 1.02) it.up = largest(it.at(it.region, true), min, Math.max(min, orig))?.size ?? 0;
   }
   const placed = items.map(({ u, region, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
-    // one size per page with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it
-    // and caption boxes (one lettering style) barely vary. The lobes of a balloon share a size (typeset.ts `sharedSizes`).
+    // The lobes of a balloon share a size (typeset.ts `sharedSizes`). Units that are not filling keep one size per page
+    // with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it and caption boxes (one
+    // lettering style) barely vary.
     const members = group.get(i) ?? [i];
-    const size = sharedSizes(members.map((j) => { const o = items[j]!; return Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud))); }))[members.indexOf(i)]!;
+    const size = sharedSizes(members.map((j) => { const o = items[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud))); }))[members.indexOf(i)]!;
     const at = atIn(region, size > fit.size + 0.01);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size, tall || shared ? 9000 : undefined) ?? fit;
+    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size, tall || shared || items[i]!.fill ? 9000 : undefined) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
   });
   // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down

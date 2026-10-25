@@ -695,6 +695,9 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | 
   return interior ? bounds(interior.mask) : null;
 }
 
+/** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. */
+export type Interior = { mask: Mask; color: Rgb; shape?: true };
+
 /**
  * The flat interior of a speech bubble, to be painted over in one colour: the bubble's colour is the commonest in
  * its lettering boxes `texts` (glyphs are the minority), flooded 4-connected from them within `tol` per channel and
@@ -707,8 +710,10 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | 
  * - glyph pixels are over 35% of it, or the box barely lies inside it;
  * - channel std-dev of the flood away from edges is ≥ 10 (7 when the channels disagree): shading.
  * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
+ * Where only the flat-colour test fails (everything about the shape held), the interior comes back as `shape`: lettering may
+ * be laid out in it, nothing may be painted over it.
  */
-export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = 25): { mask: Mask; color: Rgb } | null {
+export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = 25): Interior | null {
   // An outline with gaps (dotted, sketchy, a broken corner) lets the flood out into the panel. When the flood leaked, try
   // again with the outline thickened by 1-3 more px (closing gaps up to 2×gap px wide); every check still has to pass.
   const leak = { leaked: false };
@@ -720,7 +725,7 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
   return null;
 }
 
-function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }): { mask: Mask; color: Rgb } | null {
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }): Interior | null {
   const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   if (cw < 16 || ch < 16) return null;
@@ -891,23 +896,32 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // flatness test still has to pass, so a glow around the lettering fails it)
   if (idx.length < 32) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
   const color = flatSurface(px, w, idx, bubble);
-  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : null;
+  // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise):
+  // nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
+  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
 /**
  * Where lettering may go in a flat bubble: every `step` px from the interior's first row, the horizontal run
  * [x1, x2) of `s` that holds column `cx` (else the nearest run), clipped to `clip` (a joined bubble's other lobe lies
- * outside it); [0, 0) for rows with none. Null if the interior is empty.
+ * outside it); [0, 0) for rows with none. Null if the interior is empty. Runs split by a gap of up to `bridge` px (a speck
+ * of ringing or a glyph's antialiasing the flood left out) are one run: such a gap cut a row of one bubble to its right half.
  */
-export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4): { y0: number; step: number; spans: [number, number][] } | null {
+export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4, bridge = 8): { y0: number; step: number; spans: [number, number][] } | null {
   const lo = Math.max(s.x, clip.x1) - s.x, hi = Math.min(s.x + s.w, clip.x2) - s.x;
   const rows: [number, number][] = [];
   for (let y = Math.max(s.y, clip.y1); y < Math.min(s.y + s.h, clip.y2); y += step) {
     let best: [number, number] = [0, 0], gap = Infinity;
+    const row = (y - s.y) * s.w;
     for (let x = lo; x < hi; x++) {
-      if (!s.m[(y - s.y) * s.w + x]) continue;
+      if (!s.m[row + x]) continue;
       let e = x;
-      while (e < hi && s.m[(y - s.y) * s.w + e]) e++;
+      for (;;) {
+        while (e < hi && s.m[row + e]) e++;
+        let n = e;
+        while (n < hi && n - e <= bridge && !s.m[row + n]) n++;
+        if (n < hi && n - e <= bridge && s.m[row + n]) e = n; else break;
+      }
       const d = cx >= s.x + x && cx < s.x + e ? 0 : Math.min(Math.abs(cx - (s.x + x)), Math.abs(cx - (s.x + e)));
       if (d < gap) { gap = d; best = [s.x + x, s.x + e]; }
       x = e;

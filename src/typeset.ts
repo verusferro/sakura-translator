@@ -319,6 +319,13 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
 export const sharedSizes = (own: number[], ratio = 1.2): number[] => own.map((s) => Math.min(s, ratio * Math.min(...own)));
 
 /**
+ * The size rule: a unit fills its bubble, at `fill` of the largest size that fits (`full`), unless the source lettering
+ * (`orig`, in the English size it maps to) is clearly small for the bubble, under `small` of `full`: then undefined, and
+ * the caller keeps the whitespace the original had.
+ */
+export const fillSize = (full: number, orig: number, fill = 0.95, small = 0.6): number | undefined => (orig >= small * full ? fill * full : undefined);
+
+/**
  * Breathing room (px) between lettering and a bubble's outline: `share` of the bubble's smaller side, at least 6 px and at
  * most 36. A short text in a narrow bubble (its few short lines) gets 4.5% of the widest row where that is less than 6 px:
  * a column's whole width is what such a bubble has, and 6 px each side was a fifth of a 60 px one.
