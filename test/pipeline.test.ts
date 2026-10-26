@@ -567,13 +567,14 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   expect(normalize(chosen).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
   // ClinePass settings saved under rev 2 (that model chosen after its swap) are not moved by the OpenRouter bump
   expect(normalize({ rev: 2, providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" } } }).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
-  // OpenRouter: the old default (September snapshot) moves to 1017 once; the same model chosen since, or any other, stays
+  // OpenRouter: the September snapshot (old default, removed from the menu in REV 5) moves to 1017 once; typed as a custom id since, or any other model, stays
   const orOld = { rev: 2, providers: { openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } } };
   expect(PROVIDERS.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
   expect(normalize(orOld).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
   expect(normalize({ providers: orOld.providers }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017"); // no rev: pre-REV settings
   expect(normalize(normalize(orOld)).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
-  expect(normalize({ ...orOld, rev: 3 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash");
+  expect(normalize({ ...orOld, rev: 4 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
+  expect(normalize({ ...orOld, rev: 5 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash");
   expect(normalize({ rev: 2, providers: { openrouter: { key: "or", model: "google/gemini-3.5-flash-lite" } } }).providers.openrouter.model).toBe("google/gemini-3.5-flash-lite");
   expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);

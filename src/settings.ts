@@ -47,8 +47,8 @@ export type ProviderConfig = { key: string; model: string };
  * under an older REV that still hold it move to the current default; a model chosen at or after that REV stays. Swapping a default: add
  * the old one with the new REV, bump REV, change `PROVIDERS[id].model`.
  */
-const REV = 4;
-const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 3 } };
+const REV = 5;
+const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 5 } };
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
@@ -107,7 +107,6 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash-1017", keyUrl: "https://openrouter.ai/keys",
     note: "Free uses $0 models: 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Two of its three models are NVIDIA trial endpoints that may keep and train on the page text sent; if your OpenRouter privacy settings block that, they are skipped and only dots-3 (which does not train) answers.", models: [
     ["deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017 (default, fast, cheap)"],
-    ["deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (September snapshot)"],
     ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines, ~5x DeepSeek's cost)"],
     ["google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
