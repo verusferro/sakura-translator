@@ -399,6 +399,8 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   el.style.setProperty("--s", String(lay.size));
   // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
   el.style.setProperty("color", `rgb(${u.fg})`, "important");
+  // ...and pin the glyph fill to it: Dark Reader's own rule for an inline `color: rgb(0, 0, 0) !important` sets -webkit-text-fill-color to its light text colour, which left black lettering hollow inside its dark stroke.
+  el.style.setProperty("-webkit-text-fill-color", "currentcolor", "important");
   // Foreground thickening can swallow a thin measured outline, especially a pale rim around coloured lettering.
   if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
   const shadows: string[] = [];

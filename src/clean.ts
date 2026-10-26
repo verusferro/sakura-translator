@@ -6,7 +6,7 @@ import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMas
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. */
-export type Interior = { y0: number; step: number; spans: [number, number][] };
+export type Interior = { y0: number; step: number; spans: [number, number][]; shape?: true };
 /** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it. */
 export type Job = { text: Box; free: boolean; ruby?: Box[] };
 /**
@@ -144,7 +144,11 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     const text = job.text;
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : matchBubble(text);
-    const found = bubble && bubbleInterior(data, W, H, bubble, [text, ...texts.filter((t) => matchBubble(t) === bubble)], bubbles.filter((b) => b !== bubble));
+    // A unit that joined several columns (the lobes of one balloon) has the union of their boxes as `text`: its rectangle can
+    // hold paper outside the balloon, and seeding the flood there lets it out into the panel (no validated interior). The columns seed it instead
+    // (a column may match the neighbouring lobe's box, so they are found by position, not by bubble).
+    const mine = bubble ? texts.filter((t) => matchBubble(t) === bubble) : [], columns = texts.filter((t) => overlap(t, text) >= 0.9 * area(t));
+    const found = bubble && bubbleInterior(data, W, H, bubble, columns.length > 1 ? [...columns, ...mine] : [text, ...mine], bubbles.filter((b) => b !== bubble));
     const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
     if (interior) interior.mask = exclude(interior.mask, ignore); // watermark stamps inside a bubble are never painted
     const surround = ringStats(data, W, H, text, ignore);
@@ -190,7 +194,8 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     if (shape) {
       // the paper is not flat (nothing is painted over it): its shape still says where the English goes
       const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
-      out.interior = interiorSpans(exclude(shape.mask, ignore), clip, centre(text)[0]) ?? undefined;
+      const spans = interiorSpans(exclude(shape.mask, ignore), clip, centre(text)[0]);
+      out.interior = spans ? { ...spans, shape: true } : undefined;
     }
     if (interior) {
       fills.push([interior.mask, interior.color]);

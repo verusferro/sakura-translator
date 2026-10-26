@@ -44,8 +44,8 @@ export type ProviderConfig = { key: string; model: string };
  * under an older REV that still hold it move to the current default; a model chosen at or after that REV stays. Swapping a default: add
  * the old one with the new REV, bump REV, change `PROVIDERS[id].model`.
  */
-const REV = 3;
-const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2 }, openrouter: { "deepseek/deepseek-v4.1-flash": 3 } };
+const REV = 4;
+const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 3 } };
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
@@ -83,11 +83,10 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: [["gpt-6-luna", "GPT-6 Luna (default)"], ["gpt-6-luna-fast", "GPT-6 Luna Fast"], ["gpt-6.1-sol", "GPT-6.1 Sol"]] },
   // qwen3.7-plus is the only ClinePass model found that answers without hidden reasoning (0 reasoning tokens, first text 1.6-2.5 s on a
   // 7-bubble page). deepseek-v4.1-flash ignores every reasoning-off switch tried and thinks 7-25 s (up to 77 s) before its first text;
-  // glm-5.3-flash and muse-spark refuse reasoning-off. DeepSeek stays selectable, and so does deepseek-v4-pro (reasoning-off honoured, ~1.3 s
-  // first text when warm, but 5.8-10.9 s to the first byte in 2 of 2 tries after 17 s or more of idle).
+  // glm-5.3-flash and muse-spark refuse reasoning-off. DeepSeek stays selectable. deepseek-v4-pro was removed in REV 4 (V4.1 is better in
+  // every way); a saved choice of it moves to the default.
   clinepass: { label: "ClinePass", model: "cline-pass/qwen3.7-plus", keyUrl: "https://cline.bot", models: [
     ["cline-pass/qwen3.7-plus", "Qwen 3.7 Plus (default, fast)"],
-    ["cline-pass/deepseek-v4-pro", "DeepSeek V4 Pro (more accurate, slow to start after idle)"],
     ["cline-pass/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (slow: hidden reasoning)"],
   ] },
   // Verified against the docs 2026-10-25 (no live request): Haiku 5.5 is `claude-haiku-5-5` at $0.10/$0.50 per MTok, Sonnet 5.5 `claude-sonnet-5-5` at $2/$10.

@@ -706,7 +706,8 @@ export type Interior = { mask: Mask; color: Rgb; shape?: true };
  * too; glyphs touching the outline stay (they're joined to the outside), and so does the outline. Null, and the
  * caller inpaints the glyphs instead, unless the interior is plainly one flat colour in a closed outline:
  * - the flood leaks far past the box (outline gap) or fills a sliver of it;
- * - a much looser flood (±70) finds a lot more: a gradient, screentone or soft edge, not a crisp outline;
+ * - a much looser flood (±70) finds a lot more: a gradient, screentone or soft edge, not a crisp outline (unless that flood got
+ *   out past the box: a hatched or dotted outline, which leaves only the `shape`, see below);
  * - glyph pixels are over 35% of it, or the box barely lies inside it;
  * - channel std-dev of the flood away from edges is ≥ 10 (7 when the channels disagree): shading.
  * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
@@ -722,10 +723,15 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
     const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak);
     if (found || !leak.leaked) return found;
   }
+  // Still no interior, only because the loose flood found much more: see `soft` in `flatInterior`.
+  for (let gap = 1; gap <= 4; gap++) {
+    const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, true);
+    if (found) return found;
+  }
   return null;
 }
 
-function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }): Interior | null {
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false): Interior | null {
   const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   if (cw < 16 || ch < 16) return null;
@@ -858,7 +864,16 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     const x = p % cw, y = (p - x) / cw;
     if (rectangle || hit(bx, x, y) || os.some((o) => hit(o, x, y))) { loose += looseShut[p]!; area += shut[p]!; }
   }
-  if (loose > area * 1.2) { if (leak) leak.leaked = true; return null; }
+  // The extra is not shading when the loose flood got out past the box: an oval with a soft, hatched or dotted outline lets it
+  // over the panel through the corners of the detector box, while the strict one stays shut. Every other check still has to
+  // pass, but such an outline says nothing about the paper, so the interior is `shape` only (never painted).
+  let soft = false;
+  if (loose > area * 1.2) {
+    let out = 0;
+    for (let p = 0; p < n; p++) { const x = p % cw, y = (p - x) / cw; if (looseShut[p] && !hit(bx, x, y) && !os.some((o) => hit(o, x, y))) out++; }
+    if (!allowSoft || rectangle || out <= (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1)) * 0.12) { if (leak) leak.leaked = true; return null; }
+    soft = true;
+  }
   // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
   // is a gap in the outline, and the panel outside would be painted (with the outline's faint stretches, closed in
   // between, painted over too)
@@ -898,7 +913,7 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   const color = flatSurface(px, w, idx, bubble);
   // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise):
   // nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
-  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
+  return color && !soft ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
 /**

@@ -8,6 +8,8 @@ export type Glossary = { glossary: Record<string, string>; pinned: Pins };
 export type Rename = [from: string, to: string];
 
 export const LIMITS = { entries: 300, term: 80, english: 200 } as const;
+/** Earlier source lines a series context keeps (`Context.previous`) vs. the last ones the model is sent. A glossary name must be written twice (pipeline.ts `attested`); the kept history is that evidence, so a name recurring every few dozen pages is still seen twice. ponytail: a flat cap; a name recurring less often than this many lines apart never enters the glossary. */
+export const HISTORY = 1000, SENT_LINES = 40;
 export const glossaryKey = (series: string) => `gloss:${series}`;
 export const isGlossaryKey = (key: string) => key.startsWith("gloss:");
 
@@ -55,7 +57,7 @@ export function applyEdit(g: Glossary, entries: [string, string][]): Rename[] {
     g.glossary[term] = english;
     if (before[term] === english) continue;
     g.pinned[term] = english;
-    const from = before[term] === undefined ? "" : spellingOf(before[term]), to = spellingOf(english);
+    const from = before[term] === undefined ? term : spellingOf(before[term]), to = spellingOf(english); // a new row may be a wrong English spelling to fix on screen
     if (from && to && from !== to) renames.push([from, to]);
   }
   return renames;
@@ -71,9 +73,16 @@ export function migrate(existing: Glossary | undefined, old: Record<string, stri
 }
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** `from` → `to` where `from` stands as a whole word (a letter or digit on either side blocks it: "Gong Gi" is not in "Gong Gill"); spaces match any whitespace. */
+/**
+ * `from` → `to` where `from` stands as a whole word (a letter or digit on either side blocks it: "Gong Gi" is not in "Gong Gill"), any case;
+ * spaces in `from` match any whitespace. A match that starts with a capital gets a capitalised `to`.
+ */
 export function renameWord(text: string, from: string, to: string): string {
   const pattern = from.trim().split(/\s+/).map(escape).join("\\s+");
-  return pattern ? text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${pattern}(?![\\p{L}\\p{N}_])`, "gu"), () => to) : text;
+  return pattern ? text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${pattern}(?![\\p{L}\\p{N}_])`, "giu"), (m) => /^\p{Lu}/u.test(m) ? to.replace(/^\p{L}/u, (c) => c.toUpperCase()) : to) : text;
 }
 export const renameAll = (text: string, renames: Rename[]) => renames.reduce((t, [from, to]) => renameWord(t, from, to), text);
+
+/** Every user-pinned entry is also a fix for the English: its term, if the model wrote it that way, becomes the pinned spelling. */
+export const pinnedFixes = (pinned: Pins | undefined): Rename[] =>
+  Object.entries(pinned ?? {}).flatMap(([term, v]): Rename[] => typeof v === "string" && spellingOf(v) && spellingOf(v) !== term ? [[term, spellingOf(v)]] : []);

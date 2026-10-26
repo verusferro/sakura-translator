@@ -57,7 +57,7 @@ export function glossaryUi(onSaved: (renames: Rename[]) => void) {
 
   const list = el("div", { class: "tl-gl-list" }), msg = el("p", { class: "tl-gl-msg" });
   msg.setAttribute("role", "status");
-  const term = el("input", { type: "text", placeholder: "Original name" }), english = el("input", { type: "text", placeholder: "English" });
+  const term = el("input", { type: "text", placeholder: "Original name or wrong English" }), english = el("input", { type: "text", placeholder: "English" });
   for (const i of [term, english]) { i.autocomplete = "off"; i.autocapitalize = "off"; i.spellcheck = false; }
   term.maxLength = 80; english.maxLength = 200;
   const add = el("button", { type: "button", textContent: "Add" }), save = el("button", { type: "button", class: "tl-primary", textContent: "Save" }), close = el("button", { type: "button", textContent: "Close" });

@@ -118,7 +118,8 @@ export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.
 }
 
 /** A measured interior, as `spanRegion` takes it: see `Interior` in clean.ts. */
-export type Rows = { y0: number; step: number; spans: [number, number][] };
+/** `shape`: kept for layout only (the paper is not flat, see `bubbleInterior`); the erase never painted it. */
+export type Rows = { y0: number; step: number; spans: [number, number][]; shape?: true };
 const spanAt = (r: Rows, y: number): [number, number] | null => { const s = r.spans[Math.floor((y - r.y0) / r.step)]; return s && s[1] > s[0] ? s : null; };
 const flatArea = (r: Rows) => r.spans.reduce((n, [l, x]) => n + Math.max(0, x - l), 0) * r.step;
 
@@ -155,6 +156,8 @@ export function balloons(rows: (Rows | undefined)[], share = 0.1): number[][] {
  * detector boxes of the lobes do. Every shared pixel goes to the interior whose centroid is nearest, so the parts are
  * disjoint (no line of one unit can touch a line of another) and each unit keeps the lobe its own lettering sits in. A
  * span is one run: a row keeps the longest run its unit owns, and a unit that would keep nothing keeps its whole interior.
+ * A flat interior outranks a layout-only `shape` one: where they overlap the pixels stay with the flat one, whose English
+ * was laid out there before the other lobe had a measured interior at all.
  */
 export function splitRows(list: Rows[]): Rows[] {
   const seeds = list.map((r) => {
@@ -163,12 +166,14 @@ export function splitRows(list: Rows[]): Rows[] {
     return [sx / w, sy / w] as const;
   });
   const dist = (j: number, x: number, y: number) => (x + 0.5 - seeds[j]![0]) ** 2 + (y - seeds[j]![1]) ** 2;
+  // an interior measured as flat (the erase's own) outranks one kept for layout only: the shared pixels are the flat one's
+  const rank = (j: number) => (list[j]!.shape ? 0 : 1);
   return list.map((r, k) => {
     const spans = r.spans.map(([l, x], i): [number, number] => {
       const y = r.y0 + (i + 0.5) * r.step, rivals = list.flatMap((o, j) => { const s = j === k ? null : spanAt(o, y); return s ? [{ j, s }] : []; });
       let best: [number, number] = [0, 0], from = -1;
       for (let px = l; px <= x && x > l; px++) {
-        const own = px < x && rivals.every(({ j, s }) => px < s[0] || px >= s[1] || dist(k, px, y) < dist(j, px, y) || (dist(k, px, y) === dist(j, px, y) && k < j));
+        const own = px < x && rivals.every(({ j, s }) => px < s[0] || px >= s[1] || rank(k) > rank(j) || (rank(k) === rank(j) && (dist(k, px, y) < dist(j, px, y) || (dist(k, px, y) === dist(j, px, y) && k < j))));
         if (own) { if (from < 0) from = px; } else if (from >= 0) { if (px - from > best[1] - best[0]) best = [from, px]; from = -1; }
       }
       return best;

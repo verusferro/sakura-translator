@@ -2,7 +2,7 @@
 import "./ext";
 import type { Msg, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
 import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
-import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, mergeGlossary, migrate, type Glossary, type Rename } from "./glossary";
+import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, migrate, pinnedFixes, renameAll, type Glossary, type Rename } from "./glossary";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 52; // default OCR reads 力 next to kanji instead of カ: older cached pages hold the misread.
+const CACHE_VERSION = 53; // erase start from text columns, layout-only soft-outline interiors, longer name history: older cached pages hold stale erases and layouts.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -233,8 +233,8 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
         job.story.lang = a.lang;
         if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
         // translated again: this page's own lines are already in the story (they are not history for themselves, and not added twice)
-        const previous = (job.again ? ctx.previous.filter((s) => !a.sources.includes(s)) : ctx.previous).slice(-40);
-        if (!job.again) ctx.previous = [...ctx.previous, ...a.sources].slice(-40);
+        const previous = (job.again ? ctx.previous.filter((s) => !a.sources.includes(s)) : ctx.previous).slice(-HISTORY);
+        if (!job.again) ctx.previous = [...ctx.previous, ...a.sources].slice(-HISTORY);
         // Record only this page's provider writes, never the whole speculative context (which later pages also edit).
         const glossary = new Proxy(ctx.glossary, { set(target, name, value: string) {
           if (typeof name === "string") job.story.glossary[name] = value;
@@ -364,7 +364,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       const previous = owner.contexts.get(ctxKey), joined = job;
       owner.contexts.set(ctxKey, job.sources.then(async (lines) => {
         const ctx = previous ? await previous : structuredClone(await contextOf(ctxKey, gKey));
-        ctx.previous = [...ctx.previous, ...lines.filter((s) => !ctx.previous.includes(s))].slice(-40);
+        ctx.previous = [...ctx.previous, ...lines.filter((s) => !ctx.previous.includes(s))].slice(-HISTORY);
         if (joined.story.lang) ctx.lang = joined.story.lang;
         return ctx;
       }));
@@ -380,7 +380,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       const lines = await job.sources;
       const ctx = await contextOf(ctxKey, gKey), fresh = lines.filter((s) => !ctx.previous.includes(s));
       if (fresh.length || (job.story.lang && ctx.lang !== job.story.lang)) {
-        ctx.previous = [...ctx.previous, ...fresh].slice(-40);
+        ctx.previous = [...ctx.previous, ...fresh].slice(-HISTORY);
         if (job.story.lang) ctx.lang = job.story.lang;
         await saveContext(ctxKey, gKey, ctx);
       }
@@ -393,7 +393,9 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       mergeGlossary(ctx, job.story.glossary);
       await saveContext(ctxKey, gKey, ctx);
     }
-    return reply;
+    if (!("units" in reply)) return reply;
+    const fixes = pinnedFixes((await glossaryOf(gKey)).pinned); // the user's pinned spellings also correct the English; cached rows and `reply` stay as they are
+    return fixes.length ? { ...reply, units: reply.units.map((u) => ({ ...u, en: renameAll(u.en, fixes) })) } : reply;
     async function run(entry: Translation): Promise<TranslateReply> {
       const context = () => {
         const current = contextOf(ctxKey, gKey);
@@ -407,7 +409,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         entry.sourceReady((hit as Unit[]).map((u) => u.src));
         if (owner) await analyses(async () => {
           const ctx = await context(), fresh = (hit as Unit[]).map((u) => u.src).filter((s) => !ctx.previous.includes(s));
-          ctx.previous = [...ctx.previous, ...fresh].slice(-40);
+          ctx.previous = [...ctx.previous, ...fresh].slice(-HISTORY);
           mergeGlossary(ctx, entry.story.glossary);
           if (entry.story.lang) ctx.lang = entry.story.lang;
         }, () => !entry.foreground, () => entry.cancelled);

@@ -91,6 +91,15 @@ test("shared balloon lobes group transitively, but neighbouring interiors stay s
   expect(balloons([rows(0, 0), rows(0, 100), rows(100, 200)])).toEqual([[0], [1], [2]]);
 });
 
+test("a flat interior keeps the pixels it shares with a layout-only shape, whichever lobe is nearer", () => {
+  const rows = (l: number, r: number, shape?: true): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 5 }, () => [l, r]), ...(shape && { shape }) });
+  const flat = rows(0, 100), soft = rows(70, 170, true);
+  const [pf, ps] = splitRows([flat, soft]);
+  expect(pf!.spans.every(([l, r]) => l === 0 && r === 100)).toBe(true); // the midline would have cut it at 85
+  expect(ps!.spans.every(([l, r]) => l === 100 && r === 170)).toBe(true);
+  expect(splitRows([soft, flat]).map((r) => r.spans[0])).toEqual([[100, 170], [0, 100]]); // not a matter of order
+});
+
 test("lobes of one balloon split their shared pixels at the midline between their centres, and keep what is their own", () => {
   const rows = (l: number, r: number, y0 = 0): Rows => ({ y0, step: 4, spans: Array.from({ length: 5 }, () => [l, r]) });
   const a = rows(0, 100), b = rows(70, 170), before = JSON.stringify([a, b]);

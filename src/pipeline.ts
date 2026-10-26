@@ -9,7 +9,7 @@ import type { LetterStyle } from "./style";
 import { complete } from "./providers";
 import type { Settings } from "./settings";
 import type { Lang, OcrResult } from "./ocr";
-import { isPinned, type Pins } from "./glossary";
+import { isPinned, SENT_LINES, type Pins } from "./glossary";
 
 export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 /** Story so far for the translator: original-language lines of earlier pages (available as soon as they are read, so
@@ -196,12 +196,18 @@ const runsOf = (parts: Part[]) => {
 };
 /**
  * A new glossary name is believed only when it is written in two separate source blocks (this page's non-chat text plus
- * the earlier pages' lines). One garbled occurrence is how invented names entered the series glossary and then biased
- * every later page; a real name recurs, and the translator proposes it again once it is in `previous`.
+ * every earlier line kept in `previous`: HISTORY lines, though the model is sent only SENT_LINES). One garbled occurrence
+ * is how invented names entered the series glossary and then biased every later page; a real name recurs, and the
+ * translator proposes it again on the page where it does. A key may carry a title or suffix in another script around the
+ * name (女帝ヴェグナリア): when the whole key is not written twice, its longest single-script run (3+ characters) is
+ * tried, since the same name is often written bare elsewhere.
  */
 const attested = (key: string, previous: string[], parts: Part[]) => {
   const flat = (s: string) => s.toLowerCase().replace(/\s+/g, ""), k = flat(key);
-  return !!k && [...previous, ...parts.filter((p) => p.kind !== "chat").map((p) => p.src)].filter((s) => flat(s).includes(k)).length >= 2;
+  const blocks = [...previous, ...parts.filter((p) => p.kind !== "chat").map((p) => p.src)].map(flat);
+  const twice = (s: string) => blocks.filter((b) => b.includes(s)).length >= 2;
+  const core = k.match(/[\p{Script=Katakana}ー]+|\p{Script=Hiragana}+|\p{Script=Han}+|\p{Script=Hangul}+|[\p{Script=Latin}\p{N}]+/gu)?.reduce((a, b) => (b.length > a.length ? b : a), "");
+  return !!k && (twice(k) || (!!core && core.length >= 3 && twice(core)));
 };
 
 async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = []): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
@@ -231,7 +237,7 @@ async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] =
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
   const run = runsOf(parts);
-  const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-40), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })), ...(redo.length ? { redo } : {}) });
+  const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-SENT_LINES), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src, ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
   const out = await complete(env.settings, system, user, json, env.log, env.temperature);
   return { items: (out.items ?? []) as TlItem[], glossary_add: (out.glossary_add ?? {}) as Record<string, string> };

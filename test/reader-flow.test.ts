@@ -133,6 +133,13 @@ test("three future pages overlap providers, retain chronological context, and re
   await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 5);
 });
 
+// The model is sent the last 40 lines (pipeline.ts); the context keeps many more so a name seen again 20 pages later is attested (pipeline.ts `attested`).
+test("the series context keeps more earlier lines than the model is sent", async () => {
+  const b = background();
+  for (let id = 1; id <= 45; id++) expect("units" in await b.translate(id)).toBe(true);
+  expect(b.previous[45]).toHaveLength(44);
+});
+
 test("failed inpainting is not cached as a completed translation and a later attempt can recover", async () => {
   const b = background();
   b.patchFailures.add(7);
@@ -481,12 +488,21 @@ test("glossary editing: checked in the background, the series comes from the tab
     expect(await b.send({ type: "glossary-save", entries: entries as never }, page)).toEqual({ error: expect.any(String) });
   expect(await b.send({ type: "glossary-save", entries: [{ src: "a", en: "b" }] })).toEqual({ error: expect.stringContaining("No web page") });
   expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Ta Na; female", X: "Ex" }); // nothing invalid was saved
-  expect(await b.send({ type: "glossary-save", entries: [{ src: "田", en: "Tana; female" }, { src: "新", en: "Shin" }] }, page)).toEqual({ renames: [["Ta Na", "Tana"]] });
+  expect(await b.send({ type: "glossary-save", entries: [{ src: "田", en: "Tana; female" }, { src: "新", en: "Shin" }] }, page)).toEqual({ renames: [["Ta Na", "Tana"], ["新", "Shin"]] });
   expect(b.data[SERIES]).toEqual({ glossary: { 田: "Tana; female", 新: "Shin" }, pinned: { 田: "Tana; female", 新: "Shin", X: null } });
   b.glossaryAdds[1] = { 田: "Wrong", X: "Back", 山: "Yama" };
   await b.translate(1);
   expect(b.glossSeen[1]).toEqual({ 田: "Tana; female", 新: "Shin", 山: "Yama" }); // the fix stays, the deleted name stays gone, a new name is still learned
   expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Tana; female", 新: "Shin", 山: "Yama" });
+  // a pinned wrong English spelling also fixes the English of fresh and cached replies, while the cached row keeps what the model wrote
+  expect(await b.send({ type: "glossary-save", entries: [{ src: "vegunaria", en: "vignaria" }] }, page)).toEqual({ renames: [["vegunaria", "vignaria"]] });
+  b.replyEn[2] = "Vegunaria met vegunaria";
+  const en = (r: TranslateReply) => "units" in r && r.units[0]!.en, row = () => Object.entries(b.data).find(([k]) => /^tl\d+:/.test(k) && k.endsWith("/2"))?.[1] as { en: string }[] | undefined;
+  expect(en(await b.translate(2))).toBe("Vignaria met vignaria");
+  await until(() => row() !== undefined);
+  expect(row()![0]!.en).toBe("Vegunaria met vegunaria");
+  expect(en(await b.translate(2))).toBe("Vignaria met vignaria"); // reload: from the cache, no new call
+  expect(b.counts[2]!.provider).toBe(1);
   b.data.settings = { rev: 2 };
   expect(await get(page)).toEqual({ error: expect.stringContaining("off") });
   expect(await b.send({ type: "glossary-save", entries: [] }, page)).toEqual({ error: expect.stringContaining("off") });

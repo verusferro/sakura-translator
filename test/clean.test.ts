@@ -447,3 +447,37 @@ test("a row of a bubble's interior is one run across a speck gap, two runs acros
   expect(interiorSpans(row(20), clip, 40)!.spans[0]).toEqual([45, 55]); // a neck between joined lobes stays a gap
   expect(interiorSpans(row(20), clip, 10)!.spans[0]).toEqual([5, 25]);
 });
+
+test("a unit joining the columns of an L-shaped balloon is filled inside its outline: the union of its columns reaches the panel outside, which must not seed the flood", async () => {
+  const w = 220, h = 240, data = new Uint8ClampedArray(w * h * 4).fill(250); // near-white panel round the balloon
+  const set = (x: number, y: number, v: number) => { for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) set(x, y, v); };
+  rect(30, 20, 110, 200, 0); rect(100, 20, 180, 110, 0); // a tall lobe with a short one at its top right: outline 3 px
+  rect(33, 23, 107, 197, 255); rect(97, 23, 177, 107, 255);
+  const columns = [{ x1: 50, y1: 60, x2: 90, y2: 180 }, { x1: 130, y1: 40, x2: 165, y2: 100 }];
+  for (const c of columns) for (let y = c.y1; y < c.y2; y += 20) rect(c.x1, y, c.x2 - 10, y + 5, 0);
+  const text = { x1: 50, y1: 40, x2: 165, y2: 180 }; // the corner of this box (150, 150) lies outside the balloon
+  const before = data.slice();
+  const result = await clean({ data, width: w, height: h }, [{ text, free: false }], { bubbles: [{ x1: 30, y1: 20, x2: 180, y2: 200 }], texts: columns, ignore: [], log: () => {} });
+  expect(await result.finished).toEqual([true]);
+  expect(result.cleaned[0]!.interior).toBeDefined();
+  const px = (x: number, y: number) => data[(y * w + x) * 4]!;
+  expect(px(70, 61)).toBe(255); // lettering erased
+  expect(px(150, 150)).toBe(before[(150 * w + 150) * 4]!); // the panel outside is not painted
+});
+
+test("a bubble with a soft outline is kept as a layout-only shape: the loose flood leaks through the box corners, which is not shading", () => {
+  const w = 192, h = 160, data = new Uint8Array(w * h * 4).fill(255);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const d = ((x - 96) / 70) ** 2 + ((y - 80) / 55) ** 2;
+    const v = d <= 1 ? 255 : d <= 1.14 ? 200 : 215; // paper, a hatched edge ((±55) closes the strict flood only), panel
+    for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v;
+  }
+  for (let x = 60; x < 125; x += 15) for (let y = 60; y < 80; y++) for (let dx = 0; dx < 5; dx++) for (let c = 0; c < 3; c++) data[(y * w + x + dx) * 4 + c] = 0;
+  const found = bubbleInterior(data, w, h, { x1: 26, y1: 25, x2: 166, y2: 135 }, [{ x1: 50, y1: 50, x2: 140, y2: 90 }]);
+  expect(found).not.toBeNull();
+  expect(found!.shape).toBe(true); // nothing may be painted over it
+  const at = (x: number, y: number) => found!.mask.m[(y - found!.mask.y) * found!.mask.w + x - found!.mask.x];
+  expect(at(96, 100)).toBe(1);
+  expect(at(30, 28)).toBe(0); // a corner of the detector box, panel outside the oval
+});

@@ -748,6 +748,17 @@ test("glossary names need two separate source occurrences, or to be known alread
   const known: Context = { previous: [], glossary: { "박철수": "Park" } };
   await run({ "박철수": "Park Cheol-su", "constructor": "x" }, known, "안녕");
   expect(known.glossary).toEqual({ "박철수": "Park Cheol-su" });
+  // a name that recurs every few dozen pages: its first sighting is long out of the 40 lines the model is sent, but still in the kept history
+  const far: Context = { previous: ["박철수는 어디?", ...Array.from({ length: 99 }, (_, i) => `다른 줄 ${i}`)], glossary: {} };
+  await run({ "박철수": "Park Cheol-su" }, far);
+  expect(far.glossary).toEqual({ "박철수": "Park Cheol-su" });
+  // the model keys the name with a title in another script (女帝ヴェグナリア); the name was written bare on an earlier page
+  const titled: Context = { previous: ["ヴェグナリア指名"], glossary: {} };
+  await run({ "女帝ヴェグナリア": "Empress Vegnaria; female" }, titled, "女帝ヴェグナリアです");
+  expect(titled.glossary).toEqual({ "女帝ヴェグナリア": "Empress Vegnaria; female" });
+  const lone: Context = { previous: ["ヴェグナリア指名"], glossary: {} };
+  await run({ "女帝ヴェグナリア": "x", "女帝さま": "y" }, lone, "女帝さまです"); // the title alone (2 characters, and not a name run) never counts
+  expect(lone.glossary).toEqual({});
 });
 
 // A free vertical CJK column is one detector box that already spans its whole column. Growing it by rows (the step for

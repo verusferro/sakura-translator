@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, isPinned, LIMITS, mergeGlossary, migrate, renameAll, renameWord, spellingOf, type Glossary } from "../src/glossary";
+import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, isPinned, LIMITS, mergeGlossary, migrate, pinnedFixes, renameAll, renameWord, spellingOf, type Glossary } from "../src/glossary";
 
 const g = (glossary: Record<string, string>, pinned: Glossary["pinned"] = {}): Glossary => ({ glossary, pinned });
 
@@ -24,9 +24,9 @@ test("saving the edited list pins changes and additions, tombstones deletions an
   const renames = applyEdit(gl, [["田", "Tana; female"], ["山", "Yama"], ["新", "Shin"]]);
   expect(gl.glossary).toEqual({ 田: "Tana; female", 山: "Yama", 新: "Shin" });
   expect(gl.pinned).toEqual({ 田: "Tana; female", 新: "Shin", 川: null }); // 山 untouched: not pinned
-  expect(renames).toEqual([["Ta Na", "Tana"]]);
+  expect(renames).toEqual([["Ta Na", "Tana"], ["新", "Shin"]]); // a new row is also a fix for English text of that name
   // re-adding a deleted term lifts its tombstone, and an edit that only changes the notes after ";" renames nothing
-  expect(applyEdit(gl, [["田", "Tana; she/her"], ["川", "Kawa"]])).toEqual([]);
+  expect(applyEdit(gl, [["田", "Tana; she/her"], ["川", "Kawa"]])).toEqual([["川", "Kawa"]]);
   expect(gl.pinned["川"]).toBe("Kawa");
   expect(gl.pinned["山"]).toBeNull();
   expect(spellingOf(" Tana ; female")).toBe("Tana");
@@ -58,4 +58,11 @@ test("migration merges old ctx glossaries, oldest first, without overwriting the
   const out = migrate(g({ C: "mine", A: "pinned A" }, { A: "pinned A", B: null }), [{ A: "v1", B: "v1", D: "v1" }, { A: "v2", D: "v2", E: "v2" }]);
   expect(out).toEqual({ glossary: { A: "pinned A", D: "v2", E: "v2", C: "mine" }, pinned: { A: "pinned A", B: null } });
   expect(migrate(undefined, [{ A: "x" }])).toEqual({ glossary: { A: "x" }, pinned: {} });
+});
+
+test("a pinned wrong English spelling fixes the English: the term as typed, any case, capital kept, whole words only", () => {
+  const fixes = pinnedFixes({ vegunaria: "vignaria; female", 田: "Tana", Mina: "Mina", 川: null });
+  expect(fixes).toEqual([["vegunaria", "vignaria"], ["田", "Tana"]]); // Mina → Mina and the tombstone are no fixes
+  expect(renameAll("Vegunaria met VEGUNARIA and vegunaria. Vegu naria Vegunarias Avegunaria", fixes)).toBe("Vignaria met Vignaria and vignaria. Vegu naria Vegunarias Avegunaria");
+  expect(renameAll("Vegu naria, Vegu Naria and Vegu\n naria", [["vegu naria", "vignaria"]])).toBe("Vignaria, Vignaria and Vignaria"); // a space in the term matches any whitespace
 });
