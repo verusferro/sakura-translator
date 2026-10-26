@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Rows } from "../src/typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, widen, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -305,4 +305,24 @@ test("tighter leading (an all-caps face's cap height plus a small gap) fits more
   // a width-limited stack gains nothing but shrinks in height: same size, shorter block
   const wide = rectRegion(0, 0, 150, 600), a = largest((s) => layoutAt("Wide words here", { ...m, lh: 1.05 }, wide, s), 6, 80)!, b = largest((s) => layoutAt("Wide words here", { ...m, lh: 0.83 }, wide, s), 6, 80)!;
   expect(b.size).toBeGreaterThanOrEqual(a.size);
+});
+
+// A narrow bubble's English may run wider than its interior (src/content.ts `arrange`), which lets its size follow the height
+test("a widened narrow region gives the same text a bigger size, with the same axis and no room where there was none", () => {
+  const spans: [number, number][] = [[0, 0], ...Array.from({ length: 30 }, (): [number, number] => [10, 80]), [0, 0]];
+  const r = spanRegion(0, 10, spans, 45, 150, 4), w = widen(r, 8), text = "Catch your breath.";
+  expect(w.half(10, 39)).toBe(r.half(10, 39) + 8);
+  expect(w.half(0, 9)).toBe(0);
+  expect(w.axis!(40).half(10, 39)).toBe(r.axis!(40).half(10, 39) + 8);
+  expect(r.air).toBe(4);
+  const size = (q: typeof r) => largest((s) => layoutAt(text, m, q, s), 6, 80)!.size;
+  expect(size(w)).toBeGreaterThan(size(r) * 1.2);
+});
+
+test("a narrow bubble overflows by at most a quarter of its width, its outline's outer edge, and never into a neighbour", () => {
+  expect(overflowBy(60, 6, 1280, Infinity, Infinity)).toBeCloseTo(9, 6); // 0.125 * (60 + 12) = 9: a quarter of the width in all
+  expect(overflowBy(200, 6, 1280, Infinity, Infinity)).toBeCloseTo(6 + 12.8, 6); // the outline's outer edge
+  expect(overflowBy(60, 6, 1280, 2, Infinity)).toBe(2);
+  expect(overflowBy(60, 6, 1280, Infinity, 0)).toBe(0);
+  expect(overflowBy(60, 6, 1280, -3, Infinity)).toBe(0); // a neighbour already inside the interior's edge
 });

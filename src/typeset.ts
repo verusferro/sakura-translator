@@ -32,7 +32,7 @@ export function englishBreaks(text: string): string {
 /** The room a block of text has, centred on (cx, cy). `half(y0, y1)` = the largest half-width available to a line whose
  * ink covers image rows y0..y1 (0 when the shape has no room there). A measured interior (`spanRegion`) can also say
  * where its midline runs over some rows (`mid`) and give the same shape with the lines' common axis moved (`axis`). */
-export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region };
+export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region; air?: number };
 /** `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is broken. */
 export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean };
 export type Measure = (word: string) => number;
@@ -65,6 +65,7 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
   for (const [l, r] of spans) if (r > l) room = Math.max(room, Math.min(cx - l, r - cx));
   air = Math.min(air, room / 2);
   return {
+    air,
     cx, cy, top: y0 + first * step, bottom: y0 + (last + 1) * step,
     half(a, b) {
       const i0 = Math.floor((a - y0) / step), i1 = Math.floor((b - y0) / step);
@@ -82,6 +83,16 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
     axis: (x) => spanRegion(y0, step, spans, x, cy, air),
   };
 }
+
+/** The same room, `extra` wider on each side wherever it has any (centred; axis and midline kept). `air` is the margin the room already keeps off the outline. */
+export const widen = (r: Region, extra: number): Region =>
+  ({ ...r, half: (a, b) => { const h = r.half(a, b); return h > 0 ? h + extra : 0; }, ...(r.axis && { axis: (x: number) => widen(r.axis!(x), extra) }) });
+
+/** How far (px, each side) a narrow bubble's English may run past its interior: up to a quarter of the interior's width
+ * (`width`, plus the `air` kept off the outline on both sides) in all, as far as the outline's outer edge (the air plus 1% of
+ * the `page` width), and never into the room (`left`, `right`) a neighbouring unit leaves. */
+export const overflowBy = (width: number, air: number, page: number, left: number, right: number): number =>
+  Math.max(0, Math.min(0.125 * (width + 2 * air), air + 0.01 * page, left, right));
 
 /** Where a tall narrow bubble's block goes. Candidates sit at fixed steps within `reach` of the middle of the usable
  * height (5% of it either way: the block still reads as centred) and, on a measured interior, are centred horizontally

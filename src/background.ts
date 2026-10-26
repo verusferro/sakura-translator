@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 50; // fill-size rule B, shape-only bubble interiors, interior gap bridging, tighter caps leading: older cached pages are stale.
+const CACHE_VERSION = 51; // dash/ellipsis and heart-gasp prompt rules, narrow bubbles may overflow: older cached pages are stale.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {

@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, rectRegion, settle, sharedSizes, spanRegion, splitRows, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { renameAll, type Rename } from "./glossary";
@@ -235,6 +235,8 @@ const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.s
 const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? 0.09 : !isBubble(u.kind) && !u.chat ? 0.035 : 0);
 // Size rule (see `arrange`): fill the bubble at FILL of the largest fitting size, unless the source lettering is under SMALL of it
 const FILL = 0.95, SMALL = 0.6;
+// A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `arrange`
+const NARROW_W = 0.08;
 function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
   // The lobes of a cloud balloon are separate units (each is erased on its own) of one speaker. Each keeps its own English,
@@ -275,6 +277,15 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     // text in a narrow bubble (under ~85 px: its few short lines never get near the outline) keeps 4.5% of the width instead
     // of the floor, as a column's whole width is what it has
     else if (tall || shared) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06, text.length <= 24);
+    // A tall bubble under NARROW_W of the page's width (median interior row) is too narrow for English at the size the page
+    // is lettered in: its longest word sets the size and the height goes unused. The block may run wider than the interior,
+    // centred, by up to a quarter of the interior's width, as far as the outline's outer edge (the air plus 1% of the page)
+    // and never past a neighbouring unit's box.
+    const rows = u.interior?.spans.map(([l, r]) => r - l).filter((w) => w > 0).sort((a, b) => a - b);
+    if (tall && !u.chat && (rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1)) < NARROW_W * W) {
+      const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => own.reduce((g, o, j) => j === i || !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
+      region = widen(region, overflowBy(w0, region.air ?? 0, W, gap(-1), gap(1)));
+    }
     if (!u.chat) text = englishBreaks(text); // a last resort: `layoutAt` breaks a word only where no stack of whole words fits
     // `fill`: the block may take 94% of the region's height instead of the usual whitespace (see "Bubbles whose original
     // lettering fills them" below)
