@@ -6,7 +6,7 @@ import type { ProviderId } from "./settings";
 export type Pixels = { png: ArrayBuffer };
 export type Msg =
   | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true }
-  | { type: "prefetch"; src: string; page: string; owner: string }
+  | { type: "prefetch"; src: string; page: string; owner: string; pixels?: Pixels }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; src: string }
   | { type: "ready"; srcs: string[] }

@@ -81,8 +81,8 @@ test("hidden images that are not the reader's pages are not look-ahead", () => {
   expect(run([])).toEqual(["2.png", "3.png"]);
   // a lone hidden image (lightbox, ad, preload) is no page list
   expect(urls(shown, [shown, page(box, 2)])).toEqual([]);
-  // too small, a landscape banner, far from the shown size, not http(s), or already rendered (a still-loading image ends the list: see the order test below)
-  for (const bad of [{ naturalWidth: 300, naturalHeight: 450 }, { naturalWidth: 1200, naturalHeight: 300 }, { naturalWidth: 3000, naturalHeight: 4200 }, { naturalWidth: 400, naturalHeight: 560 }, { src: "data:image/png;base64,AA", currentSrc: "data:image/png;base64,AA" }, { clientWidth: 100, clientHeight: 140 }]) {
+  // too small, a landscape banner, far from the shown size, a source nothing can read (not http(s), blob: or data:), or already rendered (a still-loading image ends the list: see the order test below)
+  for (const bad of [{ naturalWidth: 300, naturalHeight: 450 }, { naturalWidth: 1200, naturalHeight: 300 }, { naturalWidth: 3000, naturalHeight: 4200 }, { naturalWidth: 400, naturalHeight: 560 }, { src: "file:///c/1.png", currentSrc: "file:///c/1.png" }, { clientWidth: 100, clientHeight: 140 }]) {
     expect(urls(shown, [shown, page(box, 8, bad), page(box, 9, bad)])).toEqual([]);
     expect(run([page(box, 8, bad)])).toEqual(["2.png", "3.png"]);
   }
@@ -90,6 +90,15 @@ test("hidden images that are not the reader's pages are not look-ahead", () => {
   const linked = [4, 5].map((n) => page(box, n, { closest: () => ({}) }));
   expect(run(linked)).toEqual(["2.png", "3.png"]);
   expect(urls(shown, [shown, ...linked])).toEqual([]);
+});
+
+test("a reader that decodes its pages itself (blob: or data: images, as on MangaDex) has look-ahead too", () => {
+  const root = el(), wrap = () => el({ className: "md--page" }, root), blob = (n: number, over: Partial<Fake> = {}) => page(wrap(), n, { src: `blob:https://reader.example/${n}`, currentSrc: `blob:https://reader.example/${n}`, ...over });
+  const shown = blob(1, { clientWidth: 900, clientHeight: 1200 }), rest = [2, 3, 4].map((n) => blob(n));
+  expect(urls(shown, [shown, ...rest])).toEqual(["2", "3", "4"]);
+  const data = [5, 6].map((n) => blob(n, { src: "data:image/png;base64,AA", currentSrc: "data:image/png;base64,AA" }));
+  expect(urls(shown, [shown, ...data]).length).toBe(2);
+  expect(urls(shown, [shown, blob(2)])).toEqual([]); // still no look-ahead from a lone preload
 });
 
 test("only pages in the shown image's own box count: a modal or menu elsewhere in the document does not", () => {

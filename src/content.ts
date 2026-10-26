@@ -575,7 +575,7 @@ const srcOf = (el: PageEl): string => {
 // Sources that loaded narrower than any comic page (spinners, placeholders): never sent, and a swap to one keeps the page's job (the same src may come back).
 const small = new Set<string>();
 let readerFetch: AbortController | undefined, readerAttempt = "", readerOwner = "";
-const readerQueue: { src: string; page: string; owner: string }[] = [];
+const readerQueue: { src: string; page: string; owner: string; pixels?: { png: ArrayBuffer } }[] = []; // pixels: a blob:/data: page ahead, whose PNG only this script can make
 const sentAhead = new Set<string>();
 // The pill's `(n)`: of the pages ahead of the reader (at most `lookahead`, the "Pre-translate ahead" setting), n have a translation reply (see refreshAhead). `chain` are the linked next pages walked so far.
 const chain: string[] = [];
@@ -614,14 +614,14 @@ function shownReader() {
 }
 // Pages a single-page reader keeps loaded but hidden (see hiddenAhead) take the same speculative path as linked pages. They need no fetch, so
 // this runs on every tick while the visible page still works. Images may still be loading and such readers keep one URL: nothing is latched,
-// each call sends only the pages ahead of the page shown now that were not sent before.
+// each call sends only the pages ahead of the page shown now that were not sent before. A blob:/data: page has no id until its PNG is encoded (srcOf is ""): a later tick sends it.
 function readAhead() {
   const shown = shownReader();
   if (!shown || !auto || paused || document.hidden || lastError || nextReader(document, currentPage)) return;
-  const ahead = hiddenAhead(shown, document.images, lookahead).map(srcOf);
-  readerQueue.splice(0, readerQueue.length, ...readerQueue.filter((q) => ahead.includes(q.src))); // after a jump, queued pages no longer ahead stay unsent
+  const pages = hiddenAhead(shown, document.images, lookahead).map((el) => ({ el, src: srcOf(el) })).filter((p) => p.src);
+  readerQueue.splice(0, readerQueue.length, ...readerQueue.filter((q) => pages.some((p) => p.src === q.src))); // after a jump, queued pages no longer ahead stay unsent
   const owner = readerOwner ||= newOwner();
-  for (const src of ahead) if (!sentAhead.has(src)) { sentAhead.add(src); readerQueue.push({ src, page: currentPage, owner }); }
+  for (const { el, src } of pages) if (!sentAhead.has(src)) { sentAhead.add(src); readerQueue.push({ src, page: currentPage, owner, pixels: src.startsWith("px:") ? { png: seen.get(el)!.png! } : undefined }); }
   void sendUpcoming();
 }
 /**
@@ -638,7 +638,7 @@ async function refreshAhead() {
       const below = readingAhead();
       if (below.length) { target = below.length; ready = below.filter((el) => layers.has(el)).length; }
       else if (nextReader(document, currentPage)) { srcs = chain.slice(0, lookahead); target = Math.min(chainTarget, lookahead); }
-      else { const shown = shownReader(); if (shown) target = (srcs = hiddenAhead(shown, document.images, lookahead).map(srcOf)).length; }
+      else { const shown = shownReader(); if (shown) { const pages = hiddenAhead(shown, document.images, lookahead); target = pages.length; srcs = pages.map(srcOf).filter(Boolean); } }
       const key = srcs.join("\n");
       if (srcs.length && key === settledAhead) ready = settledReady;
       else if (srcs.length) {

@@ -42,14 +42,15 @@ const WEAK = 0.4;
  * only readings with ≥4 letters and no letter at 0.6 are two scribbles. Fewer letters is no evidence: a one- or two-kana gasp in bold
  * lettering reads as unsurely as a scribble. */
 const GARBLED_LETTERS = 4, GARBLED_PEAK = 0.6;
-type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number }; // confidence mass, weakest emitted glyph; recognized letters and the surest of them
+type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sideways?: true }; // confidence mass, weakest emitted glyph; recognized letters and the surest of them; a sideways Latin run was read (see `vertical`)
 const absorb = (to: Stat, from: Stat) => {
   to.sum += from.sum; to.n += from.n;
   if (from.min !== undefined) to.min = Math.min(to.min ?? 1, from.min);
   if (from.letters) { to.letters = (to.letters ?? 0) + from.letters; to.peak = Math.max(to.peak ?? 0, from.peak ?? 0); }
 };
 export const scribble = (st: { letters?: number; peak?: number }) => (st.letters ?? 0) >= GARBLED_LETTERS && (st.peak ?? 1) < GARBLED_PEAK;
-const flagged = (v: OcrResult, st: Stat): OcrResult => (v.text ? { ...v, vertical: true, ...((st.min ?? 1) < WEAK ? { weak: true as const } : {}), ...(scribble(st) ? { garbled: true as const } : {}) } : v);
+// A sideways Latin run is read by the Latin recognizer, which manga-ocr (Better, Best) can't match: it read a kanji for the H of a band name. Such a reading stays as it is: unflagged, it is never re-read.
+const flagged = (v: OcrResult, st: Stat): OcrResult => (v.text && !st.sideways ? { ...v, vertical: true, ...((st.min ?? 1) < WEAK ? { weak: true as const } : {}), ...(scribble(st) ? { garbled: true as const } : {}) } : v);
 /** Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns clearly more confident, with more than one
  * glyph per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`: counted here as one
  * sure glyph, else a letter above two hearts is one glyph and loses to the rows' reading of the hearts as "…". */
@@ -119,7 +120,7 @@ export function heartGlyph(mask: Uint8Array, w: number, h: number): boolean {
   return best >= 0.78;
 }
 
-function heartBoxes(img: Rgba, r: number): Row {
+export function heartBoxes(img: Rgba, r: number): Row {
   const hist = new Uint32Array(256);
   for (let p = 0; p < img.d.length; p += 4) hist[Math.round((img.d[p]! + img.d[p + 1]! + img.d[p + 2]!) / 3)]!++;
   let bg = 0;
@@ -162,7 +163,15 @@ function heartBoxes(img: Rgba, r: number): Row {
       if (w < 5 || h < 5 || w / h < 0.65 || w / h > 1.8 || pixels.length < 0.15 * w * h) continue;
       const glyph = new Uint8Array(w * h);
       for (const q of pixels) { const x = q % img.w, y = (q - x) / img.w; glyph[(y - y1) * w + x - x1] = 1; }
-      if (heartGlyph(glyph, w, h) && !boxes.some((b) => Math.min(b[2], x2) > Math.max(b[0], x1) && Math.min(b[3], y2) > Math.max(b[1], y1))) boxes.push([x1, y1, x2, y2]);
+      if (!heartGlyph(glyph, w, h) || boxes.some((b) => Math.min(b[2], x2) > Math.max(b[0], x1) && Math.min(b[3], y2) > Math.max(b[1], y1))) continue;
+      // the opened mask also leaves a dense kanji's thick junctions (聞) as a heart-shaped blob: a drawn heart is one flat tone, that
+      // blob mixes the strokes with the paler gaps between them. Of a heart's pixels at least 80% are half as strong as its core (p90);
+      // the fixtures' hearts reach 93%, the kanji 67%. (Plain ink is a whole connected glyph and an outline heart is thin: not tested.)
+      if (mask0 !== ink) {
+        const c = pixels.map((q) => Math.abs((img.d[q * 4]! + img.d[q * 4 + 1]! + img.d[q * 4 + 2]!) / 3 - bg)).sort((a, b) => a - b);
+        if (c.filter((v) => v >= c[Math.floor(0.9 * (c.length - 1))]! / 2).length < 0.8 * c.length) continue;
+      }
+      boxes.push([x1, y1, x2, y2]);
     }
   }
   return boxes;
@@ -572,6 +581,35 @@ export function createOcr(base: string) {
       const beside = infos.filter((o) => o !== c && o.y1 < c.y2 && o.y2 > c.y1);
       const lo = Math.min(c.x1, Math.max(-Infinity, ...beside.filter((o) => o.cx < c.cx).map((o) => o.x2))), hi = Math.max(c.x2, Math.min(Infinity, ...beside.filter((o) => o.cx > c.cx).map((o) => o.x1)));
       const n = cuts.length - 1, cells: Rgba[] = [], inks: number[] = [];
+      // Latin set sideways in a column (letters turned 90° clockwise, running down it: a band name) is read by upright cells as kana.
+      // The column stood on its side is read by the Latin recognizer; a run of at least three letters it is sure of (not counting
+      // plain strokes, which a turned 一, 二 or 三 also reads as) is a candidate. Whether it is Latin is decided below, by the
+      // kana reading of its cells.
+      const sideRuns: { a: number; b: number; read: [number, string, number][] }[] = [], latin = new Map<number, string>(), latinStat: Stat = { sum: 0, n: 0 }, sides: [number, number][] = [];
+      if (n >= 3 && !ruby.has(c.source)) {
+        const cw0 = c.x2 - c.x1, len = c.y2 - c.y1, pad = Math.ceil(0.1 * cw0), turned: Rgba = { d: new Uint8ClampedArray(len * (cw0 + 2 * pad) * 4).fill(Math.round(c.bg)), w: len, h: cw0 + 2 * pad };
+        for (let p = 3; p < turned.d.length; p += 4) turned.d[p] = 255;
+        for (let y = 0; y < cw0; y++) for (let x = 0; x < len; x++) {
+          const px = c.x2 - 1 - y, py = c.y1 + x;
+          if (!deadFor(c, px, py) && (!c.sign || (grey(px, py) - c.bg) * c.sign >= 0)) turned.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + pad) * len + x) * 4);
+        }
+        const at = (y: number) => Math.max(0, Math.min(n - 1, cuts.findLastIndex((k) => k <= y - c.y1)));
+        let run: [string, number, number][] = [];
+        const close = () => {
+          while (run.at(-1)?.[0] === " ") run.pop();
+          if (run.filter(([ch]) => /[\p{L}\p{N}]/u.test(ch) && !/[Il1i|]/.test(ch)).length >= 3) { // ponytail: a sideways two-letter word stays kana: two kana misread as letters passed as often as real words (sweep); upgrade needs a better test than counting
+            sideRuns.push({ a: at(c.y1 + run[0]![1] * len), b: at(c.y1 + run.at(-1)![1] * len), read: run.map(([ch, x, v]): [number, string, number] => [at(c.y1 + x * len), ch, v]) });
+          }
+          run = [];
+        };
+        for (const item of await recognize(turned, "latin")) {
+          if (run.length && (item[1] - run.at(-1)![1]) * len > 1.5 * cw0) close(); // the letters of a word sit a glyph apart; two read far apart are noise
+          if (/[\p{L}\p{N}]/u.test(item[0]) && item[2] >= 0.9) run.push(item);
+          else if (item[0] === " " && run.length) run.push(item);
+          else close();
+        }
+        close();
+      }
       // The recognizer reads what it was trained on: horizontal glyphs. Vertical lettering draws the prolonged-sound mark
       // ー (Chinese: the dash) as a thin bar and the ellipsis as a column of dots; those it reads as 1, l, |, : or nothing.
       const kinds: string[] = [], sizes: [number, number][] = [];
@@ -604,7 +642,7 @@ export function createOcr(base: string) {
       // a bar the recognizer reads as a digit with confidence is a real 1 (the prolonged-sound mark has no flag: it reads as a bar, ｌ or Ｉ)
       const digit = new Set<number>();
       // the cells side by side, `g` px apart, read as one strip; each character belongs to the cell its CTC timestep falls in
-      const decode = async (g: number, s?: Stat) => {
+      const decode = async (g: number, s?: Stat, heard?: number[][]) => {
         const sw = n * (cellW + g) + g, strip: Rgba = { d: new Uint8ClampedArray(sw * cellH * 4).fill(Math.round(c.bg)), w: sw, h: cellH };
         for (let p = 3; p < strip.d.length; p += 4) strip.d[p] = 255;
         for (const [i, cell] of cells.entries()) for (let y = 0; y < cellH; y++) strip.d.set(cell.d.subarray(y * cellW * 4, (y + 1) * cellW * 4), (y * sw + g + i * (cellW + g)) * 4);
@@ -612,12 +650,35 @@ export function createOcr(base: string) {
         for (const [ch, x, v] of await recognize(strip, lang, s)) {
           const i = Math.max(0, Math.min(n - 1, Math.floor((x * sw - g / 2) / (cellW + g))));
           text[i] += ch;
+          if (heard) (heard[i] ??= []).push(v);
           if (s && v >= 0.7 && /^[0-9０-９]$/.test(ch)) digit.add(i);
         }
         return text;
       };
-      const own: Stat = { sum: 0, n: 0 };
-      const cell = await decode(gap, own);
+      let own: Stat = { sum: 0, n: 0 };
+      const heard: number[][] = [];
+      let cell = await decode(gap, own, heard);
+      // A run is Latin only where the kana reading of its cells is unsure (mean confidence ≤ 0.7: the cells of "SICK HACK" read 0.1 to
+      // 0.46, while kana the Latin recognizer also reads as letters read 0.93 to 1.00): sure kana are never turned into letters.
+      for (const { a, b, read } of sideRuns) {
+        const v = heard.slice(a, b + 1).flat();
+        if (v.reduce((s, t) => s + t, 0) > 0.7 * v.length) continue;
+        for (let i = a; i <= b; i++) {
+          latin.set(i, "");
+          cells[i]!.d.fill(Math.round(c.bg));
+          for (let p = 3; p < cells[i]!.d.length; p += 4) cells[i]!.d[p] = 255;
+          inks[i] = 0; kinds[i] = "";
+        }
+        for (const [i, ch, p] of read) { latin.set(i, latin.get(i) + ch); latinStat.sum += p; latinStat.n++; latinStat.min = Math.min(latinStat.min ?? 1, p); }
+        sides.push([c.y1 + cuts[a]!, c.y1 + cuts[b + 1]!]);
+      }
+      if (latin.size) { // read again, now the cells of the Latin runs are blank: their kana confidences are no part of the reading's
+        own = { sum: 0, n: 0 };
+        cell = await decode(gap, own);
+        for (const [i, t] of latin) cell[i] = t;
+        absorb(own, latinStat);
+        if (stat) stat.sideways = true;
+      }
       // CTC drops a glyph now and then, depending on the exact strip width ("てめぇ" read "てえ" at a gap of 0.35 pitch, "てめえ"
       // at 0.5, 0.6 and 0.2): a cell with real ink and no character is taken from another reading with different spacing
       let lost = cell.flatMap((t, i) => (!t && !kinds[i] && inks[i]! >= 0.08 * cw * pitch ? [i] : []));
@@ -637,6 +698,7 @@ export function createOcr(base: string) {
           const last = bands.at(-1);
           if (last && y - last[1] <= 0.25 * r.g) last[1] = y + 1; else bands.push([y, y + 1]);
         }
+        if (bands.length && sides.some(([a, b]) => Math.min(b, bands.at(-1)![1]) - Math.max(a, bands[0]![0]) >= 0.5 * (bands.at(-1)![1] - bands[0]![0]))) { accepted.add(r); continue; } // ruby of a Latin run: no reading to add it to
         if (!bands.length || bands.some(([a, b]) => b - a < 0.35 * r.g || b - a > 1.6 * r.g)) continue;
         const first = Math.floor((bands[0]![0] - c.y1 - phase) / pitch), last = Math.floor((bands.at(-1)![1] - 1 - c.y1 - phase) / pitch);
         if (first < 0 || last >= cell.length || !cell.slice(first, last + 1).every((t) => /^\p{Script=Han}+$/u.test(t))) continue;
@@ -664,6 +726,43 @@ export function createOcr(base: string) {
       }
       const text = written.join("").trim();
       if (text) out[c.order] = text;
+    }
+    // A dash ― ending the text (the sentence goes on in the next balloon) is a thin straight line the detector leaves out of every
+    // box, so the columns never see it. It is kept when it is free-standing, 1.3–3.5 glyphs long and as thin as a stroke, and either
+    // hangs under a column's last ink within a glyph pitch, centred on it, or stands one column spacing beyond the last column and
+    // starts level with the text. Borders, box edges and art touch the crop's edge or are not bars; speed lines come in several, so
+    // anything but exactly one candidate in the crop is none.
+    // ponytail: a bar under 1.3 glyphs (ー) and a dash between two columns are left to the column reading.
+    if (main.length) {
+      type Col = (typeof infos)[number];
+      const seen = new Uint8Array(img.w * img.h), found: [Col, Box][] = [];
+      const bars = (c: Col, [wx1, wy1, wx2, wy2]: number[], ok: (b: Box) => boolean) => {
+        for (let y = Math.max(0, Math.round(wy1!)); y < Math.min(img.h, Math.round(wy2!)); y++) for (let x = Math.max(0, Math.round(wx1!)); x < Math.min(img.w, Math.round(wx2!)); x++) {
+          if (seen[y * img.w + x] || !isInk(x, y, c.bg, c.sign)) continue;
+          const b = { x1: x, y1: y, x2: x + 1, y2: y + 1 }, stack = [y * img.w + x];
+          let n = 0, edge = false;
+          seen[stack[0]!] = 1;
+          while (stack.length) {
+            const p = stack.pop()!, px = p % img.w, py = (p - px) / img.w;
+            n++; b.x1 = Math.min(b.x1, px); b.x2 = Math.max(b.x2, px + 1); b.y1 = Math.min(b.y1, py); b.y2 = Math.max(b.y2, py + 1);
+            if (px === 0 || py === 0 || px === img.w - 1 || py === img.h - 1) edge = true;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              const nx = px + dx, ny = py + dy;
+              if (nx >= 0 && nx < img.w && ny >= 0 && ny < img.h && !seen[ny * img.w + nx] && isInk(nx, ny, c.bg, c.sign)) { seen[ny * img.w + nx] = 1; stack.push(ny * img.w + nx); }
+            }
+          }
+          const t = b.x2 - b.x1, l = b.y2 - b.y1;
+          if (!edge && t >= 2 && t <= 0.3 * cw && l >= 1.3 * cw && l <= 3.5 * cw && n >= 0.8 * t * l && ok(b)) found.push([c, b]);
+        }
+      };
+      const last = main.at(-1)!, top = Math.min(...main.map((c) => c.y1 + c.first)), spacing = main.length > 1 ? (main[0]!.cx - last.cx) / (main.length - 1) : 1.4 * cw;
+      const wx = last.cx - spacing;
+      bars(last, [wx - 0.6 * cw, top - 0.5 * cw, wx + 0.6 * cw, top + pitch], (b) => Math.abs((b.x1 + b.x2) / 2 - wx) <= 0.5 * cw && b.y1 >= top - 0.5 * cw && b.y1 <= top + pitch);
+      for (const c of main) {
+        const end = c.y1 + c.last + 1;
+        bars(c, [c.cx - 0.6 * cw, end, c.cx + 0.6 * cw, end + 1.1 * pitch], (b) => b.y1 >= end && b.y1 - end <= 1.1 * pitch && Math.abs((b.x1 + b.x2) / 2 - c.cx) <= 0.3 * cw);
+      }
+      if (found.length === 1 && out[found[0]![0].order]) out[found[0]![0].order] += lang === "chinese" ? "—" : "―";
     }
     return { text: out.filter(Boolean).join("\n"), ruby: rubyBoxes };
   }

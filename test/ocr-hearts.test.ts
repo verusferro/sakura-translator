@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { columnsWin, createOcr } from "../src/ocr";
+import { columnsWin, createOcr, heartBoxes } from "../src/ocr";
 
 // Synthetic block letters (no copyrighted art or font) with a filled heart set between two words, as in "AAH♥ AAH♥": the Latin
 // dictionary has no ♥ and read it as an O.
@@ -37,4 +37,20 @@ test("a column of a letter and hearts beats the rows' made-up ellipsis", () => {
   const own = { sum: 1.09, n: 2, min: 0.19 }, alt = { sum: 0.68, n: 1, min: 0.68 };
   expect(columnsWin(own, alt, "ツ♥♥")).toBe(true);
   expect(columnsWin(own, alt, "ツ")).toBe(false);
+});
+
+// A drawn heart is one flat tone. Eroding then dilating the ink (to cut a heart loose from strokes it touches) also leaves a dense kanji's
+// thick junctions, such as the head of 聞, as a heart-shaped blob whose gaps are paler than its strokes: that is not a heart.
+const canvas = (w: number, h: number, tone: (x: number, y: number) => number) => {
+  const d = new Uint8ClampedArray(w * h * 4);
+  for (let p = 0; p < w * h; p++) { const t = tone(p % w, Math.floor(p / w)); d.set([t, t, t, 255], p * 4); }
+  return { d, w, h };
+};
+const inHeart = (x: number, y: number) => { const k = 16, u = (x - 40) / k, v = -(y - 36) / k + 0.15; return (u * u + v * v - 1) ** 3 - u * u * v ** 3 <= 0; };
+// two thin bars hang below the head and join it, so the whole glyph is no heart; only the opened ink is
+const bars = (x: number, y: number) => y >= 36 && y < 68 && (Math.abs(x - 28.8) < 1.5 || Math.abs(x - 51.2) < 1.5);
+
+test("a heart-shaped blob of strokes and paler gaps is no heart, a flat solid one touching strokes is", () => {
+  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) ? (x % 6 < 4 ? 40 : 160) : bars(x, y) ? 40 : 255)), 2)).toEqual([]);
+  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) || bars(x, y) ? 40 : 255)), 2)).toHaveLength(1);
 });

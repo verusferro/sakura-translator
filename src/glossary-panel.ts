@@ -14,7 +14,8 @@ export const glossaryCss = `
 .tl-gl .tl-gl-list{flex:1 1 auto;min-height:48px;overflow:auto;overscroll-behavior:contain}
 .tl-gl .tl-gl-row{display:grid;grid-template-columns:1fr auto;gap:4px 6px;padding:7px 0;border-bottom:1px solid #fff3}
 .tl-gl .tl-gl-term{grid-column:1/3;font-weight:600;overflow-wrap:anywhere}
-.tl-gl .tl-gl-add{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;margin-top:10px}
+.tl-gl .tl-gl-add{display:grid;grid-template-columns:1fr auto;gap:6px;margin-top:10px}
+.tl-gl .tl-gl-add input:first-child{grid-column:1/-1}
 .tl-gl input{width:100%;min-width:0;height:38px;margin:0;padding:4px 8px;border:1px solid #fff5;border-radius:8px;background:#111;color:#fff;font:400 16px sans-serif}
 .tl-gl button{min-height:38px;margin:0;padding:6px 12px;border:0;border-radius:8px;background:#444;color:#fff;font:600 14px sans-serif;box-shadow:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 .tl-gl button.tl-primary{background:#fdb8ca;color:#4a1026}

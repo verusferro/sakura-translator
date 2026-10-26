@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 54; // garbled scribble bubbles left untranslated, lobe splits and re-centring, cut-off dash guard: older cached pages hold stale units and layouts.
+const CACHE_VERSION = 55; // OCR: kanji no longer read as drawn hearts, sideways Latin in vertical columns, trailing ― kept: older cached pages hold the old readings.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -556,7 +556,7 @@ browser.runtime.onMessage.addListener((msg: Msg, sender) => {
     prefetching++;
     let owner = prefetchOwners.get(msg.owner);
     if (!owner) prefetchOwners.set(msg.owner, (owner = { cancelled: false, contexts: new Map() }));
-    void translate(msg.src, msg.page, owner).finally(() => { prefetching--; });
+    void translate(msg.src, msg.page, owner, msg.pixels).finally(() => { prefetching--; });
     return Promise.resolve(true);
   }
   if (msg.type === "cancel-prefetch") {
