@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Manhwa Translator",
-  "version": "0.3.16",
+  "version": "0.3.17",
   "description": "Translates manhwa/manga images in place: on-device text detection and OCR, translation with your ChatGPT plan, Claude, OpenRouter, ClinePass or RunInfra.",
   "browser_specific_settings": {
     "gecko": {
