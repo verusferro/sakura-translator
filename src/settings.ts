@@ -101,6 +101,7 @@ export const PROVIDERS: Record<ProviderId, Info> = {
     note: "Free uses $0 models: 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Two of its three models are NVIDIA trial endpoints that may keep and train on the page text sent; if your OpenRouter privacy settings block that, they are skipped and only dots-3 (which does not train) answers.", models: [
     ["deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017 (default, fast, cheap)"],
     ["deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (September snapshot)"],
+    ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines, ~5x DeepSeek's cost)"],
     ["google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
     ["openai/gpt-6-luna", "GPT-6 Luna"],
