@@ -39,7 +39,7 @@ export interface Env {
   lang?: Lang;
   /** `text`: the crop's text (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
    * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). `ruby`:
-   * furigana columns beside it, in crop pixels. The image's pixels may be transferred away */
+   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). The image's pixels may be transferred away */
   ocr(img: Img, lang: Lang | "auto"): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
@@ -55,8 +55,8 @@ export interface Env {
 
 type B = [number, number, number, number];
 type Det = { box: B; cls: number; score: number }; // cls 0 bubble, 1 text_bubble, 2 text_free
-/** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. */
-type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean; caption?: boolean };
+/** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
+type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean; caption?: boolean; garbled: boolean };
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
 
 const overlap = (a: B, b: B) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
@@ -161,6 +161,15 @@ const romanized = (src: string, en: string) => {
   const flat = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "").replace(/(.)\1+/g, "$1"), r = flat(romajiOf(src) ?? "");
   return r.length >= 2 && r === flat(en) && /[^haeionum]/.test(r);
 };
+/**
+ * A source line cut off by a small ッ/っ (optionally followed by ! ? and a closing quote or bracket) ends in a dash, not an
+ * ellipsis: the trailing "…" / "..." / "‥" of its English (with any ! ? after it) becomes "—". English without a trailing
+ * ellipsis, and sources whose ッ is followed by a heart (a gasp), are left alone, and so are lines made only of vocal
+ * sounds (はぁッ, んっ, おおおっ): a breath or gasp is not a broken sentence, only a kanji or a non-vocal kana is words.
+ */
+export const cutOffDash = (src: string, en: string) =>
+  /[ッっ][!?！？]*[」』"”’）)\]]*$/u.test(src.trimEnd()) && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(src.replace(/[あいうえおぁぃぅぇぉアイウエオァィゥェォんンはひふへほハヒフヘホっッゃゅょャュョーｰ〜～]/gu, ""))
+    ? en.replace(/\s*(?:…|‥|\.{3,})+(?=[!?！？]*\s*$)/u, "—") : en;
 /**
  * A rectangular frame (a caption box) fills its detector box into the corners; an elliptical balloon leaves them to the
  * panel (an ellipse covers at most π/4 of its box), and a tilted frame leaves them too. True when all four corner
@@ -333,18 +342,21 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     const med = runs.map(([a, b]) => b - a).sort((a, b) => a - b)[runs.length >> 1] ?? 0;
     return runs.length >= 2 && runs.every(([a, b]) => b - a >= 0.5 * med && b - a <= 2 * med) ? runs.map(([a, b]): Det => ({ box: [x1, a, x2, b], cls: d.cls, score: d.score })) : [];
   };
-  const rubyOf = new Map<string, B[]>();
+  const rubyOf = new Map<string, B[]>(), garbled = new Set<string>();
   const read1 = async (d: Det, lang: Lang | "auto") => {
     const [crop1, ox, oy] = crop(d);
     const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
     rubyOf.set(d.box.join(), r.ruby.map((b): B => [b.x1 + ox, b.y1 + oy, b.x2 + ox, b.y2 + oy]));
+    if (r.garbled) garbled.add(d.box.join()); else garbled.delete(d.box.join());
     return r.text;
   };
   const ocr = async (d: Det, lang: Lang | "auto") => {
     const strips = lang !== "auto" && cjk(lang) ? lineStrips(d) : [];
     if (!strips.length) return read1(d, lang);
     rubyOf.set(d.box.join(), []);
-    return (await Promise.all(strips.map((s) => read1(s, lang)))).filter((t) => t.trim()).join("\n");
+    const text = (await Promise.all(strips.map((s) => read1(s, lang)))).filter((t) => t.trim()).join("\n");
+    if (strips.every((s) => garbled.has(s.box.join()))) garbled.add(d.box.join()); else garbled.delete(d.box.join());
+    return text;
   };
   // a big region whose own language is the page's was read by its probe: it isn't read again (one split into lines is)
   const probed = new Map<Det, string>();
@@ -459,7 +471,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     }
     const add = (text: B, src: string, ruby: B[]) => {
       if (!src.trim() || isCredit(src) || (H > 3 * W && inEdgeStrip(text, W))) return;
-      const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = own >= 0 ? root(own) : -1;
+      const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = own >= 0 ? root(own) : -1, bad = garbled.has(text.join());
       if (bi >= 0 && byBubble[bi]) {
         const p = byBubble[bi];
         // the same lines found as both text_bubble and text_free must not be translated twice
@@ -469,12 +481,13 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         p.text = union(p.text, text);
         p.layout = union(p.layout, layoutOf(bubbles[own]!.box));
         p.ruby.push(...ruby);
+        p.garbled &&= bad;
         return;
       }
       const b = own >= 0 ? bubbles[own]!.box : null;
       const layout: B = b ? layoutOf(b) : text;
       // provisional kind; the translator labels the real one
-      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, W, b) : false };
+      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, W, b) : false, garbled: bad };
       parts.push(p);
       if (bi >= 0) byBubble[bi] = p;
     };
@@ -509,9 +522,12 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       const a = parts[i]!, b = parts.find((x) => x !== a && sameBlock(x, a));
       if (!b) continue;
       if (a.src.length > b.src.length) { b.src = a.src; b.kind = a.kind; }
-      b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby);
+      b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby); b.garbled &&= a.garbled;
       parts.splice(i, 1);
     }
+    // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
+    // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
+    for (let i = parts.length - 1; i >= 0; i--) if (parts[i]!.garbled) parts.splice(i, 1);
     // free text: grow over the rest of its block (a box covering one line of two left the other untouched). Growth past
     // 4× the area swallowed a whole credits list or recruiting block under one title line: keep the box then. A vertical
     // CJK column's box already spans the whole column, and growing by rows (horizontal lines) walked it up over the
@@ -588,7 +604,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
           const t = byId[p.id], kind = t?.kind ?? p.kind;
           p.kind = kind === "sfx" ? "shout" : kind;
           const roman = !!t && romanized(p.src, t.en);
-          p.en = blank(kind, p.free) || roman ? "" : (t?.en ?? "");
+          p.en = blank(kind, p.free) || roman ? "" : cutOffDash(p.src, t?.en ?? "");
           if (roman || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);
         }
         // a run is one sentence over several boxes: a member still empty takes the second half of the member above, so no box keeps its Japanese

@@ -194,6 +194,29 @@ function breakCost(words: string[], i: number): number {
   return WEAK.test(w.replace(/[^\p{L}']+$/u, "")) ? 300 : 100;
 }
 
+/** `text` cut into one run of words per weight, each about its share of the letters, at the breaks that cost least (after a
+ * sentence or a comma, before a conjunction: `breakCost`). Fewer words than parts: the whole text, one part. */
+export function splitWords(text: string, weights: number[]): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean), parts: string[] = [];
+  if (words.length < weights.length) return [text.trim()];
+  let from = 0, left = weights.reduce((a, b) => a + b, 0);
+  for (const [k, weight] of weights.entries()) {
+    const rest = words.slice(from), later = weights.length - 1 - k;
+    if (!later) { parts.push(rest.join(" ")); break; }
+    const total = rest.join(" ").length, target = (total * weight) / left;
+    let best = 1, cheapest = Infinity, len = -1;
+    for (let c = 1; c <= rest.length - later; c++) {
+      len += rest[c - 1]!.length + 1;
+      const cost = 800 * ((len - target) / total) ** 2 + (c < rest.length ? breakCost(rest, c - 1) : 0);
+      if (cost < cheapest) { cheapest = cost; best = c; }
+    }
+    parts.push(rest.slice(0, best).join(" "));
+    from += best;
+    left -= weight;
+  }
+  return parts;
+}
+
 /** Exact DP: break `n` words into exactly `limits.length` lines, line k at most limits[k] wide, minimising squared
  * slack (relative to its limit) plus break penalties and a charge for one-short-word lines. null: doesn't fit. */
 function breakLines(w: number[], sp: number, limits: number[], words: string[], joined: number[], hyphen: number): { ends: number[]; cost: number } | null {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, widen, type Rows } from "../src/typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -83,6 +83,20 @@ test("centred() maximises size inside a 5% window, prefers the middle on near ti
   expect(centred(oval, lopsided)!.region.cy).toBe(135);
   const nearlyFlat = (reg: typeof oval) => ({ ...lopsided(reg), size: 40 - 0.01 * (reg.cy - 135) });
   expect(centred(oval, nearlyFlat)!.region.cy).toBe(150);
+});
+
+test("at the size a block ends up with, centred() lands in the middle, not where the largest size would have fit", () => {
+  const oval = ellipseRegion(100, 150, 100, 150, 0);
+  const rising = (reg: typeof oval) => ({ size: 40 - 0.4 * (reg.cy - 105), lines: ["x"], w: 1, h: 10, cost: 0 });
+  expect(centred(oval, rising, 0.15)!.region.cy).toBeLessThan(120); // the largest size is up in the corner
+  expect(centred(oval, (reg) => ({ ...rising(reg), size: 20 }), 0.15)!.region.cy).toBe(150); // every place fits one fixed size: the middle
+});
+
+test("a sentence that runs over two lobes is cut where a break is cheap, each part about its lobe's share of the letters", () => {
+  expect(splitWords("What a great female. Can I call her again?", [1, 1])).toEqual(["What a great female.", "Can I call her again?"]);
+  expect(splitWords("What a great female. Can I call her again?", [3, 1]).join(" ")).toBe("What a great female. Can I call her again?");
+  expect(splitWords("one two three four five six", [1, 1, 1])).toEqual(["one two", "three four", "five six"]);
+  expect(splitWords("Hmph", [1, 1])).toEqual(["Hmph"]); // fewer words than lobes: not cut
 });
 
 test("shared balloon lobes group transitively, but neighbouring interiors stay separate", () => {

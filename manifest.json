@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "name": "Manhwa Translator",
+  "name": "Sakura Translator",
   "version": "0.3.17",
-  "description": "Translates manhwa/manga images in place: on-device text detection and OCR, translation with your ChatGPT plan, Claude, OpenRouter, ClinePass or RunInfra.",
+  "description": "Translates manhwa/manga images in place: on-device text detection and OCR, translation with your ChatGPT plan, Claude, OpenRouter, ClinePass, RunInfra or Google Gemini.",
   "browser_specific_settings": {
     "gecko": {
       "id": "manhwa-translator@kerem.local",
@@ -15,7 +15,7 @@
   "background": { "scripts": ["background.js"], "type": "module", "persistent": true },
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }],
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "96": "icons/icon-96.png", "128": "icons/icon-128.png" },
-  "browser_action": { "default_title": "Manhwa Translator", "default_popup": "options.html", "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" } },
+  "browser_action": { "default_title": "Sakura Translator", "default_popup": "options.html", "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" } },
   "options_ui": { "page": "options.html", "open_in_tab": true },
   "web_accessible_resources": ["fonts/*"],
   "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"

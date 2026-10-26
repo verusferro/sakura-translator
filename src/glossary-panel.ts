@@ -17,7 +17,7 @@ export const glossaryCss = `
 .tl-gl .tl-gl-add{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;margin-top:10px}
 .tl-gl input{width:100%;min-width:0;height:38px;margin:0;padding:4px 8px;border:1px solid #fff5;border-radius:8px;background:#111;color:#fff;font:400 16px sans-serif}
 .tl-gl button{min-height:38px;margin:0;padding:6px 12px;border:0;border-radius:8px;background:#444;color:#fff;font:600 14px sans-serif;box-shadow:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}
-.tl-gl button.tl-primary{background:#c2185b}
+.tl-gl button.tl-primary{background:#fdb8ca;color:#4a1026}
 .tl-gl .tl-gl-foot{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
 .tl-gl .tl-gl-msg{margin:8px 0 0;min-height:1.3em;overflow-wrap:anywhere}
 `;
@@ -64,6 +64,7 @@ export function glossaryUi(onSaved: (renames: Rename[]) => void) {
   const panel = el("div", { class: "tl-gl", hidden: true }, el("p", { class: "tl-gl-title", textContent: "Glossary of this series" }), list, el("div", { class: "tl-gl-add" }, term, english, add), msg, el("div", { class: "tl-gl-foot" }, close, save));
   panel.setAttribute("role", "dialog");
   panel.setAttribute("aria-label", "Glossary");
+  panel.tabIndex = -1; // focus target on open; an input would raise the phone keyboard
   // the page's own key and click handlers (reader hotkeys, tap to turn the page) must not see typing or taps in the panel
   for (const type of ["click", "keydown", "keyup", "keypress", "pointerdown", "mousedown", "touchstart"]) panel.addEventListener(type, (e) => e.stopPropagation());
 
@@ -105,7 +106,7 @@ export function glossaryUi(onSaved: (renames: Rename[]) => void) {
       if (r.error) return say(r.error, true);
       for (const [name, value] of r.entries ?? []) addRow(name, value);
       say(rows.length ? "" : "No names yet. They appear as pages are translated; you can also add one below.");
-      (rows[0]?.input ?? term).focus();
+      panel.focus();
     } catch (e) { say(String(e), true); }
   }
   button.onclick = () => { if (panel.hidden) void open(); else hide(); };

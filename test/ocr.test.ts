@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { barGlyph, cjkLine, pickLang, type Reading } from "../src/ocr";
+import { barGlyph, cjkLine, pickLang, scribble, type Reading } from "../src/ocr";
 import { series } from "../src/series";
 
 test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
@@ -16,6 +16,14 @@ test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
   expect(probe({ text: "한", score: 0.7 }, { text: "あ", score: 0.98 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "あ♥", score: 1.2, min: 0.3 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "", score: 0 }, { text: "V", score: 0.99 })).toBe("");
+});
+
+test("scribble: four or more recognized letters and none read above 0.6; fewer letters, or one sure letter, is lettering", () => {
+  expect(scribble({ letters: 6, peak: 0.47 })).toBe(true); // a drawn sound effect read as "像地「ができ。"
+  expect(scribble({ letters: 4, peak: 0.59 })).toBe(true);
+  expect(scribble({ letters: 3, peak: 0.2 })).toBe(false); // a bold two- or three-kana gasp reads as unsurely
+  expect(scribble({ letters: 8, peak: 0.6 })).toBe(false);
+  expect(scribble({})).toBe(false); // hearts only
 });
 
 test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {

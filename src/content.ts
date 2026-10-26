@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { renameAll, type Rename } from "./glossary";
@@ -43,7 +43,7 @@ style.textContent = `
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:manipulation}
-.tl-bar button.tl-on{background:#c2185bdd}
+.tl-bar button.tl-on{background:#fdb8ca;color:#4a1026}
 `;
 style.textContent += glossaryCss;
 
@@ -223,7 +223,7 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, s
   return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
 }
 
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null };
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
 // how far above the chapter's typical size a unit may go, by kind (default 1.5)
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
@@ -248,6 +248,22 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     const parts = splitRows(g.map((i) => units[i]!.interior!));
     for (const [k, i] of g.entries()) { own[i] = { ...units[i]!, interior: parts[k] }; group.set(i, g); }
   }
+  // One unit over a peanut balloon (`interiorSpans` found two lobes: the translation of a sentence that runs across both) has
+  // no single room: its English is cut between the lobes in reading order (right lobe first for Japanese), each part laid
+  // out like a lobe of a shared balloon. The parts come after the units in `own`; `home` is the unit they belong to.
+  const count = units.length, home: number[] = [];
+  units.forEach((u, i) => {
+    const lobes = u.chat || group.has(i) ? undefined : u.interior?.lobes;
+    if (!lobes || u.en.trim().split(/\s+/).length < lobes.length) return;
+    const order = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src) ? lobes.slice().reverse() : lobes;
+    const area = (l: { step: number; spans: [number, number][] }) => l.spans.reduce((a, [x, r]) => a + Math.max(0, r - x), 0) * l.step;
+    const text = splitWords(u.en, order.map(area)), members = [i];
+    order.forEach((l, k) => {
+      const part: Unit = { ...u, en: text[k]!, interior: { ...l, ...(u.interior!.shape && { shape: true as const }) } };
+      if (k) { members.push(own.length); home.push(i); own.push(part); } else own[i] = part;
+    });
+    for (const j of members) group.set(j, members);
+  });
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
   const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
@@ -300,15 +316,16 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     };
     // `keep`: how much of the hyphenated size whole words must keep (typeset.ts `largest`)
     const solve = (keep: number) => {
-      let r = region, fit = largest(at(r), min, Math.max(min, cap), keep);
+      let r = region, fit = largest(at(r), min, Math.max(min, cap), keep), base: Region | undefined, reach = 0;
       // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
       if (narrowDialogue || shared || tall) {
         // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
         // interior, on its midline at the block's rows (typeset.ts `centred`).
         // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
         // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
-        const c = centred(r, (q) => largest(at(q), min, Math.max(min, cap), keep), shared ? 0.15 : 0.05);
-        if (c) { r = c.region; fit = c.fit; }
+        reach = shared ? 0.15 : 0.05;
+        const c = centred(r, (q) => largest(at(q), min, Math.max(min, cap), keep), reach);
+        if (c) { if (shared) base = r; r = c.region; fit = c.fit; } // `base`: the block is centred again at its final size, see `placed` below
       }
       // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
       if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
@@ -319,7 +336,7 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
         }
       }
       fit ??= largest(at(r), 0.1, min)!; // impossible at readable size: keep all text inside the region
-      return { region: r, fit };
+      return { region: r, fit, base, reach };
     };
     return { u, text, ...solve(0.7), solve, at, cap, up: 0, fill: undefined as number | undefined, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
   });
@@ -349,12 +366,17 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     if (filled) it.fill = Math.min(filled, Math.max(1.3 * orig, it.fit.size));
     else if (orig > it.fit.size * 1.02) it.up = largest(it.at(it.region, true), min, Math.max(min, orig))?.size ?? 0;
   }
-  const placed = items.map(({ u, region, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
+  const placed = items.map(({ u, region: found, base, reach, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
     // The lobes of a balloon share a size (typeset.ts `sharedSizes`). Units that are not filling keep one size per page
     // with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it and caption boxes (one
     // lettering style) barely vary.
     const members = group.get(i) ?? [i];
     const size = sharedSizes(members.map((j) => { const o = items[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud))); }))[members.indexOf(i)]!;
+    // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
+    // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
+    // block again for that size where it does.
+    const whole = (q: Region) => { const l = atIn(q)(size); return l && !l.cut ? l : null; };
+    const middle = base && size < fit.size - 0.01 ? centred(base, whole, reach) : null, region = middle?.region ?? found;
     const at = atIn(region, size > fit.size + 0.01);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
     const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size, tall || shared || items[i]!.fill ? 9000 : undefined) ?? fit;
@@ -376,7 +398,8 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
       else p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
     }
   }
-  return { placed };
+  for (const [k, h] of home.entries()) (placed[h]!.more ??= []).push(placed[count + k]!);
+  return { placed: placed.slice(0, count) };
 }
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
@@ -418,7 +441,7 @@ function lettering(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!;
   layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
   s.placed = arrange(s.units, s.W, s.H, font).placed;
-  for (const [i, p] of s.placed.entries()) if (s.shown.has(i)) layer.append(textEl(p, s.W, s.H));
+  for (const [i, p] of s.placed.entries()) if (s.shown.has(i)) for (const b of [p, ...(p.more ?? [])]) layer.append(textEl(b, s.W, s.H));
 }
 // Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
 // it, a header collapsed) leaves its layer behind. Every layer is checked against its image on each document or image resize
@@ -470,7 +493,7 @@ async function show(layer: HTMLDivElement, units: [index: number, patch: string 
     layer.insertBefore(patch, firstText);
     s.shown.add(i);
   }
-  for (const [i, url] of units) if (url) layer.append(textEl(s.placed[i]!, s.W, s.H));
+  for (const [i, url] of units) if (url) for (const b of [s.placed[i]!, ...(s.placed[i]!.more ?? [])]) layer.append(textEl(b, s.W, s.H));
   return units.some(([, url]) => !url);
 }
 /** Pending lettering follows the same erase-before-English rule as the initial batch. */

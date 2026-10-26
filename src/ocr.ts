@@ -10,7 +10,7 @@ export type Lang = "korean" | "latin" | "japanese" | "chinese";
 /** `text`: lines joined with \n (with `"auto"`: the language id, then optionally \n and the text). `ruby`: the boxes, in
  * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
  * lettering the translation replaces, so its erase must take them too. */
-export type OcrResult = { text: string; ruby: Box[]; weak?: true; vertical?: true };
+export type OcrResult = { text: string; ruby: Box[]; weak?: true; vertical?: true; garbled?: true };
 /** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
  * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
  * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
@@ -36,8 +36,20 @@ export function kanjiTwins(cell: string[], sizes: [number, number][], cw: number
  * probability. background.ts re-reads `weak` crops with manga-ocr under "Better Japanese OCR" (0.4: chosen on 35 hand-picked bubbles,
  * ~27% of bubbles; see manga-ocr.ts) and every `vertical` one under "Best Japanese OCR". */
 const WEAK = 0.4;
-const flagged = (v: OcrResult, min: number | undefined): OcrResult => (v.text ? { ...v, vertical: true, ...((min ?? 1) < WEAK ? { weak: true as const } : {}) } : v);
-type Stat = { sum: number; n: number; min?: number }; // confidence mass and weakest emitted glyph
+/** `garbled`: scribble, not lettering. At least GARBLED_LETTERS letters were recognized and none above GARBLED_PEAK: even poor
+ * handwriting has a letter the recognizer is sure of, while a bubble of overlapping hand-drawn strokes (a drawn sound effect read as
+ * "像地「ができ。") never does. Measured on 1479 readings of three Japanese works and Korean/Spanish/Chinese chapters (PLAN.md): the
+ * only readings with ≥4 letters and no letter at 0.6 are two scribbles. Fewer letters is no evidence: a one- or two-kana gasp in bold
+ * lettering reads as unsurely as a scribble. */
+const GARBLED_LETTERS = 4, GARBLED_PEAK = 0.6;
+type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number }; // confidence mass, weakest emitted glyph; recognized letters and the surest of them
+const absorb = (to: Stat, from: Stat) => {
+  to.sum += from.sum; to.n += from.n;
+  if (from.min !== undefined) to.min = Math.min(to.min ?? 1, from.min);
+  if (from.letters) { to.letters = (to.letters ?? 0) + from.letters; to.peak = Math.max(to.peak ?? 0, from.peak ?? 0); }
+};
+export const scribble = (st: { letters?: number; peak?: number }) => (st.letters ?? 0) >= GARBLED_LETTERS && (st.peak ?? 1) < GARBLED_PEAK;
+const flagged = (v: OcrResult, st: Stat): OcrResult => (v.text ? { ...v, vertical: true, ...((st.min ?? 1) < WEAK ? { weak: true as const } : {}), ...(scribble(st) ? { garbled: true as const } : {}) } : v);
 /** Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns clearly more confident, with more than one
  * glyph per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`: counted here as one
  * sure glyph, else a letter above two hearts is one glyph and loses to the rows' reading of the hearts as "…". */
@@ -346,8 +358,12 @@ export function createOcr(base: string) {
       for (let c = 1; c < C!; c++) if (p[t * C! + c]! > p[t * C! + best]!) best = c;
       if (best && best !== last) {
         const v = p[t * C! + best]!;
-        text.push([best - 1 < chars.length ? chars[best - 1]! : " ", (t + 0.5) / T!, v]);
-        if (stat) { stat.sum += v; stat.n++; stat.min = Math.min(stat.min ?? 1, v); }
+        const ch = best - 1 < chars.length ? chars[best - 1]! : " ";
+        text.push([ch, (t + 0.5) / T!, v]);
+        if (stat) {
+          stat.sum += v; stat.n++; stat.min = Math.min(stat.min ?? 1, v);
+          if (/\p{L}/u.test(ch)) { stat.letters = (stat.letters ?? 0) + 1; stat.peak = Math.max(stat.peak ?? 0, v); }
+        }
       }
       last = best;
     }
@@ -640,7 +656,7 @@ export function createOcr(base: string) {
       // Ruby the annotation check above rejected is read here as a column of its own, and unclear furigana comes out as
       // unrelated kanji that was then translated as dialogue. Ordinary narrow kana reads as surely as an annotation must.
       if (ruby.has(c.source) && !(own.n && own.sum / own.n >= 0.8 && (own.min ?? 0) >= 0.65)) continue;
-      if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
+      if (stat) absorb(stat, own);
       const written: string[] = [], read = kanjiTwins(cell, sizes, cw);
       for (const [i, t] of read.entries()) {
         const bar = kinds[i] === "bar" && !digit.has(i);
@@ -668,7 +684,7 @@ export function createOcr(base: string) {
       const again = await cleanRead(img, lang, scale, levelled, kept);
       if (again) { won = again.r; kept = again.stat; }
     }
-    if (stat) { stat.sum += kept.sum; stat.n += kept.n; if (kept.min !== undefined) stat.min = Math.min(stat.min ?? 1, kept.min); }
+    if (stat) absorb(stat, kept);
     return won;
   }
 
@@ -711,8 +727,8 @@ export function createOcr(base: string) {
   async function readRows(img: Rgba, rows: Row[], boxes: Row, lang: Lang, stat?: Stat): Promise<OcrResult> {
     if (cjk(lang)) {
       const own: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, own);
-      if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
-      if (v !== undefined) return lang === "japanese" ? flagged(v, own.min) : v;
+      if (stat) absorb(stat, own);
+      if (v !== undefined) return lang === "japanese" ? flagged(v, own) : v;
     }
     const out: string[] = [], own: Stat = { sum: 0, n: 0 };
     // The Latin and Korean dictionaries have no ♥ (a heart reads as O, or as nothing): hearts are found by shape, blanked out of
@@ -760,7 +776,7 @@ export function createOcr(base: string) {
       while (h < at.length) heart();
       if (text.trim()) out.push(text.trim());
     }
-    const result: OcrResult = { text: out.join("\n"), ruby: [] };
+    const result: OcrResult = { text: out.join("\n"), ruby: [], ...(scribble(own) ? { garbled: true as const } : {}) };
     if (cjk(lang) && boxes.length) rowsRead.set(result, async () => {
       // Columns set so tight that the detector joined them into row-like boxes read as rows: right characters, transposed.
       // A reading is no evidence of its own direction (each glyph reads as confidently in the wrong order), so rows keep the
@@ -768,9 +784,9 @@ export function createOcr(base: string) {
       if (own.n && own.sum / own.n >= 0.93 && (own.min ?? 1) >= 0.5) return undefined;
       const alt: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, alt, true);
       if (!v?.text || !columnsWin(own, alt, v.text)) return undefined;
-      return { r: lang === "japanese" ? flagged(v, alt.min) : v, stat: alt };
+      return { r: lang === "japanese" ? flagged(v, alt) : v, stat: alt };
     });
-    if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
+    if (stat) absorb(stat, own);
     return result;
   }
 
@@ -785,7 +801,7 @@ export function createOcr(base: string) {
     const source = img;
     let [rows, slant, boxes] = await lines(img, scale);
     if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
-    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; vertical?: true }>;
+    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; vertical?: true; garbled?: true }>;
     let redo: (() => Promise<{ r: OcrResult; stat: Stat } | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
@@ -805,7 +821,7 @@ export function createOcr(base: string) {
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [] };
     const r = reads[lang === "japanese" ? "cjk" : lang];
     const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, text = again?.r ?? r;
-    return back({ text: `${lang}\n${text.text}`, ruby: text.ruby, ...(lang === "japanese" && text.vertical ? { vertical: true as const } : {}), ...(lang === "japanese" && text.weak ? { weak: true as const } : {}) });
+    return back({ text: `${lang}\n${text.text}`, ruby: text.ruby, ...(lang === "japanese" && text.vertical ? { vertical: true as const } : {}), ...(lang === "japanese" && text.weak ? { weak: true as const } : {}), ...(text.garbled ? { garbled: true as const } : {}) });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.

@@ -2,19 +2,20 @@
 // ChatGPT sign-in and the Test call, so tokens never reach this page.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { aheadOf, FACES, faceCss, FONT_IDS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type FontId, type ProviderId, type Settings } from "./settings";
+import { aheadOf, ANIME_ACE, FACES, faceCss, FONT_IDS, FONTS, fallbackList, isSetUp, modelLabel, normalize, ocrFlags, ocrModeOf, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, type FontId, type OcrMode, type ProviderId, type Settings } from "./settings";
 import { isGlossaryKey } from "./glossary";
 import type { MangaStatus } from "./manga-ocr";
 import type { EraseStatus } from "./erase-status";
 import { storedModelBytes } from "./models";
-import { pageKeys } from "./pagecache";
+import { estimatePageBytes } from "./pagecache";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
 const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
 const ask = (msg: Msg) => browser.runtime.sendMessage(msg) as Promise<OptionsReply>;
 const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error ? e.message : e) });
 
-for (const id of PROVIDER_IDS) provider.add(new Option(PROVIDERS[id].label, id));
+const name = (id: ProviderId) => PROVIDERS[id].label.replace(/ \(.*\)$/, ""); // the menu and headings say "Claude"; what a provider needs is under "About this provider"
+for (const id of PROVIDER_IDS) provider.add(new Option(name(id), id));
 
 let s: Settings = normalize(undefined);
 let signedIn = false, planUsage = false, liveModels: string[] = [];
@@ -30,35 +31,101 @@ async function save() {
 }
 const commit = () => { void save(); };
 
-// --- translator card
+// --- translation card
+/** Fills a model <select> and its custom-id box for provider `id`: the select lists the known models plus "" = a typed one; a saved id outside the list shows up pre-filled in the box. */
+function fillModel(select: HTMLSelectElement, box: HTMLInputElement, id: ProviderId, list: [string, string][] = PROVIDERS[id].models) {
+  select.replaceChildren(...[...list, ["", "Custom model id…"]].map(([v, l]) => new Option(l, v)));
+  const saved = s.providers[id].model, known = list.some(([m]) => m === saved);
+  select.value = known ? saved : "";
+  box.hidden = known;
+  box.value = known ? "" : saved;
+  box.placeholder = PROVIDERS[id].model;
+}
+/** Saves model edits of the provider `id()` names (the main panel follows the default provider, the "other providers" rows are fixed). */
+function wireModel(select: HTMLSelectElement, box: HTMLInputElement, id: () => ProviderId) {
+  select.onchange = () => {
+    box.hidden = select.value !== "";
+    if (select.value) { s.providers[id()].model = select.value; hint(); commit(); } else box.focus();
+  };
+  box.oninput = () => { s.providers[id()].model = box.value.trim(); hint(); commit(); }; // empty → the default (see normalize)
+}
 function render() {
   const id = s.provider, info = PROVIDERS[id];
   provider.value = id;
   $("chatgpt").hidden = id !== "chatgpt";
   $("keyed").hidden = id === "chatgpt";
   key.value = s.providers[id].key;
-  // the select lists the known ids plus "" = a typed one; a saved id outside the list shows up pre-filled in the text box
-  const list: [string, string][] = id === "chatgpt" && liveModels.length ? liveModels.map((m) => [m, m]) : info.models;
-  model.replaceChildren(...[...list, ["", "Custom model id…"]].map(([v, l]) => new Option(l, v)));
-  const saved = s.providers[id].model, known = list.some(([m]) => m === saved);
-  model.value = known ? saved : "";
-  custom.hidden = known;
-  custom.value = known ? "" : saved;
-  custom.placeholder = info.model;
-  $("key-label").textContent = `${info.label} key`;
+  fillModel(model, custom, id, id === "chatgpt" && liveModels.length ? liveModels.map((m) => [m, m]) : info.models);
+  $("key-label").textContent = `${name(id)} key`;
   const link = document.createElement("a");
   if (info.keyUrl) { link.href = info.keyUrl; link.target = "_blank"; link.rel = "noopener"; link.textContent = new URL(info.keyUrl).hostname; }
-  $("key-hint").replaceChildren("Get a key at ", link, info.note ? `. ${info.note}` : "");
+  $("key-hint").replaceChildren("Get a key at ", link, ".");
   $("key-hint").hidden = !info.keyUrl;
+  $("key-note").textContent = info.note ?? "";
+  $("key-note-box").hidden = !info.note;
   $("result").textContent = "";
+  renderOthers();
   hint();
 }
+/** The other providers' keys and models, one block each; built when the section is opened (and rebuilt when the default provider changes). */
+function renderOthers() {
+  const box = $("others-list");
+  if (!$<HTMLDetailsElement>("others").open) { box.replaceChildren(); return; }
+  box.replaceChildren(...PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => {
+    const row = el("div", "", "other"), sel = el("select"), custom = el("input"), cfg = s.providers[id];
+    row.append(el("h3", name(id)));
+    if (id === "chatgpt") row.append(el("p", "Signs in under Provider: choose ChatGPT there.", "hint"));
+    else {
+      const k = el("input");
+      Object.assign(k, { type: "password", value: cfg.key, placeholder: "API key", autocomplete: "off", spellcheck: false });
+      k.autocapitalize = "off"; k.setAttribute("aria-label", `${name(id)} key`);
+      k.oninput = () => { cfg.key = k.value.trim(); hint(); commit(); };
+      row.append(k);
+    }
+    Object.assign(custom, { type: "text", autocomplete: "off", spellcheck: false });
+    custom.autocapitalize = "off"; custom.setAttribute("aria-label", `${name(id)} custom model id`); sel.setAttribute("aria-label", `${name(id)} model`);
+    fillModel(sel, custom, id); wireModel(sel, custom, () => id);
+    row.append(sel, custom);
+    return row;
+  }));
+}
+const label = (id: ProviderId) => `${name(id)} · ${modelLabel(s, id)}`; // plain text: the model is picked in the provider menu above
+const why = (id: ProviderId) => (id !== "chatgpt" ? "no key" : signedIn ? "plan usage is off" : "not signed in");
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") => Object.assign(document.createElement(tag), { textContent: text, className: cls });
+/** The fallback list, as `usable()` will run it (both read `tryOrder()`); redrawn on every change of provider, model, key, sign-in or the switch. */
 function hint() {
-  const others = PROVIDER_IDS.filter((id) => id !== s.provider && (id === "chatgpt" ? planUsage : s.providers[id].key !== ""));
-  const label = PROVIDERS[s.provider].label;
-  $("fallback-hint").textContent = others.length
-    ? `If ${label} hits a limit or fails, it tries ${others.map((id) => PROVIDERS[id].label).join(", then ")}.`
-    : `If ${label} hits a limit or fails, it tries your other providers. None is set up yet: pick one above and add its key.`;
+  const used = tryOrder(s, planUsage), out: HTMLElement[] = [];
+  if (!used.includes(s.provider)) {
+    out.push(el("p", `${name(s.provider)}: ${why(s.provider)}. ${s.fallback && used.length ? `${name(used[0]!)} is used instead.` : `Translations will fail until you ${s.provider === "chatgpt" ? "sign in" : "add a key"}.`}`, "bad"));
+  } else if (!s.fallback) out.push(el("p", `Only ${label(s.provider)} is used.`));
+  if (s.fallback) {
+    const order = fallbackList(s), list = el("ol"), first = el("li");
+    first.append(el("span", "1.", "num"), el("span", `${label(s.provider)} (default)`, "name"));
+    list.append(first);
+    for (const [i, id] of order.entries()) {
+      const on = !s.fallbackOff.includes(id), ready = isSetUp(s, id, planUsage), name_ = el("span", label(id), "name");
+      if (!ready) name_.append(el("small", `${why(id)}: skipped`));
+      const sw = el("input");
+      sw.type = "checkbox"; sw.checked = on; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", `Use ${name(id)} as a fallback`);
+      sw.onchange = () => { s.fallbackOff = sw.checked ? s.fallbackOff.filter((x) => x !== id) : [...s.fallbackOff, id]; hint(); commit(); };
+      const move = (to: number, text: string, dir: string) => {
+        const b = el("button", text), aria = `Move ${name(id)} ${dir}`;
+        b.type = "button"; b.setAttribute("aria-label", aria); b.disabled = to < 0 || to >= order.length;
+        b.onclick = () => {
+          const next = order.filter((x) => x !== id);
+          next.splice(to, 0, id);
+          s.fallbackOrder = next; hint(); commit();
+          ($("path").querySelector<HTMLButtonElement>(`button[aria-label="${aria}"]:not(:disabled)`) ?? $("path").querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
+        };
+        return b;
+      };
+      const li = el("li", "", on && ready ? "" : "off");
+      li.append(el("span", `${i + 2}.`, "num"), name_, sw, move(i - 1, "↑", "up"), move(i + 1, "↓", "down"));
+      list.append(li);
+    }
+    out.push(list);
+  }
+  $("path").replaceChildren(...out);
 }
 
 async function refreshChatgpt(error?: string) {
@@ -88,15 +155,18 @@ function message(el: HTMLElement, text: string, kind?: "ok" | "bad") {
   el.classList.toggle("bad", kind === "bad");
 }
 
-provider.onchange = () => { s.provider = provider.value as ProviderId; render(); commit(); if (s.provider === "chatgpt") void refreshChatgpt(); };
-key.oninput = () => { s.providers[s.provider].key = key.value.trim(); hint(); commit(); };
-model.onchange = () => {
-  custom.hidden = model.value !== "";
-  if (model.value) { s.providers[s.provider].model = model.value; commit(); } else custom.focus();
+// the new default leaves the list and the old default takes its place in it
+provider.onchange = () => {
+  const old = s.provider, next = provider.value as ProviderId, order = fallbackList(s);
+  s.fallbackOrder = order.map((id) => (id === next ? old : id));
+  s.fallbackOff = s.fallbackOff.filter((id) => id !== old && id !== next); // each is enabled when it next enters the list
+  s.provider = next; render(); commit(); if (s.provider === "chatgpt") void refreshChatgpt();
 };
-custom.oninput = () => { s.providers[s.provider].model = custom.value.trim(); commit(); }; // empty → the default (see normalize)
+key.oninput = () => { s.providers[s.provider].key = key.value.trim(); hint(); commit(); };
+wireModel(model, custom, () => s.provider);
+$<HTMLDetailsElement>("others").ontoggle = renderOthers;
 $("show").onclick = () => { key.type = key.type === "password" ? "text" : "password"; $("show").textContent = key.type === "password" ? "Show" : "Hide"; };
-$("fallback").onchange = () => { s.fallback = $("fallback").checked; commit(); };
+$("fallback").onchange = () => { s.fallback = $("fallback").checked; hint(); commit(); };
 $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
@@ -116,41 +186,38 @@ function showModel(id: string, status: MangaStatus | undefined, on: boolean, rea
   el.classList.toggle("bad", status?.state === "error");
 }
 let jocr: MangaStatus | undefined;
-const showJocr = () => showModel("jocr-status", jocr, s.betterJapaneseOcr, "Downloaded; sessions load when a bubble needs them and are released after a minute idle.");
-$("jocr").onchange = () => {
-  s.betterJapaneseOcr = $("jocr").checked;
-  if (!s.betterJapaneseOcr) { s.bestJapaneseOcr = false; $("bjocr").checked = false; } // the sub-switch needs the model
-  $("bjocr").disabled = !s.betterJapaneseOcr;
+const showJocr = () => showModel("jocr-status", jocr, s.betterJapaneseOcr, "OCR model downloaded.");
+// the three-way OCR choice stores the two switches: Standard = both off, Better = better on, Best = both on (the background downloads the model when `betterJapaneseOcr` turns on)
+$("ocr").onchange = (e) => {
+  Object.assign(s, ocrFlags((e.target as HTMLInputElement).value as OcrMode));
   if (s.betterJapaneseOcr && jocr?.state === "error") jocr = undefined;
   showJocr(); commit();
 };
-$("bjocr").onchange = () => { s.bestJapaneseOcr = s.betterJapaneseOcr && $("bjocr").checked; commit(); };
 $("erase").onchange = () => { s.betterErase = $("erase").checked; if (s.betterErase && erase?.state === "error") erase = undefined; showErase(); commit(); };
 // the second model of Better erase (text mask) downloads only when the first see-through caption needs it
 let erase: EraseStatus | undefined;
 const showErase = () => {
   const t = erase?.text;
-  const more = t?.state === "downloading" ? ` Text-mask model: downloading ${mb(t.done)} of ${mb(t.total)} MB…`
-    : t?.state === "ready" ? " Text-mask model: downloaded."
-    : t?.state === "error" ? ` Text-mask model failed: ${t.error}.`
-    : " Text-mask model: downloads when first needed.";
-  showModel("erase-status", erase, s.betterErase, "Downloaded; cleans up text over art with LaMa, released after a minute idle.", more);
+  const more = t?.state === "downloading" ? ` Text mask: downloading ${mb(t.done)} of ${mb(t.total)} MB…`
+    : t?.state === "ready" ? " Text mask: downloaded."
+    : t?.state === "error" ? ` Text mask failed: ${t.error}.`
+    : " Text mask: downloads when first needed.";
+  showModel("erase-status", erase, s.betterErase, "Erase model downloaded.", more);
 };
 
-// --- display: one radio per font, each previewed in its own face (a <select> can't style its options on Android)
+// --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
 document.head.append(Object.assign(document.createElement("style"), {
-  textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
+  textContent: Object.keys(FACES).filter((name) => (name !== "TLAA" || ANIME_ACE) && (name !== "TLWW" || FONT_IDS.includes("wildwords"))).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"), // the personal faces are only declared when this build ships them: no failed font download
 }));
-async function renderFonts() {
+function renderFonts() {
   // Anime Ace ships only in a personal build with your own copy; Wild Words is in FONT_IDS only when the build bundles it (see settings.ts)
-  const animeAce = await fetch(`fonts/${FACES.TLAA!.file}`).then((r) => r.ok, () => false);
   $("fonts").replaceChildren(...FONT_IDS.map((id) => {
     const f = FONTS[id];
     const label = document.createElement("label"), input = document.createElement("input"), text = document.createElement("span");
     const name = document.createElement("b"), sample = document.createElement("span");
     label.className = "font";
     Object.assign(input, { type: "radio", name: "font", value: id, checked: id === s.font });
-    name.textContent = id === "scanlation" ? `Official look (${animeAce ? "Anime Ace" : "Bubblegum Sans"})` : f.label;
+    name.textContent = id === "scanlation" ? `Official look (${ANIME_ACE ? "Anime Ace" : "Bubblegum Sans"})` : f.label;
     sample.className = "sample";
     sample.textContent = "Wait a sec? A huge rock monster…";
     sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
@@ -192,7 +259,7 @@ async function load() {
     enabledKey = siteKey(tab.url);
     errorKey = `error:${tab.url.split("#")[0]}`;
     $("site").textContent = `On ${new URL(tab.url).hostname}`;
-    $("site-hint").textContent = "Translate manhwa on every page of this site.";
+    $("site-hint").textContent = "Translate every page of this site.";
     enabled.disabled = false;
   }
   const data = await browser.storage.local.get(enabledKey ? ["settings", "jocr", "erase", enabledKey, errorKey!] : ["settings", "jocr", "erase"]);
@@ -201,49 +268,50 @@ async function load() {
   $("ahead").value = String(s.ahead);
   $("ahead-value").textContent = String(s.ahead);
   $("glossary-edit").checked = s.editGlossary;
-  $("jocr").checked = s.betterJapaneseOcr;
-  $("bjocr").checked = s.bestJapaneseOcr;
-  $("bjocr").disabled = !s.betterJapaneseOcr;
+  for (const r of $("ocr").querySelectorAll("input")) r.checked = r.value === ocrModeOf(s);
   $("erase").checked = s.betterErase;
   jocr = data.jocr as MangaStatus | undefined;
   showJocr();
   erase = data.erase as EraseStatus | undefined;
   showErase();
-  await renderFonts();
+  renderFonts();
   render();
   if (enabledKey) { enabled.checked = data[enabledKey] === true; showError(String(data[errorKey!] || "")); }
+  void refreshStorage(); void refreshModels(); // after the first render: counting the stored rows must not delay it
   await refreshChatgpt();
 }
 void load().catch((e) => showError(String(e)));
 
 // --- storage: the cached page translations (storage.local rows with their patches), the glossaries (`gloss:` rows) and the downloaded models (IndexedDB)
+// A big reading history is hundreds of MB: `get(null)` or measuring every row would load it all into this page (and the shared extension process), so only the keys are listed and the pages' size is estimated from a sample.
 const mb1 = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
 let sizing = false, sizeAgain = false;
-async function refreshSizes() {
+async function refreshStorage() {
   if (sizing) { sizeAgain = true; return; }
   sizing = true;
   try {
     do {
       sizeAgain = false;
-      const local = browser.storage.local, all = local.getKeys ? await local.getKeys() : Object.keys(await local.get(null));
+      const local = browser.storage.local;
+      if (!local.getKeys) throw new Error("getKeys needs Firefox 143"); // older Firefox could only list keys by loading every row
+      const all = await local.getKeys();
       // getBytesInUse is not on every Firefox: without it the size is the JSON length of the rows
       const usage = async (keys: string[]) => !keys.length ? 0 : local.getBytesInUse ? await local.getBytesInUse(keys) : JSON.stringify(await local.get(keys)).length;
-      const glossaries = all.filter(isGlossaryKey);
-      $("pages-size").textContent = `Translated pages: ${mb1(await usage(pageKeys(all)))}`;
+      const glossaries = all.filter(isGlossaryKey), pages = all.filter((k) => /^tl\d*:/.test(k)).length, est = await estimatePageBytes(all, usage);
+      $("pages-size").textContent = `Translated pages: ${pages.toLocaleString()}, ${est.exact ? "" : "about "}${mb1(est.bytes)}`;
       $("glossary-size").textContent = `Glossaries: ${glossaries.length} series, ${((await usage(glossaries)) / 1e3).toFixed(1)} KB`;
-      $("models-size").textContent = `Downloaded models: ${mb1(await storedModelBytes())}`;
     } while (sizeAgain);
-  } catch { $("pages-size").textContent = "Translated pages: size unavailable"; }
+  } catch { $("pages-size").textContent = "Translated pages: size unavailable"; $("glossary-size").textContent = "Glossaries: size unavailable"; }
   finally { sizing = false; }
 }
-void refreshSizes();
+const refreshModels = () => storedModelBytes().then((n) => { $("models-size").textContent = `Downloaded models: ${mb1(n)}`; }, () => { $("models-size").textContent = "Downloaded models: size unavailable"; });
 $("clear-pages").onclick = async () => {
   if (!confirm("Delete all saved page translations? Those pages are translated again when you open them. Your glossaries stay.")) return;
   const button = $("clear-pages");
   button.disabled = true;
   try { await ask({ type: "clear-pages" }); } catch (e) { showError(String(e)); }
   button.disabled = false;
-  await refreshSizes();
+  await refreshStorage();
 };
 $("clear-glossaries").onclick = async () => {
   if (!confirm("Delete the glossaries of all series, including the names you fixed? New pages start with an empty glossary.")) return;
@@ -251,7 +319,7 @@ $("clear-glossaries").onclick = async () => {
   button.disabled = true;
   try { await ask({ type: "clear-glossaries" }); } catch (e) { showError(String(e)); }
   button.disabled = false;
-  await refreshSizes();
+  await refreshStorage();
 };
 
 enabled.onchange = async () => {
@@ -266,5 +334,5 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.chatgpt || changes.chatgptSignedIn || changes.chatgptLoginError) void refreshChatgpt();
   if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
   if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
-  if (changes.erase || changes.jocr) void refreshSizes(); // a model finished downloading or was removed
+  if (changes.erase || changes.jocr) void refreshModels(); // a model finished downloading or was removed
 });

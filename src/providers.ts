@@ -2,7 +2,7 @@
 // hedged duplicate for answers slow to start, retries with backoff (only when nothing else can answer), and (when enabled) fallback to the other configured providers.
 // Environment-agnostic (fetch only), except chatgpt, which reads its tokens through ./chatgpt.
 import { accessToken, SignedOut, status as chatgptStatus } from "./chatgpt";
-import { FREE_MODELS, OPENROUTER_FREE, PROVIDER_IDS, PROVIDERS, type ProviderConfig, type ProviderId, type Settings } from "./settings";
+import { FREE_MODELS, OPENROUTER_FREE, PROVIDERS, tryOrder, type ProviderConfig, type ProviderId, type Settings } from "./settings";
 
 /** limit: quota/rate limit/no credit · auth: key or sign-in rejected · transient: network, timeout, 5xx · bad: the request itself is wrong (model id…) */
 export type Kind = "limit" | "auth" | "transient" | "bad";
@@ -15,7 +15,7 @@ export interface Provider { chat(system: string, user: string, opts?: Opts): Pro
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
 function kindOf(status: number, detail: string): Kind {
-  if (status === 401) return "auth";
+  if (status === 401 || (status === 400 && /valid api key|API_KEY_INVALID/i.test(detail))) return "auth"; // Google answers a wrong key with 400
   if (status === 429 || status === 402 || (status < 500 && LIMIT.test(detail))) return "limit";
   if (status === 403) return "auth";
   return status >= 500 || status === 408 ? "transient" : "bad";
@@ -31,7 +31,9 @@ function httpError(label: string, status: number, body: string): ProviderError {
   detail = detail.slice(0, 200);
   const kind = kindOf(status, detail);
   const hint = /usage_limit/.test(detail) ? " (see chatgpt.com/settings/usage)"
-    : label === "Claude" && /credit balance/i.test(detail) ? " (claim your Max plan's monthly API credits at claude.ai under Settings, Billing, or add credits at platform.claude.com/settings/billing)" : "";
+    : label === "Claude" && /credit balance/i.test(detail) ? " (claim your Max plan's monthly API credits at claude.ai under Settings, Billing, or add credits at platform.claude.com/settings/billing)"
+    // Google's 429 RESOURCE_EXHAUSTED names the quota in the body (quotaId …PerDay… / …PerMinute…), often past the 200 characters kept in `detail`
+    : label === "Gemini" && status === 429 ? (/per.?day|daily/i.test(body) ? " (the Gemini daily free quota is used up; it resets at midnight Pacific time)" : /per.?minute/i.test(body) ? " (the Gemini per-minute rate limit was hit; it clears within a minute)" : " (the Gemini quota or rate limit is used up)") : "";
   return new ProviderError(`${label} HTTP ${status}: ${detail}${hint}`, kind, status);
 }
 const asProviderError = (e: unknown, label: string) => e instanceof ProviderError ? e : new ProviderError(`${label}: ${e instanceof Error ? e.message : e}`, "transient");
@@ -218,6 +220,9 @@ const CHAT: Record<ProviderId, Chat> = {
   clinepass: (c, system, user, o) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, o),
   claude,
   runinfra: (c, system, user, o) => completions("RunInfra", "https://api.runinfra.ai/v1/chat/completions", c, system, user, { reasoning_effort: "none", ...(o.onText ? { stream_options: { include_usage: true } } : {}) }, o),
+  // Gemini 3 cannot turn thinking off; "minimal" is its lowest level. A model that refuses the field steps down to none.
+  gemini: (c, system, user, o) => lenient(`gemini:${c.model}`, [{ reasoning_effort: "minimal" }, {}],
+    (x) => completions("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", c, system, user, x, o)),
   // `effort:"none"` verified on the wire to give 0 reasoning tokens on deepseek-v4.1-flash-1017; a model that refuses it steps down to no field.
   // The 1017 snapshot is only fast and cheap on some hosts (Sail fp4, DeepInfra fp8: 2.9 s whole page, about $0.0002), so prefer them but allow any
   // other host; `require_parameters` keeps a fallback host from ignoring reasoning-off (every listed 1017 endpoint supports `reasoning`).
@@ -245,9 +250,8 @@ export const provider = (id: ProviderId, c: ProviderConfig): Provider => ({ chat
 
 /** Providers a translation may use, in order: the default if set up, then (fallback on) the other set-up ones. */
 export async function usable(s: Settings): Promise<ProviderId[]> {
-  const ids = s.fallback ? [s.provider, ...PROVIDER_IDS.filter((id) => id !== s.provider)] : [s.provider];
-  const signedInChatgpt = ids.includes("chatgpt") && (await chatgptStatus()).planUsage;
-  return ids.filter((id) => (id === "chatgpt" ? signedInChatgpt : s.providers[id].key !== ""));
+  const planUsage = (s.fallback || s.provider === "chatgpt") && (await chatgptStatus()).planUsage;
+  return tryOrder(s, planUsage);
 }
 
 const sleep = (ms: number) => { const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, ms); return promise; };
@@ -309,8 +313,8 @@ export async function complete<T>(s: Settings, system: string, user: string, par
     const label = PROVIDERS[id].label, next = ids[i + 1];
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
     // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone. A ChatGPT duplicate spends plan usage: wait longer.
-    // An OpenRouter Free duplicate spends the 50-a-day free quota (and the three free models are slow to answer at times): never send one.
-    const free = id === "openrouter" && s.providers[id].model === OPENROUTER_FREE;
+    // An OpenRouter Free or Gemini duplicate spends the daily free quota (OpenRouter's 50 a day; Gemini's 500 a day on its free tier): never send one.
+    const free = (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE) || id === "gemini";
     const hedge = free ? Infinity : id === "chatgpt" ? 6_000 : 4_000;
     const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen, temperature }).catch((e) => { throw asProviderError(e, label); });
     try {

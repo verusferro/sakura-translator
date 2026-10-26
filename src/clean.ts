@@ -5,8 +5,8 @@ import { inpaint, type Inpainter, type Route } from "./inpaint";
 import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, interiorSpans, maskRing, outlinedLetters, paint, paintPlane, ringStats, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
-/** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. */
-export type Interior = { y0: number; step: number; spans: [number, number][]; shape?: true };
+/** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
+export type Interior = { y0: number; step: number; spans: [number, number][]; shape?: true; lobes?: { y0: number; step: number; spans: [number, number][] }[] };
 /** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it. */
 export type Job = { text: Box; free: boolean; ruby?: Box[] };
 /**

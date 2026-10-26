@@ -280,3 +280,22 @@ test("(i) Free with an unusable reply: one more ask without a fallback (two requ
   expect(moved.sentAt("openrouter")).toEqual([0]);
   expect(moved.sentAt("cline")).toEqual([1_100]);
 });
+
+// Gemini's free tier (500 requests a day) is spent by every request: the host label "openrouter" below is only the harness's name for any non-ClinePass endpoint.
+const geminiConfig = (fallback: boolean): Settings => { const c = config(fallback); return { ...c, provider: "gemini", providers: { ...c.providers, gemini: { key: "k", model: PROVIDERS.gemini.model } } }; };
+
+test("(j) Gemini never sends a hedge duplicate, however late the headers", async () => {
+  const late: Plan = { after: 10_000, steps: [{ at: 10_700, text: "ab" }, { at: 10_900, text: "cd" }, { at: 10_950, end: true }] };
+  const r = await go(geminiConfig(false), free(late));
+  note("(j) Gemini, headers after 10 s", r);
+  expect(r.text).toBe("abcd");
+  expect(r.sentAt("openrouter")).toEqual([0]);
+});
+
+test("(k) Gemini 429 is a limit: one request, then the next provider at once", async () => {
+  const fell = await go(geminiConfig(true), free({ after: 200, status: 429 }));
+  note("(k) Gemini 429, fallback on", fell);
+  expect(fell.text).toBe("abcd");
+  expect(fell.sentAt("openrouter")).toEqual([0]);
+  expect(fell.sentAt("cline")).toEqual([200]);
+});

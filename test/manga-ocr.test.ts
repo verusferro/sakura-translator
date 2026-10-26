@@ -106,6 +106,12 @@ test("withMangaOcr re-reads only weak Japanese results (also behind the auto pro
   expect((await withMangaOcr(base(true), async () => undefined)(img(), "japanese")).text).toBe("旧"); // read failed: PP-OCR's text stays
 });
 
+test("withMangaOcr: a text manga-ocr is sure of is no scribble, a read it fails or doubts keeps PP-OCR's garbled flag", async () => {
+  const base = async () => ({ text: "旧", ruby: [], weak: true as const, garbled: true as const });
+  expect(await withMangaOcr(base, async () => "新")(img(), "japanese")).toEqual({ text: "新", ruby: [] });
+  expect(await withMangaOcr(base, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true });
+});
+
 test("settings: Better Japanese OCR is off by default, kept when set, and only an ON setting changes the cache tag", () => {
   expect(DEFAULTS.betterJapaneseOcr).toBe(false);
   expect(normalize(undefined).betterJapaneseOcr).toBe(false);

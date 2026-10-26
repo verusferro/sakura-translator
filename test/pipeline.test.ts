@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { accessToken, login, logout, models, status } from "../src/chatgpt";
-import { analyzeImage, type Context, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, cutOffDash, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
 import { series } from "../src/series";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
@@ -196,7 +196,7 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
     };
     expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
     expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash-1017", reasoning: { effort: "none" }, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
-    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "claude", "openrouter", "runinfra"]); // Claude's plan-included credits come before pay-per-token; RunInfra is selectable, not a new default
+    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "claude", "openrouter", "runinfra", "gemini"]); // Claude's plan-included credits come before pay-per-token; RunInfra and Gemini are selectable, not new defaults
     expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
   });
 });
@@ -226,6 +226,25 @@ test("a request field the model refuses is dropped and the call still succeeds",
     expect(bodies.some((b) => b.reasoning)).toBe(true);
     expect(bodies.at(-1)!.reasoning).toBeUndefined();
     expect(bodies.at(-1)!.provider.order).toEqual(["sail-research/fp4", "deepinfra/fp8"]); // the 1017 host preference survives the step-down
+  });
+});
+
+test("Gemini: Google's OpenAI endpoint with a Bearer key and minimal reasoning, a refused field steps down, errors map to kinds", async () => {
+  const host = "generativelanguage.googleapis.com", google = (status: number, message: string, state: string) => new Response(JSON.stringify([{ error: { code: status, message, status: state } }]), { status });
+  const bodies: Record<string, any>[] = [];
+  await withNetwork({ [host]: (c) => { bodies.push(c.body); return c.body.reasoning_effort ? google(400, "Invalid value at reasoning_effort", "INVALID_ARGUMENT") : completion("ok"); } }, async (calls) => {
+    expect(await complete(config("gemini", { gemini: "k-g" }), "sys", "usr", (t) => t)).toBe("ok");
+    expect(calls[0]).toMatchObject({ host, path: "/v1beta/openai/chat/completions", headers: { Authorization: "Bearer k-g" },
+      body: { model: "gemini-3.1-flash-lite", reasoning_effort: "minimal", temperature: 0, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
+    expect(bodies.at(-1)!.reasoning_effort).toBeUndefined();
+  });
+  const failed = async () => complete(config("gemini", { gemini: "k-g" }), "s", "u", (t) => t).catch((e) => e);
+  await withNetwork({ [host]: () => google(400, "Please pass a valid API key", "INVALID_ARGUMENT") }, async () => expect(await failed()).toMatchObject({ kind: "auth" }));
+  await withNetwork({ [host]: () => google(429, "You exceeded your current quota. Quota exceeded for metric: generate_content_free_tier_requests, limit: 500, quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier", "RESOURCE_EXHAUSTED") }, async () => expect(await failed()).toMatchObject({ kind: "limit", message: expect.stringContaining("daily free quota is used up") }));
+  await withNetwork({ [host]: () => google(429, "You exceeded your current quota. quotaId: GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "RESOURCE_EXHAUSTED") }, async () => expect(await failed()).toMatchObject({ kind: "limit", message: expect.stringContaining("per-minute rate limit") }));
+  await withNetwork({ [host]: () => google(404, "models/nope is not found", "NOT_FOUND") }, async () => expect(await failed()).toMatchObject({ kind: "bad" }));
+  await withNetwork({ [host]: () => stream({ choices: [{ delta: { content: "hel" } }] }, { choices: [{ delta: { content: "lo" }, finish_reason: "stop" }] }) }, async () => {
+    expect(await complete(config("gemini", { gemini: "k-g" }), "s", "u", (t) => t)).toBe("hello");
   });
 });
 
@@ -566,7 +585,7 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   expect(normalize({ font: "boogaloo", caps: true }).font).toBe("boogaloo");
   expect(normalize({ font: "nope" }).font).toBe("scanlation");
   // removed API-key-only providers: the saved default falls back to the build's default and their configs are dropped
-  const dropped = normalize({ provider: "gemini", providers: { gemini: { key: "g", model: "m" }, openrouter: { key: "or", model: "" } } });
+  const dropped = normalize({ provider: "mistral", providers: { mistral: { key: "g", model: "m" }, openrouter: { key: "or", model: "" } } });
   expect(dropped.provider).toBe(DEFAULTS.provider);
   expect(Object.keys(dropped.providers)).toEqual([...PROVIDER_IDS]);
   expect(dropped.providers.openrouter).toEqual({ key: "or", model: PROVIDERS.openrouter.model });
@@ -733,6 +752,19 @@ test("a dialogue bubble with CJK letters is never left empty, but a bubble of st
   });
 });
 
+test("a bubble whose reading is scribble is neither sent to the translator nor erased", async () => {
+  const env = (garbled: boolean): Env => ({ settings: config("clinepass", { clinepass: "k" }), detect: inBubble, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? "japanese\n像地「ができ。" : "像地「ができ。", ruby: [], ...(garbled ? { garbled: true as const } : {}) }) });
+  let calls = 0;
+  await withNetwork({ "api.cline.bot": () => { calls++; return completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hah…", same_as: null }] })); } }, async () => {
+    const scribble = await analyzeImage(env(true), image());
+    expect(scribble.sources).toEqual([]);
+    expect(await scribble.translate(fresh())).toEqual([]);
+    expect(calls).toBe(0);
+    expect((await (await analyzeImage(env(false), image())).translate(fresh())).map((u) => u.en)).toEqual(["Hah…"]);
+    expect(calls).toBe(1);
+  });
+});
+
 // A name read once from garbled OCR is how invented names ("Sam", a misread kanji pair) reached the series glossary.
 test("glossary names need two separate source occurrences, or to be known already", async () => {
   const add = (glossary_add: Record<string, string>) => completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hi", same_as: null }], glossary_add }));
@@ -793,4 +825,31 @@ test("a free vertical CJK column keeps its own box instead of growing over the a
 test("series() keeps a `p` query that identifies the work, and still ignores page-number params", () => {
   expect(series("https://s.example/read/?p=10")).not.toBe(series("https://s.example/read/?p=11")); // a post/work id: two works must not share a glossary or previous lines
   expect(series("https://reader.test/viewer?book=7&page=1")).toBe(series("https://reader.test/viewer?page=8&book=7"));
+});
+
+test("cutOffDash turns the trailing ellipsis of a ッ/っ cut-off into a dash and leaves everything else alone", () => {
+  const cases: [string, string, string][] = [
+    ["待ッ", "Wai…", "Wai—"],
+    ["思ったら…ッ", "but…!", "but—!"],
+    ["思ったら…ッ!?", "but...?!", "but—?!"],
+    ["待っ！！", "Wait‥!!", "Wait—!!"],
+    ["待ッ」", "Wait……", "Wait—"],
+    ["待ッ  ", "I'm gonna …", "I'm gonna—"],
+    ["待ッ", "Wait—", "Wait—"],        // already a dash
+    ["待ッ!!", "Wait!!", "Wait!!"],     // emphatic, no ellipsis
+    ["ッ♥♥", "Ngh…♥♥", "Ngh…♥♥"],       // a gasp: hearts follow the ッ
+    ["ッ♥", "Ngh…", "Ngh…"],
+    ["そう…", "Well…", "Well…"],        // trailing off, no ッ
+    ["待ッ…", "Wai…", "Wai…"],          // ッ not last
+    ["待ッ", "wait… what", "wait… what"], // ellipsis not at the end
+    ["キツっ", "Tigh…", "Tigh—"],       // a non-vocal kana is words
+    ["思ったら…ッ", "but...", "but—"],
+    ["はぁッ", "Hah…", "Hah…"],         // vocal sounds only: a breath, not a broken sentence
+    ["……っ", "Ngh…", "Ngh…"],
+    ["おおおおっ", "Oooh…", "Oooh…"],
+    ["んっ", "Mm…", "Mm…"],
+    ["あっ!!", "Ah…!!", "Ah…!!"],
+    ["んふううッ\nおおおおお\nおおおッッ", "Nnghh…", "Nnghh…"],
+  ];
+  for (const [src, en, out] of cases) expect(cutOffDash(src, en)).toBe(out);
 });

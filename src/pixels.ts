@@ -916,18 +916,23 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   return color && !soft ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
+type SpanRows = { y0: number; step: number; spans: [number, number][] };
 /**
  * Where lettering may go in a flat bubble: every `step` px from the interior's first row, the horizontal run
  * [x1, x2) of `s` that holds column `cx` (else the nearest run), clipped to `clip` (a joined bubble's other lobe lies
  * outside it); [0, 0) for rows with none. Null if the interior is empty. Runs split by a gap of up to `bridge` px (a speck
  * of ringing or a glyph's antialiasing the flood left out) are one run: such a gap cut a row of one bubble to its right half.
+ * A peanut balloon (two lobes side by side, joined at a waist: the notch of the outline between them splits most rows in
+ * two runs, always at the same x) has no single run per row: `spans` is then each row's hull and `lobes` the room of each
+ * lobe (left to right), cut at the notch. A tail, art over a corner or a neck a row or two deep is not a lobe.
+ * ponytail: two lobes only; a three-lobed cloud keeps the hull and its widest notch.
  */
-export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4, bridge = 8): { y0: number; step: number; spans: [number, number][] } | null {
+export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4, bridge = 8): (SpanRows & { lobes?: SpanRows[] }) | null {
   const lo = Math.max(s.x, clip.x1) - s.x, hi = Math.min(s.x + s.w, clip.x2) - s.x;
-  const rows: [number, number][] = [];
+  const rows: [number, number][] = [], runs: [number, number][][] = [];
   for (let y = Math.max(s.y, clip.y1); y < Math.min(s.y + s.h, clip.y2); y += step) {
     let best: [number, number] = [0, 0], gap = Infinity;
-    const row = (y - s.y) * s.w;
+    const row = (y - s.y) * s.w, found: [number, number][] = [];
     for (let x = lo; x < hi; x++) {
       if (!s.m[row + x]) continue;
       let e = x;
@@ -937,14 +942,43 @@ export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4, bridge =
         while (n < hi && n - e <= bridge && !s.m[row + n]) n++;
         if (n < hi && n - e <= bridge && s.m[row + n]) e = n; else break;
       }
+      found.push([s.x + x, s.x + e]);
       const d = cx >= s.x + x && cx < s.x + e ? 0 : Math.min(Math.abs(cx - (s.x + x)), Math.abs(cx - (s.x + e)));
       if (d < gap) { gap = d; best = [s.x + x, s.x + e]; }
       x = e;
     }
     rows.push(best);
+    runs.push(found);
   }
   const first = rows.findIndex((r) => r[1] > r[0]), last = rows.findLastIndex((r) => r[1] > r[0]);
-  return first < 0 ? null : { y0: Math.max(s.y, clip.y1) + first * step, step, spans: rows.slice(first, last + 1) };
+  if (first < 0) return null;
+  const y0 = Math.max(s.y, clip.y1) + first * step, out: SpanRows & { lobes?: SpanRows[] } = { y0, step, spans: rows.slice(first, last + 1) };
+  // the notch: the gap between the two widest runs of a row, when both are lobe-sized (a tail's or a sliver's run is not)
+  const rowsWith: number[] = [], notch: number[] = [];
+  runs.forEach((r, i) => {
+    const big = r.filter(([a, b]) => b - a >= 12).sort((p, q) => q[1] - q[0] - (p[1] - p[0])).slice(0, 2).sort((p, q) => p[0] - q[0]);
+    if (big.length === 2) { rowsWith.push(i); notch.push((big[0]![1] + big[1]![0]) / 2); }
+  });
+  const widest = Math.max(...runs.map((r) => (r.length ? r.at(-1)![1] - r[0]![0] : 0)));
+  const cut = [...notch].sort((a, b) => a - b)[notch.length >> 1]!;
+  // a waist: a stretch of joined rows between notch rows, with at least two notch rows on either side of it (art biting into
+  // one side of a bubble leaves notch rows on one side only)
+  const waist = rowsWith.findIndex((r, k) => k > 0 && r - rowsWith[k - 1]! > 2);
+  if (rowsWith.length < Math.max(4, 0.25 * (last - first + 1)) || notch.filter((c) => Math.abs(c - cut) <= 0.1 * widest).length < 0.8 * notch.length || waist < 2 || rowsWith.length - waist < 2) return out;
+  const part = (side: 0 | 1): SpanRows | null => {
+    const spans = runs.map((r): [number, number] => {
+      const mine = r.flatMap(([a, b]): [number, number][] => (side ? b > cut ? [[Math.max(a, cut), b]] : [] : a < cut ? [[a, Math.min(b, cut)]] : []));
+      const l = mine.length ? [mine[0]![0], mine.at(-1)![1]] as [number, number] : [0, 0] as [number, number];
+      return l[1] - l[0] >= 12 ? l : [0, 0];
+    });
+    const a = spans.findIndex((r) => r[1] > r[0]), z = spans.findLastIndex((r) => r[1] > r[0]);
+    return a < 0 ? null : { y0: Math.max(s.y, clip.y1) + a * step, step, spans: spans.slice(a, z + 1) };
+  };
+  const left = part(0), right = part(1), area = (p: SpanRows | null) => p?.spans.reduce((n, [a, b]) => n + (b - a), 0) ?? 0;
+  if (!left || !right || Math.min(area(left), area(right)) < 0.2 * (area(left) + area(right))) return out;
+  out.spans = runs.slice(first, last + 1).map((r) => (r.length ? [r[0]![0], r.at(-1)![1]] : [0, 0]) as [number, number]);
+  out.lobes = [left, right];
+  return out;
 }
 
 /**

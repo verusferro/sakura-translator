@@ -448,6 +448,23 @@ test("a row of a bubble's interior is one run across a speck gap, two runs acros
   expect(interiorSpans(row(20), clip, 10)!.spans[0]).toEqual([5, 25]);
 });
 
+test("a peanut balloon's interior gives each lobe its own room, a tail's tip does not", () => {
+  const w = 120, rows = 30, make = (notch: (y: number) => boolean) => {
+    const m = new Uint8Array(w * rows * 4);
+    for (let y = 0; y < rows * 4; y++) for (let x = 5; x < 115; x++) if (!(notch(y) && x >= 55 && x < 65)) m[y * w + x] = 1; // 110 wide, split by a 10 px notch
+    return { x: 0, y: 0, w, h: rows * 4, m };
+  };
+  const clip = { x1: 0, y1: 0, x2: w, y2: rows * 4 };
+  const peanut = interiorSpans(make((y) => y < 40 || y >= 80), clip, 60)!; // joined only at the waist, rows 40..79
+  expect(peanut.lobes).toHaveLength(2);
+  expect(peanut.lobes![0]!.spans[0]).toEqual([5, 55]);
+  expect(peanut.lobes![1]!.spans[0]).toEqual([65, 115]);
+  expect(peanut.lobes![0]!.spans[15]).toEqual([5, 60]); // the waist is cut at the notch: each lobe keeps its half
+  expect(peanut.spans.every(([a, b]) => a === 5 && b === 115)).toBe(true); // `spans` is the hull
+  expect(interiorSpans(make((y) => y < 8), clip, 60)!.lobes).toBeUndefined(); // two rows of notch
+  expect(interiorSpans(make((y) => y >= 40), clip, 60)!.lobes).toBeUndefined(); // art biting into one side, no waist between notches
+});
+
 test("a unit joining the columns of an L-shaped balloon is filled inside its outline: the union of its columns reaches the panel outside, which must not seed the flood", async () => {
   const w = 220, h = 240, data = new Uint8ClampedArray(w * h * 4).fill(250); // near-white panel round the balloon
   const set = (x: number, y: number, v: number) => { for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };

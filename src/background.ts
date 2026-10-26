@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 53; // erase start from text columns, layout-only soft-outline interiors, longer name history: older cached pages hold stale erases and layouts.
+const CACHE_VERSION = 54; // garbled scribble bubbles left untranslated, lobe splits and re-centring, cut-off dash guard: older cached pages hold stale units and layouts.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -48,7 +48,7 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, vertical }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(vertical ? { vertical } : {}) }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, vertical, garbled }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(vertical ? { vertical } : {}), ...(garbled ? { garbled } : {}) }));
 // Opt-in Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads once, never in a page's way: at startup or when the switch turns on
 // (a failed download is not retried until the switch is turned off and on again). Its sessions live in a dedicated worker that the first
 // weakly read bubble opens and that is terminated after a minute without one. Switched off, nothing below runs but a settings check.
@@ -253,7 +253,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
     const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
     for (const [i, u] of (await local).entries())
       if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to) {
-        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, text: u.text && { ...u.text, y1: u.text.y1 + top, y2: u.text.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top } });
+        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, text: u.text && { ...u.text, y1: u.text.y1 + top, y2: u.text.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top, ...(u.interior.lobes && { lobes: u.interior.lobes.map((l) => ({ ...l, y0: l.y0 + top })) }) } });
         owners.push([w, i]);
       }
   }
@@ -488,17 +488,21 @@ async function saveGlossary(sender: { tab?: { url?: string } }, raw: unknown): P
   for (const owner of prefetchOwners.values()) for (const [ctxKey, copy] of owner.contexts) if (ctxKey.endsWith(`:${at.series}`)) { const c = await copy; replace(c.glossary, at.g.glossary); replace(c.pinned ??= {}, at.g.pinned); }
   return { renames };
 }
+/** Removes rows in batches of 100: one `remove` of thousands of page rows reads every old value for its `onChanged` payload (4,044 rows, 437 MB: a 4.4 GB memory peak and a 2 s freeze of every extension page in Firefox 155). */
+async function removeRows(keys: string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += 100) await browser.storage.local.remove(keys.slice(i, i + 100));
+}
 /** "Clear glossaries": every `gloss:` row, and the shared in-memory glossaries emptied in place (running translations hold them). */
 async function clearGlossaries(): Promise<void> {
   const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
-  await browser.storage.local.remove(keys.filter(isGlossaryKey));
+  await removeRows(keys.filter(isGlossaryKey));
   for (const loaded of glossaries.values()) { const g = await loaded; replace(g.glossary, {}); replace(g.pinned, {}); }
 }
 
 /** "Clear translated pages": every cached page and its patches, all versions, and the in-memory copies (the pill's replies, finished jobs); settings and `ctx` rows stay. Jobs still running finish and cache normally. */
 async function clearPages(): Promise<void> {
   const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
-  await browser.storage.local.remove(pageKeys(keys));
+  await removeRows(pageKeys(keys));
   replied.clear();
   for (const [key, job] of translations) if (!inFlight.has(job.src)) translations.delete(key);
 }
@@ -532,7 +536,7 @@ void (async () => {
   await glossariesMoved; // the old ctx rows hold glossaries until they are merged into `gloss:` rows
   const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
   const old = keys.filter((k) => { const m = /^(?:tl|ctx|story)(\d*):/.exec(k); return m ? m[1] !== String(CACHE_VERSION) : k.startsWith("error:"); });
-  if (old.length) await browser.storage.local.remove(old);
+  await removeRows(old);
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
 // The content script reads only the lettering font (own key `font`), never `settings` with its provider keys: settings saved before that carry it.
 void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) => (font === undefined && settings ? browser.storage.local.set({ font: normalize(settings).font }) : undefined))

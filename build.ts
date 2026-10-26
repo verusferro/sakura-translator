@@ -12,7 +12,8 @@ const baked = process.env.BAKE_KEYS === "1" ? { orKey: process.env.OR_KEY ?? "",
 if (process.env.BAKE_KEYS === "1") console.log(`baking keys: OR ${baked.orKey ? "yes" : "MISSING"}, Cline ${baked.clineKey ? "yes" : "missing"}`);
 // Wild Words is commercial (Comicraft): bundled, and the default font, only in a PERSONAL_BUILD=1 build with your own copy in fonts/
 const wildWords = process.env.PERSONAL_BUILD === "1" && await exists("fonts/WildWords-Roman.ttf");
-const define = { __BAKED_KEYS__: JSON.stringify(baked), __WILD_WORDS__: JSON.stringify(wildWords) };
+const animeAce = process.env.PERSONAL_BUILD === "1" && await exists("fonts/AnimeAce-Regular.ttf");
+const define = { __BAKED_KEYS__: JSON.stringify(baked), __WILD_WORDS__: JSON.stringify(wildWords), __ANIME_ACE__: JSON.stringify(animeAce) };
 
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic

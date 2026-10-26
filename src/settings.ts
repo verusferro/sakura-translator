@@ -2,12 +2,15 @@
 // this build bundles Wild Words (PERSONAL_BUILD=1 with your own fonts/WildWords-Roman.ttf), decided in build.ts.
 declare const __BAKED_KEYS__: { orKey: string; clineKey: string };
 declare const __WILD_WORDS__: boolean;
+declare const __ANIME_ACE__: boolean;
 const baked = typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" } : __BAKED_KEYS__;
 const wildWords = typeof __WILD_WORDS__ !== "undefined" && __WILD_WORDS__;
+/** Whether this build bundles Anime Ace (PERSONAL_BUILD=1 with your own copy): the "Official look" font is Bubblegum Sans without it. */
+export const ANIME_ACE = typeof __ANIME_ACE__ !== "undefined" && __ANIME_ACE__;
 
 /** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. `claude` sits after clinepass:
  * a Max plan's monthly API credits are already paid for (spent by any key of the linked Console organization), so they are used before pay-per-token OpenRouter/RunInfra. */
-export const PROVIDER_IDS = ["chatgpt", "clinepass", "claude", "openrouter", "runinfra"] as const;
+export const PROVIDER_IDS = ["chatgpt", "clinepass", "claude", "openrouter", "runinfra", "gemini"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 /** @font-face names → file under fonts/. AnimeAce and WildWords are commercial: only a PERSONAL_BUILD=1 build with your own copy has them (see build.ts). */
 // Bubblegum Sans draws "~" as a hyphen-like dash, so its range stops short of it and "~" comes from the next face in the stack.
@@ -49,8 +52,12 @@ const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepas
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
-  /** when the default fails (limit, quota, auth, network), try the other configured providers in PROVIDER_IDS order */
+  /** when the default fails (limit, quota, auth, network), try the other configured providers in `fallbackOrder`, minus `fallbackOff` */
   fallback: boolean;
+  /** every provider but the default, in the order the fallback tries them (see `fallbackList()`, which makes it whole) */
+  fallbackOrder: ProviderId[];
+  /** providers the user switched off in the fallback list */
+  fallbackOff: ProviderId[];
   /** lettering font (read by the content script) */
   font: FontId;
   /** opt-in: re-read weakly recognized vertical Japanese bubbles with manga-ocr (a 117 MB model downloaded on first use, see manga-ocr.ts) */
@@ -110,13 +117,22 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   runinfra: { label: "RunInfra", model: "deepseek-v4-1-flash-1017", keyUrl: "https://runinfra.ai", models: [
     ["deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017 (default)"],
   ] },
+  // Gemini API key through Google's OpenAI-compatible endpoint (providers.ts). 3.1 Flash-Lite was the best of the 2026-10-25 model sweep (PLAN.md §3.5).
+  gemini: { label: "Google Gemini (API key)", model: "gemini-3.1-flash-lite", keyUrl: "https://aistudio.google.com/apikey",
+    note: "A Google AI Pro/Ultra plan includes a monthly Google Cloud credit that pays for this key once its project has billing enabled (Google AI Studio, Billing). Without billing the key runs on the free tier: strict rate limits, and Google may use the text sent to improve its products.", models: [
+    ["gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (default, fast, about $0.001 a page)"],
+    ["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"],
+  ] },
 };
 
 const model = (id: ProviderId) => PROVIDERS[id].model;
+// a personal build with a baked ClinePass key keeps working out of the box
+const defaultProvider: ProviderId = baked.clineKey ? "clinepass" : "chatgpt";
 export const DEFAULTS: Settings = {
-  // a personal build with a baked ClinePass key keeps working out of the box
-  provider: baked.clineKey ? "clinepass" : "chatgpt",
+  provider: defaultProvider,
   fallback: baked.orKey !== "",
+  fallbackOrder: PROVIDER_IDS.filter((id) => id !== defaultProvider),
+  fallbackOff: [],
   font: wildWords ? "wildwords" : "scanlation",
   providers: {
     chatgpt: { key: "", model: model("chatgpt") },
@@ -124,6 +140,7 @@ export const DEFAULTS: Settings = {
     claude: { key: "", model: model("claude") },
     openrouter: { key: baked.orKey, model: model("openrouter") },
     runinfra: { key: "", model: model("runinfra") },
+    gemini: { key: "", model: model("gemini") },
   },
   betterJapaneseOcr: false,
   bestJapaneseOcr: false,
@@ -160,9 +177,12 @@ export function normalize(saved: unknown): Settings {
       model: since !== undefined && !(Number(s.rev) >= since) ? model(id) : chosen,
     }];
   })) as Settings["providers"];
+  const provider = PROVIDER_IDS.find((id) => id === s.provider) ?? DEFAULTS.provider;
   return {
-    provider: PROVIDER_IDS.find((id) => id === s.provider) ?? DEFAULTS.provider,
+    provider,
     fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
+    fallbackOrder: wholeOrder(s.fallbackOrder, provider),
+    fallbackOff: PROVIDER_IDS.filter((id) => Array.isArray(s.fallbackOff) && s.fallbackOff.includes(id)),
     // a saved font this build doesn't have (Wild Words in a public build) → the default. The old `caps` boolean: true was Wild Words
     // ALL CAPS (Official look without it); false was just the old default, so it takes the new one
     font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
@@ -176,11 +196,35 @@ export function normalize(saved: unknown): Settings {
   };
 }
 
-/** Cache identity includes every enabled fallback model, never credentials. The OpenRouter Free entry stands for its whole model list. */
+/** What the model menu calls the saved model (a custom id shows as typed); the menu's notes in parentheses are dropped. */
+export function modelLabel(s: Settings, id: ProviderId): string {
+  const m = s.providers[id].model;
+  if (id === "openrouter" && m === OPENROUTER_FREE) return `Free (${FREE_MODELS.length} models)`;
+  return PROVIDERS[id].models.find(([v]) => v === m)?.[1].replace(/ \(.*\)$/, "") ?? m;
+}
+
+/** The options page's one three-way Japanese OCR choice, over the two stored switches (`bestJapaneseOcr` only counts with `betterJapaneseOcr`, see `normalize`). */
+export type OcrMode = "standard" | "better" | "best";
+export const ocrModeOf = (s: Pick<Settings, "betterJapaneseOcr" | "bestJapaneseOcr">): OcrMode => (!s.betterJapaneseOcr ? "standard" : s.bestJapaneseOcr ? "best" : "better");
+export const ocrFlags = (mode: OcrMode): Pick<Settings, "betterJapaneseOcr" | "bestJapaneseOcr"> => ({ betterJapaneseOcr: mode !== "standard", bestJapaneseOcr: mode === "best" });
+
+/** A saved order made whole: known ids once each, the default left out, providers it lacks (new ones) last in PROVIDER_IDS order. */
+const wholeOrder = (order: unknown, provider: ProviderId): ProviderId[] =>
+  [...new Set([...(Array.isArray(order) ? order : []), ...PROVIDER_IDS])].filter((id): id is ProviderId => PROVIDER_IDS.includes(id) && id !== provider);
+/** Every provider but the default, in the user's order (what the options list shows). */
+export const fallbackList = (s: Settings): ProviderId[] => wholeOrder(s.fallbackOrder, s.provider);
+/** The providers the fallback may try, in order: the list minus the ones switched off (not yet checked for being set up). */
+export const fallbackEnabled = (s: Settings): ProviderId[] => fallbackList(s).filter((id) => !s.fallbackOff.includes(id));
+/** Has a key, or for ChatGPT is signed in with plan usage (`planUsage`). */
+export const isSetUp = (s: Settings, id: ProviderId, planUsage: boolean): boolean => (id === "chatgpt" ? planUsage : s.providers[id].key !== "");
+/** The providers a translation tries, in order: the default, then with fallback on the enabled list, each only if set up. `usable()` and the options page both read this, so the page shows what runs. */
+export const tryOrder = (s: Settings, planUsage: boolean): ProviderId[] => [s.provider, ...(s.fallback ? fallbackEnabled(s) : [])].filter((id) => isSetUp(s, id, planUsage));
+
+/** Cache identity includes every enabled fallback model in order, never credentials. The OpenRouter Free entry stands for its whole model list. */
 const tagged = (id: ProviderId, s: Settings): string => (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE ? FREE_MODELS.join("+") : s.providers[id].model);
 export const modelTag = (s: Settings) => JSON.stringify([
   s.provider, tagged(s.provider, s), s.fallback,
-  ...(s.fallback ? PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => [id, tagged(id, s)]) : []),
+  ...(s.fallback ? fallbackEnabled(s).map((id) => [id, tagged(id, s)]) : []),
   ...(s.betterJapaneseOcr ? [s.bestJapaneseOcr ? "manga-ocr-best" : "manga-ocr"] : []), // different source text → different translation; OFF keeps the tag (and every cached page) unchanged
 ]);
 

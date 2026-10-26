@@ -126,7 +126,8 @@ export function escalator(open: () => Promise<Backend>, log: (msg: string) => vo
 export const BEST_MIN_P = 0.4;
 /** `ocr` that re-reads Japanese crops with `read`: the ones it reports `weak` (Japanese, vertical, a glyph under 0.4: "Better"), or with
  * `best` every `vertical` one, taking manga-ocr's text only if its own weakest token is at least BEST_MIN_P. Horizontal crops, other
- * languages, a failed or doubtful read all keep PP-OCR's result as it is. */
+ * languages, a failed or doubtful read all keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
+ * manga-ocr is sure of is text, whatever PP-OCR made of it. */
 export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) => Promise<string | undefined>, best = false): Env["ocr"] {
   return async (img, lang) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
@@ -134,8 +135,8 @@ export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) =>
     const r = await ocr(img, lang);
     if (!(best ? r.vertical : r.weak)) return r;
     const text = await read(copy, best ? BEST_MIN_P : 0);
-    const { weak: _, vertical: __, ...rest } = r;
-    return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : rest;
+    const { weak: _, vertical: __, garbled, ...rest } = r;
+    return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : { ...rest, ...(garbled ? { garbled } : {}) };
   };
 }
 
