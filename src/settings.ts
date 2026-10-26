@@ -87,7 +87,7 @@ export const FREE_MODELS = ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/ne
 type Info = { label: string; model: string; models: [id: string, label: string][]; keyUrl?: string; /** shown after the key link in options */ note?: string };
 /** Display names, default (fast) models, the choices the model list offers (id, label), and where to get a key. */
 export const PROVIDERS: Record<ProviderId, Info> = {
-  chatgpt: { label: "ChatGPT (your plan)", model: "gpt-6-luna", models: [["gpt-6-luna", "GPT-6 Luna (default)"], ["gpt-6-luna-fast", "GPT-6 Luna Fast"], ["gpt-6.1-sol", "GPT-6.1 Sol"]] },
+  chatgpt: { label: "ChatGPT (Plus or higher)", model: "gpt-6-luna", models: [["gpt-6-luna", "GPT-6 Luna (default)"], ["gpt-6-luna-fast", "GPT-6 Luna Fast"], ["gpt-6.1-sol", "GPT-6.1 Sol"]] },
   // qwen3.7-plus is the only ClinePass model found that answers without hidden reasoning (0 reasoning tokens, first text 1.6-2.5 s on a
   // 7-bubble page). deepseek-v4.1-flash ignores every reasoning-off switch tried and thinks 7-25 s (up to 77 s) before its first text;
   // glm-5.3-flash and muse-spark refuse reasoning-off. DeepSeek stays selectable. deepseek-v4-pro was removed in REV 4 (V4.1 is better in
