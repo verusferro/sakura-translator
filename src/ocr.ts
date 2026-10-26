@@ -28,6 +28,13 @@ export function barGlyph(before: string, after: string): string {
 const WEAK = 0.4;
 const flagged = (v: OcrResult, min: number | undefined): OcrResult => (v.text ? { ...v, vertical: true, ...((min ?? 1) < WEAK ? { weak: true as const } : {}) } : v);
 type Stat = { sum: number; n: number; min?: number }; // confidence mass and weakest emitted glyph
+/** Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns clearly more confident, with more than one
+ * glyph per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`: counted here as one
+ * sure glyph, else a letter above two hearts is one glyph and loses to the rows' reading of the hearts as "…". */
+export function columnsWin(own: Stat, alt: Stat, text: string): boolean {
+  const hearts = (text.match(/♥/g) ?? []).length, n = alt.n + hearts, sum = alt.sum + hearts;
+  return n >= 2 * text.split("\n").length && sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + 0.05;
+}
 type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
 type Row = [number, number, number, number][];
 const cjk = (lang: Lang) => lang === "japanese" || lang === "chinese";
@@ -749,7 +756,7 @@ export function createOcr(base: string) {
       // crop unless they read poorly and the columns clearly read better, with a column holding more than one glyph.
       if (own.n && own.sum / own.n >= 0.93 && (own.min ?? 1) >= 0.5) return undefined;
       const alt: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, alt, true);
-      if (!v?.text || alt.n < 2 * v.text.split("\n").length || alt.sum < own.sum || alt.sum / alt.n < own.sum / Math.max(1, own.n) + 0.05) return undefined;
+      if (!v?.text || !columnsWin(own, alt, v.text)) return undefined;
       return { r: lang === "japanese" ? flagged(v, alt.min) : v, stat: alt };
     });
     if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { createOcr } from "../src/ocr";
+import { columnsWin, createOcr } from "../src/ocr";
 
 // Synthetic block letters (no copyrighted art or font) with a filled heart set between two words, as in "AAH♥ AAH♥": the Latin
 // dictionary has no ♥ and read it as an O.
@@ -30,3 +30,11 @@ test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-latin.
   const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
   expect((await ocr(img, "latin")).text).toBe("HE♥ LE");
 }, 60_000);
+
+// A small kana above two drawn hearts: the rows reading takes the hearts for a low-confidence "…"; the column reading (one
+// recognized glyph, two hearts read by shape) must still win the retry, while the same column without hearts does not.
+test("a column of a letter and hearts beats the rows' made-up ellipsis", () => {
+  const own = { sum: 1.09, n: 2, min: 0.19 }, alt = { sum: 0.68, n: 1, min: 0.68 };
+  expect(columnsWin(own, alt, "ツ♥♥")).toBe(true);
+  expect(columnsWin(own, alt, "ツ")).toBe(false);
+});
