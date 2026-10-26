@@ -45,10 +45,6 @@ signed/
 # local test corpus (copyrighted pages, never commit)
 fixtures/
 
-# local-only README (uses pages from the local corpus; never push)
-/README.md
-/readme-assets/
-
 # Local test artifacts and Windows download metadata
 /bugs/
 /*.zip
