@@ -22,6 +22,16 @@ export function barGlyph(before: string, after: string): string {
   const digit = /^[0-9０-９]/.exec(after)?.[0];
   return digit ? (digit > "9" ? "１" : "1") : "一";
 }
+/** The recognizer reads カ for the kanji 力 whenever katakana follow it (全力フェラ → 全カフェラ: alone, or between kanji, it says 力 at
+ * 0.99-1.0, so its scores and alternates cannot tell; its context decides). Fonts draw kana smaller than kanji: on the fixtures カ's ink
+ * is 0.74–0.82 of the column width `cw` wide and 0.83–0.87 tall, 力's 0.91 and 0.96–1.0. So a カ right after a kanji, as large as the
+ * column's em-sized kanji (`sizes`: ink width, height of each cell), is 力.
+ * ponytail: カ only; ロ/口, エ/工, ニ/二, ト/卜 show no such size gap on the fixtures (or no kanji twin occurs), add them when a case does. */
+export function kanjiTwins(cell: string[], sizes: [number, number][], cw: number): string[] {
+  const han = (t: string | undefined) => /^\p{Script=Han}$/u.test(t ?? "");
+  const ref = sizes.filter((_, i) => han(cell[i])), w = Math.max(0, ...ref.map((s) => s[0])), h = Math.max(0, ...ref.map((s) => s[1]));
+  return cell.map((t, i) => (t === "カ" && han(cell[i - 1]) && w >= 0.9 * cw && sizes[i]![0] >= 0.9 * w && sizes[i]![1] >= 0.9 * h ? "力" : t));
+}
 /** A reading by the vertical-column path is flagged `vertical` (Japanese only, see `flagged`); `weak` when its weakest glyph is below this
  * probability. background.ts re-reads `weak` crops with manga-ocr under "Better Japanese OCR" (0.4: chosen on 35 hand-picked bubbles,
  * ~27% of bubbles; see manga-ocr.ts) and every `vertical` one under "Best Japanese OCR". */
@@ -548,7 +558,7 @@ export function createOcr(base: string) {
       const n = cuts.length - 1, cells: Rgba[] = [], inks: number[] = [];
       // The recognizer reads what it was trained on: horizontal glyphs. Vertical lettering draws the prolonged-sound mark
       // ー (Chinese: the dash) as a thin bar and the ellipsis as a column of dots; those it reads as 1, l, |, : or nothing.
-      const kinds: string[] = [];
+      const kinds: string[] = [], sizes: [number, number][] = [];
       for (let i = 0; i < n; i++) {
         const cell: Rgba = { d: new Uint8ClampedArray(cellW * cellH * 4).fill(Math.round(c.bg)), w: cellW, h: cellH };
         for (let p = 3; p < cell.d.length; p += 4) cell.d[p] = 255;
@@ -568,6 +578,7 @@ export function createOcr(base: string) {
           longest = Math.max(longest, run);
         }
         const bw = ix2 - ix1 + 1, bh = iy2 - iy1 + 1;
+        sizes.push([bw, bh]);
         // a bar is one unbroken stroke (unlike ！, a bar and a dot); dots are short specks spread down the cell
         kinds.push(heart ? "heart" : ink > 0 && bw <= 0.3 * cw && bh >= 0.5 * pitch && ink >= 0.4 * bw * bh && longest === bh ? "bar"
           : ink > 0 && bw <= 0.45 * cw && bh >= 0.5 * pitch && longest <= 0.3 * pitch ? "dots" : "");
@@ -630,10 +641,10 @@ export function createOcr(base: string) {
       // unrelated kanji that was then translated as dialogue. Ordinary narrow kana reads as surely as an annotation must.
       if (ruby.has(c.source) && !(own.n && own.sum / own.n >= 0.8 && (own.min ?? 0) >= 0.65)) continue;
       if (stat) { stat.sum += own.sum; stat.n += own.n; if (own.min !== undefined) stat.min = Math.min(stat.min ?? 1, own.min); }
-      const written: string[] = [];
-      for (const [i, t] of cell.entries()) {
+      const written: string[] = [], read = kanjiTwins(cell, sizes, cw);
+      for (const [i, t] of read.entries()) {
         const bar = kinds[i] === "bar" && !digit.has(i);
-        written.push(kinds[i] === "heart" ? "♥" : bar ? (lang === "chinese" ? "—" : barGlyph(written.join("").replace(/\([^)]*\)$/, ""), cell[i + 1] ?? "")) : kinds[i] === "dots" ? "…" : t);
+        written.push(kinds[i] === "heart" ? "♥" : bar ? (lang === "chinese" ? "—" : barGlyph(written.join("").replace(/\([^)]*\)$/, ""), read[i + 1] ?? "")) : kinds[i] === "dots" ? "…" : t);
       }
       const text = written.join("").trim();
       if (text) out[c.order] = text;
