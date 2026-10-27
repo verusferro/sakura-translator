@@ -59,6 +59,13 @@ const absorb = (to: Stat, from: Stat) => {
 };
 export const scribble = (st: { letters?: number; peak?: number }) => (st.letters ?? 0) >= GARBLED_LETTERS && (st.peak ?? 1) < GARBLED_PEAK;
 export const faint = (st: { letters?: number; peak?: number }) => (st.letters ?? 0) >= 1 && (st.peak ?? 1) < GARBLED_FAINT;
+/** A scribble read smaller or recompressed does not always come out unsure: strokes read as a few Latin letters and digits ("rc9", "yー2",
+ * "VC2Y", "u", "12"), sometimes at 0.9. Japanese lettering reads as kana or kanji, so a vertical reading of five glyphs or fewer with an ASCII
+ * letter or digit and no kana or kanji is strokes misread (a sideways Latin run is the exception, see `flagged`). It is `faint` evidence: the
+ * pipeline weighs it with the size of the crop, and manga-ocr must be sure (`SURE_P`) to replace it. Over 1563 vertical readings of three works it
+ * matches 13, 2 of them in large crops. Phase 2 tried deleting it: no text sent to the translator changed on the sweep, but the sweep runs no
+ * manga-ocr, and without `faint` a weak reading like "VC2Y" takes any manga-ocr reading, however unsure. */
+export const stray = (text: string) => !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(text) && /[A-Za-z0-9]/.test(text) && [...text.replace(/\s/g, "")].length <= 5;
 /** `st` reads surely: mean confidence at least `mean` and no glyph under `min`. */
 const sure = (st: Stat, mean: number, min: number) => st.n > 0 && st.sum / st.n >= mean && (st.min ?? 1) >= min;
 /** What small furigana kana must read like to count: as an annotation (every band one sure kana), or, rejected as one, as a column of its own: mean RUBY_MEAN and no
@@ -85,7 +92,7 @@ function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): OcrResu
   return {
     ...v,
     ...(vertical && (st.min ?? 1) < WEAK ? { weak: true as const } : {}),
-    ...(scribble(st) ? { garbled: true as const } : japanese && faint(st) ? { faint: true as const } : {}),
+    ...(scribble(st) ? { garbled: true as const } : japanese && (faint(st) || (vertical && stray(v.text))) ? { faint: true as const } : {}),
   };
 }
 /** Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns carry at least the rows' confidence mass, read COLUMNS_MARGIN more
@@ -219,7 +226,8 @@ export function heartBoxes(img: Rgba, size: number): Row {
       if (w < HEART_MIN || h < HEART_MIN || w / h < HEART_ASPECT[0] || w / h > HEART_ASPECT[1] || pixels.length < HEART_FILL * w * h) continue;
       const glyph = new Uint8Array(w * h);
       for (const q of pixels) { const x = q % img.w, y = (q - x) / img.w; glyph[(y - y1) * w + x - x1] = 1; }
-      if (!heartGlyph(glyph, w, h)) continue;
+      // the original and the opened mask may both find one solid heart: keep it once
+      if (!heartGlyph(glyph, w, h) || boxes.some((b) => Math.min(b[2], x2) > Math.max(b[0], x1) && Math.min(b[3], y2) > Math.max(b[1], y1))) continue;
       // the opened mask also leaves a dense kanji's thick junctions (聞) as a heart-shaped blob: a drawn heart is one flat tone, that
       // blob mixes the strokes with the paler gaps between them. Of a heart's pixels at least 80% are half as strong as its core (p90);
       // the fixtures' hearts reach 93%, the kanji 67%. (Plain ink is a whole connected glyph and an outline heart is thin: not tested.)
@@ -285,6 +293,9 @@ function columnTilt(img: Rgba, boxes: Row): number {
 }
 type Block = { u: Row[number]; m: Row };
 const boxW = (b: Row[number]) => b[2] - b[0], boxH = (b: Row[number]) => b[3] - b[1];
+/** A few short horizontal lines also stack up: their boxes are flat (≥ 3:1), a vertical block's rows are not. No sweep page has such a stack,
+ * but nine lines of a caption would otherwise read down its columns (deleting this in phase 2 changed nothing on the suite or the sweep). */
+const flatBlock = (k: Block) => k.m.filter((b) => boxW(b) >= 3 * boxH(b)).length > k.m.length / 2;
 /** Detector boxes that stack up (a column split in two, or one box per glyph or per row of a few columns) form a block; undefined when the
  * blocks aren't mostly tall (vertical text): the rows path reads the crop. `force`: the boxes' shapes didn't say vertical, but the crop may
  * be set so tight that the detector joined its columns into row-like boxes: the whole detected area is one block, the ink alone decides. */
@@ -302,7 +313,7 @@ export function blocksOf(boxes: Row, force: boolean): Block[] | undefined {
       }
     }
   }
-  const area = (k: Block) => boxW(k.u) * boxH(k.u), tall = blocks.filter((k) => boxH(k.u) >= 1.6 * boxW(k.u));
+  const area = (k: Block) => boxW(k.u) * boxH(k.u), tall = blocks.filter((k) => boxH(k.u) >= 1.6 * boxW(k.u) && !flatBlock(k));
   return !force && (!tall.length || tall.reduce((s, k) => s + area(k), 0) <= blocks.reduce((s, k) => s + area(k), 0) / 2) ? undefined : blocks;
 }
 /** Where a block's lettering is: the surface level `bg` (median of the block's border) and `sign`, the side of it the lettering is on
@@ -514,7 +525,7 @@ export function createOcr(base: string) {
     const slivers: typeof cols = [];
     // once the region is vertical, its short columns (a two-glyph column's box is nearly square) count too
     for (const [ki, k] of blocks.entries()) {
-      if (boxH(k.u) < boxW(k.u) && !force) continue;
+      if ((boxH(k.u) < boxW(k.u) || flatBlock(k)) && !force) continue;
       const [x1, y1, x2, y2] = [Math.max(0, Math.floor(k.u[0])), Math.max(0, Math.floor(k.u[1])), Math.min(img.w, Math.ceil(k.u[2])), Math.min(img.h, Math.ceil(k.u[3]))];
       const excluded = (x: number, y: number) => dead[y * img.w + x] === 1;
       const foreign = (x: number, y: number) => cores.some((o, j) => j !== ki && x >= o[0]! && x < o[2]! && y >= o[1]! && y < o[3]!);

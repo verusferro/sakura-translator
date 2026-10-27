@@ -158,7 +158,8 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
       tested++;
       if (Math.hypot(px[i]! - far[0] - predicted * vector[0]!, px[i + 1]! - far[1] - predicted * vector[1]!, px[i + 2]! - far[2] - predicted * vector[2]!) < 32) coherent++;
     }
-    if (strength >= 0.12 && strength <= 1 && residual < 0.06 && tested >= 40 && coherent / tested > 0.6) {
+    // sigma bounds also reject a fit that rises (NaN or a positive slope): never fired on the suite, but such a profile would give a NaN radius
+    if (sigma >= 1.8 && sigma <= glyphH * 0.3 && strength >= 0.12 && strength <= 1 && residual < 0.06 && tested >= 40 && coherent / tested > 0.6) {
       result.fill = fill;
       result.glow = { color: fill, radius: Math.round(sigma * 20) / 10, strength: Math.round(strength * 100) / 100 };
       // A pale ring between an opaque coloured core and its halo is an outline, not antialiasing:

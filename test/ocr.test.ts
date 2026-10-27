@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { barGlyph, faint, pickLang, scribble, type Reading } from "../src/ocr";
+import { barGlyph, faint, pickLang, scribble, stray, type Reading } from "../src/ocr";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
 
@@ -33,6 +33,19 @@ test("faint: one letter or more and none above 0.35 (a scribble read small); a 0
   expect(faint({ letters: 2, peak: 0.34 })).toBe(true);
   expect(faint({ letters: 2, peak: 0.45 })).toBe(false); // ふむ…… reads 0.48, a lone bold あ？ 0.55
   expect(faint({ peak: 0.1 })).toBe(false); // no letter at all
+});
+
+test("stray: a short vertical reading of Latin letters and digits only is strokes misread, not lettering", () => {
+  expect(stray("rc9")).toBe(true); // ja-fix p68's jagged bubble at 0.6x, JPEG q80
+  expect(stray("yー2")).toBe(true);
+  expect(stray("VC2Y\ny")).toBe(true);
+  expect(stray("12")).toBe(true);
+  expect(stray("u")).toBe(true); // ja-fix p69's jagged bubble at 0.75x: evidence only with the size of the crop (see pipeline)
+  expect(stray("……")).toBe(false); // no letter or digit
+  expect(stray("………1：")).toBe(true); // a real "……!!" bubble read so: small crops are kept by the size gate (pipeline)
+  expect(stray("vツ")).toBe(false); // kana
+  expect(stray("ＳＥＸ好き")).toBe(false);
+  expect(stray("ab\ncd\nef")).toBe(false); // six glyphs
 });
 
 test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {

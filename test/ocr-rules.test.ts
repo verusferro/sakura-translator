@@ -14,6 +14,9 @@ test("blocks: boxes that stack up are one vertical block, short wide lines are n
   const lines: [number, number, number, number][] = [[0, 0, 120, 20], [0, 24, 120, 44]];
   expect(blocksOf(lines, false)).toBeUndefined();
   expect(blocksOf(lines, true)).toEqual([{ u: [0, 0, 120, 44], m: [[0, 0, 120, 44]] }]);
+  // nine lines of a caption stack into a block taller than wide: still rows, not columns
+  const caption = Array.from({ length: 9 }, (_, i): [number, number, number, number] => [0, i * 24, 120, i * 24 + 20]);
+  expect(blocksOf(caption, false)).toBeUndefined();
 });
 
 // Lettering on a surface with an outline round it. The side the lettering is on is the side the other wraps, not the stronger side.

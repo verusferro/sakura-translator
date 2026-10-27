@@ -43,8 +43,9 @@ export type Route = { text: Box; free: boolean; interior: boolean; flat: boolean
  * ponytail: a hard line tuned on the 46 bake-off cases (p13-1 at 3680 is the smallest AOT failure, p17's 2050 the largest regrowth:
  * little margin); when more cases show up, fit a rule on mask density and the ring's flatness too, or run LaMa and AOT and keep the cleaner result.
  * Phase 3 measured the 50-page suite: of the 45 masks that reached the router, the 39 without a validated interior are 4500 px or more
- * (smallest 4500, ja-b1 p104, a free unit) and the 6 under 3000 are interior specks of 0-1000 px that never go to LaMa, so no suite
- * unit lies within a factor of 4 of the cut-off: the suite neither supports nor challenges it, only the bake-off cases do. */
+ * (smallest 4500, ja-b1 p104, a free unit) and the 6 under 3000 are interior specks of 0-1000 px that never go to LaMa: the nearest
+ * routed mask is 1.5x the cut-off, the nearest unrouted one a third of it, and none is a bake-off failure case: the suite neither
+ * supports nor challenges the cut-off, only the bake-off cases do. */
 export const LAMA_MIN = 3000;
 /** LaMa is for lettering over art: a unit whose bubble interior was not validated (free text, or a bubble over art) with a
  * large mask. Bubble fills (`interior`) leave only outline specks and stay with AOT, as does every small mask. */

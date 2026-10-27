@@ -53,6 +53,8 @@ const bars = (x: number, y: number) => y >= 36 && y < 68 && (Math.abs(x - 28.8) 
 test("a heart-shaped blob of strokes and paler gaps is no heart, a flat solid one touching strokes is", () => {
   expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) ? (x % 6 < 4 ? 40 : 160) : bars(x, y) ? 40 : 255)), 16)).toEqual([]);
   expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) || bars(x, y) ? 40 : 255)), 16)).toHaveLength(1);
+  // a lone solid heart is a heart in the ink and in the opened ink alike: found once
+  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) ? 40 : 255)), 16)).toHaveLength(1);
 });
 
 // A heart belongs to the line of lettering it sits on or ends, one rule for columns and rows (glyph size 30: a column's width, a row's height).
