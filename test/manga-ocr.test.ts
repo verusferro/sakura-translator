@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { cachedModel, type ModelFile, type Store } from "../src/models";
-import { downloadManga, escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr, type Backend, type MangaStatus } from "../src/manga-ocr";
+import { escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr, type Backend } from "../src/manga-ocr";
 import { asFetch } from "./fetch-mock";
 
 const crop = (w: number, h: number, v: (x: number, y: number) => number) => {
@@ -148,28 +148,6 @@ test("cachedModel: downloads with progress, checks size and sha256, stores, then
 
     globalThis.fetch = asFetch(async () => new Response("no", { status: 503 }));
     await expect(cachedModel({ ...file, name: "u" }, undefined, mapStore())).rejects.toThrow(/HTTP 503/);
-  } finally { globalThis.fetch = real; }
-});
-
-test("downloadManga: a failed download stores nothing and reports no ready; the next start downloads again, and a stored model needs no fetch", async () => {
-  const bodies = [Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5, 6, 7])];
-  const files: ModelFile[] = bodies.map((b, i) => ({ name: `f${i}`, url: `https://models.test/f${i}`, size: b.length, sha256: sha(b) }));
-  const real = globalThis.fetch;
-  let fetches = 0, broken = true;
-  globalThis.fetch = (async (u: string) => { fetches++; const i = Number(String(u).slice(-1)); return new Response(broken && i === 1 ? new Uint8Array(4).fill(9) : bodies[i]); }) as typeof fetch;
-  try {
-    const store = mapStore(), seen: MangaStatus[] = [];
-    await expect(downloadManga((s) => seen.push(s), store, files)).rejects.toThrow(/sha256/); // the second file fails its hash
-    expect(seen.some((s) => s.state === "ready")).toBe(false);
-    expect(seen.at(-1)?.state).toBe("downloading"); // progress was reported, then the hash check failed
-    expect(store.map.size).toBe(1); // only the verified file is kept
-
-    broken = false; // the next background start
-    const done: MangaStatus[] = [];
-    await downloadManga((s) => done.push(s), store, files);
-    expect(done.at(-1)).toEqual({ state: "ready" });
-    expect(store.map.size).toBe(2);
-    expect(fetches).toBe(3); // the stored first file was not fetched again
   } finally { globalThis.fetch = real; }
 });
 

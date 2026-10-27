@@ -2,7 +2,8 @@
 // when PP-OCR's weakest glyph is unsure (OcrResult.weak, set in ocr.ts). Measured on 57 bubbles (PLAN.md): CER 8.9% → 3.4% on the
 // hand-picked 35, 7.9% → 5.8% on 22 random ones, ~27% of bubbles re-read, ~0.85 s each on a desktop, ~0.5 GB for its sessions.
 // This file has no onnxruntime import (the background page bundles it): the sessions live in manga-ocr-worker.ts.
-import { cachedModel, hasModel, type ModelFile, type Store } from "./models";
+import { cachedModel, hasModel, type ModelFile } from "./models";
+import { triangle } from "./resample";
 import type { Env, Img } from "./pipeline";
 
 // --- the model: not in the XPI, downloaded in the background at startup from a pinned revision and checked against pinned hashes
@@ -15,17 +16,6 @@ export const MANGA_FILES: ModelFile[] = [
 export type MangaStatus = { state: "downloading"; done: number; total: number } | { state: "ready" } | { state: "error"; error: string };
 
 export const mangaReady = async () => (await Promise.all(MANGA_FILES.map((f) => hasModel(f)))).every(Boolean);
-/** Downloads (or finds) every file, one at a time, reporting progress over all of them. Rejects on any failure; nothing is stored then,
- * and the next background start tries again. */
-export async function downloadManga(report: (s: MangaStatus) => void, store?: Store, files: ModelFile[] = MANGA_FILES): Promise<void> {
-  const total = files.reduce((n, f) => n + f.size, 0);
-  let base = 0;
-  for (const f of files) {
-    await cachedModel(f, (done) => report({ state: "downloading", done: base + done, total }), store);
-    base += f.size;
-  }
-  report({ state: "ready" });
-}
 /** The stored model; rejects when it was not downloaded (loading never starts a download). */
 export async function loadManga(): Promise<{ encoder: Uint8Array; decoder: Uint8Array; vocab: string }> {
   if (!(await mangaReady())) throw new Error("manga-ocr model is not downloaded");
@@ -35,12 +25,6 @@ export async function loadManga(): Promise<{ encoder: Uint8Array; decoder: Uint8
 
 // --- reading: 224×224 grayscale ViT input, greedy cacheless decode
 export const SIZE = 224, START = 2, STOP = 3, MAX_TOKENS = 64;
-// triangle (bilinear) taps that widen when shrinking, like PIL/ImageMagick: the encoder was trained on PIL-resized crops
-const taps = (n: number, m: number) => Array.from({ length: m }, (_, o) => {
-  const s = Math.max(1, n / m), c = ((o + 0.5) * n) / m - 0.5, i = Math.max(0, Math.ceil(c - s)), e = Math.min(n - 1, Math.floor(c + s));
-  const t = Array.from({ length: e - i + 1 }, (_, j) => Math.max(0, 1 - Math.abs(i + j - c) / s)), sum = t.reduce((a, b) => a + b, 0) || 1;
-  return { i, t: t.map((v) => v / sum) };
-});
 /** CHW float input of a crop: luma on white, triangle-resized to 224², (x/255 − .5)/.5, the one gray channel repeated three times. */
 export function pixels(img: Img): Float32Array {
   const { width: w, height: h, data } = img, gray = new Float32Array(w * h);
@@ -48,7 +32,7 @@ export function pixels(img: Img): Float32Array {
     const a = (data[p * 4 + 3] ?? 255) / 255;
     gray[p] = a * (0.299 * data[p * 4]! + 0.587 * data[p * 4 + 1]! + 0.114 * data[p * 4 + 2]!) + (1 - a) * 255;
   }
-  const tx = taps(w, SIZE), ty = taps(h, SIZE), mid = new Float32Array(SIZE * h), out = new Float32Array(3 * SIZE * SIZE);
+  const tx = triangle(w, SIZE), ty = triangle(h, SIZE), mid = new Float32Array(SIZE * h), out = new Float32Array(3 * SIZE * SIZE);
   for (let y = 0; y < h; y++) for (let x = 0; x < SIZE; x++) {
     const { i, t } = tx[x]!;
     let v = 0;
@@ -122,8 +106,10 @@ export function escalator(open: () => Promise<Backend>, log: (msg: string) => vo
 /** Weakest-token probability a manga-ocr reading of a `garbled` (scribble) or `faint` crop must reach to replace PP-OCR's result.
  * The value is the bake-off's earlier "Best" floor (hybrid B on 57 hand-read bubbles), not tuned for scribble. Tuning: ja-fix p69 top,
  * whose drawn strokes manga-ocr read as それでも below it; with it, ja-fix p22/p23/p24/p68's drawn effects (read いや、オレは、今日は、
- * それで…) also stay as drawn (regression suite). Held-out: no hand-read real text in the suite or the OCR score (113 crops) changed;
- * the nearest real reading near the floor is not measured. */
+ * それで…) also stay as drawn (regression suite: the floor refused 6 re-reads there and accepted none). Not deletable by skipping the re-read of
+ * garbled and faint crops instead: manga-ocr was run over the 59 garbled or faint crops of the 512-page OCR sweep, 32 of them weak (so re-read), and
+ * five of those it reads at 0.43-0.67, real lines PP-OCR read as junk (誰だテメー "襲文", やめっ!! "とン", あ…!!やめっ!! "-|V", んぁッ "1") and one art strip.
+ * No gap: the nearest accepted is 0.432 (んぁッ), the nearest refused 0.336 (ちゃんと), then えくっ!!! 0.31, やっぱり 0.26, ゴホソ 0.23; 2 of the 32 within ±10% of 0.4. */
 export const SURE_P = 0.4;
 /** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, vertical, a glyph under 0.4) with `read`. Horizontal crops,
  * other languages, a failed or doubtful read all keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading

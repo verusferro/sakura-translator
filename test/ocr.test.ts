@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { barGlyph, cjkLine, faint, pickLang, scribble, stray, type Reading } from "../src/ocr";
+import { barGlyph, faint, pickLang, scribble, type Reading } from "../src/ocr";
+import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
 
 test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
@@ -12,7 +13,8 @@ test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
   expect(probe({ text: "", score: 0 }, { text: "あ", score: 0.98 }, { text: "", score: 0.1 })).toBe("japanese");
   expect(probe({ text: "네", score: 0.98 }, { text: "", score: 0.1 }, { text: "", score: 0.1 })).toBe("korean");
   expect(probe({ text: "", score: 0.1 }, { text: "好♥", score: 0.98 }, { text: "", score: 0.1 })).toBe("chinese");
-  expect(probe({ text: "", score: 0 }, { text: "あ", score: 0.89 }, { text: "", score: 0 })).toBe("");
+  expect(probe({ text: "", score: 0 }, { text: "元", score: 0.73 }, { text: "", score: 0 })).toBe(""); // a sure-looking single glyph at 0.73: the weakest-glyph cut
+  expect(probe({ text: "", score: 0 }, { text: "咕", score: 0.94 }, { text: "", score: 0 })).toBe("chinese"); // the nearest pass of the sweep
   expect(probe({ text: "한", score: 0.7 }, { text: "あ", score: 0.98 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "あ♥", score: 1.2, min: 0.3 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "", score: 0 }, { text: "V", score: 0.99 })).toBe("");
@@ -31,19 +33,6 @@ test("faint: one letter or more and none above 0.35 (a scribble read small); a 0
   expect(faint({ letters: 2, peak: 0.34 })).toBe(true);
   expect(faint({ letters: 2, peak: 0.45 })).toBe(false); // ふむ…… reads 0.48, a lone bold あ？ 0.55
   expect(faint({ peak: 0.1 })).toBe(false); // no letter at all
-});
-
-test("stray: a short vertical reading of Latin letters and digits only is strokes misread, not lettering", () => {
-  expect(stray("rc9")).toBe(true); // ja-fix p68's jagged bubble at 0.6x, JPEG q80
-  expect(stray("yー2")).toBe(true);
-  expect(stray("VC2Y\ny")).toBe(true);
-  expect(stray("12")).toBe(true);
-  expect(stray("u")).toBe(true); // ja-fix p69's jagged bubble at 0.75x: evidence only with the size of the crop (see pipeline)
-  expect(stray("……")).toBe(false); // no letter or digit
-  expect(stray("………1：")).toBe(true); // a real "……!!" bubble read so: small crops are kept by the size gate (pipeline)
-  expect(stray("vツ")).toBe(false); // kana
-  expect(stray("ＳＥＸ好き")).toBe(false);
-  expect(stray("ab\ncd\nef")).toBe(false); // six glyphs
 });
 
 test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {

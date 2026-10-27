@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { columnsWin, createOcr, heartBoxes } from "../src/ocr";
+import { columnsWin, createOcr, heartBoxes, heartOwner } from "../src/ocr";
 
 // Synthetic block letters (no copyrighted art or font) with a filled heart set between two words, as in "AAH♥ AAH♥": the Latin
 // dictionary has no ♥ and read it as an O.
@@ -51,6 +51,21 @@ const inHeart = (x: number, y: number) => { const k = 16, u = (x - 40) / k, v = 
 const bars = (x: number, y: number) => y >= 36 && y < 68 && (Math.abs(x - 28.8) < 1.5 || Math.abs(x - 51.2) < 1.5);
 
 test("a heart-shaped blob of strokes and paler gaps is no heart, a flat solid one touching strokes is", () => {
-  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) ? (x % 6 < 4 ? 40 : 160) : bars(x, y) ? 40 : 255)), 2)).toEqual([]);
-  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) || bars(x, y) ? 40 : 255)), 2)).toHaveLength(1);
+  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) ? (x % 6 < 4 ? 40 : 160) : bars(x, y) ? 40 : 255)), 16)).toEqual([]);
+  expect(heartBoxes(canvas(80, 80, (x, y) => (inHeart(x, y) || bars(x, y) ? 40 : 255)), 16)).toHaveLength(1);
+});
+
+// A heart belongs to the line of lettering it sits on or ends, one rule for columns and rows (glyph size 30: a column's width, a row's height).
+test("a heart is owned by the column or row it sits on or ends, the nearest one, never by art beside the lettering", () => {
+  const columns: [number, number, number, number][] = [[100, 10, 130, 300], [60, 10, 90, 300]], size = [30, 30];
+  expect(heartOwner([105, 300, 125, 320], columns, size, true)).toBe(0); // ends the right column
+  expect(heartOwner([66, 150, 86, 170], columns, size, true)).toBe(1); // on the left one
+  expect(heartOwner([160, 150, 180, 170], columns, size, true)).toBe(-1); // beside the balloon
+  expect(heartOwner([105, 360, 125, 380], columns, size, true)).toBe(-1); // more than 1.5 glyphs past the end
+  expect(heartOwner([90, 300, 150, 340], columns, size, true)).toBe(-1); // twice a glyph wide
+  const rows: [number, number, number, number][] = [[0, 50, 200, 80], [0, 100, 200, 130]];
+  expect(heartOwner([205, 54, 225, 76], rows, [30, 30], false)).toBe(0); // ends the first row
+  expect(heartOwner([100, 104, 120, 126], rows, [30, 30], false)).toBe(1);
+  expect(heartOwner([100, 82, 120, 98], rows, [30, 30], false)).toBe(-1); // in the gap: 25 px from both axes, over 0.6 glyphs
+  expect(heartOwner([100, 54, 102, 76], rows, [30, 30], false)).toBe(0); // a row's height is no glyph width: no width bound there
 });
