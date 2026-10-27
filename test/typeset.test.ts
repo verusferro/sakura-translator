@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Rows } from "../src/typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, joinRows, largest, layoutAt, layoutChat, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -348,4 +348,29 @@ test("a narrow bubble overflows by at most a quarter of its width, its outline's
   expect(overflowBy(60, 6, 1280, 2, Infinity)).toBe(2);
   expect(overflowBy(60, 6, 1280, Infinity, 0)).toBe(0);
   expect(overflowBy(60, 6, 1280, -3, Infinity)).toBe(0); // a neighbour already inside the interior's edge
+});
+
+// a balloon of discs (radius r at x = cs) as the rows a unit sees: its own disc, one run per row
+const discs = (cs: number[], r = 60, step = 4): Rows[] => cs.map((cx) => ({ y0: 0, step, spans: Array.from({ length: (2 * r) / step }, (_, i): [number, number] => { const h = Math.sqrt(Math.max(0, r * r - (r - (i + 0.5) * step) ** 2)); return [Math.round(cx - h), Math.round(cx + h)]; }) }));
+
+test("two units over one oval balloon join into its rows, the lobes of a peanut balloon do not", () => {
+  const oval = discs([60, 100], 60); // two discs 40 apart: the union is an oval, every row one run
+  const joined = joinRows(oval)!;
+  expect(joined.y0).toBe(0);
+  expect(joined.spans.length).toBe(30);
+  expect(joined.spans[15]).toEqual([oval[0]!.spans[15]![0], oval[1]!.spans[15]![1]]);
+  const peanut = discs([60, 140], 60); // 80 apart: the rows above and below the waist have two runs, 25% of them
+  expect(joinRows(peanut)).toBeNull();
+  expect(joinRows(peanut, 0.3)!.spans[15]).toEqual([0, 200]); // a looser limit keeps the longest run of a split row
+  expect(joinRows([{ ...oval[0]!, step: 2 }, oval[1]!])).toBeNull(); // rows sampled differently
+});
+
+test("a long text beside a short one fits the joined balloon far larger than its own part of it", () => {
+  const [left, right] = discs([60, 100], 60) as [Rows, Rows], [partL, partR] = splitRows([left, right]) as [Rows, Rows];
+  expect(partR.spans[15]![0]).toBeGreaterThanOrEqual(80); // the nearest-centre cut gives the right unit the right half only
+  const text = "And in a position where you reach so deep already, I can feel every inch of it";
+  const room = (r: Rows) => { const mid = r.spans.map(([l, x]) => (l + x) / 2).reduce((a, b) => a + b) / r.spans.length; return spanRegion(r.y0, r.step, r.spans, mid, r.y0 + (r.spans.length * r.step) / 2, 6); };
+  const size = (r: Rows) => largest((s) => layoutAt(text, m, room(r), s), 4, 60)!.size;
+  expect(size(joinRows([left, right])!)).toBeGreaterThan(1.5 * size(partR));
+  expect(partL.spans[15]![1]).toBeLessThanOrEqual(partR.spans[15]![0]);
 });

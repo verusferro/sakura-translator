@@ -2,7 +2,7 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter, type Route } from "./inpaint";
-import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, interiorSpans, maskRing, outlinedLetters, paint, paintPlane, ringStats, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
+import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, maskRing, outlinedLetters, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
@@ -23,6 +23,17 @@ type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Pl
 /** Pixels a patch extends past what was painted, copied unchanged: the browser smooths the page image when it scales it,
  * which bleeds the hidden 253s under a patch edge into the visible pixels beside it as a faint outline of its rectangle. */
 const SEAM = 2;
+/**
+ * Share of the ring just outside a text box within 40 levels of its median colour from which that surface counts as flat (`ringStats`).
+ * Separates a text box on a flat surface (a bubble, a flat panel: the lettering is traced against its real surface colour, so the trace
+ * holds lettering and its decoration only, a partial share of the box is just bold lettering, see `seeThrough`) from one on art, where the
+ * trace may hold scraps of art (the faces-and-outline retry below) or the box between glyphs. Inherited (it was the literal 0.8 of that
+ * retry), not tuned. Units sent to LaMa from a detected bubble (interior not validated, mask 3000+ px): bench pages ja-fix 22 0.08,
+ * zh-b1 13 0.68, korean 116 p2 0.70 (art), and 0.81 to 1.00 for es-strip es-120/121 and korean 116 p1 (the glowing-lettering ghosts: 0.87 to 0.99);
+ * held-out (es-112 p1 0.28, es-119 p1 0.78 and 0.81+, es-118, stop-smoking): nearest fail 0.78, nearest pass 0.81, both within 3% of the cut-off.
+ * No see-through caption page is in the fixtures, so the art side is only the three bench units above.
+ */
+const FLAT_SURROUND = 0.8;
 
 /** Lossless patch pixels: opaque on what was painted and a SEAM-px copy of the page around it; the rest of the box (the
  * corners of a bubble's rectangular bounds) stays transparent. */
@@ -160,7 +171,7 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     if (!interior) g = haloedGlyphs(data, W, H, padded, bg, ignore, g);
     // Faces in a thick contrasting outline over busy art trace as scraps of art against any one surface (a handful of dark
     // pixels in a column of white letters): when the faces-and-outline trace finds far more, it is the lettering.
-    if (!interior && surround.flat < 0.8) {
+    if (!interior && surround.flat < FLAT_SURROUND) {
       const outlined = outlinedLetters(data, W, H, padded, ignore), pixels = (t: { mask: Mask } | null) => t?.mask.m.reduce((a, v) => a + v, 0) ?? 0;
       if (outlined && pixels(outlined) > 2 * pixels(g)) g = outlined;
     }
@@ -194,14 +205,14 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
     if (shape) {
       // the paper is not flat (nothing is painted over it): its shape still says where the English goes
       const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
-      const spans = interiorSpans(exclude(shape.mask, ignore), clip, centre(text)[0]);
+      const spans = roomSpans(data, W, exclude(shape.mask, ignore), g?.mask, shape.color, padded, clip, centre(text)[0]);
       out.interior = spans ? { ...spans, shape: true } : undefined;
     }
     if (interior) {
       fills.push([interior.mask, interior.color]);
       painted = bounds(interior.mask);
       const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
-      out.interior = interiorSpans(interior.mask, clip, centre(text)[0]) ?? undefined;
+      out.interior = roomSpans(data, W, interior.mask, g?.mask, interior.color, padded, clip, centre(text)[0]) ?? undefined;
       // lettering just past the fill (poking out through the outline) is erased like free text; art further out stays
       // ...but not flecks: ink just past the fill that is at most 2 px thick and touches none of the lettering inside it (a
       // speck of the outline's antialiasing, its broken inner ring) is the bubble's own outline; repainting it changes nothing
@@ -251,7 +262,7 @@ export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: 
       out.box = { x1: Math.max(0, b.x1 - SEAM), y1: Math.max(0, b.y1 - SEAM), x2: Math.min(W, b.x2 + SEAM), y2: Math.min(H, b.y2 + SEAM) };
     }
     if (art) out.pending = true;
-    return { out, padded, fills, planes, art, snap, route: art ? { text, free: job.free, interior: !!interior } : undefined };
+    return { out, padded, fills, planes, art, snap, route: art ? { text, free: job.free, interior: !!interior, flat: surround.flat >= FLAT_SURROUND } : undefined };
   };
   const plan = (job: Job): Plan => {
     const t = performance.now();

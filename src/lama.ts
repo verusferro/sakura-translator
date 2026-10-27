@@ -1,5 +1,5 @@
-// LaMa-manga (int8, Apache-2.0: huggingface.co/Liiesl/lama-manga-onnx-quant), the inpainter for lettering over art when
-// "Better erase over art" is on. Downloaded once (models.ts), never packaged. Its graph is shape-agnostic but declares a
+// LaMa-manga (int8, Apache-2.0: huggingface.co/Liiesl/lama-manga-onnx-quant), the inpainter for lettering over art ("Better erase
+// over art"). Downloaded once (models.ts), never packaged. Its graph is shape-agnostic but declares a
 // fixed 512×512 input and output (14 s per call in wasm whatever the mask size), so the declared sizes are patched in
 // memory before the session is created and every call runs on a window the size of its mask.
 import * as ort from "onnxruntime-web/wasm";

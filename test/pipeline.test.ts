@@ -575,7 +575,10 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   expect(normalize(normalize(orOld)).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
   expect(normalize({ ...orOld, rev: 4 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
   expect(normalize({ ...orOld, rev: 5 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash");
-  expect(normalize({ rev: 2, providers: { openrouter: { key: "or", model: "google/gemini-3.5-flash-lite" } } }).providers.openrouter.model).toBe("google/gemini-3.5-flash-lite");
+  expect(normalize({ rev: 2, providers: { openrouter: { key: "or", model: "anthropic/claude-haiku-5.5" } } }).providers.openrouter.model).toBe("anthropic/claude-haiku-5.5");
+  // Gemini 3.5 Flash Lite left both menus in REV 6 (worse than 3.1 in the sweep): a saved choice moves to the default; typed as a custom id since, it stays
+  expect(normalize({ rev: 5, providers: { openrouter: { key: "or", model: "google/gemini-3.5-flash-lite" }, gemini: { key: "g", model: "gemini-3.5-flash-lite" } } }).providers).toMatchObject({ openrouter: { model: PROVIDERS.openrouter.model }, gemini: { model: PROVIDERS.gemini.model } });
+  expect(normalize({ rev: 6, providers: { gemini: { key: "g", model: "gemini-3.5-flash-lite" } } }).providers.gemini.model).toBe("gemini-3.5-flash-lite");
   expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);
   expect(DEFAULTS.font).toBe("scanlation"); // no __WILD_WORDS__ define under bun test: a PERSONAL_BUILD=1 build defaults to "wildwords"
@@ -764,6 +767,19 @@ test("a bubble whose reading is scribble is neither sent to the translator nor e
     expect((await (await analyzeImage(env(false), image())).translate(fresh())).map((u) => u.en)).toEqual(["Hah…"]);
     expect(calls).toBe(1);
   });
+});
+
+// The same scribble read smaller or recompressed has no sure letter but few of them (`faint`): a large balloon is scribble, a small crop is a
+// bold gasp the recognizer cannot read, which still goes to the translator.
+test("a faint reading is dropped as scribble only when its crop is a large balloon", async () => {
+  const sized = (text: [number, number, number, number]) => async () => ({ labels: [0, 1], boxes: [60, 60, 400, 400, ...text], scores: [0.9, 0.9] });
+  const env = (detect: Env["detect"]): Env => ({ settings: config("clinepass", { clinepass: "k" }), detect, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? "japanese\n之" : "之", ruby: [], faint: true as const }) });
+  let calls = 0;
+  await withNetwork({ "api.cline.bot": () => { calls++; return completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Nn…", same_as: null }] })); } }, async () => {
+    expect((await analyzeImage(env(sized([100, 100, 340, 340])), image())).sources).toEqual([]); // 240 x 240 text box: 11% of the page width squared
+    expect((await analyzeImage(env(sized([100, 100, 190, 190])), image())).sources).toEqual(["之"]); // 90 x 90: 1.5%
+  });
+  expect(calls).toBe(0);
 });
 
 // A name read once from garbled OCR is how invented names ("Sam", a misread kanji pair) reached the series glossary.

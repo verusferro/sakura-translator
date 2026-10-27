@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, joinRows, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { renameAll, type Rename } from "./glossary";
@@ -223,7 +223,8 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, s
   return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
 }
 
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
+// `members`: the units whose erase this block letters over (it appears with the last of them); `lead`: this unit's block is that unit's (it letters nothing itself), see `arrange`
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[]; members?: number[]; lead?: number };
 // how far above the chapter's typical size a unit may go, by kind (default 1.5)
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
@@ -237,7 +238,7 @@ const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?
 const FILL = 0.95, SMALL = 0.6;
 // A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `arrange`
 const NARROW_W = 0.08;
-function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
+function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[]; target: number } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
   // The lobes of a cloud balloon are separate units (each is erased on its own) of one speaker. Each keeps its own English,
   // in its own part of the balloon: the interiors overlap where the lobes' detector boxes do, so the shared pixels are
@@ -399,7 +400,45 @@ function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Pla
     }
   }
   for (const [k, h] of home.entries()) (placed[h]!.more ??= []).push(placed[count + k]!);
-  return { placed: placed.slice(0, count) };
+  return { placed: placed.slice(0, count), target };
+}
+
+/**
+ * The units of one balloon are lettered one block each, every block in its own part of the balloon (`layOut`). With one
+ * unit's English much longer than its sibling's that part is no fit for it: the long text comes out a fraction of the page's
+ * size (`SQUEEZED`: under that share of the page's typical size) and `sharedSizes` drags its sibling down. A balloon whose
+ * units' rooms join into one (`joinRows`) is then lettered as one block instead, their English in reading order over the
+ * first unit, when that block comes out `ONE_BLOCK` times the size of the tightest part. The other units letter nothing,
+ * and the block appears with the last of their erases; if one of them has none, all their originals stay (`reveal`).
+ * Evidence (tuned on ja-fix, the one target: p68 upper left, tightest part 0.43 of the page size, one block 18 px against 12.5):
+ * nearest balloons left apart: p6 units 5/6 (0.60 squeezed, 1.26x) and p10 units 5/6 (0.83, 1.34x), both within 10% of a cut-off
+ * (PLAN.md §9). Held-out: no other balloon of the 32 cached ja-fix pages or the other suite works joins (pixel-identical renders).
+ */
+const ONE_BLOCK = 1.3, SQUEEZED = 0.6;
+function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
+  const apart = layOut(units, W, H, id), joins = new Map<number[], Unit>();
+  const hull = (boxes: Unit["box"][]) => ({ x1: Math.min(...boxes.map((b) => b.x1)), y1: Math.min(...boxes.map((b) => b.y1)), x2: Math.max(...boxes.map((b) => b.x2)), y2: Math.max(...boxes.map((b) => b.y2)) });
+  for (const g of balloons(units.map((u) => (u.chat ? undefined : u.interior))).filter((g) => g.length > 1 && g.every((i) => !units[i]!.interior!.lobes))) {
+    const us = g.map((i) => units[i]!), interior = joinRows(us.map((u) => u.interior!));
+    if (interior) joins.set(g, { ...us[0]!, box: hull(us.map((u) => u.box)), area: hull(us.map((u) => u.area)), ...(us.every((u) => u.text) && { text: hull(us.map((u) => u.text!)) }), en: us.map((u) => u.en.trim()).filter(Boolean).join(" "), src: us.map((u) => u.src).join("\n"), interior });
+  }
+  const lettered = (gs: number[][]) => {
+    const drop = new Set(gs.flatMap((g) => g.slice(1))), keep = units.flatMap((_, i) => (drop.has(i) ? [] : [i]));
+    const { placed } = layOut(keep.map((i) => { const g = gs.find((q) => q[0] === i); return g ? joins.get(g)! : units[i]!; }), W, H, id);
+    return units.map((u, i): Placed => {
+      const g = gs.find((q) => q.includes(i)), k = keep.indexOf(i);
+      if (!g) return placed[k]!;
+      return i === g[0] ? { ...placed[k]!, members: g } : { u, lay: { size: 0, lines: [], w: 0, h: 0, cost: 0 }, cx: 0, cy: 0, bottom: 0, stroke: false, at: () => null, lead: g[0] };
+    });
+  };
+  const tried = new Map<number[], Placed[]>();
+  const one = [...joins.keys()].filter((g) => {
+    const tight = Math.min(...g.map((i) => apart.placed[i]!.lay.size));
+    if (tight >= SQUEEZED * apart.target) return false;
+    tried.set(g, lettered([g]));
+    return tried.get(g)![g[0]!]!.lay.size >= ONE_BLOCK * tight;
+  });
+  return one.length ? { placed: one.length === 1 ? tried.get(one[0]!)! : lettered(one) } : apart;
 }
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
@@ -410,9 +449,17 @@ const ring = (color: string, width = 0.09) => {
   return (width < 0.08 ? round(width, 16) : [...round(width, 24), ...round(width / 2, 12)]).join(",");
 };
 // per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
-// first view matches a cache replay); `shown` the indices on screen: a unit appears with its erase (patch or solid box), never before
-type Layer = { units: Unit[]; W: number; H: number; placed: Placed[]; shown: Set<number> };
+// first view matches a cache replay); `erase`: each unit's decoded erase patch once known (null: it has none, the original stays);
+// `patched`: the patches in the layer. A unit appears with its erase, never before, and a balloon lettered as one block (see
+// `arrange`) with the erases of all its units or with none: the block covers each of their originals.
+type Layer = { units: Unit[]; W: number; H: number; placed: Placed[]; erase: Map<number, string | null>; patched: Map<number, HTMLDivElement> };
 const layerUnits = new WeakMap<HTMLDivElement, Layer>();
+const blockOf = (s: Layer, i: number) => s.placed[i]!.lead ?? i;
+const membersOf = (s: Layer, i: number) => s.placed[blockOf(s, i)]!.members ?? [i];
+/** Every unit that unit `i`'s block letters over has its erase. */
+const revealable = (s: Layer, i: number) => membersOf(s, i).every((j) => s.erase.get(j));
+/** What unit `i` letters once it and every unit it letters over are erased (see `arrange`): its block and parts; nothing for a unit whose block is another's. */
+const lettersOf = (s: Layer, i: number) => { const p = s.placed[i]!; return p.lay.lines.length && revealable(s, i) ? [p, ...(p.more ?? [])] : []; };
 function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   const el = document.createElement("div");
   el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
@@ -436,12 +483,31 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
   return el;
 }
+/**
+ * Puts up what `s.erase` now lets show of the balloons of `units`: the erase patches of every unit of each (below all text,
+ * lettering of earlier batches included) and then its lettering.
+ */
+function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
+  const blocks = new Set<number>(), firstText = layer.querySelector(".tl-text");
+  for (const i of units) if (revealable(s, i)) blocks.add(blockOf(s, i));
+  for (const b of blocks) for (const j of membersOf(s, b)) {
+    if (s.patched.has(j)) continue;
+    const { x1, y1, x2, y2 } = s.units[j]!.box, patch = document.createElement("div");
+    patch.className = "tl-patch";
+    Object.assign(patch.style, { left: pct(x1, s.W), top: pct(y1, s.H), width: pct(x2 - x1, s.W), height: pct(y2 - y1, s.H), backgroundImage: `url("${s.erase.get(j)}")` });
+    layer.insertBefore(patch, firstText);
+    s.patched.set(j, patch);
+  }
+  for (const b of blocks) for (const p of lettersOf(s, b)) layer.append(textEl(p, s.W, s.H));
+}
 /** Letter every unit afresh (a font change): the page's sizing is chosen again from all of them. */
 function lettering(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!;
   layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
   s.placed = arrange(s.units, s.W, s.H, font).placed;
-  for (const [i, p] of s.placed.entries()) if (s.shown.has(i)) for (const b of [p, ...(p.more ?? [])]) layer.append(textEl(b, s.W, s.H));
+  // the balloons may join differently now: an erase whose block is not complete any more (a sibling is pending or has no patch) goes
+  for (const [j, patch] of s.patched) if (!revealable(s, j)) { patch.remove(); s.patched.delete(j); }
+  reveal(layer, s, s.placed.keys());
 }
 // Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
 // it, a header collapsed) leaves its layer behind. Every layer is checked against its image on each document or image resize
@@ -468,7 +534,7 @@ function newLayer(img: PageEl, units: Unit[]): HTMLDivElement {
   const layer = document.createElement("div"), W = widthOf(img), H = heightOf(img);
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
   styleFont(layer);
-  layerUnits.set(layer, { units, W, H, placed: arrange(units, W, H, font).placed, shown: new Set() });
+  layerUnits.set(layer, { units, W, H, placed: arrange(units, W, H, font).placed, erase: new Map(), patched: new Map() });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
@@ -484,16 +550,9 @@ const decoded = (url: string) => { const i = new Image(); i.src = url; return i.
  */
 async function show(layer: HTMLDivElement, units: [index: number, patch: string | undefined][]): Promise<boolean> {
   units = await Promise.all(units.map(async ([i, url]): Promise<[number, string | undefined]> => [i, url ? await decoded(url) : undefined]));
-  const s = layerUnits.get(layer)!, firstText = layer.querySelector(".tl-text");
-  for (const [i, url] of units) {
-    if (!url) continue;
-    const u = s.units[i]!, patch = document.createElement("div");
-    patch.className = "tl-patch";
-    Object.assign(patch.style, { left: pct(u.box.x1, s.W), top: pct(u.box.y1, s.H), width: pct(u.box.x2 - u.box.x1, s.W), height: pct(u.box.y2 - u.box.y1, s.H), backgroundImage: `url("${url}")` });
-    layer.insertBefore(patch, firstText);
-    s.shown.add(i);
-  }
-  for (const [i, url] of units) if (url) for (const b of [s.placed[i]!, ...(s.placed[i]!.more ?? [])]) layer.append(textEl(b, s.W, s.H));
+  const s = layerUnits.get(layer)!;
+  for (const [i, url] of units) s.erase.set(i, url ?? null);
+  reveal(layer, s, units.flatMap(([i, url]) => (url ? [i] : [])));
   return units.some(([, url]) => !url);
 }
 /** Pending lettering follows the same erase-before-English rule as the initial batch. */

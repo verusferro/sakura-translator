@@ -31,7 +31,7 @@
     width: 100%; min-height: 40px; padding: 8px 10px; font: inherit; color: inherit; background: var(--field);
     border: 1px solid var(--line); border-radius: 8px;
   }
-  input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible, summary:focus-visible, .seg input:focus-visible + span { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
+  input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
   button { min-height: 40px; padding: 8px 14px; font: inherit; font-weight: 600; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); background: color-mix(in srgb, var(--danger) 8%, var(--card)); }
@@ -69,14 +69,7 @@
   #who.in::before { background: var(--ok); }
   .result { flex: 1; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
   .result.ok { color: var(--ok); }
-  .result.bad, .hint.bad { color: var(--danger); }
-  /* segmented control (radios): the lettering fonts are cards, the OCR mode is a row of three */
-  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  .seg label { display: block; position: relative; }
-  .seg input { position: absolute; opacity: 0; pointer-events: none; }
-  .seg span { display: flex; align-items: center; justify-content: center; min-height: 40px; padding: 8px 6px; font-weight: 600; cursor: pointer; }
-  .seg label + label span { border-left: 1px solid var(--line); }
-  .seg input:checked + span { background: var(--accent); color: var(--on-accent); }
+  .result.bad, .hint.bad, .stat.bad { color: var(--danger); }
   #fonts { display: grid; gap: 8px; }
   .font { display: block; position: relative; min-height: 40px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
   .font:has(input:checked) { border-color: var(--accent-ink); box-shadow: inset 0 0 0 1px var(--accent-ink); background: color-mix(in srgb, var(--accent) 30%, var(--card)); }
@@ -165,20 +158,11 @@
 
   <section class="card">
     <h2>Quality</h2>
-    <span class="field" id="ocr-label">Japanese OCR</span>
-    <div class="seg" id="ocr" role="radiogroup" aria-labelledby="ocr-label">
-      <label><input type="radio" name="ocr" value="standard" /><span>Standard</span></label>
-      <label><input type="radio" name="ocr" value="better" /><span>Better</span></label>
-      <label><input type="radio" name="ocr" value="best" /><span>Best</span></label>
-    </div>
-    <p class="hint" id="ocr-hint">Better and Best download 117 MB once.</p>
-    <p class="hint" id="jocr-status" role="status" hidden></p>
-    <details class="plain" style="margin-top: 8px"><summary>What the modes do</summary>
-      <p class="hint"><b>Standard</b> is the default reader. <b>Better</b> re-reads vertical Japanese bubbles the default reader is unsure of; it is slower and uses more memory. The model loads when a bubble needs it and is released after a minute idle. <b>Best</b> reads every vertical Japanese bubble with the better model first and keeps the default reading only where it is unsure: about 2 to 3 times the OCR time per page, best accuracy.</p>
+    <p class="stat" id="jocr-status" role="status">Japanese OCR model: starting…</p>
+    <p class="stat" id="erase-status" role="status">Erase model: starting…</p>
+    <details class="plain" style="margin-top: 8px"><summary>About the models</summary>
+      <p class="hint">Both models download once in the background, about 117 MB for reading Japanese text and up to ~155 MB for erasing lettering over art (about 60 MB now and about 95 MB more the first time a see-through caption needs it). Until a model is ready, pages use the default reader and eraser. The models load when a page needs them, use more memory while they work and are released after a minute idle. A failed download is tried again the next time the extension starts.</p>
     </details>
-    <label class="switch sep"><span><b>Better erase over art</b><small>Downloads up to ~155 MB once; slower.</small></span><input id="erase" type="checkbox" role="switch" /></label>
-    <p class="hint" id="erase-status" role="status" hidden>Downloaded models removed.</p>
-    <details class="plain"><summary>About Better erase</summary><p class="hint">Downloads up to ~155 MB once: about 60 MB now and about 95 MB more the first time a see-through caption needs it. Clean-up is slower and uses more memory. The model is released after a minute idle.</p></details>
   </section>
 
   <section class="card">
@@ -188,7 +172,7 @@
     <p class="stat" id="models-size">Downloaded models: …</p>
     <div class="pair"><button id="clear-pages" class="danger" type="button">Clear pages</button><button id="clear-glossaries" class="danger" type="button">Clear glossaries</button></div>
     <p class="hint" id="clear-hint">Cleared pages translate again when opened.</p>
-    <details class="plain"><summary>What clearing does</summary><p class="hint">Clearing pages deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them; pages already open keep their translation until you reload them. Glossaries (the names of each series, including the ones you fixed) and downloaded models stay until you clear them. The pages size is an estimate from a sample of the saved pages.</p></details>
+    <details class="plain"><summary>What clearing does</summary><p class="hint">Clearing pages deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them; pages already open keep their translation until you reload them. Glossaries (the names of each series, including the ones you fixed) stay when you clear pages. The downloaded models are never deleted. The pages size is an estimate from a sample of the saved pages.</p></details>
   </section>
 
   <section class="card">
@@ -196,7 +180,7 @@
       <p class="hint" id="pill-hint">TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone.</p>
     </details>
     <details><summary>Credits and licences</summary>
-      <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Better erase model notice</a>. Better Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
+      <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Erase model notice</a>. Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
     </details>
   </section>
 </main>

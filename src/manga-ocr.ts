@@ -1,33 +1,30 @@
-// Opt-in "Better Japanese OCR": kha-white's manga-ocr (Apache-2.0, 8-bit ONNX by kimchireader) re-reads a vertical Japanese bubble
+// Better Japanese OCR: kha-white's manga-ocr (Apache-2.0, 8-bit ONNX by kimchireader) re-reads a vertical Japanese bubble
 // when PP-OCR's weakest glyph is unsure (OcrResult.weak, set in ocr.ts). Measured on 57 bubbles (PLAN.md): CER 8.9% → 3.4% on the
 // hand-picked 35, 7.9% → 5.8% on 22 random ones, ~27% of bubbles re-read, ~0.85 s each on a desktop, ~0.5 GB for its sessions.
 // This file has no onnxruntime import (the background page bundles it): the sessions live in manga-ocr-worker.ts.
-import { cachedModel, hasModel, removeModels, type ModelFile, type Store } from "./models";
+import { cachedModel, hasModel, type ModelFile, type Store } from "./models";
 import type { Env, Img } from "./pipeline";
 
-// --- the model: not in the XPI, downloaded once on demand from a pinned revision and checked against pinned hashes
+// --- the model: not in the XPI, downloaded in the background at startup from a pinned revision and checked against pinned hashes
 const REPO = "https://huggingface.co/kimchireader/manga-ocr-onnx-q8/resolve/8e15f1319f1ed70b9560a39f42340dd19ee49f92";
 export const MANGA_FILES: ModelFile[] = [
   { name: "manga-ocr-encoder", url: `${REPO}/onnx/encoder_model_quantized.onnx`, size: 87007436, sha256: "b526dccf064fcb0bcfdb425a64c0a3b1a4f45c4b9961eb1dc0f14e143b8c4b2d" },
   { name: "manga-ocr-decoder", url: `${REPO}/onnx/decoder_model_merged_quantized.onnx`, size: 29643116, sha256: "31fabafa8ced08010d8c4851880afe1d8c062284606ea8ef3eb779637f022dd9" },
   { name: "manga-ocr-vocab", url: `${REPO}/vocab.txt`, size: 24072, sha256: "344fbb6b8bf18c57839e924e2c9365434697e0227fac00b88bb4899b78aa594d" },
 ];
-export type MangaStatus = { state: "downloading"; done: number; total: number } | { state: "ready" } | { state: "removed" } | { state: "error"; error: string };
+export type MangaStatus = { state: "downloading"; done: number; total: number } | { state: "ready" } | { state: "error"; error: string };
 
 export const mangaReady = async () => (await Promise.all(MANGA_FILES.map((f) => hasModel(f)))).every(Boolean);
-/** Downloads (or finds) every file, one at a time, reporting progress over all of them. Rejects on any failure. `wanted` (the switch) is
- * checked before each file and at the end: once it is false the download stops, everything it stored is removed and `removed` is reported. */
-export async function downloadManga(report: (s: MangaStatus) => void, wanted: () => boolean = () => true, store?: Store, files: ModelFile[] = MANGA_FILES): Promise<void> {
+/** Downloads (or finds) every file, one at a time, reporting progress over all of them. Rejects on any failure; nothing is stored then,
+ * and the next background start tries again. */
+export async function downloadManga(report: (s: MangaStatus) => void, store?: Store, files: ModelFile[] = MANGA_FILES): Promise<void> {
   const total = files.reduce((n, f) => n + f.size, 0);
   let base = 0;
   for (const f of files) {
-    if (!wanted()) break;
-    await cachedModel(f, (done) => { if (wanted()) report({ state: "downloading", done: base + done, total }); }, store);
+    await cachedModel(f, (done) => report({ state: "downloading", done: base + done, total }), store);
     base += f.size;
   }
-  if (wanted()) { report({ state: "ready" }); return; }
-  await removeModels(files, store);
-  report({ state: "removed" });
+  report({ state: "ready" });
 }
 /** The stored model; rejects when it was not downloaded (loading never starts a download). */
 export async function loadManga(): Promise<{ encoder: Uint8Array; decoder: Uint8Array; vocab: string }> {
@@ -122,21 +119,25 @@ export function escalator(open: () => Promise<Backend>, log: (msg: string) => vo
   };
 }
 
-/** Weakest-token probability under which "Best Japanese OCR" keeps PP-OCR's reading of a bubble (the bake-off's hybrid B). */
-export const BEST_MIN_P = 0.4;
-/** `ocr` that re-reads Japanese crops with `read`: the ones it reports `weak` (Japanese, vertical, a glyph under 0.4: "Better"), or with
- * `best` every `vertical` one, taking manga-ocr's text only if its own weakest token is at least BEST_MIN_P. Horizontal crops, other
- * languages, a failed or doubtful read all keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
- * manga-ocr is sure of is text, whatever PP-OCR made of it. */
-export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) => Promise<string | undefined>, best = false): Env["ocr"] {
+/** Weakest-token probability a manga-ocr reading of a `garbled` (scribble) or `faint` crop must reach to replace PP-OCR's result.
+ * The value is the bake-off's earlier "Best" floor (hybrid B on 57 hand-read bubbles), not tuned for scribble. Tuning: ja-fix p69 top,
+ * whose drawn strokes manga-ocr read as それでも below it; with it, ja-fix p22/p23/p24/p68's drawn effects (read いや、オレは、今日は、
+ * それで…) also stay as drawn (regression suite). Held-out: no hand-read real text in the suite or the OCR score (113 crops) changed;
+ * the nearest real reading near the floor is not measured. */
+export const SURE_P = 0.4;
+/** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, vertical, a glyph under 0.4) with `read`. Horizontal crops,
+ * other languages, a failed or doubtful read all keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
+ * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes any reading, but a garbled or faint one needs
+ * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it. */
+export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) => Promise<string | undefined>): Env["ocr"] {
   return async (img, lang) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
     const copy = { data: img.data.slice(), width: img.width, height: img.height }; // `ocr` transfers the pixels away
     const r = await ocr(img, lang);
-    if (!(best ? r.vertical : r.weak)) return r;
-    const text = await read(copy, best ? BEST_MIN_P : 0);
-    const { weak: _, vertical: __, garbled, ...rest } = r;
-    return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : { ...rest, ...(garbled ? { garbled } : {}) };
+    if (!r.weak) return r;
+    const text = await read(copy, r.garbled || r.faint ? SURE_P : 0); // a scribble gets a reading from manga-ocr too, a confident-sounding one: only a sure one counts
+    const { weak: _, garbled, faint, ...rest } = r;
+    return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : { ...rest, ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) };
   };
 }
 

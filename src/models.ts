@@ -1,8 +1,8 @@
-// Optional models that are not packaged in the XPI: downloaded once on demand from a pinned URL, checked against a pinned
-// SHA-256 and kept in this extension's IndexedDB (survives restarts; `unlimitedStorage` lifts the quota).
+// Optional models that are not packaged in the XPI: downloaded once from a pinned URL at background start, checked against a pinned
+// SHA-256 and kept in this extension's IndexedDB (survives restarts; `unlimitedStorage` lifts the quota). Nothing deletes them.
 export type ModelFile = { name: string; url: string; sha256: string; size: number };
 /** Where verified bytes live. Default: IndexedDB; tests pass a Map-backed one. */
-export type Store = { has(key: string): Promise<boolean>; get(key: string): Promise<Uint8Array | undefined>; put(key: string, bytes: Uint8Array): Promise<void>; delete(key: string): Promise<void> };
+export type Store = { has(key: string): Promise<boolean>; get(key: string): Promise<Uint8Array | undefined>; put(key: string, bytes: Uint8Array): Promise<void> };
 
 const db = () => new Promise<IDBDatabase>((ok, bad) => {
   const r = indexedDB.open("models", 1);
@@ -22,17 +22,6 @@ export const idbStore: Store = {
     try {
       const v = await new Promise<unknown>((ok, bad) => { const r = d.transaction("files").objectStore("files").get(key); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); });
       return v instanceof Blob ? new Uint8Array(await v.arrayBuffer()) : undefined;
-    } finally { d.close(); }
-  },
-  async delete(key) {
-    const d = await db();
-    try {
-      await new Promise<void>((ok, bad) => {
-        const t = d.transaction("files", "readwrite");
-        t.objectStore("files").delete(key);
-        t.oncomplete = () => ok();
-        t.onerror = t.onabort = () => bad(t.error);
-      });
     } finally { d.close(); }
   },
   async put(key, bytes) {
@@ -91,15 +80,6 @@ export function cachedModel(f: ModelFile, onProgress?: (done: number) => void, s
     inflight.set(key, job);
   }
   return job;
-}
-
-/** Deletes the stored bytes of each file (switching its feature off gives the space back; switching on downloads again). A download of
- * one of them that is still running is waited for first, so it cannot store the file after this returns. */
-export async function removeModels(files: ModelFile[], store: Store = idbStore): Promise<void> {
-  for (const f of files) {
-    await inflight.get(keyOf(f))?.catch(() => undefined);
-    await store.delete(keyOf(f));
-  }
 }
 
 /** Total bytes of every downloaded model file in the store (sizes only: no file is read into memory). */

@@ -1,4 +1,4 @@
-// What the options page shows under "Better erase over art": the LaMa download (like Better Japanese OCR's) and, as a second line,
+// What the options page shows for the erase models: the LaMa download (like manga-ocr's) and, as a second line,
 // the text-mask model that is only fetched when the first see-through caption needs it.
 import { cachedModel, hasModel, type ModelFile, type Store } from "./models";
 import type { MangaStatus } from "./manga-ocr";
@@ -20,8 +20,6 @@ export function createEraseStatus(write: (s: EraseStatus) => void, now: () => nu
   return {
     lama(s: MangaStatus) { lama = s; publish(s.state === "downloading"); },
     text(s: MangaStatus) { text = s; publish(s.state === "downloading"); },
-    /** the switch went off: forget everything */
-    clear() { lama = text = undefined; },
   };
 }
 

@@ -11,14 +11,14 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
-import { downloadManga, escalator, loadManga, MANGA_FILES, mangaReady, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
-import { cachedModel, hasModel, removeModels, type ModelFile } from "./models";
+import { downloadManga, escalator, loadManga, mangaReady, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
+import { cachedModel, hasModel, type ModelFile } from "./models";
 import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
 import { createEraseStatus, ensureModel } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 55; // OCR: kanji no longer read as drawn hearts, sideways Latin in vertical columns, trailing ― kept: older cached pages hold the old readings.
+const CACHE_VERSION = 56; // 0.4.2: manga-ocr and LaMa always on, drawn effects kept as drawn, joined oval balloons, LaMa ghost and 2.5 px lettering fixes.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -48,11 +48,11 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, vertical, garbled }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(vertical ? { vertical } : {}), ...(garbled ? { garbled } : {}) }));
-// Opt-in Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads once, never in a page's way: at startup or when the switch turns on
-// (a failed download is not retried until the switch is turned off and on again). Its sessions live in a dedicated worker that the first
-// weakly read bubble opens and that is terminated after a minute without one. Switched off, nothing below runs but a settings check.
-let mangaJob: Promise<void> | undefined, mangaFailed = false, mangaOn = false, mangaShown = 0;
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, garbled, faint }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) }));
+// Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads once, never in a page's way: at every background start while it is not
+// stored (a failed download is shown in the options page, not retried until the next start). Until it is there a weak bubble keeps PP-OCR's
+// reading. Its sessions live in a dedicated worker that the first weakly read bubble opens and that is terminated after a minute without one.
+let mangaJob: Promise<void> | undefined, mangaFailed = false, mangaShown = 0;
 const mangaStatus = (s: MangaStatus) => {
   if (s.state === "downloading" && Date.now() - mangaShown < 250) return; // progress at 4 Hz at most
   mangaShown = Date.now();
@@ -60,7 +60,7 @@ const mangaStatus = (s: MangaStatus) => {
 };
 function prepareManga() {
   if (mangaFailed) return;
-  mangaJob ??= mangaReady().then((ok) => (ok ? mangaStatus({ state: "ready" }) : downloadManga(mangaStatus, () => mangaOn)))
+  mangaJob ??= mangaReady().then((ok) => (ok ? mangaStatus({ state: "ready" }) : downloadManga(mangaStatus)))
     .catch((e) => { mangaFailed = true; mangaStatus({ state: "error", error: String(e instanceof Error ? e.message : e) }); })
     .finally(() => { mangaJob = undefined; });
 }
@@ -69,35 +69,23 @@ const readManga = escalator(async () => {
   const [model, wasm] = await Promise.all([loadManga(), compileOrt()]);
   return openWorker({ script: browser.runtime.getURL("manga-ocr-worker.js"), wasmPaths: browser.runtime.getURL("ort/"), wasm, model });
 }, (m) => console.log(`[translator] ${m}`));
-let eraseOn = false;
-void browser.storage.local.get("settings").then(({ settings }) => { const s = normalize(settings); mangaOn = s.betterJapaneseOcr; eraseOn = s.betterErase; if (mangaOn) prepareManga(); if (eraseOn) downloadLama(); }).catch(() => undefined);
-browser.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local" || !changes.settings) return;
-  const { betterJapaneseOcr: on, betterErase: erase } = normalize(changes.settings.newValue);
-  if (on && !mangaOn) { mangaFailed = false; prepareManga(); }
-  // switching a feature off gives its downloaded model files back; switching it on downloads them again
-  if (!on && mangaOn) removeModels(MANGA_FILES).then(() => browser.storage.local.set({ jocr: { state: "removed" } satisfies MangaStatus })).catch((e) => console.warn("[translator] removing the manga-ocr model failed:", e));
-  mangaOn = on;
-  if (erase && !eraseOn) { void browser.storage.local.remove("erase"); downloadLama(); }
-  if (!erase && eraseOn) { eraseStatus.clear(); removeModels([LAMA_MODEL, SEG_MODEL]).then(() => browser.storage.local.set({ erase: { state: "removed" } })).catch((e) => console.warn("[translator] removing the erase models failed:", e)); }
-  eraseOn = erase;
-});
+prepareManga();
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
 const android = /Android/i.test(navigator.userAgent);
 const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", android ? 1 : 2, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0);
 const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
-// Opt-in "Better erase over art" (inpaint.ts): LaMa repaints the lettering over art that AOT smears, comic-text-detector's glyph mask
-// narrows see-through captions. Both models download once (models.ts), never in a page's way: LaMa when the switch turns on, the
+// "Better erase over art" (inpaint.ts): LaMa repaints the lettering over art that AOT smears, comic-text-detector's glyph mask
+// narrows see-through captions. Both models download once (models.ts), never in a page's way: LaMa at background start, the
 // glyph model on the first see-through caption; until a model is there its units use AOT / the pixel mask. Each runs in its own
 // worker (one, as the AOT session is already ~400 MB), terminated after a minute (glyphs: 20 s) without a job. A call that
-// fails or takes too long falls back (inpaint.ts), so switched off, or broken, nothing changes for a page.
+// fails or takes too long falls back (inpaint.ts), so a broken model changes nothing for a page.
 const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
 const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
 const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, 60_000);
 const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, 20_000);
-/** Why a model's download failed (until the switch is turned off and on: `downloadLama`); shown in the options page under `erase`. */
+/** Why a model's download failed (until the next background start); shown in the options page under `erase`. */
 const modelFailed = new Map<string, string>();
 /** Resolves when `f` is stored; else starts its download (once at a time) and rejects: its units use AOT / the pixel mask meanwhile. */
 async function present(f: ModelFile) {
@@ -107,8 +95,8 @@ async function present(f: ModelFile) {
   void fetchModel(f);
   throw new Error(`${f.name} model is not downloaded yet`);
 }
-// what the options page shows under the erase switch (erase-status.ts); nothing is written while the switch is off
-const eraseStatus = createEraseStatus((v) => { if (eraseOn) void browser.storage.local.set({ erase: v }); });
+// what the options page shows for the erase models (erase-status.ts)
+const eraseStatus = createEraseStatus((v) => void browser.storage.local.set({ erase: v }));
 const fetchModel = (f: ModelFile) => ensureModel(f, f === LAMA_MODEL ? eraseStatus.lama : eraseStatus.text).catch((e) => {
   modelFailed.set(f.name, String(e instanceof Error ? e.message : e));
   console.warn(`[translator] ${f.name} download failed: ${modelFailed.get(f.name)}`);
@@ -155,11 +143,9 @@ const betterInpaint: Env["inpaint"] = {
     seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segTurn(() => guarded(() => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out), segWorkers.stop, 30_000))); },
   },
 };
-const downloadLama = () => {
-  modelFailed.clear();
-  void fetchModel(LAMA_MODEL);
-  void hasModel(SEG_MODEL).then((has) => { if (has) eraseStatus.text({ state: "ready" }); }).catch(() => undefined);
-};
+// LaMa downloads at every background start while it is not stored; the glyph model only when the first see-through caption needs it
+void fetchModel(LAMA_MODEL);
+void hasModel(SEG_MODEL).then((has) => { if (has) eraseStatus.text({ state: "ready" }); }).catch(() => undefined);
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved
@@ -419,7 +405,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         return { error: settings.provider === "chatgpt" ? (await status()).signedIn
           ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
           : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
-      const env: Env = { detect, ocr: settings.betterJapaneseOcr ? withMangaOcr(ocr, readManga, settings.bestJapaneseOcr) : ocr, patch, inpaint: settings.betterErase ? betterInpaint : inpaint, settings, temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const { units, patches } = await translateUrl(src, env, context, entry, pixels);

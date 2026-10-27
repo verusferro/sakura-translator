@@ -32,8 +32,7 @@ test.skipIf(!have)("a Latin word set sideways down a vertical column is read as 
   const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
   const r = await ocr(column("FETHEL"), "japanese");
   expect(r.text).toBe("FETHEL");
-  expect(r.vertical).toBeUndefined(); // Better and Best Japanese OCR re-read `vertical` and `weak` readings only
-  expect(r.weak).toBeUndefined();
+  expect(r.weak).toBeUndefined(); // only `weak` readings are re-read by manga-ocr
 }, 60_000);
 
 test.skipIf(!have)("strokes that turn into the letter I are not Latin: a column of 三 stays out of the sideways reading", async () => {

@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { cachedModel, removeModels, type ModelFile, type Store } from "../src/models";
-import { downloadManga, escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, withMangaOcr, type Backend, type MangaStatus } from "../src/manga-ocr";
-import { normalize, DEFAULTS, modelTag } from "../src/settings";
+import { cachedModel, type ModelFile, type Store } from "../src/models";
+import { downloadManga, escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr, type Backend, type MangaStatus } from "../src/manga-ocr";
 import { asFetch } from "./fetch-mock";
 
 const crop = (w: number, h: number, v: (x: number, y: number) => number) => {
@@ -110,23 +109,21 @@ test("withMangaOcr: a text manga-ocr is sure of is no scribble, a read it fails 
   const base = async () => ({ text: "旧", ruby: [], weak: true as const, garbled: true as const });
   expect(await withMangaOcr(base, async () => "新")(img(), "japanese")).toEqual({ text: "新", ruby: [] });
   expect(await withMangaOcr(base, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true });
-});
-
-test("settings: Better Japanese OCR is off by default, kept when set, and only an ON setting changes the cache tag", () => {
-  expect(DEFAULTS.betterJapaneseOcr).toBe(false);
-  expect(normalize(undefined).betterJapaneseOcr).toBe(false);
-  expect(normalize({ betterJapaneseOcr: "yes" }).betterJapaneseOcr).toBe(false);
-  const on = normalize({ betterJapaneseOcr: true });
-  expect(on.betterJapaneseOcr).toBe(true);
-  expect(modelTag(on)).not.toBe(modelTag(normalize(undefined)));
-  expect(modelTag(normalize({ betterJapaneseOcr: false }))).toBe(modelTag(normalize(undefined)));
+  // a scribble (garbled, or faint: see ocr.ts) is re-read only for a reading manga-ocr is sure of (SURE_P); a plain weak crop takes any reading
+  const asked: number[] = [];
+  const ask = async (_: unknown, minP = 0) => { asked.push(minP); return "新"; };
+  await withMangaOcr(base, ask)(img(), "japanese");
+  await withMangaOcr(async () => ({ text: "旧", ruby: [], weak: true as const, faint: true as const }), ask)(img(), "japanese");
+  await withMangaOcr(async () => ({ text: "旧", ruby: [], weak: true as const }), ask)(img(), "japanese");
+  expect(asked).toEqual([SURE_P, SURE_P, 0]);
+  expect(await withMangaOcr(async () => ({ text: "旧", ruby: [], weak: true as const, faint: true as const }), async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
 });
 
 // --- the shared download: verified once, then served from the store
 const sha = (b: Uint8Array) => new Bun.CryptoHasher("sha256").update(b).digest("hex");
 const mapStore = (): Store & { map: Map<string, Uint8Array> } => {
   const map = new Map<string, Uint8Array>();
-  return { map, has: async (k) => map.has(k), get: async (k) => map.get(k), put: async (k, b) => { map.set(k, b); }, delete: async (k) => { map.delete(k); } };
+  return { map, has: async (k) => map.has(k), get: async (k) => map.get(k), put: async (k, b) => { map.set(k, b); } };
 };
 test("cachedModel: downloads with progress, checks size and sha256, stores, then never fetches again", async () => {
   const body = Uint8Array.from({ length: 1000 }, (_, i) => i % 251);
@@ -154,77 +151,42 @@ test("cachedModel: downloads with progress, checks size and sha256, stores, then
   } finally { globalThis.fetch = real; }
 });
 
-test("removeModels deletes the stored files (another file stays) and a later cachedModel downloads again", async () => {
-  const body = Uint8Array.from({ length: 10 }, (_, i) => i);
-  const a: ModelFile = { name: "a", url: "https://models.test/a", size: 10, sha256: sha(body) }, b: ModelFile = { ...a, name: "b" };
-  const real = globalThis.fetch;
-  let fetches = 0;
-  globalThis.fetch = asFetch(async () => { fetches++; return new Response(body); });
-  try {
-    const store = mapStore();
-    await cachedModel(a, undefined, store);
-    await cachedModel(b, undefined, store);
-    await removeModels([a], store);
-    expect([...store.map.keys()]).toEqual([`b@${b.sha256}`]);
-    await cachedModel(a, undefined, store);
-    expect(fetches).toBe(3);
-  } finally { globalThis.fetch = real; }
-});
-
-test("downloadManga stops between files when the switch goes off, removes what it stored and reports removed (never ready)", async () => {
+test("downloadManga: a failed download stores nothing and reports no ready; the next start downloads again, and a stored model needs no fetch", async () => {
   const bodies = [Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5, 6, 7])];
   const files: ModelFile[] = bodies.map((b, i) => ({ name: `f${i}`, url: `https://models.test/f${i}`, size: b.length, sha256: sha(b) }));
   const real = globalThis.fetch;
-  globalThis.fetch = (async (u: string) => new Response(bodies[Number(String(u).slice(-1))]!)) as typeof fetch;
+  let fetches = 0, broken = true;
+  globalThis.fetch = (async (u: string) => { fetches++; const i = Number(String(u).slice(-1)); return new Response(broken && i === 1 ? new Uint8Array(4).fill(9) : bodies[i]); }) as typeof fetch;
   try {
-    let on = true;
     const store = mapStore(), seen: MangaStatus[] = [];
-    await downloadManga((s) => { seen.push(s); if (s.state === "downloading" && s.done === 3) on = false; }, () => on, store, files);
-    expect(seen.at(-1)).toEqual({ state: "removed" });
+    await expect(downloadManga((s) => seen.push(s), store, files)).rejects.toThrow(/sha256/); // the second file fails its hash
     expect(seen.some((s) => s.state === "ready")).toBe(false);
-    expect(store.map.size).toBe(0); // the second file was never fetched, the first was removed
+    expect(seen.at(-1)?.state).toBe("downloading"); // progress was reported, then the hash check failed
+    expect(store.map.size).toBe(1); // only the verified file is kept
 
-    const kept = mapStore(), done: MangaStatus[] = [];
-    await downloadManga((s) => done.push(s), () => true, kept, files);
+    broken = false; // the next background start
+    const done: MangaStatus[] = [];
+    await downloadManga((s) => done.push(s), store, files);
     expect(done.at(-1)).toEqual({ state: "ready" });
-    expect(kept.map.size).toBe(2);
+    expect(store.map.size).toBe(2);
+    expect(fetches).toBe(3); // the stored first file was not fetched again
   } finally { globalThis.fetch = real; }
 });
 
-test("Best Japanese OCR: every vertical bubble is read first, kept only if manga-ocr's weakest token is >= 0.4; horizontal and other languages stay on PP-OCR", async () => {
-  const calls: (number | undefined)[] = [];
-  // a fake backend through the real escalator: minP decides
-  const run = (minP: number) => escalator(async () => backend([], async () => ({ text: "新", minP })), undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
-  const base = (extra: object) => async (_i: unknown, lang: string) => ({ text: lang === "auto" ? "japanese\n旧" : "旧", ruby: [], ...extra });
-  const wrap = (reader: ReturnType<typeof run>, extra: object, best: boolean) => withMangaOcr(base(extra) as never, (i, m) => { calls.push(m); return reader(i, m); }, best);
-  const vertical = { vertical: true as const };
-  // confident manga-ocr read replaces a vertical bubble that PP-OCR was NOT unsure of
-  expect((await wrap(run(0.9), vertical, true)(img(), "japanese")).text).toBe("新");
-  expect(calls).toEqual([0.4]);
-  // exactly 0.4 is kept, 0.39 is not; the probe's language line stays
-  expect((await wrap(run(0.4), vertical, true)(img(), "auto")).text).toBe("japanese\n新");
-  const doubtful = await wrap(run(0.39), vertical, true)(img(), "japanese");
-  expect(doubtful.text).toBe("旧");
-  expect(doubtful.vertical).toBeUndefined();
-  // horizontal (no vertical flag) and non-Japanese never reach manga-ocr; Better (not Best) ignores a merely vertical read
-  calls.length = 0;
-  expect((await wrap(run(0.9), {}, true)(img(), "japanese")).text).toBe("旧");
-  expect((await wrap(run(0.9), vertical, true)(img(), "korean")).text).toBe("旧");
-  expect((await wrap(run(0.9), vertical, false)(img(), "japanese")).text).toBe("旧");
-  expect(calls).toEqual([]);
-  // Better still takes a weak read whatever manga-ocr's own confidence (previous behaviour)
-  expect((await wrap(run(0.1), { ...vertical, weak: true as const }, false)(img(), "japanese")).text).toBe("新");
-  expect(calls).toEqual([0]);
-  // a failing backend keeps PP-OCR's reading
+test("withMangaOcr through the real escalator: a scribble or faint crop keeps PP-OCR's flag unless manga-ocr's weakest token is at least 0.4; a plain weak crop takes any reading", async () => {
+  const open = (minP: number) => escalator(async () => backend([], async () => ({ text: "新", minP })), undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
+  const pp = (extra: object) => async (_i: unknown, lang: string) => ({ text: lang === "auto" ? "japanese\n旧" : "旧", ruby: [], ...extra }) as never;
+  const garbled = { weak: true as const, garbled: true as const }, faint = { weak: true as const, faint: true as const }, plain = { weak: true as const };
+  // the cut-off is pinned as a number, not read from SURE_P: moving the constant must show here and in PLAN.md's cut-off table
+  for (const [flag, extra] of [["garbled", garbled], ["faint", faint]] as const) {
+    expect((await withMangaOcr(pp(extra), open(0.4))(img(), "japanese")).text, flag).toBe("新");
+    expect((await withMangaOcr(pp(extra), open(0.4))(img(), "auto")).text, flag).toBe("japanese\n新");
+    expect(await withMangaOcr(pp(extra), open(0.39))(img(), "japanese"), flag).toEqual({ text: "旧", ruby: [], [flag]: true });
+    expect(await withMangaOcr(pp(extra), open(0.39))(img(), "auto"), flag).toEqual({ text: "japanese\n旧", ruby: [], [flag]: true });
+  }
+  expect((await withMangaOcr(pp(plain), open(0.1))(img(), "japanese")).text).toBe("新");
+  expect((await withMangaOcr(pp({}), open(0.9))(img(), "japanese")).text).toBe("旧"); // not weak: never re-read
+  expect((await withMangaOcr(pp(plain), open(0.9))(img(), "korean")).text).toBe("旧");
   const broken = escalator(async () => { throw new Error("no model"); }, undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
-  expect((await wrap(broken, vertical, true)(img(), "japanese")).text).toBe("旧");
-});
-
-test("settings: Best Japanese OCR needs Better, is off by default and changes the cache tag only when on", () => {
-  expect(normalize(undefined).bestJapaneseOcr).toBe(false);
-  expect(normalize({ bestJapaneseOcr: true }).bestJapaneseOcr).toBe(false);
-  const best = normalize({ betterJapaneseOcr: true, bestJapaneseOcr: true }), better = normalize({ betterJapaneseOcr: true });
-  expect(best.bestJapaneseOcr).toBe(true);
-  expect(modelTag(best)).not.toBe(modelTag(better));
-  expect(modelTag(normalize({ bestJapaneseOcr: true }))).toBe(modelTag(normalize(undefined)));
+  expect((await withMangaOcr(pp(plain), broken)(img(), "japanese")).text).toBe("旧"); // a model not stored yet: PP-OCR's reading stays
 });

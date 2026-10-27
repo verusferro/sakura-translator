@@ -57,6 +57,13 @@ type B = [number, number, number, number];
 type Det = { box: B; cls: number; score: number }; // cls 0 bubble, 1 text_bubble, 2 text_free
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
 type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean; caption?: boolean; garbled: boolean };
+/** A `faint` reading (no sure letter, see ocr.ts) is scribble when its crop is a large balloon: at least this share of the page width squared,
+ * which stays the same at any resolution of the page. Over 1746 Japanese readings of three works (445 pages) 42 were faint and 13 stray: the
+ * 12 in crops of 3.5% or more are 11 drawn effects, scribbles and art and one notice board read as "要"; the 38 below (0.3% to 2.5%) are bold
+ * gasps the recognizer cannot read and small art, which still go to the translator. Nearest dropped 3.5%, nearest kept 2.5% (both about
+ * 17% from the cut-off). Tuning: ja-fix p68/p69 (fixture size and 0.4x to 0.9x copies). Held-out (ja-b1, ja-b2, zh, kuaikan,
+ * 0.4.2 sweep of 512 pages): 8 texts no longer sent, all drawn effects; the notice board is not among them in the final sweep. */
+const FAINT_SCRIBBLE = 0.03;
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
 
 const overlap = (a: B, b: B) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
@@ -347,7 +354,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     const [crop1, ox, oy] = crop(d);
     const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
     rubyOf.set(d.box.join(), r.ruby.map((b): B => [b.x1 + ox, b.y1 + oy, b.x2 + ox, b.y2 + oy]));
-    if (r.garbled) garbled.add(d.box.join()); else garbled.delete(d.box.join());
+    if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(d.box.join()); else garbled.delete(d.box.join());
     return r.text;
   };
   const ocr = async (d: Det, lang: Lang | "auto") => {

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { clean } from "../src/clean";
 import { inpaint, LAMA_MIN, segMask, seeThrough, wantsLama, type Inpainter, type Route } from "../src/inpaint";
 import type { SegFn } from "../src/seg";
 import { createPool, type PoolHost } from "../src/pool";
@@ -6,7 +7,7 @@ import { createEraseStatus, ensureModel } from "../src/erase-status";
 import type { Store } from "../src/models";
 import { extractSeg } from "../src/seg";
 import { unfix } from "../src/lama";
-import type { Mask } from "../src/pixels";
+import type { Box, Mask } from "../src/pixels";
 import { asFetch } from "./fetch-mock";
 
 // ---- a tiny protobuf encoder for synthetic ONNX graphs ----
@@ -68,21 +69,23 @@ test("routing sends AOT-bad units to LaMa and keeps white-bubble thin lettering 
     ["p68-2", 1163, false, false], ["p36-0 outline specks", 78, false, true], ["bubble fill leftovers", 2039, false, true], ["big mask but flat-filled bubble", 8000, false, true],
   ];
   const text = box(0, 0, 100, 100);
-  for (const [name, n, free, interior] of bad) expect([name, wantsLama({ text, free, interior }, n)]).toEqual([name, true]);
-  for (const [name, n, free, interior] of thin) expect([name, wantsLama({ text, free, interior }, n)]).toEqual([name, false]);
+  for (const [name, n, free, interior] of bad) expect([name, wantsLama({ text, free, interior, flat: false }, n)]).toEqual([name, true]);
+  for (const [name, n, free, interior] of thin) expect([name, wantsLama({ text, free, interior, flat: false }, n)]).toEqual([name, false]);
   expect(LAMA_MIN).toBe(3000);
 });
 
-test("see-through captions: a partial share of the text box in a bubble; solid SFX (whole box) and free text are not", () => {
+test("see-through captions: a partial share of the text box in a bubble over art; solid SFX (whole box), free text and lettering on a flat surface are not", () => {
   const text = box(478, 643, 80, 146); // senmanga p1 unit 3: 8878 px = 0.76 of the box
-  expect(seeThrough({ text, free: false, interior: false }, 8878)).toBe(true);
-  expect(seeThrough({ text: box(0, 0, 99, 142), free: false, interior: false }, 10882)).toBe(true); // unit 5, 0.77
-  expect(seeThrough({ text: box(0, 0, 105, 174), free: false, interior: false }, 10503)).toBe(true); // unit 6, 0.57
-  expect(seeThrough({ text: box(774, 45, 131, 391), free: false, interior: false }, 51205)).toBe(false); // p80-0 SFX, 1.0
-  expect(seeThrough({ text, free: true, interior: false }, 8878)).toBe(false);
+  expect(seeThrough({ text, free: false, interior: false, flat: false }, 8878)).toBe(true);
+  expect(seeThrough({ text: box(0, 0, 99, 142), free: false, interior: false, flat: false }, 10882)).toBe(true); // unit 5, 0.77
+  expect(seeThrough({ text: box(0, 0, 105, 174), free: false, interior: false, flat: false }, 10503)).toBe(true); // unit 6, 0.57
+  expect(seeThrough({ text: box(774, 45, 131, 391), free: false, interior: false, flat: false }, 51205)).toBe(false); // p80-0 SFX, 1.0
+  expect(seeThrough({ text, free: true, interior: false, flat: false }, 8878)).toBe(false);
+  // es-strip es-121 p1 "AAH♥ AAH♥" in a soft pink bubble: 63824 px = 0.69 of its box on a flat surround (0.97), glow and outline are lettering
+  expect(seeThrough({ text: box(211, 915, 423, 219), free: false, interior: false, flat: true }, 63824)).toBe(false);
 });
 
-const route = (over: Partial<Route> = {}): Route => ({ text: box(10, 10, 60, 60), free: true, interior: false, ...over });
+const route = (over: Partial<Route> = {}): Route => ({ text: box(10, 10, 60, 60), free: true, interior: false, flat: false, ...over });
 
 test("without LaMa every mask goes to AOT, and LaMa routing never changes a pixel outside the masks", async () => {
   const w = 300, h = 300, px = page(w, h), before = px.slice(), calls: string[] = [];
@@ -202,6 +205,42 @@ test("the refined mask never holds a pixel outside the cleaner's own mask, and i
   expect(r.fell).toEqual(["seg mask weak or unavailable: pixel mask kept"]);
 });
 
+test("soft glowing lettering on a flat surface goes to LaMa with its whole mask (no glyph trimming); over art the see-through glyph mask still applies", async () => {
+  // six thick pink bars with a 14 px glow on a flat pink-white bubble (es-strip es-121 p1 shape: 0.72 of its text box); mid-grey stripes 9-15 px
+  // outside the bars keep the surface from fitting a plane, so the cleaner sends the unit to the inpainter. `art`: stripes right outside the text box too
+  const w = 400, h = 300, text = box(60, 40, 200, 130), bars = box(80, 56, 158, 98);
+  const run = async (art: boolean) => {
+    const px = new Uint8ClampedArray(w * h * 4);
+    const set = (x: number, y: number, c: number[]) => { const i = (y * w + x) * 4; px[i] = c[0]!; px[i + 1] = c[1]!; px[i + 2] = c[2]!; px[i + 3] = 255; };
+    const away = (x: number, y: number, b: Box) => Math.max(b.x1 - x, x - (b.x2 - 1), b.y1 - y, y - (b.y2 - 1));
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const o = away(x, y, bars), t = away(x, y, text);
+      set(x, y, (x * 7 + y * 3) % 20 < 7 && ((o >= 9 && o <= 15 && t < 1) || (art && t >= 1 && t <= 4)) ? [120, 120, 130] : [250, 238, 242]);
+    }
+    for (let k = 0; k < 6; k++) {
+      const x0 = 92 + k * 24;
+      for (let y = 40; y < 170; y++) for (let x = x0 - 14; x < x0 + 28; x++) {
+        const d = Math.hypot(Math.max(0, x0 - x, x - (x0 + 13)), Math.max(0, 70 - y, y - 139)), i = (y * w + x) * 4;
+        if (d === 0) set(x, y, [208, 32, 93]);
+        else if (d < 14) set(x, y, [236, 150, 175].map((v, c) => Math.min(Math.round(v * (1 - d / 14) + px[i + c]! * (d / 14)), px[i + c]!)));
+      }
+    }
+    let asked = 0, hole = 0;
+    const seg: SegFn = async (j) => { asked++; return Uint8Array.from({ length: j.width * j.height }, (_, i) => (j.rgb[i * 3 + 1]! < 100 ? 255 : 0)); }; // the faces only
+    const trace: Mask[] = [];
+    const net: Inpainter = { maxSide: 512, run: async (j) => j.rgb, lama: { maxSide: 512, seg, run: async (j) => { hole = j.mask.reduce((a, v) => a + v, 0); return j.rgb; } } };
+    const r = await clean({ data: px, width: w, height: h }, [{ text, free: false }], { bubbles: [], texts: [text], ignore: [], log: () => {}, trace, net });
+    await r.finished;
+    return { asked, hole, planned: trace.at(-1)!.m.reduce((a, v) => a + v, 0) };
+  };
+  const flat = await run(false);
+  expect(flat.asked).toBe(0);
+  expect(flat.hole).toBe(flat.planned);
+  const over = await run(true);
+  expect(over.asked).toBe(1);
+  expect(over.hole).toBeLessThan(0.6 * over.planned); // the faces grown 5 px, not the glow
+});
+
 test("a LaMa group pastes only its own masks: a small AOT mask inside a hollow LaMa mask's box stays AOT's", async () => {
   const w = 400, h = 400, ring: Mask = { x: 100, y: 100, w: 200, h: 200, m: new Uint8Array(200 * 200) };
   for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) if (x < 12 || y < 12 || x >= 188 || y >= 188) ring.m[y * 200 + x] = 1;
@@ -265,7 +304,7 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
   const bytes = new Uint8Array(1000).fill(3), sha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (x) => x.toString(16).padStart(2, "0")).join("");
   const f = { name: "t", url: "https://models.test/t.onnx", sha256: sha, size: 1000 };
   const kv = new Map<string, Uint8Array>();
-  const store: Store = { has: async (k) => kv.has(k), get: async (k) => kv.get(k), put: async (k, v) => void kv.set(k, v), delete: async (k) => void kv.delete(k) };
+  const store: Store = { has: async (k) => kv.has(k), get: async (k) => kv.get(k), put: async (k, v) => void kv.set(k, v) };
   const real = globalThis.fetch;
   const chunks = (body: Uint8Array) => new Response(new ReadableStream({ start(c) { for (let i = 0; i < body.length; i += 250) c.enqueue(body.slice(i, i + 250)); c.close(); } }));
   let clock = 0;
@@ -275,7 +314,7 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
     await ensureModel(f, status.lama, store);
     expect(written.map((w) => (w as { state: string }).state)).toEqual(["downloading", "ready"]);
     expect(written[0]).toEqual({ state: "downloading", done: 750, total: 1000 }); // the 250 and 500 ticks fell inside the 250 ms window
-    // already stored (a restart with the switch on): ready at once, no download
+    // already stored (a restart): ready at once, no download
     written.length = 0;
     globalThis.fetch = asFetch(async () => { throw new Error("must not download"); });
     await ensureModel(f, status.lama, store);
@@ -291,8 +330,11 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
     await expect(ensureModel(f, status.lama, store)).rejects.toThrow(/sha256/);
     expect(written.at(-1)).toEqual({ state: "error", error: expect.stringContaining("sha256"), text: { state: "ready" } });
     expect(kv.size).toBe(0);
-    // switched off: forgotten, nothing is written until a status arrives again
-    status.clear(); written.length = 0;
-    expect(written).toEqual([]);
+    // the next start retries and succeeds
+    written.length = 0; clock += 10_000;
+    globalThis.fetch = asFetch(async () => chunks(bytes));
+    await ensureModel(f, status.lama, store);
+    expect(written.at(-1)).toEqual({ state: "ready", text: { state: "ready" } });
+    expect(kv.size).toBe(1);
   } finally { globalThis.fetch = real; }
 });

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { bubbleInterior, flatCaption, glyphMask, interiorSpans, maskRing, paint, paintPlane, rubyInk, smoothSurface } from "../src/pixels";
-import type { Mask } from "../src/pixels";
+import { bubbleInterior, flatCaption, glyphMask, interiorSpans, layoutRoom, maskRing, paint, paintPlane, roomSpans, rubyInk, smoothSurface } from "../src/pixels";
+import type { Box, Mask } from "../src/pixels";
 import { inpaint } from "../src/inpaint";
 import { clean, cleaner, haloMask, patchPixels } from "../src/clean";
 
@@ -497,4 +497,74 @@ test("a bubble with a soft outline is kept as a layout-only shape: the loose flo
   const at = (x: number, y: number) => found!.mask.m[(y - found!.mask.y) * found!.mask.w + x - found!.mask.x];
   expect(at(96, 100)).toBe(1);
   expect(at(30, 28)).toBe(0); // a corner of the detector box, panel outside the oval
+});
+
+// A balloon (3 px outline, paper flat or a faint top-to-bottom gradient) holding 5 px strokes of lettering and a 3 px line across the
+// paper, set at (OX, OY) of a larger page so that page, interior mask and lettering mask all have different origins. `at` shifts scene
+// coordinates onto the page.
+const OX = 37, OY = 53;
+type Scene = { shade?: boolean; line?: [number, number, number, number]; delta?: number; strokes?: number[]; strokeEnd?: number; text?: Box };
+function ghostScene({ shade = false, line = [33, 98, 130, 101], delta = 29, strokes = [60, 80, 100, 120, 140], strokeEnd = 105, text = { x1: 50, y1: 60, x2: 170, y2: 110 } }: Scene = {}) {
+  const w = 300, h = 280, data = new Uint8ClampedArray(w * h * 4).fill(255), paper = (y: number) => (shade ? 253 - Math.floor((y - 23) / 7) : 255);
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number | ((y: number) => number)) => {
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[((y + OY) * w + x + OX) * 4 + c] = typeof v === "number" ? v : v(y);
+  };
+  rect(30, 20, 190, 180, 0);
+  rect(33, 23, 187, 177, paper);
+  rect(line[0], line[1], line[2], line[3], (y) => paper(y) - delta);
+  for (const x of strokes) rect(x, 70, x + 5, strokeEnd, 0);
+  const at = (b: Box): Box => ({ x1: b.x1 + OX, y1: b.y1 + OY, x2: b.x2 + OX, y2: b.y2 + OY });
+  return { w, h, data, text: at(text), bubble: at({ x1: 26, y1: 16, x2: 194, y2: 184 }), clip: at({ x1: 28, y1: 18, x2: 192, y2: 182 }) };
+}
+const cleanScene = (s: ReturnType<typeof ghostScene>) =>
+  clean({ data: s.data, width: s.w, height: s.h }, [{ text: s.text, free: false }], { bubbles: [s.bubble], texts: [s.text], ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
+/** The run of the interior row holding scene row `y`. */
+const rowAt = (r: { y0: number; step: number; spans: [number, number][] }, y: number) => r.spans[Math.floor((y + OY - r.y0) / r.step)]!;
+const width = (r: { y0: number; step: number; spans: [number, number][] }, y: number) => rowAt(r, y)[1] - rowAt(r, y)[0];
+
+test.each([["validated-flat", false], ["layout-only (shape)", true]] as const)("a faint line across the paper does not cut the layout rows of a %s balloon", async (_name, shade) => {
+  const s = ghostScene({ shade });
+  const found = bubbleInterior(s.data, s.w, s.h, s.bubble, [s.text]);
+  expect(found!.shape).toBe(shade ? true : undefined); // the two paths of the cleaner
+  const plain = interiorSpans(found!.mask, s.clip, (s.text.x1 + s.text.x2) / 2)!;
+  for (const y of [80, 90, 99]) expect(width(plain, y)).toBeLessThan(100); // the flood alone: slivers between the strokes, a break at the line
+  const { interior } = (await cleanScene(s)).cleaned[0]!;
+  expect(interior!.shape).toBe(shade ? true : undefined);
+  for (const y of [80, 90, 99]) expect(width(interior!, y)).toBeGreaterThan(140); // whole rows: the cleaner took the repaired room on both paths
+});
+
+test("the repair leaves out a crisp break, a thick one, and a pocket outside the lettering's box", async () => {
+  const wide = (s: ReturnType<typeof ghostScene>) => cleanScene(s).then((r) => r.cleaned[0]!.interior!);
+  // a line far over SOFT (a panel line, or art) is a wall, and one thicker than `reach` is not a pocket: the row at the line stays cut at its end
+  // (the strokes stop above the line, so it joins no lettering)
+  const crisp = await wide(ghostScene({ delta: 150, strokeEnd: 94 })), thick = await wide(ghostScene({ line: [33, 94, 130, 106], strokeEnd: 90 }));
+  expect(width(crisp, 99)).toBeLessThan(70);
+  expect(width(thick, 100)).toBeLessThan(70);
+  // the same line from the outline to the strokes, but the lettering's box starts at the strokes: the part of the line left of it is not the lettering's doing
+  const narrow = await wide(ghostScene({ text: { x1: 90, y1: 60, x2: 170, y2: 110 } }));
+  expect(rowAt(narrow, 99)[0]).toBeGreaterThanOrEqual(82 + OX); // padded box x1
+  expect(width(narrow, 99)).toBeGreaterThan(90); // but inside it the row is whole
+});
+
+test("a repair that gives no row more than REPAIR_GAIN bridges keeps the flooded rows; without a lettering trace the pockets are still closed", () => {
+  // a 17 px stub of faint line at the outline's far side, half of it inside the lettering's box
+  const s = ghostScene({ line: [170, 98, 187, 101], strokes: [60, 80, 100], strokeEnd: 94 });
+  const found = bubbleInterior(s.data, s.w, s.h, s.bubble, [s.text])!, cx = (s.text.x1 + s.text.x2) / 2, area = { x1: s.text.x1 - 8, y1: s.text.y1 - 8, x2: s.text.x2 + 8, y2: s.text.y2 + 8 };
+  const plain = interiorSpans(found.mask, s.clip, cx)!, got = roomSpans(s.data, s.w, found.mask, undefined, found.color, area, s.clip, cx)!;
+  expect(got).toEqual(plain); // the pocket would widen the row by 8 px: under 2 bridges
+  // a line from the outline through the box: the gain is the whole row, and no lettering trace is needed for it
+  const full = ghostScene({ line: [33, 98, 170, 101], strokes: [], delta: 29 }), f = bubbleInterior(full.data, full.w, full.h, full.bubble, [full.text])!;
+  const fa = { x1: full.text.x1 - 8, y1: full.text.y1 - 8, x2: full.text.x2 + 8, y2: full.text.y2 + 8 };
+  expect(width(interiorSpans(f.mask, full.clip, cx)!, 99)).toBeLessThan(100);
+  expect(width(roomSpans(full.data, full.w, f.mask, undefined, f.color, fa, full.clip, cx)!, 99)).toBeGreaterThan(120);
+});
+
+test("a single unset pixel across the interior is the flood's staircase and stays out, two are paper; the mask keeps its own origin", () => {
+  const w = 60, h = 40, px = new Uint8ClampedArray(w * h * 4).fill(255), s: Mask = { x: 12, y: 9, w: 30, h: 20, m: new Uint8Array(30 * 20).fill(1) };
+  for (let x = 0; x < s.w; x++) { s.m[5 * s.w + x] = 0; s.m[10 * s.w + x] = 0; s.m[11 * s.w + x] = 0; } // mask rows 5 (one) and 10-11 (two) are unset
+  const grown = layoutRoom(px, w, s, undefined, [255, 255, 255], { x1: 0, y1: 0, x2: w, y2: h });
+  expect(grown.m[5 * s.w + 7]).toBe(0);
+  expect(grown.m[10 * s.w + 7]).toBe(1);
+  expect(grown.m[11 * s.w + 7]).toBe(1);
+  expect({ x: grown.x, y: grown.y }).toEqual({ x: 12, y: 9 });
 });

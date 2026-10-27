@@ -2,7 +2,7 @@
 // ChatGPT sign-in and the Test call, so tokens never reach this page.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { aheadOf, ANIME_ACE, FACES, faceCss, FONT_IDS, FONTS, fallbackList, isSetUp, modelLabel, normalize, ocrFlags, ocrModeOf, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, type FontId, type OcrMode, type ProviderId, type Settings } from "./settings";
+import { aheadOf, ANIME_ACE, FACES, faceCss, FONT_IDS, FONTS, fallbackList, isSetUp, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, type FontId, type ProviderId, type Settings } from "./settings";
 import { isGlossaryKey } from "./glossary";
 import type { MangaStatus } from "./manga-ocr";
 import type { EraseStatus } from "./erase-status";
@@ -171,30 +171,20 @@ $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as 
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
 
-// --- quality: the background page downloads a model when its switch turns on (settings change) and reports under the `jocr` / `erase` key
+// --- quality: the background page downloads both models when it starts and one is not stored yet, and reports under the `jocr` / `erase` key
 const mb = (n: number) => (n / 1e6).toFixed(0);
-/** One status line under a switch: `ready` says what a downloaded model does; `more` follows it (a second model's line). */
-function showModel(id: string, status: MangaStatus | undefined, on: boolean, ready: string, more = "") {
+/** One status line per model: what the background reports (nothing yet: it is still checking the store). */
+function showModel(id: string, name: string, status: MangaStatus | undefined, more = "") {
   const el = $(id);
-  const text = status?.state === "ready" ? ready + more
-    : status?.state === "downloading" ? `Downloading ${mb(status.done)} of ${mb(status.total)} MB…`
-    : status?.state === "removed" ? (on ? "Starting the download…" : "Downloaded model removed.")
-    : status?.state === "error" ? `Download failed: ${status.error}. Switch it off and on to try again.`
-    : on ? "Starting the download…" : "";
-  el.textContent = text;
-  el.hidden = !text || (!on && status?.state !== "ready" && status?.state !== "removed");
+  el.textContent = status?.state === "ready" ? `${name}: ready.${more}`
+    : status?.state === "downloading" ? `${name}: downloading ${mb(status.done)} of ${mb(status.total)} MB…`
+    : status?.state === "error" ? `${name}: download failed (${status.error}). It is tried again the next time the extension starts.`
+    : `${name}: starting…`;
   el.classList.toggle("bad", status?.state === "error");
 }
 let jocr: MangaStatus | undefined;
-const showJocr = () => showModel("jocr-status", jocr, s.betterJapaneseOcr, "OCR model downloaded.");
-// the three-way OCR choice stores the two switches: Standard = both off, Better = better on, Best = both on (the background downloads the model when `betterJapaneseOcr` turns on)
-$("ocr").onchange = (e) => {
-  Object.assign(s, ocrFlags((e.target as HTMLInputElement).value as OcrMode));
-  if (s.betterJapaneseOcr && jocr?.state === "error") jocr = undefined;
-  showJocr(); commit();
-};
-$("erase").onchange = () => { s.betterErase = $("erase").checked; if (s.betterErase && erase?.state === "error") erase = undefined; showErase(); commit(); };
-// the second model of Better erase (text mask) downloads only when the first see-through caption needs it
+const showJocr = () => showModel("jocr-status", "Japanese OCR model", jocr);
+// the second erase model (text mask) downloads only when the first see-through caption needs it
 let erase: EraseStatus | undefined;
 const showErase = () => {
   const t = erase?.text;
@@ -202,7 +192,7 @@ const showErase = () => {
     : t?.state === "ready" ? " Text mask: downloaded."
     : t?.state === "error" ? ` Text mask failed: ${t.error}.`
     : " Text mask: downloads when first needed.";
-  showModel("erase-status", erase, s.betterErase, "Erase model downloaded.", more);
+  showModel("erase-status", "Erase model", erase, more);
 };
 
 // --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
@@ -268,8 +258,6 @@ async function load() {
   $("ahead").value = String(s.ahead);
   $("ahead-value").textContent = String(s.ahead);
   $("glossary-edit").checked = s.editGlossary;
-  for (const r of $("ocr").querySelectorAll("input")) r.checked = r.value === ocrModeOf(s);
-  $("erase").checked = s.betterErase;
   jocr = data.jocr as MangaStatus | undefined;
   showJocr();
   erase = data.erase as EraseStatus | undefined;
@@ -334,5 +322,5 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.chatgpt || changes.chatgptSignedIn || changes.chatgptLoginError) void refreshChatgpt();
   if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
   if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
-  if (changes.erase || changes.jocr) void refreshModels(); // a model finished downloading or was removed
+  if (changes.erase || changes.jocr) void refreshModels(); // a model is downloading or finished
 });

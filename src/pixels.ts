@@ -695,6 +695,25 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | 
   return interior ? bounds(interior.mask) : null;
 }
 
+/**
+ * What separates faint ink from crisp ink on a bubble's paper: the largest channel difference from the paper colour that a
+ * gradient, screentone, soft edge or ghost line stays within, and an outline, lettering or line art exceeds. The 70 is the loose
+ * flood's tolerance in `flatInterior`, inherited and not tuned; `layoutRoom` reuses it to tell a faint line from a wall.
+ * Measured: the ghost line of a panel edge under the balloon (es-strip es-120 p2, the "AH, BUENO" bubble) is 29 off the paper, so
+ * 41 under the cut-off. Nearest fail: not measured on the fixtures (no fixture break between 30 and 70 was found, and the lettering
+ * and outlines the repair must not cross are far over it); the only value over it that was tried is the synthetic 150 of
+ * test/clean.test.ts. No tuning or held-out split of its own: it was set for the flood before this use.
+ */
+export const SOFT = 70;
+
+/**
+ * Unset pixels in a column of the flooded interior that are the flood's own staircase, not a break: `layoutRoom` leaves a run this
+ * long or shorter alone. Not measured: the suite was never run with another value, so it has no nearest pass or fail on the
+ * fixture pages and no tuning or held-out result. It is the 1 px erosion (`erode(shut, 1)`) the flood leaves round every speck and
+ * glyph, which a run of one pixel can only be; test/clean.test.ts pins it (a run of one stays, of two is filled).
+ */
+const STAIRCASE = 1;
+
 /** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. */
 export type Interior = { mask: Mask; color: Rgb; shape?: true };
 
@@ -858,7 +877,7 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // A balloon's own box (and its joined neighbours') is where a gradient or soft edge shows as more interior; a soft or
   // dotted outline lets the loose flood out into the panel beyond it while the strict one stays shut, and that extra is
   // not shading (what the strict flood paints beyond the box is bounded below).
-  const looseShut = holes(flood(rectangle ? tol + 10 : 70), cw, ch);
+  const looseShut = holes(flood(rectangle ? tol + 10 : SOFT), cw, ch);
   let loose = 0, area = 0;
   for (let p = 0; p < n; p++) {
     const x = p % cw, y = (p - x) / cw;
@@ -916,7 +935,53 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   return color && !soft ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
+/**
+ * The room English has in a balloon, for `interiorSpans`: the flooded interior `s` plus what the flood left out that is not art, but
+ * only inside `area`, the lettering's box (elsewhere the flood is taken as it is: an outline's dents are not the lettering's doing).
+ * Lettering joined to the outline or to a faint
+ * line across the paper (the ghost of a panel edge under the balloon) is no hole of the flood, and the gaps it leaves cut a row into
+ * slivers between glyphs: `ink`, the trace of the lettering, fills them wherever it lies between the first and last interior pixel
+ * of its row or of its column (lettering poking out through the outline makes no room).
+ * The flood also stops at such a line, for a pixel or two round it, and in the pockets it walls in against lettering: a run of
+ * over `STAIRCASE` to `reach` unset pixels between interior pixels of a column with nothing crisp (over `SOFT` from the paper colour
+ * `bg`) in it is paper too. A thicker or crisper break stays out: a panel line, art over the balloon. Rows are bridged across gaps by `interiorSpans` itself.
+ */
+export function layoutRoom(px: Pixels, w: number, s: Mask, ink: Mask | undefined, bg: Rgb, area: Box, reach = 8): Mask {
+  const m = s.m.slice(), rowLo = new Int32Array(s.h).fill(s.w), rowHi = new Int32Array(s.h).fill(-1), colLo = new Int32Array(s.w).fill(s.h), colHi = new Int32Array(s.w).fill(-1);
+  for (let p = 0; p < m.length; p++) {
+    if (!m[p]) continue;
+    const x = p % s.w, y = (p - x) / s.w;
+    rowLo[y] = Math.min(rowLo[y]!, x);
+    rowHi[y] = Math.max(rowHi[y]!, x);
+    colLo[x] = Math.min(colLo[x]!, y);
+    colHi[x] = Math.max(colHi[x]!, y);
+  }
+  const inArea = (x: number, y: number) => s.x + x >= area.x1 && s.x + x < area.x2 && s.y + y >= area.y1 && s.y + y < area.y2;
+  if (ink) for (let p = 0; p < ink.m.length; p++) {
+    if (!ink.m[p]) continue;
+    const x = ink.x + (p % ink.w) - s.x, y = ink.y + ((p / ink.w) | 0) - s.y;
+    if (inArea(x, y) && x >= 0 && x < s.w && y >= 0 && y < s.h && ((x >= rowLo[y]! && x <= rowHi[y]!) || (y >= colLo[x]! && y <= colHi[x]!))) m[y * s.w + x] = 1;
+  }
+  const crisp = (x: number, y: number) => {
+    const i = ((s.y + y) * w + s.x + x) * 4;
+    return Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])) > SOFT;
+  };
+  for (let x = 0; x < s.w; x++) {
+    let above = -1, clean = true;
+    for (let y = 0; y < s.h; y++) {
+      if (m[y * s.w + x]) {
+        if (above >= 0 && clean && y - above - 1 > STAIRCASE && y - above - 1 <= reach && inArea(x, above + 1) && inArea(x, y - 1)) for (let k = above + 1; k < y; k++) m[k * s.w + x] = 1;
+        above = y;
+        clean = true;
+      } else if (crisp(x, y)) clean = false;
+    }
+  }
+  return { ...s, m };
+}
+
 type SpanRows = { y0: number; step: number; spans: [number, number][] };
+/** The room for lettering row by row (`interiorSpans`); `lobes`: the room of each lobe of a peanut balloon. */
+export type Spans = SpanRows & { lobes?: SpanRows[] };
 /**
  * Where lettering may go in a flat bubble: every `step` px from the interior's first row, the horizontal run
  * [x1, x2) of `s` that holds column `cx` (else the nearest run), clipped to `clip` (a joined bubble's other lobe lies
@@ -979,6 +1044,28 @@ export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4, bridge =
   out.spans = runs.slice(first, last + 1).map((r) => (r.length ? [r[0]![0], r.at(-1)![1]] : [0, 0]) as [number, number]);
   out.lobes = [left, right];
   return out;
+}
+
+/**
+ * How much wider than the flooded interior some row of the repaired room (`layoutRoom`) must be, in `interiorSpans` bridges (8 px,
+ * so 16), for `roomSpans` to take the repair. Separates a row cut by lettering or by a line across the paper, which gains the width
+ * of what it was cut off from, from a speck of the flood's own. Measured on the 12 fixture pages that have a changed unit (112
+ * repair calls, repair confined to the lettering's box): 94 gain 7 px or less, 18 gain 29 to 365. Nearest fail 7 (kuaikan-853722
+ * p3, the bubble at 259,26), nearest pass 29 (es-strip es-120 p2 "Ah", 429,25186): the cut-off is 56% above the one and 45% under
+ * the other. Tuned on those pages, es-120 p2 first (the reported defect). The only ja-fix units it changes are p16 "Damn…!!" 19.5
+ * to 21 (gain 75) and p39 "Ah—" 10 to 9.5 (gain 72); ja-fix p8, which an earlier, wider repair made visibly worse, is untouched.
+ * Held out (not looked at while choosing it): none of its own. Every changed unit on es-121 p1-3, korean-116 p2-3, zh-b1 p9/p13
+ * and ja-b1 p13 gained 36 or more; the exception, kuaikan p3 (256,1) at 7, moves with its neighbour through the page median.
+ */
+const REPAIR_GAIN = 2;
+
+/** `interiorSpans` of the repaired room (`layoutRoom`) when some row gains more than `REPAIR_GAIN` bridges, else of the flooded interior as it is. */
+export function roomSpans(px: Pixels, w: number, s: Mask, ink: Mask | undefined, bg: Rgb, area: Box, clip: Box, cx: number, bridge = 8): Spans | null {
+  const plain = interiorSpans(s, clip, cx, 4, bridge), repaired = interiorSpans(layoutRoom(px, w, s, ink, bg, area), clip, cx, 4, bridge);
+  if (!plain || !repaired) return plain ?? repaired;
+  const width = (r: SpanRows, y: number) => { const v = r.spans[Math.floor((y - r.y0) / r.step)]; return v ? v[1] - v[0] : 0; };
+  const gain = repaired.spans.some((_, i) => width(repaired, repaired.y0 + i * repaired.step) - width(plain, repaired.y0 + i * repaired.step) > REPAIR_GAIN * bridge);
+  return gain ? repaired : plain;
 }
 
 /**

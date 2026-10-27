@@ -1,5 +1,5 @@
 // Inpainting planner: crops around the masked pixels, runs the net on each crop, pastes back only the masked pixels.
-// AOT is the default net; with "Better erase over art" on, masks flagged for it go to LaMa instead (see lama.ts).
+// AOT is the default net; masks flagged for it go to LaMa instead once its model is stored (see lama.ts).
 import type { InpaintFn } from "./aot";
 import type { ModelFile } from "./models";
 import { bounds, dilate, type Box, type Mask } from "./pixels";
@@ -32,9 +32,11 @@ const LAMA: Tune = { context: 48, minSide: 192, align: ALIGN, tile: false };
 export type Net = { run: InpaintFn; /** longest crop side: 512 on desktop, less where memory is tight */ maxSide: number };
 export type Inpainter = Net & { /** LaMa ("Better erase over art"): used for the units `inpaint` is given routes for; `seg`: glyph segmentation for see-through captions */ lama?: Net & { seg?: SegFn } };
 
-/** What the cleaner knows of a unit's erase: its text box, whether it sits in a detected bubble (`free`: no), and whether
- * the bubble's flat interior was validated (`interior`: only the outline specks beyond the fill are left to inpaint). */
-export type Route = { text: Box; free: boolean; interior: boolean };
+/** What the cleaner knows of a unit's erase: its text box, whether it sits in a detected bubble (`free`: no), whether
+ * the bubble's flat interior was validated (`interior`: only the outline specks beyond the fill are left to inpaint), and
+ * whether the surface just outside the text box is flat (`flat`: the pixel mask was traced against a real surface colour, so it
+ * holds lettering and its decoration only, never art). */
+export type Route = { text: Box; free: boolean; interior: boolean; flat: boolean };
 /** Mask pixels from which a mask counts as large. Measured on the 46 bake-off cases (inpaint-bakeoff.md): every AOT failure
  * is lettering over art with a mask of 3680 px or more, and every case where LaMa regrows faint ink (thin glyphs on a
  * white bubble: p4 1295 px, p17 two units of ~1700-2050, p68 1163, p36 78) is below it.
@@ -50,13 +52,15 @@ const size = (m: Mask) => m.m.reduce((a, v) => a + v, 0);
 /**
  * A see-through caption (a box over the art, the art visible through it, as in Choujin X's narration): the pixel mask is the
  * trace of the lettering plus the box between its glyphs, so it covers a clear share of the text box but not all of it, and it
- * would erase the art in the box. A solid lettering with a halo (SFX) covers the whole box, free text has no box.
+ * would erase the art in the box. A solid lettering with a halo (SFX) covers the whole box, free text has no box. On a flat
+ * surface (`flat`) the trace holds the lettering only, so a partial share is just bold lettering: the glyph segmentation would
+ * trim its outline and glow off the mask, and LaMa regrows the lettering from what is left.
  * ponytail: the 0.4–0.9 band is tuned on three units of one page (senmanga p1: 0.57–0.77; SFX bubbles 1.0+); with more see-through
  * pages, replace it by a measured texture test of the box (art visible through it) or let the glyph mask decide per unit.
  */
 export const seeThrough = (r: Route, n: number) => {
   const share = n / ((r.text.x2 - r.text.x1) * (r.text.y2 - r.text.y1));
-  return !r.free && share >= 0.4 && share < 0.9;
+  return !r.free && !r.flat && share >= 0.4 && share < 0.9;
 };
 /** The glyph mask must cover at least this share of the pixel mask, else the segmentation missed lettering and the pixel mask is kept. */
 const SEG_SHARE = 0.3;

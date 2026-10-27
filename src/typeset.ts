@@ -182,6 +182,30 @@ export function splitRows(list: Rows[]): Rows[] {
   });
 }
 
+/**
+ * The units of one balloon (see `balloons`) as one room: each row is the hull of the runs its units have there. A row whose
+ * runs do not touch (the gap is the outline: a notch, a pinched rim) keeps its longest run; null when more than `gaps` of
+ * the rows have one (the lobes of a peanut balloon side by side: no block fits across them) or the units' rows are not
+ * sampled alike.
+ */
+export function joinRows(list: Rows[], gaps = 0.1): Rows | null {
+  const step = list[0]!.step;
+  if (list.some((r) => r.step !== step)) return null;
+  const y0 = Math.min(...list.map((r) => r.y0)), y1 = Math.max(...list.map((r) => r.y0 + r.spans.length * step)), spans: [number, number][] = [];
+  let split = 0;
+  for (let y = y0 + step / 2; y < y1; y += step) {
+    const runs = list.flatMap((r) => { const s = spanAt(r, y); return s ? [s] : []; }).sort((a, b) => a[0] - b[0]);
+    const joined: [number, number][] = [];
+    for (const [l, x] of runs) {
+      const last = joined.at(-1);
+      if (last && l <= last[1]) last[1] = Math.max(last[1], x); else joined.push([l, x]);
+    }
+    if (joined.length > 1) split++;
+    spans.push(joined.reduce<[number, number]>((a, r) => (r[1] - r[0] > a[1] - a[0] ? r : a), [0, 0]));
+  }
+  return split > gaps * spans.length ? null : { y0, step, spans, ...(list.every((r) => r.shape) && { shape: true as const }) };
+}
+
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;
 const WEAK = /^(?:a|an|the|of|to|in|on|at|for|with|by|from|my|your|his|her|our|their|is|are|was|i|i'm|it|it's|and|or)$/i;
 /** Koharu's break penalties: free after a sentence, cheap after a comma/dash or before a conjunction, dear after an

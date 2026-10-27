@@ -10,6 +10,7 @@ beforeAll(async () => {
     plugins: [{ name: "controlled-reader-replies", setup(b) {
       b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const usable=async()=>['fixture'];export const ping=async()=>({});" }));
+      b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();" })); // the downloaded models are stored: no IndexedDB here
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
@@ -98,6 +99,13 @@ async function until(condition: () => boolean) {
   for (let i = 0; i < 100 && !condition(); i++) await flush();
   expect(condition()).toBe(true);
 }
+
+test("the background start checks both downloaded models and reports them under the options page's keys", async () => {
+  const b = background();
+  await until(() => !!b.data.jocr && !!b.data.erase);
+  expect(b.data.jocr).toEqual({ state: "ready" });
+  expect(b.data.erase).toEqual({ state: "ready", text: { state: "ready" } });
+});
 
 test("three future pages overlap providers, retain chronological context, and reuse running/final image and patch jobs by model", async () => {
   const b = background();

@@ -47,8 +47,8 @@ export type ProviderConfig = { key: string; model: string };
  * under an older REV that still hold it move to the current default; a model chosen at or after that REV stays. Swapping a default: add
  * the old one with the new REV, bump REV, change `PROVIDERS[id].model`.
  */
-const REV = 5;
-const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 5 } };
+const REV = 6;
+const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 5, "google/gemini-3.5-flash-lite": 6 }, gemini: { "gemini-3.5-flash-lite": 6 } };
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
@@ -60,12 +60,6 @@ export type Settings = {
   fallbackOff: ProviderId[];
   /** lettering font (read by the content script) */
   font: FontId;
-  /** opt-in: re-read weakly recognized vertical Japanese bubbles with manga-ocr (a 117 MB model downloaded on first use, see manga-ocr.ts) */
-  betterJapaneseOcr: boolean;
-  /** opt-in, needs betterJapaneseOcr: read EVERY vertical Japanese bubble with manga-ocr first, keeping PP-OCR's reading only when manga-ocr is unsure */
-  bestJapaneseOcr: boolean;
-  /** opt-in: erase text over art with LaMa (a ~60 MB model downloaded on first use) instead of AOT */
-  betterErase: boolean;
   /** pages pre-translated ahead of the one being read (0 = none), see `aheadOf` */
   ahead: number;
   /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
@@ -108,7 +102,6 @@ export const PROVIDERS: Record<ProviderId, Info> = {
     note: "Free uses $0 models: 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Two of its three models are NVIDIA trial endpoints that may keep and train on the page text sent; if your OpenRouter privacy settings block that, they are skipped and only dots-3 (which does not train) answers.", models: [
     ["deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017 (default, fast, cheap)"],
     ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines, ~5x DeepSeek's cost)"],
-    ["google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
     ["openai/gpt-6-luna", "GPT-6 Luna"],
     [OPENROUTER_FREE, "Free (rate-limited, may be slow)"],
@@ -120,7 +113,6 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   gemini: { label: "Google Gemini (API key)", model: "gemini-3.1-flash-lite", keyUrl: "https://aistudio.google.com/apikey",
     note: "A Google AI Pro/Ultra plan includes a monthly Google Cloud credit that pays for this key once its project has billing enabled (Google AI Studio, Billing). Without billing the key runs on the free tier: strict rate limits, and Google may use the text sent to improve its products.", models: [
     ["gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (default, fast, about $0.001 a page)"],
-    ["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"],
   ] },
 };
 
@@ -141,9 +133,6 @@ export const DEFAULTS: Settings = {
     runinfra: { key: "", model: model("runinfra") },
     gemini: { key: "", model: model("gemini") },
   },
-  betterJapaneseOcr: false,
-  bestJapaneseOcr: false,
-  betterErase: false,
   ahead: 3,
   editGlossary: false,
   rev: REV,
@@ -186,9 +175,6 @@ export function normalize(saved: unknown): Settings {
     // ALL CAPS (Official look without it); false was just the old default, so it takes the new one
     font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
     providers,
-    betterJapaneseOcr: typeof s.betterJapaneseOcr === "boolean" ? s.betterJapaneseOcr : DEFAULTS.betterJapaneseOcr,
-    bestJapaneseOcr: s.bestJapaneseOcr === true && s.betterJapaneseOcr === true,
-    betterErase: typeof s.betterErase === "boolean" ? s.betterErase : DEFAULTS.betterErase,
     ahead: aheadOf(s.ahead),
     editGlossary: s.editGlossary === true,
     rev: REV,
@@ -201,11 +187,6 @@ export function modelLabel(s: Settings, id: ProviderId): string {
   if (id === "openrouter" && m === OPENROUTER_FREE) return `Free (${FREE_MODELS.length} models)`;
   return PROVIDERS[id].models.find(([v]) => v === m)?.[1].replace(/ \(.*\)$/, "") ?? m;
 }
-
-/** The options page's one three-way Japanese OCR choice, over the two stored switches (`bestJapaneseOcr` only counts with `betterJapaneseOcr`, see `normalize`). */
-export type OcrMode = "standard" | "better" | "best";
-export const ocrModeOf = (s: Pick<Settings, "betterJapaneseOcr" | "bestJapaneseOcr">): OcrMode => (!s.betterJapaneseOcr ? "standard" : s.bestJapaneseOcr ? "best" : "better");
-export const ocrFlags = (mode: OcrMode): Pick<Settings, "betterJapaneseOcr" | "bestJapaneseOcr"> => ({ betterJapaneseOcr: mode !== "standard", bestJapaneseOcr: mode === "best" });
 
 /** A saved order made whole: known ids once each, the default left out, providers it lacks (new ones) last in PROVIDER_IDS order. */
 const wholeOrder = (order: unknown, provider: ProviderId): ProviderId[] =>
@@ -224,7 +205,6 @@ const tagged = (id: ProviderId, s: Settings): string => (id === "openrouter" && 
 export const modelTag = (s: Settings) => JSON.stringify([
   s.provider, tagged(s.provider, s), s.fallback,
   ...(s.fallback ? fallbackEnabled(s).map((id) => [id, tagged(id, s)]) : []),
-  ...(s.betterJapaneseOcr ? [s.bestJapaneseOcr ? "manga-ocr-best" : "manga-ocr"] : []), // different source text → different translation; OFF keeps the tag (and every cached page) unchanged
 ]);
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.
