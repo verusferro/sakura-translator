@@ -11,7 +11,7 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
-import { escalator, loadManga, mangaReady, MANGA_FILES, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
+import { escalator, loadMangaRest, mangaReady, MANGA_FILES, withMangaOcr, type MangaStatus } from "./manga-ocr";
 import { cachedModel, hasModel, type ModelFile } from "./models";
 import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
 import { createEraseStatus, ensureModel, throttled } from "./erase-status";
@@ -62,13 +62,14 @@ function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
   }).catch(() => undefined).finally(() => fetching.delete(id));
 }
 // Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads at every background start while it is not stored. Until it is there a weak
-// bubble keeps PP-OCR's reading. Its sessions live in a dedicated worker that the first weakly read bubble opens and that is terminated after a minute without one.
+// bubble keeps PP-OCR's reading. Its sessions live in a dedicated worker (a one-worker pool) that the first weakly read bubble boots and that is terminated
+// after a minute without a read, or when a read gets no answer for 30 s (the first read waits for the boot inside that: the encoder moves to the worker, the decoder and vocab are copied).
 const mangaStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
-const readManga = escalator(async () => {
+const mangaWorkers = pool("manga-ocr-worker.js", async () => {
   if (!(await mangaReady())) { prefetch(MANGA_FILES, mangaStatus); throw new Error("the model is not downloaded yet"); }
-  const [model, wasm] = await Promise.all([loadManga(), compileOrt()]);
-  return openWorker({ script: browser.runtime.getURL("manga-ocr-worker.js"), wasmPaths: browser.runtime.getURL("ort/"), wasm, model });
-}, (m) => console.log(`[translator] ${m}`));
+  return modelBytes(MANGA_FILES[0]!);
+}, 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ...(await loadMangaRest()) }), 0, 60_000, 30_000);
+const readManga = escalator(mangaWorkers, (m) => console.log(`[translator] ${m}`));
 prefetch(MANGA_FILES, mangaStatus);
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,

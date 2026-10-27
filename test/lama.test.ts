@@ -301,6 +301,46 @@ test("a worker that never answers is killed after the deadline, its job rejects,
   expect(made[1]!.terminated).toBe(false); // idle: no clock runs
 });
 
+test("a worker that raises an error event fails its jobs and is dropped even without a deadline: the next job boots a new worker and is answered", async () => {
+  const made: { terminated: boolean; posted: unknown[]; onmessage?: (e: { data: unknown }) => void; onerror?: (e: { message: string }) => void }[] = [];
+  const host: PoolHost = {
+    worker: () => { const w = { terminated: false, posted: [] as unknown[], onmessage: undefined, onerror: undefined, postMessage(m: unknown) { w.posted.push(m); }, terminate() { w.terminated = true; } }; made.push(w); return w as unknown as Worker; },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  const p = createPool(host, "e.js", "m.onnx", 1, async () => ({}), 0); // deadlineMs 0: a dead slot would wait forever
+  const first = p.run({ job: 1 }, []).then(() => "ran", (e: Error) => e.message);
+  await Bun.sleep(5);
+  made[0]!.onerror!({ message: "script error" });
+  expect(await first).toBe("e.js: script error");
+  expect(made[0]!.terminated).toBe(true);
+  const next = p.run<{ id: number }>({ job: 2 }, []);
+  await Bun.sleep(5);
+  expect(made.length).toBe(2);
+  const job = made[1]!.posted.at(-1) as { id: number };
+  made[1]!.onmessage!({ data: { id: job.id } });
+  expect((await next).id).toBe(job.id);
+});
+
+test("with idleMs the boot moves the typed arrays of `init` to the worker too (nothing is copied or kept); without it they are copied", async () => {
+  const sent: { model: Uint8Array; decoder: Uint8Array }[] = [];
+  // a fake worker that really transfers: structuredClone detaches what is in the transfer list, like postMessage
+  const host: PoolHost = {
+    worker: () => ({ postMessage(m: never, transfer: Transferable[]) { if ("model" in (m as object)) sent.push(structuredClone(m, { transfer })); }, terminate() {} }) as unknown as Worker,
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  for (const idleMs of [60_000, 0]) {
+    const decoder = new Uint8Array([1, 2, 3, 4]);
+    const p = createPool(host, "x.js", "m.onnx", 1, async () => ({ decoder, vocab: "v" }), 0, idleMs);
+    void p.run({ job: 1 }, []).catch(() => undefined);
+    await Bun.sleep(5);
+    expect(Array.from(sent.at(-1)!.decoder)).toEqual([1, 2, 3, 4]); // the worker got the bytes either way
+    expect(decoder.buffer.byteLength).toBe(idleMs ? 0 : 4); // moved (detached) or still ours
+    p.stop();
+  }
+});
+
 test("a model load that never ends rejects the job after the deadline, and the next job loads the model again", async () => {
   const spawned: string[] = [];
   const host: PoolHost = {

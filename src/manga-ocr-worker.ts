@@ -4,16 +4,16 @@ import { configureOrt, exclusive } from "./ort-wasm";
 import { greedy, pixels, SIZE } from "./manga-ocr";
 import type { Img } from "./pipeline";
 
-type Init = { encoder: Uint8Array; decoder: Uint8Array; vocab: string; wasmPaths: string; wasm: WebAssembly.Module };
-let read: ((img: Img) => Promise<{ text: string; minP: number }>) | undefined;
+type Boot = { model: Uint8Array; decoder: Uint8Array; vocab: string; wasmPaths: string; wasm: WebAssembly.Module };
+let read: Promise<(img: Img) => Promise<{ text: string; minP: number }>> | undefined;
 
-async function init(m: Init) {
+async function init(m: Boot) {
   configureOrt(m.wasmPaths, m.wasm);
   // one after the other: building both at once raised the peak by the decoder's size
-  const enc = await ort.InferenceSession.create(m.encoder, { executionProviders: ["wasm"] });
+  const enc = await ort.InferenceSession.create(m.model, { executionProviders: ["wasm"] });
   const dec = await ort.InferenceSession.create(m.decoder, { executionProviders: ["wasm"] });
   const vocab = m.vocab.split("\n");
-  read = async (img) => {
+  return async (img: Img) => {
     const hidden = (await exclusive(() => enc.run({ pixel_values: new ort.Tensor("float32", pixels(img), [1, 3, SIZE, SIZE]) }))).last_hidden_state!;
     return greedy(async (ids) => {
       const r = await exclusive(() => dec.run({ input_ids: new ort.Tensor("int64", BigInt64Array.from(ids, BigInt), [1, ids.length]), encoder_hidden_states: hidden }));
@@ -23,11 +23,11 @@ async function init(m: Init) {
   };
 }
 
-self.onmessage = async (e: MessageEvent<{ init?: Init; id?: number; img?: Img }>) => {
+self.onmessage = async (e: MessageEvent<Partial<Boot> & { id?: number; img?: Img }>) => {
   const m = e.data;
+  if (m.model) { read = init(m as Boot); read.catch(() => undefined); return; } // the pool's boot message; a failed boot answers every job with its error
   try {
-    if (m.init) { await init(m.init); postMessage({ ready: true }); return; }
-    postMessage({ id: m.id, ...(await read!(m.img!)) });
+    postMessage({ id: m.id, ...(await (await read!)(m.img!)) });
   } catch (err) {
     postMessage({ id: m.id, error: String(err instanceof Error ? err.message : err) });
   }

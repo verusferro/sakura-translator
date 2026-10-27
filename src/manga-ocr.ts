@@ -5,6 +5,7 @@
 import { cachedModel, hasModel, type ModelFile } from "./models";
 import { triangle } from "./resample";
 import type { Env, Img } from "./pipeline";
+import type { Pool } from "./pool";
 
 // --- the model: not in the XPI, downloaded in the background at startup from a pinned revision and checked against pinned hashes
 const REPO = "https://huggingface.co/kimchireader/manga-ocr-onnx-q8/resolve/8e15f1319f1ed70b9560a39f42340dd19ee49f92";
@@ -14,13 +15,12 @@ export const MANGA_FILES: ModelFile[] = [
   { name: "manga-ocr-vocab", url: `${REPO}/vocab.txt`, size: 24072, sha256: "344fbb6b8bf18c57839e924e2c9365434697e0227fac00b88bb4899b78aa594d" },
 ];
 export type MangaStatus = { state: "downloading"; done: number; total: number } | { state: "ready" } | { state: "error"; error: string };
-
 export const mangaReady = async () => (await Promise.all(MANGA_FILES.map((f) => hasModel(f)))).every(Boolean);
-/** The stored model; rejects when it was not downloaded (loading never starts a download). */
-export async function loadManga(): Promise<{ encoder: Uint8Array; decoder: Uint8Array; vocab: string }> {
+/** What the boot message carries besides the encoder (the pool's model file); rejects when it was not downloaded (loading never starts a download). */
+export async function loadMangaRest(): Promise<{ decoder: Uint8Array; vocab: string }> {
   if (!(await mangaReady())) throw new Error("manga-ocr model is not downloaded");
-  const [encoder, decoder, vocab] = await Promise.all(MANGA_FILES.map((f) => cachedModel(f)));
-  return { encoder: encoder!, decoder: decoder!, vocab: new TextDecoder().decode(vocab) };
+  const [decoder, vocab] = await Promise.all(MANGA_FILES.slice(1).map((f) => cachedModel(f)));
+  return { decoder: decoder!, vocab: new TextDecoder().decode(vocab) };
 }
 
 // --- reading: 224×224 grayscale ViT input, greedy cacheless decode
@@ -67,40 +67,25 @@ export async function greedy(step: (ids: number[]) => Promise<Float32Array>, voc
   return { text: ids.slice(1).filter((i) => i > 4).map((i) => (vocab[i] ?? "").replace(/^##/, "")).join(""), minP };
 }
 
-// --- running it: one lazily opened backend (a worker holding both sessions), closed again after an idle period
-export type Backend = { read(img: Img): Promise<Reading>; close(): void };
-export type Timing = { idleMs: number; readMs: number; retryMs: number };
-/** A function reading one crop through a backend opened on first use and reused; undefined whenever it cannot help (backend won't open,
- * read fails or takes longer than `readMs`, empty text), so the caller keeps PP-OCR's reading. Reads run one at a time. The backend is
- * closed after `idleMs` without a read (its memory goes back) and after any failure, which also pauses escalation for `retryMs`. */
-export function escalator(open: () => Promise<Backend>, log: (msg: string) => void = () => {}, t: Timing = { idleMs: 60_000, readMs: 30_000, retryMs: 30_000 }) {
-  let backend: Promise<Backend> | undefined, idle: ReturnType<typeof setTimeout> | undefined, queue: Promise<unknown> = Promise.resolve(), failedAt = -Infinity;
-  const drop = () => {
-    clearTimeout(idle);
-    const b = backend;
-    backend = undefined;
-    void b?.then((x) => x.close(), () => undefined);
-  };
-  return (img: Img, minP = 0): Promise<string | undefined> => {
-    const run = queue.then(async () => {
-      if (Date.now() - failedAt < t.retryMs) return undefined;
-      clearTimeout(idle);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const b = await (backend ??= open());
-        const r = await Promise.race([b.read(img), new Promise<never>((_, bad) => { timer = setTimeout(() => bad(new Error(`no answer in ${t.readMs} ms`)), t.readMs); })]);
-        idle = setTimeout(drop, t.idleMs);
-        return r.minP >= minP ? r.text || undefined : undefined; // a reading the model itself doubts is left to the caller's
-      } catch (e) {
-        failedAt = Date.now();
-        log(`manga-ocr skipped: ${e instanceof Error ? e.message : e}`);
-        drop();
-        return undefined;
-      } finally { clearTimeout(timer); }
-    });
-    queue = run;
-    return run;
-  };
+// --- running it: a one-worker pool (pool.ts) holds both sessions: opened on first use, closed after idle, killed when a call hangs
+/** A function reading one crop through `pool` (its worker answers `{ img }` with a Reading); undefined whenever it cannot help (the
+ * model won't load, the read fails or hangs past the pool's deadline, empty text), so the caller keeps PP-OCR's reading. Reads run one
+ * at a time. Any failure stops the pool: a crashed or hung worker is already dropped by the pool, but one whose boot failed stays alive
+ * and answers every job with an error, so it must not be reused. Escalation then pauses for `retryMs`. */
+export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) => void = () => {}, retryMs = 30_000) {
+  let queue: Promise<string | undefined> = Promise.resolve(undefined), failedAt = -Infinity;
+  return (img: Img, minP = 0): Promise<string | undefined> => (queue = queue.then(async () => {
+    if (Date.now() - failedAt < retryMs) return undefined;
+    try {
+      const r = await pool.run<Reading>({ img }, [img.data.buffer as ArrayBuffer]); // the worker resizes: not on the background page's thread
+      return r.minP >= minP ? r.text || undefined : undefined; // a reading the model itself doubts is left to the caller's
+    } catch (e) {
+      failedAt = Date.now();
+      log(`manga-ocr skipped: ${e instanceof Error ? e.message : e}`);
+      pool.stop();
+      return undefined;
+    }
+  }));
 }
 
 /** Weakest-token probability a manga-ocr reading of a `garbled` (scribble) or `faint` crop must reach to replace PP-OCR's result.
@@ -124,34 +109,5 @@ export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) =>
     const text = await read(copy, r.garbled || r.faint ? SURE_P : 0); // a scribble gets a reading from manga-ocr too, a confident-sounding one: only a sure one counts
     const { weak: _, garbled, faint, ...rest } = r;
     return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : { ...rest, ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) };
-  };
-}
-
-/** A backend in a dedicated module worker (manga-ocr-worker.js): sessions are built from `model` once and live until `close`. */
-export async function openWorker(o: { script: string; wasmPaths: string; wasm: WebAssembly.Module; model: { encoder: Uint8Array; decoder: Uint8Array; vocab: string } }): Promise<Backend> {
-  const worker = new Worker(o.script, { type: "module" });
-  const pending = new Map<number, PromiseWithResolvers<Reading>>();
-  const ready = Promise.withResolvers<void>();
-  const fail = (e: Error) => { ready.reject(e); for (const p of pending.values()) p.reject(e); pending.clear(); };
-  worker.onerror = (e) => fail(new Error(`manga-ocr worker: ${e.message}`));
-  worker.onmessage = (e: MessageEvent<{ ready?: true; id?: number; error?: string; text?: string; minP?: number }>) => {
-    const m = e.data;
-    if (m.ready) return ready.resolve();
-    const p = m.id === undefined ? undefined : pending.get(m.id);
-    if (m.id !== undefined) pending.delete(m.id);
-    if (m.error) { if (p) p.reject(new Error(m.error)); else fail(new Error(m.error)); } else p?.resolve({ text: m.text!, minP: m.minP! });
-  };
-  const { encoder, decoder, vocab } = o.model;
-  worker.postMessage({ init: { encoder, decoder, vocab, wasmPaths: o.wasmPaths, wasm: o.wasm } }, [encoder.buffer as ArrayBuffer, decoder.buffer as ArrayBuffer]);
-  try { await ready.promise; } catch (e) { worker.terminate(); throw e; }
-  let next = 0;
-  return {
-    read(img) {
-      const id = next++, p = Promise.withResolvers<Reading>();
-      pending.set(id, p);
-      worker.postMessage({ id, img }, [img.data.buffer as ArrayBuffer]); // the worker resizes: not on the background page's thread
-      return p.promise;
-    },
-    close() { worker.terminate(); fail(new Error("manga-ocr worker closed")); },
   };
 }

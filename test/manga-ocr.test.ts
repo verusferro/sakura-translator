@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { cachedModel, type ModelFile, type Store } from "../src/models";
-import { escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr, type Backend } from "../src/manga-ocr";
+import { escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr } from "../src/manga-ocr";
+import { createPool, type PoolHost } from "../src/pool";
 import { asFetch } from "./fetch-mock";
 
 const crop = (w: number, h: number, v: (x: number, y: number) => number) => {
@@ -43,46 +44,100 @@ test("greedy decode stops at the token limit when the model never stops", async 
 });
 
 const img = () => ({ data: new Uint8ClampedArray(16), width: 2, height: 2 });
-const backend = (log: string[], read: (n: number) => Promise<{ text: string; minP: number }> = async () => ({ text: "字", minP: 1 })): Backend => {
-  let n = 0;
-  return { read: () => read(n++), close: () => { log.push("close"); } };
+
+// --- the worker's life through the real pool (pool.ts) over fake workers on the real clock: `answer` is what a worker does with a job
+type Fake = { posted: { id?: number; img?: unknown }[]; terminated: boolean; onmessage?: (e: { data: unknown }) => void; onerror?: (e: { message: string }) => void };
+const rig = (answer: (w: Fake, id: number) => void, t: { idleMs?: number; deadlineMs?: number; retryMs?: number } = {}, log?: (m: string) => void) => {
+  const made: Fake[] = [];
+  const host: PoolHost = {
+    worker: () => {
+      const w = { posted: [], terminated: false, postMessage(m: { id?: number }) { this.posted.push(m); if (m.id !== undefined) queueMicrotask(() => answer(w, m.id!)); }, terminate() { this.terminated = true; } } as Fake & { postMessage(m: unknown): void; terminate(): void };
+      made.push(w);
+      return w as unknown as Worker;
+    },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  const pool = createPool(host, "m.js", "m.onnx", 1, async () => ({}), 0, t.idleMs ?? 60_000, t.deadlineMs ?? 1000);
+  return { made, pool, read: escalator(pool, log, t.retryMs ?? 0) };
 };
-test("escalator: nothing opens until the first read, the backend is reused, released after idle and reopened on demand", async () => {
-  const log: string[] = [];
-  const read = escalator(async () => { log.push("open"); return backend(log); }, undefined, { idleMs: 40, readMs: 1000, retryMs: 0 });
-  expect(log).toEqual([]);
+const says = (text: string, minP = 1) => (w: Fake, id: number) => w.onmessage!({ data: { id, text, minP } });
+
+test("escalator: no worker opens until the first read; one worker is reused, closed after the idle time and reopened on demand", async () => {
+  const { made, read } = rig(says("字"), { idleMs: 40 });
+  await Bun.sleep(5);
+  expect(made.length).toBe(0);
   expect(await read(img())).toBe("字");
   expect(await read(img())).toBe("字");
-  expect(log).toEqual(["open"]);
+  expect(made.length).toBe(1);
+  expect(made[0]!.terminated).toBe(false);
   await Bun.sleep(100);
-  expect(log).toEqual(["open", "close"]);
+  expect(made[0]!.terminated).toBe(true);
   expect(await read(img())).toBe("字");
-  expect(log).toEqual(["open", "close", "open"]);
+  expect(made.length).toBe(2);
   await Bun.sleep(100);
+  expect(made[1]!.terminated).toBe(true);
 });
 test("escalator: reads run one at a time", async () => {
   let live = 0, peak = 0;
-  const read = escalator(async () => backend([], async () => { peak = Math.max(peak, ++live); await Bun.sleep(10); live--; return { text: "字", minP: 1 }; }), undefined, { idleMs: 20, readMs: 1000, retryMs: 0 });
+  const { read, pool } = rig((w, id) => { peak = Math.max(peak, ++live); setTimeout(() => { live--; says("字")(w, id); }, 10); });
   await Promise.all([read(img()), read(img()), read(img())]);
   expect(peak).toBe(1);
-  await Bun.sleep(60);
+  pool.stop();
 });
-test("escalator: a failing open, a slow read or an empty text give undefined (PP-OCR's reading stays); failures close the backend and pause for retryMs", async () => {
+test("escalator: a hung read gives undefined after the deadline, kills the worker, and the next read runs on a fresh one", async () => {
+  let hang = true;
+  const { made, read } = rig((w, id) => { if (!hang) says("字")(w, id); }, { deadlineMs: 30 });
+  expect(await read(img())).toBeUndefined();
+  expect(made.length).toBe(1);
+  expect(made[0]!.terminated).toBe(true);
+  hang = false;
+  expect(await read(img())).toBe("字");
+  expect(made.length).toBe(2);
+  expect(made[1]!.terminated).toBe(false);
+  await Bun.sleep(60); // answered inside its deadline: left alone
+  expect(made[1]!.terminated).toBe(false);
+});
+test("escalator: a worker that crashes fails its pending read, and the next read opens a new worker instead of reusing the dead one", async () => {
+  let crash = true;
   const msgs: string[] = [];
-  const bad = escalator(async () => { throw new Error("not downloaded"); }, (m) => msgs.push(m), { idleMs: 20, readMs: 1000, retryMs: 0 });
+  const { made, read } = rig((w, id) => { if (crash) w.onerror!({ message: "out of memory" }); else says("字")(w, id); }, {}, (m) => msgs.push(m));
+  expect(await read(img())).toBeUndefined();
+  expect(msgs[0]).toContain("out of memory");
+  crash = false;
+  expect(await read(img())).toBe("字");
+  expect(made.length).toBe(2);
+  expect(made[0]!.terminated).toBe(true);
+});
+test("escalator: a worker whose boot failed (every job answers its error) is replaced, not kept until the idle time", async () => {
+  let broken = true;
+  const msgs: string[] = [];
+  const { made, read } = rig((w, id) => (broken ? w.onmessage!({ data: { id, error: "bad model" } }) : says("字")(w, id)), {}, (m) => msgs.push(m));
+  expect(await read(img())).toBeUndefined();
+  expect(msgs[0]).toContain("bad model");
+  broken = false;
+  expect(await read(img())).toBe("字");
+  expect(made.length).toBe(2);
+});
+test("escalator: a failure pauses escalation for retryMs: no worker is opened meanwhile, the first read after it tries again", async () => {
+  let broken = true;
+  const { made, read } = rig((w, id) => (broken ? w.onmessage!({ data: { id, error: "bad" } }) : says("字")(w, id)), { retryMs: 80 });
+  expect(await read(img())).toBeUndefined();
+  broken = false;
+  expect(await read(img())).toBeUndefined(); // inside the pause, though the worker would answer now
+  expect(made.length).toBe(1);
+  await Bun.sleep(90);
+  expect(await read(img())).toBe("字");
+  expect(made.length).toBe(2);
+});
+test("escalator: a model that will not load, or an empty text, give undefined (PP-OCR's reading stays)", async () => {
+  const msgs: string[] = [];
+  const bad = escalator({ run: async () => { throw new Error("not downloaded"); }, stop() {} }, (m) => msgs.push(m), 0);
   expect(await bad(img())).toBeUndefined();
   expect(msgs[0]).toContain("not downloaded");
-
-  const log: string[] = [];
-  const slow = escalator(async () => backend(log, () => new Promise(() => {})), undefined, { idleMs: 1000, readMs: 20, retryMs: 10_000 });
-  expect(await slow(img())).toBeUndefined();
-  expect(log).toEqual(["close"]);
-  expect(await slow(img())).toBeUndefined(); // inside the pause: not even opened
-  expect(log).toEqual(["close"]);
-
-  const empty = escalator(async () => backend([], async () => ({ text: "", minP: 1 })), undefined, { idleMs: 20, readMs: 1000, retryMs: 0 });
-  expect(await empty(img())).toBeUndefined();
-  await Bun.sleep(60);
+  const { read, pool } = rig(says(""));
+  expect(await read(img())).toBeUndefined();
+  pool.stop();
 });
 
 test("withMangaOcr re-reads only weak Japanese results (also behind the auto probe's language line) and copies the crop first", async () => {
@@ -152,7 +207,7 @@ test("cachedModel: downloads with progress, checks size and sha256, stores, then
 });
 
 test("withMangaOcr through the real escalator: a scribble or faint crop keeps PP-OCR's flag unless manga-ocr's weakest token is at least 0.4; a plain weak crop takes any reading", async () => {
-  const open = (minP: number) => escalator(async () => backend([], async () => ({ text: "新", minP })), undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
+  const open = (minP: number) => escalator({ run: async () => ({ text: "新", minP }) as never, stop() {} });
   const pp = (extra: object) => async (_i: unknown, lang: string) => ({ text: lang === "auto" ? "japanese\n旧" : "旧", ruby: [], ...extra }) as never;
   const garbled = { weak: true as const, garbled: true as const }, faint = { weak: true as const, faint: true as const }, plain = { weak: true as const };
   // the cut-off is pinned as a number, not read from SURE_P: moving the constant must show here and in PLAN.md's cut-off table
@@ -165,6 +220,6 @@ test("withMangaOcr through the real escalator: a scribble or faint crop keeps PP
   expect((await withMangaOcr(pp(plain), open(0.1))(img(), "japanese")).text).toBe("新");
   expect((await withMangaOcr(pp({}), open(0.9))(img(), "japanese")).text).toBe("旧"); // not weak: never re-read
   expect((await withMangaOcr(pp(plain), open(0.9))(img(), "korean")).text).toBe("旧");
-  const broken = escalator(async () => { throw new Error("no model"); }, undefined, { idleMs: 1000, readMs: 1000, retryMs: 0 });
+  const broken = escalator({ run: async () => { throw new Error("no model"); }, stop() {} }, undefined, 0);
   expect((await withMangaOcr(pp(plain), broken)(img(), "japanese")).text).toBe("旧"); // a model not stored yet: PP-OCR's reading stays
 });

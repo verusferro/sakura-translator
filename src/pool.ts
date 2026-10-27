@@ -18,7 +18,8 @@ export type PoolHost = {
  * function that reads the model (a downloaded one). `idleMs`: terminate the workers after that long without a job and forget
  * the model bytes (the next job boots again); the boot message then moves the model to the worker instead of copying it.
  * `deadlineMs`: a worker that has jobs but answers none for that long is dead (a never-settling ORT run blocks every job behind it
- * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. The
+ * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. A worker
+ * that raises an error event is dropped the same way at once. The
  * clock restarts whenever the worker answers, so it measures the running job, not the queue behind it. A job's boot (reading the
  * model, compiling ORT) has the same deadline: when it runs out the pool stops and the job is rejected.
  * `stop` terminates the workers, rejects their pending jobs and invalidates every boot still loading: a job that was waiting for
@@ -29,21 +30,24 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
   const slots: Slot[] = [];
   const model = () => (typeof modelFile === "string" ? host.packaged(modelFile) : modelFile());
   const load = () => (boot ??= Promise.all([model(), host.ort(), init()]).catch((e) => { boot = null; throw e; }));
+  /** Terminates a worker, rejects its pending jobs with `why` and forgets its slot: the next job boots a replacement. */
+  const drop = (slot: Slot, why: string) => {
+    const at = slots.indexOf(slot);
+    if (at >= 0) slots.splice(at, 1);
+    clearTimeout(slot.timer);
+    slot.worker.terminate();
+    for (const p of slot.pending.values()) p.reject(new Error(why));
+    slot.pending.clear();
+  };
   const stop = () => {
     epoch++;
-    for (const s of slots.splice(0)) { clearTimeout(s.timer); s.worker.terminate(); for (const p of s.pending.values()) p.reject(new Error(`${script} stopped`)); }
+    for (const s of [...slots]) drop(s, `${script} stopped`);
     boot = null;
   };
   const watch = (slot: Slot) => {
     clearTimeout(slot.timer);
     if (!deadlineMs || !slot.busy) return;
-    slot.timer = setTimeout(() => {
-      const at = slots.indexOf(slot);
-      if (at >= 0) slots.splice(at, 1);
-      slot.worker.terminate();
-      for (const p of slot.pending.values()) p.reject(new Error(`${script}: no answer in ${deadlineMs / 1000} s, worker restarted`));
-      slot.pending.clear();
-    }, deadlineMs);
+    slot.timer = setTimeout(() => drop(slot, `${script}: no answer in ${deadlineMs / 1000} s, worker restarted`), deadlineMs);
   };
   const rest = () => { clearTimeout(idle); if (idleMs) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs); };
   // the boot counts against the deadline too: a model load that never ends (a stalled download) must not hold its callers
@@ -63,10 +67,12 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
       rest();
       if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data as never);
     };
-    // a worker that fails to load would leave every request waiting forever
-    slot.worker.onerror = (e) => { for (const p of slot.pending.values()) p.reject(new Error(`${script}: ${e.message}`)); slot.pending.clear(); };
+    // a worker that fails to load would leave every request waiting forever, and its slot would keep taking jobs: drop it
+    slot.worker.onerror = (e) => drop(slot, `${script}: ${e.message}`);
     const copy = idleMs ? bytes : bytes.slice(0);
-    try { slot.worker.postMessage({ model: new Uint8Array(copy), wasm, ...extra }, [copy]); }
+    // single-use boot bytes (idleMs) are moved, not copied: the typed arrays in `extra` too (a second model file, say)
+    const moved = idleMs ? [copy, ...new Set(Object.values(extra).filter(ArrayBuffer.isView).map((v) => v.buffer as ArrayBuffer))] : [copy];
+    try { slot.worker.postMessage({ model: new Uint8Array(copy), wasm, ...extra }, moved); }
     catch (cause) { slot.worker.terminate(); throw new Error(`${script}: cannot share ORT WebAssembly.Module`, { cause }); }
     slots.push(slot);
     return slot;
@@ -98,3 +104,4 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
   };
   return { start, run, stop };
 }
+export type Pool = ReturnType<typeof createPool>;
