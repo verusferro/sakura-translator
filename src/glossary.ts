@@ -73,6 +73,12 @@ export function renameWord(text: string, from: string, to: string): string {
   return pattern ? text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${pattern}(?![\\p{L}\\p{N}_])`, "giu"), (m) => /^\p{Lu}/u.test(m) ? to.replace(/^\p{L}/u, (c) => c.toUpperCase()) : to) : text;
 }
 export const renameAll = (text: string, renames: Rename[]) => renames.reduce((t, [from, to]) => renameWord(t, from, to), text);
+type Lettered = { en: string; parts?: { en: string }[]; rooms?: { en: string }[] };
+/** `u` (a Unit) with `renames` applied to every English it may letter: `en`, and each part's and room's. */
+export function respellUnit<U extends Lettered>(u: U, renames: Rename[]): U {
+  const each = <P extends { en: string }>(l: P[]) => l.map((p) => ({ ...p, en: renameAll(p.en, renames) }));
+  return { ...u, en: renameAll(u.en, renames), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: each(u.rooms) }) };
+}
 
 /** Every user-pinned entry is also a fix for the English: its term, if the model wrote it that way, becomes the pinned spelling. */
 export const pinnedFixes = (pinned: Pins | undefined): Rename[] =>

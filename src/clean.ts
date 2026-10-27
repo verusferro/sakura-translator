@@ -7,8 +7,10 @@ import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
 export type Interior = { y0: number; step: number; spans: [number, number][]; shape?: true; lobes?: { y0: number; step: number; spans: [number, number][] }[] };
-/** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it. */
-export type Job = { text: Box; free: boolean; ruby?: Box[] };
+/** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it.
+ * `bubble`: the balloon the lettering is in (its detector box, or the hull of the boxes of one balloon) and `columns`: every
+ * lettering box in it, which seed its flood: both are decided once by the pipeline. */
+export type Job = { text: Box; free: boolean; ruby?: Box[]; bubble?: Box; columns?: Box[] };
 /**
  * `box`: the rectangle containing the validated erase patch. `bg`: the surface colour; `fg`: the lettering's.
  * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`.
@@ -18,7 +20,8 @@ export type Job = { text: Box; free: boolean; ruby?: Box[] };
  */
 export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; style?: LetterStyle; rejected?: string };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
-type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb; route?: Route };
+/** A job analysed, not yet painted (see `cleaner`). */
+export type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb; route?: Route };
 
 /** Pixels a patch extends past what was painted, copied unchanged: the browser smooths the page image when it scales it,
  * which bleeds the hidden 253s under a patch edge into the visible pixels beside it as a faint outline of its rectangle. */
@@ -83,10 +86,7 @@ export function haloMask(px: Page["data"], w: number, s: Mask, bg: Rgb, box: Box
   return { ...s, m };
 }
 
-const area = (b: Box) => (b.x2 - b.x1) * (b.y2 - b.y1);
 const centre = (b: Box): [number, number] => [(b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2];
-const overlap = (a: Box, b: Box) => Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
-const within = (b: Box, c: Box) => { const [x, y] = centre(b); return x > c.x1 && x < c.x2 && y > c.y1 && y < c.y2; };
 const hull = (a: Box | null, b: Box | null): Box | null => a && b ? { x1: Math.min(a.x1, b.x1), y1: Math.min(a.y1, b.y1), x2: Math.max(a.x2, b.x2), y2: Math.max(a.y2, b.y2) } : a ?? b;
 /** The pixels of `a` that are not set in `b` but lie within `r` px of it. */
 const fringe = (a: Mask, b: Mask, r: number): Mask => {
@@ -128,38 +128,19 @@ const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
 /**
  * Erases lettering from `img` in place, a job at a time. `plan` analyses a job on the page as it is now, so plan every
  * job that may be painted before painting the first (neighbouring bubbles overlap); `paint` paints plans (fills and
- * smooth surfaces); `finish` inpaints the art of the plans given, once everything else is painted. `bubbles`/`texts` are
- * the detector's boxes (to find each job's bubble and the other lettering in it), `ignore` the watermark stamps.
+ * smooth surfaces); `finish` inpaints the art of the plans given, once everything else is painted. `bubbles` are
+ * the detector's balloon boxes (the neighbours a job's own balloon may flow into), `ignore` the watermark stamps.
  * Without `net`, lettering without a validated flat/smooth reconstruction is rejected before any painting.
  * `trace` receives every mask that gets painted (tests check that no pixel outside them changes).
  */
-export function cleaner(img: Page, { bubbles, texts, ignore, net, log, trace }: { bubbles: Box[]; texts: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
+export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbles: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
   const { data, width: W, height: H } = img;
   let spent = 0;
-  // detector duplicates of one balloon must describe one flood boundary, including its joined lobes
-  bubbles = bubbles.slice();
-  for (let i = 0; i < bubbles.length; i++)
-    for (let j = i + 1; j < bubbles.length; j++) {
-      const a = bubbles[i]!, b = bubbles[j]!;
-      const intersection = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
-      if (intersection / (area(a) + area(b) - intersection || 1) <= 0.5) continue;
-      bubbles[i] = hull(a, b)!;
-      bubbles.splice(j, 1);
-      i = -1;
-      break;
-    }
-  // Match each text box to the bubble covering the largest share of it (ties: smaller bubble), so a joined lobe's text
-  // whose centre barely enters the smaller neighbour lobe still belongs to its own lobe.
-  const matchBubble = (t: Box) => bubbles.filter((b) => within(t, b)).sort((a, b) => overlap(t, b) - overlap(t, a) || area(a) - area(b))[0];
   const analyse = (job: Job): Plan => {
     const text = job.text;
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
-    const bubble = job.free ? undefined : matchBubble(text);
-    // A unit that joined several columns (the lobes of one balloon) has the union of their boxes as `text`: its rectangle can
-    // hold paper outside the balloon, and seeding the flood there lets it out into the panel (no validated interior). The columns seed it instead
-    // (a column may match the neighbouring lobe's box, so they are found by position, not by bubble).
-    const mine = bubble ? texts.filter((t) => matchBubble(t) === bubble) : [], columns = texts.filter((t) => overlap(t, text) >= 0.9 * area(t));
-    const found = bubble && bubbleInterior(data, W, H, bubble, columns.length > 1 ? [...columns, ...mine] : [text, ...mine], bubbles.filter((b) => b !== bubble));
+    const bubble = job.free ? undefined : job.bubble;
+    const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], bubbles.filter((b) => b.x1 !== bubble.x1 || b.y1 !== bubble.y1 || b.x2 !== bubble.x2 || b.y2 !== bubble.y2));
     const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
     if (interior) interior.mask = exclude(interior.mask, ignore); // watermark stamps inside a bubble are never painted
     const surround = ringStats(data, W, H, text, ignore);

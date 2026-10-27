@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, isPinned, LIMITS, mergeGlossary, pinnedFixes, renameAll, renameWord, spellingOf, type Glossary } from "../src/glossary";
+import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, isPinned, LIMITS, mergeGlossary, pinnedFixes, renameAll, renameWord, respellUnit, spellingOf, type Glossary } from "../src/glossary";
 
 const g = (glossary: Record<string, string>, pinned: Glossary["pinned"] = {}): Glossary => ({ glossary, pinned });
 
@@ -59,4 +59,13 @@ test("a pinned wrong English spelling fixes the English: the term as typed, any 
   expect(fixes).toEqual([["vegunaria", "vignaria"], ["田", "Tana"]]); // Mina → Mina and the tombstone are no fixes
   expect(renameAll("Vegunaria met VEGUNARIA and vegunaria. Vegu naria Vegunarias Avegunaria", fixes)).toBe("Vignaria met Vignaria and vignaria. Vegu naria Vegunarias Avegunaria");
   expect(renameAll("Vegu naria, Vegu Naria and Vegu\n naria", [["vegu naria", "vignaria"]])).toBe("Vignaria, Vignaria and Vignaria"); // a space in the term matches any whitespace
+});
+
+test("a spelling fix reaches every English a balloon may letter: the unit's, each part's and each room's", () => {
+  const room = { y0: 0, step: 4, spans: [[0, 10]] as [number, number][] };
+  const u = { en: "Gong Gi waits. Gong Gi?", parts: [{ en: "Gong Gi waits.", room }], rooms: [{ en: "Gong Gi waits.", room }, { en: "Gong Gi?", room }], kind: "speech" };
+  const out = respellUnit(u, [["Gong Gi", "Gongi"]]);
+  expect([out.en, ...out.parts.map((p) => p.en), ...out.rooms.map((p) => p.en)]).toEqual(["Gongi waits. Gongi?", "Gongi waits.", "Gongi waits.", "Gongi?"]);
+  expect(out.kind).toBe("speech");
+  expect(u.parts[0]!.en).toBe("Gong Gi waits."); // the input is not changed
 });

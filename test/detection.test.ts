@@ -109,3 +109,25 @@ test("a first column ending in ♥ is a separate utterance, not joined", async (
   expect((await analyzeImage(env(det, texts("うふふ…")), page(glyphs))).sources).toEqual(["うふふ…\nそもそも"]);
   expect((await analyzeImage(env(det, texts("うふふ♥")), page(glyphs))).sources.sort()).toEqual(["そもそも", "うふふ♥"].sort());
 });
+
+// The balloon is decided once: the two utterances stay two items for the translator but are erased and lettered as one unit.
+test("two utterances in one balloon are translated apart and come back as one unit", async () => {
+  const det = { labels: [0, 0, 1, 1], boxes: [100, 100, 260, 400, 210, 90, 330, 260, 120, 120, 200, 380, 225, 110, 255, 250], scores: [0.9, 0.9, 0.9, 0.9] };
+  const glyphs: [number, number, number, number, number][] = [[140, 140, 160, 360, 0], [238, 130, 250, 230, 0]];
+  const outline: [number, number, number, number, number][] = [[96, 86, 334, 89, 0], [96, 401, 334, 404, 0], [96, 86, 99, 404, 0], [331, 86, 334, 404, 0]]; // the balloon's outline round both
+  const analysis = await analyzeImage(env(det, (img) => (img.width < 60 ? "うふふ♥" : "そもそも")), page([...glyphs, ...outline]));
+  expect(analysis.sources).toHaveLength(2);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_i: unknown, init?: RequestInit) => {
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number; src: string }[] };
+    const content = JSON.stringify({ items: items.map((i) => ({ id: i.id, kind: "speech", en: `line of ${i.src}`, same_as: null })), glossary_add: {} });
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content } }] } }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const units = await analysis.translate({ previous: [], glossary: {} });
+    expect(units).toHaveLength(1);
+    expect(units[0]!.en).toBe("line of うふふ♥ line of そもそも"); // reading order: the right column first
+    expect(units[0]!.src).toBe("うふふ♥\nそもそも");
+    expect(units[0]!.text!.x2 - units[0]!.text!.x1).toBeGreaterThan(100); // one erase over both columns
+  } finally { globalThis.fetch = realFetch; }
+});

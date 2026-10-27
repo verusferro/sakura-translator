@@ -117,95 +117,6 @@ export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.
   return tries.find((t) => t.fit.size >= best * (1 - tie)) ?? null;
 }
 
-/** A measured interior, as `spanRegion` takes it: see `Interior` in clean.ts. */
-/** `shape`: kept for layout only (the paper is not flat, see `bubbleInterior`); the erase never painted it. */
-export type Rows = { y0: number; step: number; spans: [number, number][]; shape?: true };
-const spanAt = (r: Rows, y: number): [number, number] | null => { const s = r.spans[Math.floor((y - r.y0) / r.step)]; return s && s[1] > s[0] ? s : null; };
-const flatArea = (r: Rows) => r.spans.reduce((n, [l, x]) => n + Math.max(0, x - l), 0) * r.step;
-
-/**
- * Which interiors are one balloon, as index groups (each ascending, ordered by first member). A cloud balloon's lobes
- * are detected as separate bubbles and each interior is cut at its own detector box, so lobes of one balloon share the
- * pixels where their boxes overlap; two balloons never share any (an outline lies between). Interiors sharing at least
- * `share` of the smaller one's area are joined, transitively.
- */
-export function balloons(rows: (Rows | undefined)[], share = 0.1): number[][] {
-  const parent = rows.map((_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
-  const common = (a: Rows, b: Rows) => {
-    let n = 0;
-    for (const [i, [l, r]] of a.spans.entries()) {
-      const t = r > l ? spanAt(b, a.y0 + i * a.step) : null;
-      if (t) n += Math.max(0, Math.min(r, t[1]) - Math.max(l, t[0])) * a.step;
-    }
-    return n;
-  };
-  const areas = rows.map((r) => r ? flatArea(r) : 0);
-  rows.forEach((a, i) => rows.forEach((b, j) => {
-    if (j > i && a && b && areas[i]! > 0 && areas[j]! > 0 && common(a, b) >= share * Math.min(areas[i]!, areas[j]!)) parent[root(j)] = root(i);
-  }));
-  const groups = new Map<number, number[]>();
-  rows.forEach((_, i) => {
-    const key = root(i), group = groups.get(key);
-    if (group) group.push(i); else groups.set(key, [i]);
-  });
-  return [...groups.values()].sort((a, b) => a[0]! - b[0]!);
-}
-
-/**
- * The units of one balloon (see `balloons`) each lay their English out in their own interior, and those overlap where the
- * detector boxes of the lobes do. Every shared pixel goes to the interior whose centroid is nearest, so the parts are
- * disjoint (no line of one unit can touch a line of another) and each unit keeps the lobe its own lettering sits in. A
- * span is one run: a row keeps the longest run its unit owns, and a unit that would keep nothing keeps its whole interior.
- * A flat interior outranks a layout-only `shape` one: where they overlap the pixels stay with the flat one, whose English
- * was laid out there before the other lobe had a measured interior at all.
- */
-export function splitRows(list: Rows[]): Rows[] {
-  const seeds = list.map((r) => {
-    let w = 0, sx = 0, sy = 0;
-    r.spans.forEach(([l, x], i) => { if (x > l) { w += x - l; sx += ((x - l) * (l + x)) / 2; sy += (x - l) * (r.y0 + (i + 0.5) * r.step); } });
-    return [sx / w, sy / w] as const;
-  });
-  const dist = (j: number, x: number, y: number) => (x + 0.5 - seeds[j]![0]) ** 2 + (y - seeds[j]![1]) ** 2;
-  // an interior measured as flat (the erase's own) outranks one kept for layout only: the shared pixels are the flat one's
-  const rank = (j: number) => (list[j]!.shape ? 0 : 1);
-  return list.map((r, k) => {
-    const spans = r.spans.map(([l, x], i): [number, number] => {
-      const y = r.y0 + (i + 0.5) * r.step, rivals = list.flatMap((o, j) => { const s = j === k ? null : spanAt(o, y); return s ? [{ j, s }] : []; });
-      let best: [number, number] = [0, 0], from = -1;
-      for (let px = l; px <= x && x > l; px++) {
-        const own = px < x && rivals.every(({ j, s }) => px < s[0] || px >= s[1] || rank(k) > rank(j) || (rank(k) === rank(j) && (dist(k, px, y) < dist(j, px, y) || (dist(k, px, y) === dist(j, px, y) && k < j))));
-        if (own) { if (from < 0) from = px; } else if (from >= 0) { if (px - from > best[1] - best[0]) best = [from, px]; from = -1; }
-      }
-      return best;
-    });
-    return flatArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
-  });
-}
-
-/**
- * The units of one balloon (see `balloons`) as one room: each row is the hull of the runs its units have there. A row whose
- * runs do not touch (the gap is the outline: a notch, a pinched rim) keeps its longest run; null when more than `gaps` of
- * the rows have one (the lobes of a peanut balloon side by side: no block fits across them) or the units' rows are not
- * sampled alike.
- */
-export function joinRows(list: Rows[], gaps = 0.1): Rows | null {
-  const step = list[0]!.step;
-  if (list.some((r) => r.step !== step)) return null;
-  const y0 = Math.min(...list.map((r) => r.y0)), y1 = Math.max(...list.map((r) => r.y0 + r.spans.length * step)), spans: [number, number][] = [];
-  let split = 0;
-  for (let y = y0 + step / 2; y < y1; y += step) {
-    const runs = list.flatMap((r) => { const s = spanAt(r, y); return s ? [s] : []; }).sort((a, b) => a[0] - b[0]);
-    const joined: [number, number][] = [];
-    for (const [l, x] of runs) {
-      const last = joined.at(-1);
-      if (last && l <= last[1]) last[1] = Math.max(last[1], x); else joined.push([l, x]);
-    }
-    if (joined.length > 1) split++;
-    spans.push(joined.reduce<[number, number]>((a, r) => (r[1] - r[0] > a[1] - a[0] ? r : a), [0, 0]));
-  }
-  return split > gaps * spans.length ? null : { y0, step, spans, ...(list.every((r) => r.shape) && { shape: true as const }) };
-}
-
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;
 const WEAK = /^(?:a|an|the|of|to|in|on|at|for|with|by|from|my|your|his|her|our|their|is|are|was|i|i'm|it|it's|and|or)$/i;
 /** Koharu's break penalties: free after a sentence, cheap after a comma/dash or before a conjunction, dear after an
@@ -417,4 +328,83 @@ export function settle(at: (size: number) => Layout | null, size: number, stepCo
     if (l && l.cost + stepCost * (1 - r) < score) { best = l; score = l.cost + stepCost * (1 - r); }
   }
   return best;
+}
+
+/** A measured room, as `spanRegion` takes it: see `Interior` in clean.ts. `shape`: kept for layout only. */
+export type Rows = { y0: number; step: number; spans: [number, number][]; shape?: true };
+const roomArea = (r: Rows) => r.spans.reduce((n, [l, x]) => n + Math.max(0, x - l), 0) * r.step;
+const spanAt = (r: Rows, y: number): [number, number] | undefined => { const s = r.spans[Math.floor((y - r.y0) / r.step)]; return s && s[1] > s[0] ? s : undefined; };
+
+/**
+ * `rooms` kept apart: every pixel that two rooms share goes to the room whose seed is nearest to it (ties to the earlier), a row keeps
+ * the longest run its room owns, and a room that would keep nothing keeps all it had. The parts never share a pixel, so no line of one
+ * can touch a line of another. One room given once per seed is cut between the seeds (the utterances of one balloon).
+ */
+export function partition(rooms: Rows[], seeds: [number, number][]): Rows[] {
+  const dist = (k: number, x: number, y: number) => (x + 0.5 - seeds[k]![0]) ** 2 + (y - seeds[k]![1]) ** 2;
+  return rooms.map((r, k) => {
+    const spans = r.spans.map(([l, x], i): [number, number] => {
+      const y = r.y0 + (i + 0.5) * r.step, rivals = rooms.flatMap((o, j) => { const s = j === k ? undefined : spanAt(o, y); return s ? [{ j, s }] : []; });
+      let best: [number, number] = [0, 0], from = -1;
+      for (let px = l; px <= x && x > l; px++) {
+        const own = px < x && rivals.every(({ j, s }) => px < s[0] || px >= s[1] || dist(k, px, y) < dist(j, px, y) || (dist(k, px, y) === dist(j, px, y) && k < j));
+        if (own) { if (from < 0) from = px; } else if (from >= 0) { if (px - from > best[1] - best[0]) best = [from, px]; from = -1; }
+      }
+      return best;
+    });
+    return roomArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
+  });
+}
+
+/** `r` clipped to `boxes` ([x1, y1, x2, y2], image px): a row keeps the hull of what the boxes holding its middle leave of it, none where no box does.
+ * A room that would keep nothing stays whole. */
+export function within(r: Rows, boxes: number[][]): Rows {
+  const spans = r.spans.map(([l, x], i): [number, number] => {
+    const y = r.y0 + (i + 0.5) * r.step, cut = boxes.filter((b) => y >= b[1]! && y < b[3]!).map((b): [number, number] => [Math.max(l, b[0]!), Math.min(x, b[2]!)]).filter((c) => c[1] > c[0]);
+    return cut.length ? [Math.min(...cut.map((c) => c[0])), Math.max(...cut.map((c) => c[1]))] : [0, 0];
+  });
+  return roomArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
+}
+
+/** `r` without the pixels any of `others` holds on the same image row: a row keeps the longest run left. A room that would keep nothing
+ * stays whole. (A peanut's lobes, cut against the rooms `apart` gave its neighbours.) */
+export function without(r: Rows, others: Rows[]): Rows {
+  const spans = r.spans.map(([l, x], i): [number, number] => {
+    const y = r.y0 + (i + 0.5) * r.step, taken = others.flatMap((o) => { const s = spanAt(o, y); return s ? [s] : []; }).sort((a, b) => a[0] - b[0]);
+    let best: [number, number] = [0, 0], from = l;
+    for (const [a, b] of [...taken, [x, x] as [number, number]]) {
+      const to = Math.min(a, x);
+      if (to - from > best[1] - best[0]) best = [from, to];
+      from = Math.max(from, b);
+    }
+    return best;
+  });
+  return roomArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
+}
+
+/** `rooms` (a unit each, `undefined`: none) with the rooms that share pixels cut apart between their units' seeds (`partition`): the
+ * flood of one balloon runs through a neck into its neighbour's box, and their lettering must not meet. */
+export function apart(rooms: (Rows | undefined)[], seeds: [number, number][]): (Rows | undefined)[] {
+  const group = rooms.map((_, i) => i), root = (i: number): number => (group[i] === i ? i : (group[i] = root(group[i]!)));
+  const touch = (a: Rows, b: Rows) => a.spans.some(([l, x], i) => { const s = l < x ? spanAt(b, a.y0 + (i + 0.5) * a.step) : undefined; return !!s && Math.min(x, s[1]) > Math.max(l, s[0]); });
+  rooms.forEach((a, i) => rooms.forEach((b, j) => { if (j > i && a && b && root(i) !== root(j) && touch(a, b)) group[root(j)] = root(i); }));
+  const out = rooms.slice();
+  for (const g of new Set(rooms.map((_, i) => root(i)))) {
+    const ids = rooms.flatMap((r, i) => (r && root(i) === g ? [i] : []));
+    if (ids.length > 1) partition(ids.map((i) => rooms[i]!), ids.map((i) => seeds[i]!)).forEach((r, k) => { out[ids[k]!] = r; });
+  }
+  return out;
+}
+
+/**
+ * The English of a peanut balloon (`lobes`, side by side) with the room of each lobe, or undefined for any other balloon. `said`: the
+ * English of each utterance in reading order. A part per lobe: the utterances when there are as many, else the English cut where a
+ * break is cheap (right lobe first for `rtl` lettering).
+ */
+export function balloonParts(room: Rows & { lobes?: Rows[] }, said: string[], rtl: boolean): { en: string; room: Rows }[] | undefined {
+  if (!room.lobes) return undefined;
+  const order = rtl ? room.lobes.slice().reverse() : room.lobes, text = said.join(" ");
+  if (text.trim().split(/\s+/).length < order.length) return undefined;
+  const en = said.length === order.length ? said : splitWords(text, order.map(roomArea));
+  return order.map((l, k) => ({ en: en[k]!, room: { y0: l.y0, step: l.step, spans: l.spans, ...(room.shape && { shape: true as const }) } }));
 }

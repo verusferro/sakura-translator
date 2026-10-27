@@ -2,7 +2,8 @@
 // detect (on-device model) → drop watermarks → read crops with on-device OCR → translate and label with the chosen
 // provider (rolling context; drops credits, watermarks, sound effects and OCR noise) → colors + cleaned patches.
 import { gutterRows, planCuts, quietRow } from "./strip";
-import { clean, type Interior } from "./clean";
+import { cleaner as makeCleaner, type Job, type Plan } from "./clean";
+import { apart, balloonParts, partition, within, without, type Rows } from "./typeset";
 import { growBlock, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
@@ -31,7 +32,12 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; src: string; text?: Box; kind: string; chat: boolean; interior?: Interior; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+/** `u` moved `dy` px down: a window of a taller image is analysed in its own coordinates. */
+export const shifted = (u: Unit, dy: number): Unit => {
+  const down = (b: Box): Box => ({ ...b, y1: b.y1 + dy, y2: b.y2 + dy }), rows = (r: Rows): Rows => ({ ...r, y0: r.y0 + dy }), each = (l: { en: string; room: Rows }[]) => l.map((p) => ({ ...p, room: rows(p.room) }));
+  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: each(u.rooms) }) };
+};
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
   detect: DetectFn;
@@ -56,7 +62,10 @@ export interface Env {
 type B = [number, number, number, number];
 type Det = { box: B; cls: number; score: number }; // cls 0 bubble, 1 text_bubble, 2 text_free
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
-type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean; caption?: boolean; garbled: boolean };
+type Part = { id: number; kind: string; src: string; text: B; layout: B; free: boolean; ruby: B[]; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number> };
+/** A drawn balloon, decided once per page: the detector bubbles that are one balloon, each with its box and every lettering box in it.
+ * Its translated parts (one per utterance, see `analyzeImage`) are erased and lettered together, over the members they sit in. */
+type Balloon = { members: Map<number, { box: B; owned: B[] }> };
 /** A `faint` reading (no sure letter, see ocr.ts) is scribble when its crop is a large balloon: at least this share of the page width squared,
  * which stays the same at any resolution of the page. Over 1746 Japanese readings of three works (445 pages) 42 were faint and 13 stray: the
  * 12 in crops of 3.5% or more are 11 drawn effects, scribbles and art and one notice board read as "要"; the 38 below (0.3% to 2.5%) are bold
@@ -64,6 +73,16 @@ type Part = { id: number; kind: string; src: string; text: B; layout: B; free: b
  * 17% from the cut-off). Tuning: ja-fix p68/p69 (fixture size and 0.4x to 0.9x copies). Held-out (ja-b1, ja-b2, zh, kuaikan,
  * 0.4.2 sweep of 512 pages): 8 texts no longer sent, all drawn effects; the notice board is not among them in the final sweep. */
 const FAINT_SCRIBBLE = 0.03;
+/** Ink is grown by this many px into the walls of the paper test of `connected`: the narrowest neck that still joins two lettering boxes
+ * is a little over twice that wide. `SENTENCE_WALL`: two columns of one sentence join into one part (a hole in a printed line or two
+ * outlines touching must not join two sentences); phase-0 value, not retuned: nearest pass 3, nearest fail 2, within 10%: needs more
+ * evidence. `BALLOON_WALL`: bubbles are one balloon (a layout and erase decision). Of the 64 overlapping pairs of lettering the suite
+ * logged, the 14 that stop connecting at a wall of 1 to 3 (6 + 6 + 2) are all two balloons touching, by eye: speech bubbles whose tail or
+ * edge meets the next (es-120 p2 'Repair?' and its neighbour, es-121 p1-p3, korean-116 p1 and p3), joined by a sliver of paper between
+ * their outlines. Every pair that connects at 4 or more (one pair at 4, the kuaikan p3 cloud; the rest at 5 or more: every ja-fix column
+ * pair, the stepped captions) is one balloon. Nearest pass 4 (1 pair), nearest fail 3 (2 pairs): one px of the cut-off, within 10%,
+ * needs more evidence; the classes do not overlap on the suite. */
+const SENTENCE_WALL = 3, BALLOON_WALL = 4;
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
 
 const overlap = (a: B, b: B) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
@@ -403,42 +422,49 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) read[k]![i] = text.join("\n");
     }
   })));
-  const all: Part[] = [];
+  const all: Part[] = [], bubbleBoxes: B[] = [];
   for (let k = 0; k < chunks.length; k++) {
     const bubbles = dets[k]!.filter((d) => d.cls === 0);
     // parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as)
     const parts: Part[] = [];
     const byBubble: Record<number, Part> = {};
     const layoutOf = (b: B): B => [b[0] + (b[2] - b[0]) * 0.12, b[1] + (b[3] - b[1]) * 0.12, b[2] - (b[2] - b[0]) * 0.12, b[3] - (b[3] - b[1]) * 0.12];
-    // One balloon the detector boxed twice (a spike holding lettering of another size) gives two overlapping bubbles whose
-    // vertical columns of lettering stand side by side and span ≥80% alike. (Staggered or stacked lobes of a cloud are
-    // drawn and erased one by one: joined, the English comes out tiny.) It is one balloon when the paper round the
-    // lettering of the two is one connected area, and no straight dark line (the side of a frame: much longer than a
-    // glyph stroke) runs down the gap between the columns: two rectangular caption boxes side by side share paper where
-    // their frames overlap, but each keeps its own side.
-    const parent = bubbles.map((_, i) => i);
-    const root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
-    const sameBalloon = (a: B, b: B) => {
+    // One balloon the detector boxed twice or more (a spike holding lettering of another size, the columns of a cloud) gives
+    // overlapping bubbles. They are one balloon when the paper round the lettering of two of them is one connected area, and no
+    // straight dark line (the side of a frame: much longer than a glyph stroke) runs down the gap between the lettering: two
+    // rectangular caption boxes side by side share paper where their frames overlap, but each keeps its own side.
+    const sets = () => { const parent = bubbles.map((_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!))); return { root, join: (i: number, j: number) => { parent[root(j)] = root(i); } }; };
+    // Two columns side by side that span ≥80% alike may be one sentence cut in two: one part. (Staggered or stacked columns
+    // are separate utterances of the balloon.)
+    const aligned = (a: B, b: B) => {
       const gx = Math.max(a[0], b[0]) - Math.min(a[2], b[2]), gy = Math.max(a[1], b[1]) - Math.min(a[3], b[3]);
-      if (gy >= -0.8 * Math.min(a[3] - a[1], b[3] - b[1]) || gx >= Math.min(a[2] - a[0], b[2] - b[0])) return false;
-      const u = union(a, b), x1 = Math.max(0, Math.round(u[0])), y1 = Math.max(0, Math.round(u[1])), w = Math.min(W, Math.round(u[2])) - x1, h = Math.min(H, Math.round(u[3])) - y1;
-      if (w * h > 600_000) return false;
-      const bx1 = Math.round(Math.min(a[2], b[2])) - 8, bx2 = Math.round(Math.max(a[0], b[0])) + 8, minH = Math.min(a[3] - a[1], b[3] - b[1]);
+      return gy < -0.8 * Math.min(a[3] - a[1], b[3] - b[1]) && gx < Math.min(a[2] - a[0], b[2] - b[0]);
+    };
+    // A straight dark line (the side of a frame: much longer than a glyph stroke) runs down the gap between the lettering of two
+    // overlapping rectangular caption boxes: each keeps its own side, however the paper connects round the line's ends.
+    const framed = (a: B, b: B) => {
+      const y1 = Math.max(0, Math.round(Math.min(a[1], b[1]))), y2 = Math.min(H, Math.round(Math.max(a[3], b[3]))), minH = Math.min(a[3] - a[1], b[3] - b[1]);
+      const bx1 = Math.round(Math.min(a[2], b[2])) - 8, bx2 = Math.round(Math.max(a[0], b[0])) + 8;
       for (let x = Math.max(0, Math.min(bx1, bx2)); x <= Math.min(W - 1, Math.max(bx1, bx2)); x++) {
         let run = 0;
-        for (let y = Math.max(0, y1 - 30); y < Math.min(H, y1 + h + 30); y++) { // a frame's step sticks out past the lettering
+        for (let y = Math.max(0, y1 - 30); y < Math.min(H, y2 + 30); y++) { // a frame's step sticks out past the lettering
           const o = (y * W + x) * 4;
           run = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < 330 ? run + 1 : 0;
-          if (run >= Math.max(30, 0.25 * minH)) return false;
+          if (run >= Math.max(30, 0.25 * minH)) return true;
         }
       }
-      // ink grown by 3 px stands for the outlines (also the light-grey fuzz of a thought cloud): a hole in a printed line
+      return false;
+    };
+    const connected = (a: B, b: B, wall: number) => {
+      const u = union(a, b), x1 = Math.max(0, Math.round(u[0])), y1 = Math.max(0, Math.round(u[1])), w = Math.min(W, Math.round(u[2])) - x1, h = Math.min(H, Math.round(u[3])) - y1;
+      if (w * h > 600_000) return false;
+      // ink grown by `wall` px stands for the outlines (also the light-grey fuzz of a thought cloud): a hole in a printed line
       // or two outlines touching must not join balloons
       const ink = new Uint8Array(w * h);
       for (let p = 0; p < w * h; p++) { const o = ((y1 + Math.floor(p / w)) * W + x1 + (p % w)) * 4; ink[p] = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < 600 ? 1 : 0; }
       const grow = (s: Uint8Array, dx: number, dy: number) => {
         const g = new Uint8Array(w * h);
-        for (let p = 0; p < w * h; p++) if (s[p]) for (let t = -3; t <= 3; t++) { const x = (p % w) + t * dx, y = Math.floor(p / w) + t * dy; if (x >= 0 && x < w && y >= 0 && y < h) g[y * w + x] = 1; }
+        for (let p = 0; p < w * h; p++) if (s[p]) for (let t = -wall; t <= wall; t++) { const x = (p % w) + t * dx, y = Math.floor(p / w) + t * dy; if (x >= 0 && x < w && y >= 0 && y < h) g[y * w + x] = 1; }
         return g;
       };
       const blocked = grow(grow(ink, 1, 0), 0, 1), label = new Int32Array(w * h), paper = (p: number) => !blocked[p];
@@ -464,21 +490,28 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     const owner = regions[k]!.map((d) => { const h = bubbleOf(d.box, bubbles); return h ? bubbles.indexOf(h) : -1; });
     const texted = regions[k]!.flatMap((_, i) => (read[k]![i]!.trim() && owner[i]! >= 0 ? [i] : []));
     // …and only one sentence cut in two: when the part read first (the right column) already ends an utterance (。？♥~ or a
-    // closing bracket), the next column is a new utterance in the same balloon and keeps its own part and box.
+    // closing bracket), the next column is a new utterance in the same balloon and keeps its own part.
     const ended = (i: number, j: number) => {
       const first = regions[k]![i]!.box[0] + regions[k]![i]!.box[2] > regions[k]![j]!.box[0] + regions[k]![j]!.box[2] ? i : j;
       return /[。？?♥♡~～」』）)]$/.test(read[k]![first]!.trim());
     };
-    for (const i of texted) for (const j of texted)
-      if (i < j && root(owner[i]!) !== root(owner[j]!) && overlap(bubbles[owner[i]!]!.box, bubbles[owner[j]!]!.box) > 0 && !ended(i, j) && sameBalloon(regions[k]![i]!.box, regions[k]![j]!.box)) parent[root(owner[j]!)] = root(owner[i]!);
-    // the cleaner fills inside a bubble's box: a joined balloon needs one box over both halves
-    for (const g of new Set(bubbles.map((_, i) => root(i)))) {
-      const members = bubbles.filter((_, i) => root(i) === g);
-      if (members.length > 1) dets[k]!.push({ box: members.map((m) => m.box).reduce(union), cls: 0, score: 1 });
+    const utterance = sets(), whole = sets();
+    for (const i of texted) for (const j of texted) {
+      const a = owner[i]!, b = owner[j]!, p = regions[k]![i]!.box, q = regions[k]![j]!.box;
+      if (i >= j || overlap(bubbles[a]!.box, bubbles[b]!.box) <= 0) continue;
+      const together = whole.root(a) === whole.root(b), sentence = utterance.root(a) !== utterance.root(b) && !ended(i, j) && aligned(p, q) && !framed(p, q) && connected(p, q, SENTENCE_WALL);
+      // …and two rectangular caption boxes that share a frame side are two balloons, however the paper connects
+      if (sentence) { utterance.join(a, b); whole.join(a, b); } else if (!together && !(framed(p, q) && boxy(img.data, W, bubbles[a]!.box) && boxy(img.data, W, bubbles[b]!.box)) && connected(p, q, BALLOON_WALL)) whole.join(a, b);
     }
+    const balloons = new Map<number, Balloon>();
+    bubbles.forEach((d, i) => {
+      const g = whole.root(i), balloon = balloons.get(g) ?? balloons.set(g, { members: new Map() }).get(g)!;
+      balloon.members.set(i, { box: d.box, owned: [...texts, ...regions[k]!.map((r) => r.box)].filter((t) => bubbleOf(t, bubbles) === d) });
+      bubbleBoxes.push(d.box);
+    });
     const add = (text: B, src: string, ruby: B[]) => {
       if (!src.trim() || isCredit(src) || (H > 3 * W && inEdgeStrip(text, W))) return;
-      const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = own >= 0 ? root(own) : -1, bad = garbled.has(text.join());
+      const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = own >= 0 ? utterance.root(own) : -1, bad = garbled.has(text.join());
       if (bi >= 0 && byBubble[bi]) {
         const p = byBubble[bi];
         // the same lines found as both text_bubble and text_free must not be translated twice
@@ -487,6 +520,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
         else if (src.length > p.src.length) p.src = src;
         p.text = union(p.text, text);
         p.layout = union(p.layout, layoutOf(bubbles[own]!.box));
+        p.members!.add(own);
         p.ruby.push(...ruby);
         p.garbled &&= bad;
         return;
@@ -494,7 +528,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       const b = own >= 0 ? bubbles[own]!.box : null;
       const layout: B = b ? layoutOf(b) : text;
       // provisional kind; the translator labels the real one
-      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, W, b) : false, garbled: bad };
+      const p: Part = { id: nextId++, kind: b ? "speech" : "narration", src, text, layout, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, W, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
       parts.push(p);
       if (bi >= 0) byBubble[bi] = p;
     };
@@ -632,27 +666,56 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
       // free text that is already English (a game UI line) stays as drawn; a bubble is always redrawn, so a laugh the
       // translator echoes ("JUJU ♥") isn't left untranslated
       const todo = parts.filter((p) => p.en?.trim() && (!p.free || p.en.trim().toLowerCase() !== p.src.replace(/\s+/g, " ").trim().toLowerCase()));
-      const painted: Mask[] = [];
-      const { cleaned, finished } = await clean(img, todo.map((p) => ({ text: toBox(p.text), free: p.free, ruby: p.ruby.map(toBox) })), {
-        bubbles: dets.flat().filter((d) => d.cls === 0).map((d) => toBox(d.box)), texts: texts.map(toBox), ignore, net: env.inpaint, log: env.log, trace: painted,
-      });
+      // One unit per balloon (its translated parts together, in reading order: one erase, one block of lettering) and per free part. A
+      // balloon the erase cannot flood as one room (a lobe with no validated interior, or glyphs left to rebuild as art: that is inpainted with the lobes beside it, which
+      // then smear) is erased and lettered one utterance at a time.
+      const painted: Mask[] = [], cleaner = makeCleaner(img, { bubbles: bubbleBoxes.map(toBox), ignore, net: env.inpaint, log: env.log, trace: painted });
+      const jobOf = (ps: Part[]): Job => {
+        const balloon = ps[0]!.balloon, members = balloon && [...new Set(ps.flatMap((p) => [...p.members!]))].map((i) => balloon.members.get(i)!);
+        return { text: toBox(ps.map((p) => p.text).reduce(union)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(toBox), ...(members && { bubble: toBox(members.map((m) => m.box).reduce(union)), columns: members.flatMap((m) => m.owned).map(toBox) }) };
+      };
+      const groups: Part[][] = [], plans: Plan[] = [];
+      for (const ps of Map.groupBy(todo, (p) => p.balloon ?? p).values()) {
+        const plan = cleaner.plan(jobOf(ps));
+        for (const sub of ps.length > 1 && (!plan.out.interior || plan.art) ? ps.map((p) => [p]) : [ps]) { groups.push(sub); plans.push(sub === ps ? plan : cleaner.plan(jobOf(sub))); }
+      }
+      cleaner.paint(plans);
+      const cleaned = plans.map((p) => p.out), finished = cleaner.finish(plans);
       env.trace?.push(...painted);
       // A job the cleaner rejected keeps its original lettering and gets no unit; `finished` still indexes every job.
-      const kept = todo.flatMap((_, i) => cleaned[i]!.rejected ? [] : [i]), cs = kept.map((i) => cleaned[i]!);
-      const units: Unit[] = [];
+      const kept = groups.flatMap((_, i) => cleaned[i]!.rejected ? [] : [i]), cs = kept.map((i) => cleaned[i]!);
+      const units: Unit[] = [], lettering: { said: string[]; seeds: [number, number][]; boxes: B[][]; bubble: boolean; rtl: boolean }[] = [];
       for (const [k, i] of kept.entries()) {
-        const p = todo[i]!, c = cs[k]!, chatKind = p.kind === "chat";
+        const ps = groups[i]!, p = ps[0]!, c = cs[k]!, chatKind = p.kind === "chat";
         if (chatKind) p.en = p.en!.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
-        const en = p.en!, lines = en.split("\n");
+        const lines = p.en!.split("\n");
         // left-aligned message layout only for text that is actually "name: message" lines; the translator sometimes calls
         // an ordinary bubble "chat" (seen: a gasp in a speech bubble rendered left-aligned and overflowing)
-        const chat = (chatKind ? lines.length >= 2 : lines.length >= 3) && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
+        const chat = ps.length === 1 && (chatKind ? lines.length >= 2 : lines.length >= 3) && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
+        const said = ps.map((q) => (chat ? q.en! : q.en!.replace(/\s*\n\s*/g, " ")));
+        const layout = ps.map((q) => q.layout).reduce(union);
         // Validated caption containers bound the lettering; only unbounded erased art may grow.
         const a = p.free && c.area ? c.area : p.free && c.erased && !chat
-          ? toBox([Math.max(0, p.layout[0] - (p.layout[2] - p.layout[0]) * 0.08), Math.max(0, p.layout[1] - (p.layout[3] - p.layout[1]) * 0.35), Math.min(W, p.layout[2] + (p.layout[2] - p.layout[0]) * 0.08), Math.min(H, p.layout[3] + (p.layout[3] - p.layout[1]) * 0.35)])
-          : p.free ? c.box : toBox(p.layout);
+          ? toBox([Math.max(0, layout[0] - (layout[2] - layout[0]) * 0.08), Math.max(0, layout[1] - (layout[3] - layout[1]) * 0.35), Math.min(W, layout[2] + (layout[2] - layout[0]) * 0.08), Math.min(H, layout[3] + (layout[3] - layout[1]) * 0.35)])
+          : p.free ? c.box : toBox(layout);
         // the patch covers whatever was painted, which can poke past the text box
-        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: chat ? en : en.replace(/\s*\n\s*/g, " "), src: p.src, text: toBox(p.text), kind: p.kind, chat, glyphH: c.glyphH, interior: c.interior, stroke: c.stroke, style: c.style });
+        const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
+        units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text: toBox(ps.map((q) => q.text).reduce(union)), kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style });
+        lettering.push({ said, seeds: ps.map((q): [number, number] => [(q.text[0] + q.text[2]) / 2, (q.text[1] + q.text[3]) / 2]), boxes: ps.map((q) => [...(q.members ?? [])].map((m) => q.balloon!.members.get(m)!.box)), bubble: !p.free && !chat, rtl: /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(p.src) });
+      }
+      // The flood of one balloon can run through a neck into its neighbour's box: rooms that share pixels are cut apart between the
+      // units' lettering. Then each balloon says how it may be lettered: a peanut (lobes) one part per lobe; one of several utterances without
+      // lobes may be one block or one part per utterance (`rooms`, which `content.ts` keeps where they letter bigger).
+      const rooms = apart(units.map((u) => u.interior), lettering.map((l) => [l.seeds.reduce((s, v) => s + v[0], 0) / l.seeds.length, l.seeds.reduce((s, v) => s + v[1], 0) / l.seeds.length]));
+      for (const [k, u] of units.entries()) {
+        const room = rooms[k], { said, seeds, boxes, bubble, rtl } = lettering[k]!;
+        if (!room) continue;
+        u.interior = room;
+        // a peanut's lobes come from the cleaner's uncut interior: they give up what `apart` gave the neighbours, too
+        const others = rooms.flatMap((r, j) => (r && j !== k ? [r] : [])), lobes = cs[k]!.interior?.lobes?.map((l) => without(l, others));
+        const parts = bubble ? balloonParts({ ...room, lobes }, said, rtl) : undefined;
+        if (parts) { u.parts = parts; if (parts.length !== said.length) u.spread = true; }
+        else if (bubble && said.length > 1) u.rooms = partition(boxes.map((bs) => within(room, bs)), seeds).map((r, n) => ({ en: said[n]!, room: r }));
       }
       // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's
       // original glyphs back on top. Units whose box touches a pending one wait for the inpainting too; the rest are cut now.

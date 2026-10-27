@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, joinRows, largest, layoutAt, layoutChat, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Rows } from "../src/typeset";
+import { airFor, apart, within, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -99,56 +99,15 @@ test("a sentence that runs over two lobes is cut where a break is cheap, each pa
   expect(splitWords("Hmph", [1, 1])).toEqual(["Hmph"]); // fewer words than lobes: not cut
 });
 
-test("shared balloon lobes group transitively, but neighbouring interiors stay separate", () => {
-  const rows = (l: number, r: number): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 20 }, () => [l, r]) });
-  expect(balloons([rows(0, 100), rows(70, 170), rows(140, 240), rows(245, 345), undefined])).toEqual([[0, 1, 2], [3], [4]]);
-  expect(balloons([rows(0, 0), rows(0, 100), rows(100, 200)])).toEqual([[0], [1], [2]]);
-});
-
-test("a flat interior keeps the pixels it shares with a layout-only shape, whichever lobe is nearer", () => {
-  const rows = (l: number, r: number, shape?: true): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 5 }, () => [l, r]), ...(shape && { shape }) });
-  const flat = rows(0, 100), soft = rows(70, 170, true);
-  const [pf, ps] = splitRows([flat, soft]);
-  expect(pf!.spans.every(([l, r]) => l === 0 && r === 100)).toBe(true); // the midline would have cut it at 85
-  expect(ps!.spans.every(([l, r]) => l === 100 && r === 170)).toBe(true);
-  expect(splitRows([soft, flat]).map((r) => r.spans[0])).toEqual([[100, 170], [0, 100]]); // not a matter of order
-});
-
-test("lobes of one balloon split their shared pixels at the midline between their centres, and keep what is their own", () => {
-  const rows = (l: number, r: number, y0 = 0): Rows => ({ y0, step: 4, spans: Array.from({ length: 5 }, () => [l, r]) });
-  const a = rows(0, 100), b = rows(70, 170), before = JSON.stringify([a, b]);
-  const [pa, pb] = splitRows([a, b]);
-  expect(pa!.spans.every(([l, r]) => l === 0 && r === 85)).toBe(true); // centres 50 and 120: the cut is at 85
-  expect(pb!.spans.every(([l, r]) => l === 85 && r === 170)).toBe(true);
-  expect(JSON.stringify([a, b])).toBe(before);
-  // interiors that do not touch are left as they are
-  expect(splitRows([a, rows(200, 300)]).map((r) => r.spans[0])).toEqual([[0, 100], [200, 300]]);
-});
-
-test("split parts never share a pixel, also when the lobes' rows are offset, and a unit with nothing left keeps its interior", () => {
-  // a leans left and down, b right and up, their rows 3 px out of step
-  const lean = (y0: number, from: number): Rows => ({ y0, step: 4, spans: Array.from({ length: 30 }, (_, i): [number, number] => [from + 3 * i, from + 120 + 3 * i]) });
-  const parts = splitRows([lean(0, 0), { y0: 3, step: 4, spans: lean(3, 40).spans.reverse() }]);
-  const at = (r: Rows, y: number) => r.spans[Math.floor((y - r.y0) / r.step)];
-  for (const [i, [l, r]] of parts[0]!.spans.entries()) {
-    const y = parts[0]!.y0 + (i + 0.5) * 4, s = at(parts[1]!, y);
-    if (s && r > l && s[1] > s[0]) expect(Math.min(r, s[1]) - Math.max(l, s[0])).toBeLessThanOrEqual(0);
-  }
-  const inner: Rows = { y0: 0, step: 4, spans: [[40, 60], [40, 60]] };
-  expect(splitRows([{ y0: 0, step: 4, spans: [[0, 100], [0, 100]] }, inner])[1]).toBe(inner);
-});
-
-test("the air margin cannot consume narrow partitioned lobes", () => {
-  const parts = splitRows([0, 1].map((x): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 20 }, () => [x, x + 16]) })));
-  expect(parts.map((r) => r.spans[0]![1] - r.spans[0]![0])).toEqual([9, 8]);
-  for (const [i, p] of parts.entries()) {
-    const [l, r] = p.spans[0]!, region = spanRegion(p.y0, p.step, p.spans, (l + r) / 2, 40, 6);
+test("the air margin cannot consume a narrow lobe", () => {
+  for (const [i, width] of [9, 8].entries()) {
+    const spans = Array.from({ length: 20 }, (): [number, number] => [0, width]), region = spanRegion(0, 4, spans, width / 2, 40, 6);
     expect(region.half(38, 42)).toBeGreaterThan(0);
     const text = i ? "Second lobe." : "First lobe.";
     const fit = largest((s) => layoutAt(text, m, region, s), 0.1, 11)!;
     expect(fit).not.toBeNull();
     expect(fit.lines.join(" ")).toBe(text);
-    expect(fit.w).toBeLessThanOrEqual(r - l);
+    expect(fit.w).toBeLessThanOrEqual(width);
   }
   // An ordinary bubble's padding is unchanged.
   expect(spanRegion(0, 4, [[0, 100], [0, 100]], 50, 4, 6).half(1, 5)).toBe(44);
@@ -350,27 +309,53 @@ test("a narrow bubble overflows by at most a quarter of its width, its outline's
   expect(overflowBy(60, 6, 1280, -3, Infinity)).toBe(0); // a neighbour already inside the interior's edge
 });
 
-// a balloon of discs (radius r at x = cs) as the rows a unit sees: its own disc, one run per row
-const discs = (cs: number[], r = 60, step = 4): Rows[] => cs.map((cx) => ({ y0: 0, step, spans: Array.from({ length: (2 * r) / step }, (_, i): [number, number] => { const h = Math.sqrt(Math.max(0, r * r - (r - (i + 0.5) * step) ** 2)); return [Math.round(cx - h), Math.round(cx + h)]; }) }));
+// rows of a balloon: `width(row)` wide around x = 100, one row per 4 px
+const room = (width: (row: number) => number, rows = 30): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: rows }, (_, i): [number, number] => [100 - width(i) / 2, 100 + width(i) / 2]) });
+const step: Rows = { y0: 0, step: 4, spans: Array.from({ length: 30 }, (_, i): [number, number] => (i < 15 ? [100, 260] : [0, 160])) }; // a stepped balloon
 
-test("two units over one oval balloon join into its rows, the lobes of a peanut balloon do not", () => {
-  const oval = discs([60, 100], 60); // two discs 40 apart: the union is an oval, every row one run
-  const joined = joinRows(oval)!;
-  expect(joined.y0).toBe(0);
-  expect(joined.spans.length).toBe(30);
-  expect(joined.spans[15]).toEqual([oval[0]!.spans[15]![0], oval[1]!.spans[15]![1]]);
-  const peanut = discs([60, 140], 60); // 80 apart: the rows above and below the waist have two runs, 25% of them
-  expect(joinRows(peanut)).toBeNull();
-  expect(joinRows(peanut, 0.3)!.spans[15]).toEqual([0, 200]); // a looser limit keeps the longest run of a split row
-  expect(joinRows([{ ...oval[0]!, step: 2 }, oval[1]!])).toBeNull(); // rows sampled differently
+test("a room cut between seeds gives each the pixels nearest to it, never shared", () => {
+  const [a, b] = partition([step, step], [[180, 30], [80, 90]]);
+  expect(a!.spans[0]).toEqual([100, 260]); // the top lobe is nearest the first seed
+  expect(b!.spans[29]).toEqual([0, 160]);
+  for (const [i, [l, r]] of a!.spans.entries()) { const s = b!.spans[i]!; if (r > l && s[1] > s[0]) expect(Math.min(r, s[1]) - Math.max(l, s[0])).toBeLessThanOrEqual(0); }
+  const whole = partition([room(() => 100), room(() => 100)], [[100, 60], [100, 60]]); // identical seeds: the first owns it all, the other keeps its whole room
+  expect(whole[0]!.spans[0]).toEqual([50, 150]);
+  expect(whole[1]).toEqual(room(() => 100));
 });
 
-test("a long text beside a short one fits the joined balloon far larger than its own part of it", () => {
-  const [left, right] = discs([60, 100], 60) as [Rows, Rows], [partL, partR] = splitRows([left, right]) as [Rows, Rows];
-  expect(partR.spans[15]![0]).toBeGreaterThanOrEqual(80); // the nearest-centre cut gives the right unit the right half only
-  const text = "And in a position where you reach so deep already, I can feel every inch of it";
-  const room = (r: Rows) => { const mid = r.spans.map(([l, x]) => (l + x) / 2).reduce((a, b) => a + b) / r.spans.length; return spanRegion(r.y0, r.step, r.spans, mid, r.y0 + (r.spans.length * r.step) / 2, 6); };
-  const size = (r: Rows) => largest((s) => layoutAt(text, m, room(r), s), 4, 60)!.size;
-  expect(size(joinRows([left, right])!)).toBeGreaterThan(1.5 * size(partR));
-  expect(partL.spans[15]![1]).toBeLessThanOrEqual(partR.spans[15]![0]);
+test("a room clipped to the boxes of its bubble keeps what lies in them, and stays whole when they hold none of it", () => {
+  const top = within(step, [[0, 0, 300, 60]]); // rows 0..14 are the top lobe, y 0..60
+  expect(top.spans[0]).toEqual([100, 260]);
+  expect(top.spans[20]).toEqual([0, 0]);
+  expect(within(step, [[120, 0, 200, 200]]).spans[20]).toEqual([120, 160]); // both lobes, narrowed to the box
+  expect(within(step, [[1000, 1000, 1100, 1100]])).toBe(step);
 });
+
+test("rooms of different units that share pixels are cut apart, the others stay as they are", () => {
+  const a = room(() => 100), b: Rows = { ...a, spans: a.spans.map(([l, x]): [number, number] => [l + 70, x + 70]) }, far: Rows = { ...a, spans: a.spans.map(([l, x]): [number, number] => [l + 400, x + 400]) };
+  const [pa, pb, pf] = apart([a, b, far, undefined], [[80, 60], [150, 60], [450, 60], [0, 0]]);
+  expect(pa!.spans[0]).toEqual([50, 120]); // the cut is midway between the seeds
+  expect(pb!.spans[0]).toEqual([120, 220]);
+  expect(pf).toBe(far);
+  expect(apart([a, undefined], [[80, 60], [0, 0]])[0]).toBe(a);
+});
+
+test("a peanut's lobe gives up what a neighbour's room holds on the same rows, keeps the longest run left, and stays whole when nothing is left", () => {
+  const lobe = room(() => 100), neighbour: Rows = { ...lobe, spans: lobe.spans.map(([, x]): [number, number] => [x - 30, x + 50]) };
+  const cut = without(lobe, [neighbour]);
+  expect(cut.spans.every(([l, x], i) => x <= neighbour.spans[i]![0] && l === lobe.spans[i]![0])).toBe(true); // never reaches into the neighbour
+  const middle: Rows = { ...lobe, spans: lobe.spans.map(([l, x]): [number, number] => [l + 30, l + 40]) };
+  expect(without(lobe, [middle]).spans[0]).toEqual([lobe.spans[0]![0] + 40, lobe.spans[0]![1]]); // the longer side of a split row
+  expect(without(lobe, [lobe])).toBe(lobe);
+});
+
+test("a peanut balloon's English goes one part per lobe: the utterances when as many, else cut at a cheap break, right lobe first for Japanese", () => {
+  const lobe = (l: number, x: number): Rows => ({ y0: 0, step: 4, spans: Array.from({ length: 20 }, () => [l, x] as [number, number]) });
+  const peanut = { ...room(() => 200), lobes: [lobe(0, 90), lobe(110, 200)] };
+  expect(balloonParts(peanut, ["Right one.", "Left one."], true)!.map((p) => p.en)).toEqual(["Right one.", "Left one."]);
+  expect(balloonParts(peanut, ["What a great female. Can I call her again?"], true)!.map((p) => p.room.spans[0]![0])).toEqual([110, 0]); // right lobe first
+  expect(balloonParts(peanut, ["What a great female. Can I call her again?"], false)!.map((p) => p.room.spans[0]![0])).toEqual([0, 110]);
+  expect(balloonParts(peanut, ["Hmph"], false)).toBeUndefined(); // fewer words than lobes
+  expect(balloonParts(room(() => 200), ["One.", "Two."], false)).toBeUndefined(); // no lobes: one block or `Unit.rooms`
+});
+

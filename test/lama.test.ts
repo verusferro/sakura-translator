@@ -230,7 +230,7 @@ test("soft glowing lettering on a flat surface goes to LaMa with its whole mask 
     const seg: SegFn = async (j) => { asked++; return Uint8Array.from({ length: j.width * j.height }, (_, i) => (j.rgb[i * 3 + 1]! < 100 ? 255 : 0)); }; // the faces only
     const trace: Mask[] = [];
     const net: Inpainter = { maxSide: 512, run: async (j) => j.rgb, lama: { maxSide: 512, seg, run: async (j) => { hole = j.mask.reduce((a, v) => a + v, 0); return j.rgb; } } };
-    const r = await clean({ data: px, width: w, height: h }, [{ text, free: false }], { bubbles: [], texts: [text], ignore: [], log: () => {}, trace, net });
+    const r = await clean({ data: px, width: w, height: h }, [{ text, free: false }], { bubbles: [], ignore: [], log: () => {}, trace, net });
     await r.finished;
     return { asked, hole, planned: trace.at(-1)!.m.reduce((a, v) => a + v, 0) };
   };
@@ -299,6 +299,26 @@ test("a worker that never answers is killed after the deadline, its job rejects,
   expect((await next).id).toBe(job.id);
   await Bun.sleep(60);
   expect(made[1]!.terminated).toBe(false); // idle: no clock runs
+});
+
+test("a model load that never ends rejects the job after the deadline, and the next job loads the model again", async () => {
+  const spawned: string[] = [];
+  const host: PoolHost = {
+    worker: (s) => { spawned.push(s); return { postMessage() {}, terminate() {} } as unknown as Worker; },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  let loads = 0;
+  // a 30 ms deadline on the real clock, like the hung-worker test above: the pool takes no clock to inject
+  const p = createPool(host, "s.js", () => (++loads === 1 ? new Promise<ArrayBuffer>(() => {}) : Promise.resolve(new ArrayBuffer(8))), 1, async () => ({}), 0, 60_000, 30);
+  const stalled = p.run({ job: 1 }, []).then(() => "ran", (e: Error) => e.message);
+  expect(await stalled).toMatch(/s\.js: not loaded in 0\.03 s/);
+  expect(spawned).toEqual([]);
+  void p.run({ job: 2 }, []).catch(() => undefined);
+  for (let i = 0; i < 50 && !spawned.length; i++) await Promise.resolve(); // the second load resolves at once: a few microtasks
+  expect(loads).toBe(2);
+  expect(spawned).toEqual(["s.js"]);
+  p.stop();
 });
 
 test("the erase status goes downloading, ready, then the text-mask line on its own; failures and a stored model are reported too", async () => {

@@ -19,7 +19,8 @@ export type PoolHost = {
  * the model bytes (the next job boots again); the boot message then moves the model to the worker instead of copying it.
  * `deadlineMs`: a worker that has jobs but answers none for that long is dead (a never-settling ORT run blocks every job behind it
  * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. The
- * clock restarts whenever the worker answers, so it measures the running job, not the queue behind it.
+ * clock restarts whenever the worker answers, so it measures the running job, not the queue behind it. A job's boot (reading the
+ * model, compiling ORT) has the same deadline: when it runs out the pool stops and the job is rejected.
  * `stop` terminates the workers, rejects their pending jobs and invalidates every boot still loading: a job that was waiting for
  * such a boot is rejected (its caller decides whether to ask again), never restarted, and a prewarm just gives up.
  */
@@ -45,6 +46,13 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     }, deadlineMs);
   };
   const rest = () => { clearTimeout(idle); if (idleMs) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs); };
+  // the boot counts against the deadline too: a model load that never ends (a stalled download) must not hold its callers
+  const bounded = <T>(p: Promise<T>): Promise<T> => {
+    if (!deadlineMs) return p;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => { stop(); reject(new Error(`${script}: not loaded in ${deadlineMs / 1000} s`)); }, deadlineMs); });
+    return Promise.race([p, late]).finally(() => clearTimeout(timer));
+  };
   const spawn = ([bytes, wasm, extra]: Boot): Slot => {
     const slot: Slot = { worker: host.worker(script), busy: 0, pending: new Map() };
     slot.worker.onmessage = (e: MessageEvent<{ id: number; error?: string }>) => {
@@ -72,12 +80,12 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     rest();
   };
   const run = async <T>(msg: object, transfer: Transferable[]): Promise<T> => {
-    await start();
+    await bounded(start());
     clearTimeout(idle);
     if (!slots.length) throw new Error(`${script} stopped`); // stopped between the boot and here
     let slot = slots.reduce((a, b) => (b.busy < a.busy ? b : a));
     if (slot.busy > 0 && slots.length < size) {
-      const gen = epoch, loaded = await load();
+      const gen = epoch, loaded = await bounded(load());
       if (gen !== epoch) throw new Error(`${script} stopped while loading`);
       if (slots.length < size) slot = spawn(loaded);
     }

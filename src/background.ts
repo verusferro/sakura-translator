@@ -1,8 +1,8 @@
 // Persistent background: fetch and translate images, cache results by model, and keep per-series context.
 import "./ext";
 import type { Msg, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
-import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
-import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, renameAll, type Glossary, type Rename } from "./glossary";
+import { analyzeImage, shifted, type Context, type Env, type Img, type Unit } from "./pipeline";
+import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, respellUnit, type Glossary, type Rename } from "./glossary";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 56; // 0.4.2: manga-ocr and LaMa always on, drawn effects kept as drawn, joined oval balloons, LaMa ghost and 2.5 px lettering fixes.
+const CACHE_VERSION = 57; // restructure: one unit per balloon (`Unit.parts`/`rooms`, no `interior.lobes`); cached rows of 56 have the old shape.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -221,7 +221,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
     const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
     for (const [i, u] of (await local).entries())
       if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to) {
-        units.push({ ...u, box: { ...u.box, y1: u.box.y1 + top, y2: u.box.y2 + top }, area: { ...u.area, y1: u.area.y1 + top, y2: u.area.y2 + top }, text: u.text && { ...u.text, y1: u.text.y1 + top, y2: u.text.y2 + top }, interior: u.interior && { ...u.interior, y0: u.interior.y0 + top, ...(u.interior.lobes && { lobes: u.interior.lobes.map((l) => ({ ...l, y0: l.y0 + top })) }) } });
+        units.push(shifted(u, top));
         owners.push([w, i]);
       }
   }
@@ -350,7 +350,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     }
     if (!("units" in reply)) return reply;
     const fixes = pinnedFixes((await glossaryOf(gKey)).pinned); // the user's pinned spellings also correct the English; cached rows and `reply` stay as they are
-    return fixes.length ? { ...reply, units: reply.units.map((u) => ({ ...u, en: renameAll(u.en, fixes) })) } : reply;
+    return fixes.length ? { ...reply, units: reply.units.map((u) => respellUnit(u, fixes)) } : reply;
     async function run(entry: Translation): Promise<TranslateReply> {
       const context = () => {
         const current = contextOf(ctxKey, gKey);

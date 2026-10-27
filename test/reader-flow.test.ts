@@ -8,7 +8,7 @@ beforeAll(async () => {
   const built = await Bun.build({
     entrypoints: [new URL("../src/background.ts", import.meta.url).pathname], target: "browser", format: "iife",
     plugins: [{ name: "controlled-reader-replies", setup(b) {
-      b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);" }));
+      b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);export const shifted=(u)=>u;" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const usable=async()=>['fixture'];export const ping=async()=>({});" }));
       b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();" })); // the downloaded models are stored: no IndexedDB here
     } }],

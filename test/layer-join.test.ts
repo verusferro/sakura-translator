@@ -60,86 +60,54 @@ const unit = (cx: number, cy: number, en: string, interior?: Unit["interior"]): 
   en, src: "あああ", kind: "speech", chat: false, glyphH: 30, ...(interior && { interior }),
 });
 
-// Three roomy single balloons, then one oval balloon of two units: a short text beside a long one, which `arrange` letters as one block.
+// Three roomy single balloons, then one oval balloon holding two utterances: a short text beside a long one. It is one unit
+// (the pipeline decides the balloon once), lettered as one block in the whole oval.
 const NO = "No!", LONG = "And in a position where you reach so deep already, I can feel every inch of it";
-const page = () => [unit(200, 200, "Hello there friend"), unit(600, 300, "Come over here now"), unit(200, 700, "Nice to see you again"),
-  unit(300, 1000, NO, disc(300, 1000, 120)), unit(380, 1000, LONG, disc(380, 1000, 120))];
-const OTHERS = [0, 1, 2], PAIR = [3, 4];
+const balloon = (): Unit => unit(340, 1000, `${NO} ${LONG}`, disc(340, 1000, 120));
+const page = () => [unit(200, 200, "Hello there friend"), unit(600, 300, "Come over here now"), unit(200, 700, "Nice to see you again"), balloon()];
+const OTHERS = [0, 1, 2], BALLOON = 3;
 const ok = (...is: number[]): [number, string][] => is.map((i) => [i, `ok:${i}`]);
 const texts = (layer: El) => layer.querySelectorAll(".tl-text").map((t) => t.textContent.replace(/\n/g, " "));
 const patches = (layer: El) => layer.querySelectorAll(".tl-patch").map((p) => Number(String(p.style.backgroundImage).match(/ok:(\d+)/)![1])).sort();
-/** The texts with the short unit's English: the joined block is the only one. */
-const block = (layer: El) => texts(layer).filter((t) => t.includes(NO));
+/** The texts with the balloon's English: one block holds both utterances. */
+const block = (layer: El) => texts(layer).filter((t) => t.includes("inch"));
 
-test("a balloon lettered as one block appears once, with the last of its erases, whichever unit's erase comes last", async () => {
-  for (const order of [PAIR, [...PAIR].reverse()]) {
+test("two utterances of one balloon are one block in its room, shown with the balloon's erase", async () => {
+  const layer = hook.newLayer(img, page());
+  await hook.show(layer, ok(...OTHERS));
+  expect(block(layer)).toEqual([]);
+  expect(await hook.show(layer, ok(BALLOON))).toBe(false);
+  expect(block(layer)).toHaveLength(1);
+  expect(block(layer)[0]).toContain("No!");
+  expect(block(layer)[0]!.indexOf("No!")).toBeLessThan(block(layer)[0]!.indexOf("inch")); // reading order
+  expect(texts(layer)).toHaveLength(OTHERS.length + 1);
+  expect(patches(layer)).toEqual([...OTHERS, BALLOON]);
+});
+
+test("a balloon without a usable erase keeps its original: no patch, no lettering, also after lettering the page afresh", async () => {
+  for (const step of [[[BALLOON, undefined]], [[BALLOON, "bad:3"]]] as [number, string | undefined][][]) {
     const layer = hook.newLayer(img, page());
     await hook.show(layer, ok(...OTHERS));
-    expect(await hook.show(layer, ok(order[0]!))).toBe(false);
-    expect(block(layer)).toEqual([]); // the first erase alone must not show the block, nor leave that unit blank
+    expect(await hook.show(layer, step)).toBe(true);
+    hook.lettering(layer);
     expect(patches(layer)).toEqual(OTHERS);
-    expect(await hook.show(layer, ok(order[1]!))).toBe(false);
-    expect(block(layer)).toHaveLength(1);
-    expect(block(layer)[0]).toContain("every");
-    expect(texts(layer).filter((t) => t.includes("every"))).toHaveLength(1);
-    expect(texts(layer)).toHaveLength(OTHERS.length + 1);
-    expect(patches(layer)).toEqual([...OTHERS, ...PAIR]);
+    expect(texts(layer)).toHaveLength(OTHERS.length);
   }
 });
 
-test("both erases in one batch also give one block", async () => {
+test("lettering the page afresh keeps one block and every erase once", async () => {
   const layer = hook.newLayer(img, page());
-  await hook.show(layer, ok(0, 1, 2, 3, 4));
-  expect(block(layer)).toHaveLength(1);
-  expect(texts(layer)).toHaveLength(4);
-  expect(patches(layer)).toEqual([0, 1, 2, 3, 4]);
-});
-
-test("a unit of the balloon without a usable erase keeps every original of it: no erased unit is left blank, in either order, batch or failure kind", async () => {
-  const cases: { name: string; steps: [number, string | undefined][][] }[] = [
-    { name: "missing first", steps: [[[3, undefined]], [[4, "ok:4"]]] },
-    { name: "missing last", steps: [[[3, "ok:3"]], [[4, undefined]]] },
-    { name: "undecodable last", steps: [[[4, "ok:4"]], [[3, "bad:3"]]] },
-    { name: "undecodable first, one batch", steps: [[[3, "bad:3"], [4, "ok:4"]]] },
-  ];
-  for (const { name, steps } of cases) {
-    const layer = hook.newLayer(img, page());
-    expect(await hook.show(layer, ok(...OTHERS)), name).toBe(false);
-    for (const step of steps) await hook.show(layer, step);
-    expect(patches(layer), name).toEqual(OTHERS);
-    expect(texts(layer).filter((t) => t.includes(NO) || t.includes("every")), name).toEqual([]);
-    expect(texts(layer), name).toHaveLength(OTHERS.length);
-    hook.lettering(layer); // a font change or a respelling letters the page afresh
-    expect(patches(layer), name).toEqual(OTHERS);
-    expect(texts(layer), name).toHaveLength(OTHERS.length);
-    expect(texts(layer).filter((t) => t.includes(NO) || t.includes("every")), name).toEqual([]);
-  }
-  // the failure is reported (the page's `unsafe`), also where the other unit had an erase
-  const layer = hook.newLayer(img, page());
-  await hook.show(layer, ok(4));
-  expect(await hook.show(layer, [[3, undefined]])).toBe(true);
-});
-
-test("lettering the page afresh keeps one block: every erase once, no duplicate or missing text, also with a unit still pending", async () => {
-  const layer = hook.newLayer(img, page());
-  await hook.show(layer, ok(...OTHERS, 3));
-  hook.lettering(layer); // the balloon's other unit has no erase yet
-  expect(patches(layer)).toEqual(OTHERS);
-  expect(block(layer)).toEqual([]);
-  expect(texts(layer)).toHaveLength(OTHERS.length);
-  await hook.show(layer, ok(4));
-  expect(patches(layer)).toEqual([...OTHERS, ...PAIR]);
-  expect(block(layer)).toHaveLength(1);
+  await hook.show(layer, ok(0, 1, 2, 3));
   const before = texts(layer).sort();
   hook.lettering(layer);
   hook.lettering(layer);
   expect(texts(layer).sort()).toEqual(before);
-  expect(patches(layer)).toEqual([...OTHERS, ...PAIR]);
+  expect(patches(layer)).toEqual([0, 1, 2, 3]);
 });
 
-test("a font change letters the page afresh with each erase and each block once", async () => {
+test("a font change letters the page afresh with each erase and the block once", async () => {
   const layer = hook.newLayer(img, page());
-  await hook.show(layer, ok(0, 1, 2, 3, 4));
+  await hook.show(layer, ok(0, 1, 2, 3));
   const old = layer.querySelectorAll(".tl-text");
   changed({ font: { newValue: FONT_IDS.find((id) => id !== DEFAULTS.font) } }, "local");
   for (let i = 0; i < 100 && layer.querySelectorAll(".tl-text").some((t) => old.includes(t)); i++) { // the texts are made afresh once the fonts settle
@@ -148,8 +116,22 @@ test("a font change letters the page afresh with each erase and each block once"
     await next.promise;
   }
   expect(layer.querySelectorAll(".tl-text").some((t) => old.includes(t))).toBe(false);
-  expect(patches(layer)).toEqual([0, 1, 2, 3, 4]);
-  expect(texts(layer).filter((t) => t.includes(NO))).toHaveLength(1);
-  expect(texts(layer).filter((t) => t.includes("every"))).toHaveLength(1);
+  expect(patches(layer)).toEqual([0, 1, 2, 3]);
+  expect(block(layer)).toHaveLength(1);
   changed({ font: { newValue: DEFAULTS.font } }, "local"); // the script's font is module state: put it back
+});
+
+// One of several utterances without lobes is lettered as one block or a part per utterance, whichever comes out larger.
+test("a balloon of two utterances is one block in an oval and one part each in two stacked rooms that no block can span", async () => {
+  const A = "Why would you ever say a thing like that to me", B = "I really thought that you were on my side again";
+  const rows = (top: boolean) => ({ y0: 800, step: 4, spans: Array.from({ length: 30 }, (_, i): [number, number] => ((i < 10) === top && i !== 10 && (i < 10 || i >= 20) ? [100, 500] : [0, 0])) });
+  const stacked = { ...unit(300, 860, `${A} ${B}`, { y0: 800, step: 4, spans: Array.from({ length: 30 }, (_, i): [number, number] => (i < 10 || i >= 20 ? [100, 500] : [0, 0])) }), rooms: [{ en: A, room: rows(true) }, { en: B, room: rows(false) }] };
+  const whole = disc(300, 1000, 120)!, half = (left: boolean) => ({ ...whole, spans: whole.spans.map(([l, x]): [number, number] => (left ? [l, 300] : [300, x])) });
+  const oval = { ...unit(300, 1000, `No! ${LONG}`, whole), rooms: [{ en: "No!", room: half(false) }, { en: LONG, room: half(true) }] }; // the long text is squeezed into its half
+  const one = hook.newLayer(img, [oval]);
+  await hook.show(one, ok(0));
+  expect(texts(one)).toHaveLength(1);
+  const two = hook.newLayer(img, [stacked]);
+  await hook.show(two, ok(0));
+  expect(texts(two)).toHaveLength(2);
 });

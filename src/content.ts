@@ -2,10 +2,10 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, balloons, centred, ellipseRegion, englishBreaks, fillSize, joinRows, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitRows, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
-import { renameAll, type Rename } from "./glossary";
+import { respellUnit, type Rename } from "./glossary";
 import { pressGesture } from "./press";
 import { glossaryCss, glossaryUi } from "./glossary-panel";
 
@@ -56,9 +56,10 @@ origBtn.textContent = "Original";
 // Spelling fixes saved from the glossary panel during this visit: applied at once to the text on screen (whole words, then every page is lettered afresh)
 // and to pages that arrive later. Pages cached earlier keep their old spelling in storage until they are translated again.
 const renames: Rename[] = [];
+const englishOf = (u: Unit) => [u.en, ...(u.parts ?? []).map((p) => p.en), ...(u.rooms ?? []).map((p) => p.en)].join("\n");
 function respell(units: Unit[]) {
   let changed = false;
-  for (const u of units) { const en = renameAll(u.en, renames); if (en !== u.en) { u.en = en; changed = true; } }
+  for (const u of units) { const v = respellUnit(u, renames); if (englishOf(v) !== englishOf(u)) { Object.assign(u, v); changed = true; } }
   return changed;
 }
 const glossary = glossaryUi((saved) => {
@@ -223,8 +224,7 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, s
   return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
 }
 
-// `members`: the units whose erase this block letters over (it appears with the last of them); `lead`: this unit's block is that unit's (it letters nothing itself), see `arrange`
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[]; members?: number[]; lead?: number };
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
 // how far above the chapter's typical size a unit may go, by kind (default 1.5)
 const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
@@ -234,33 +234,21 @@ const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15
 const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
 const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
 const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? 0.09 : !isBubble(u.kind) && !u.chat ? 0.035 : 0);
-// Size rule (see `arrange`): fill the bubble at FILL of the largest fitting size, unless the source lettering is under SMALL of it
+// Size rule (see `layOut`): fill the bubble at FILL of the largest fitting size, unless the source lettering is under SMALL of it
 const FILL = 0.95, SMALL = 0.6;
-// A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `arrange`
+// A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `layOut`
 const NARROW_W = 0.08;
 function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[]; target: number } {
   const m = metrics(id), min = Math.max(6, W * 0.011);
-  // The lobes of a cloud balloon are separate units (each is erased on its own) of one speaker. Each keeps its own English,
-  // in its own part of the balloon: the interiors overlap where the lobes' detector boxes do, so the shared pixels are
-  // split between them (a unit's lines can then never meet another's), and the lobes of a balloon share one size.
-  const groups = balloons(units.map((u) => (u.chat ? undefined : u.interior))).filter((g) => g.length > 1);
-  const own = units.slice(), group = new Map<number, number[]>();
-  for (const g of groups) {
-    const parts = splitRows(g.map((i) => units[i]!.interior!));
-    for (const [k, i] of g.entries()) { own[i] = { ...units[i]!, interior: parts[k] }; group.set(i, g); }
-  }
-  // One unit over a peanut balloon (`interiorSpans` found two lobes: the translation of a sentence that runs across both) has
-  // no single room: its English is cut between the lobes in reading order (right lobe first for Japanese), each part laid
-  // out like a lobe of a shared balloon. The parts come after the units in `own`; `home` is the unit they belong to.
-  const count = units.length, home: number[] = [];
+  // A unit is one balloon (see `Unit`): its English is one block in its whole room, or, where the pipeline cut the balloon (a peanut,
+  // a pinched or stepped one), one part per lobe, each laid out like a lobe of a shared balloon in its own room (a unit's lines
+  // can never meet another's) and all at one size. The parts come after the units in `own`; `home` is the unit they belong to.
+  const own = units.slice(), group = new Map<number, number[]>(), count = units.length, home: number[] = [];
   units.forEach((u, i) => {
-    const lobes = u.chat || group.has(i) ? undefined : u.interior?.lobes;
-    if (!lobes || u.en.trim().split(/\s+/).length < lobes.length) return;
-    const order = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src) ? lobes.slice().reverse() : lobes;
-    const area = (l: { step: number; spans: [number, number][] }) => l.spans.reduce((a, [x, r]) => a + Math.max(0, r - x), 0) * l.step;
-    const text = splitWords(u.en, order.map(area)), members = [i];
-    order.forEach((l, k) => {
-      const part: Unit = { ...u, en: text[k]!, interior: { ...l, ...(u.interior!.shape && { shape: true as const }) } };
+    if (!u.parts) return;
+    const members = [i];
+    u.parts.forEach(({ en, room }, k) => {
+      const part: Unit = { ...u, en, interior: room };
       if (k) { members.push(own.length); home.push(i); own.push(part); } else own[i] = part;
     });
     for (const j of members) group.set(j, members);
@@ -277,7 +265,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Plac
     // measured on one page), no basis for a size, and the horizontal English takes the whole interior (the official
     // releases fill ~70% of its width). Size it from the interior alone.
     const tall = cjk && !u.chat && region.bottom - region.top > 2.6 * region.half(region.cy - 1, region.cy + 1);
-    const shared = group.has(i);
+    const shared = !!u.spread && group.has(i); // one utterance spread over lobes is sized by what fits and shares a size; an utterance of its own part is sized as a unit of its own
     // scanlators set English about as tall as the source: a line's ink height (glyphH) is the em for CJK but only the
     // capital height (~0.7 em, set in capitals) for Spanish, so the Latin source gets the larger factor. Tiny readings
     // (furigana, one-glyph lines) get a floor so they don't shrink the text to a speck.
@@ -371,7 +359,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Plac
     // The lobes of a balloon share a size (typeset.ts `sharedSizes`). Units that are not filling keep one size per page
     // with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it and caption boxes (one
     // lettering style) barely vary.
-    const members = group.get(i) ?? [i];
+    const members = items[i]!.u.spread ? group.get(i) ?? [i] : [i]; // only one utterance spread over lobes shares a size
     const size = sharedSizes(members.map((j) => { const o = items[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud))); }))[members.indexOf(i)]!;
     // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
     // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
@@ -404,41 +392,22 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Plac
 }
 
 /**
- * The units of one balloon are lettered one block each, every block in its own part of the balloon (`layOut`). With one
- * unit's English much longer than its sibling's that part is no fit for it: the long text comes out a fraction of the page's
- * size (`SQUEEZED`: under that share of the page's typical size) and `sharedSizes` drags its sibling down. A balloon whose
- * units' rooms join into one (`joinRows`) is then lettered as one block instead, their English in reading order over the
- * first unit, when that block comes out `ONE_BLOCK` times the size of the tightest part. The other units letter nothing,
- * and the block appears with the last of their erases; if one of them has none, all their originals stay (`reveal`).
- * Evidence (tuned on ja-fix, the one target: p68 upper left, tightest part 0.43 of the page size, one block 18 px against 12.5):
- * nearest balloons left apart: p6 units 5/6 (0.60 squeezed, 1.26x) and p10 units 5/6 (0.83, 1.34x), both within 10% of a cut-off
- * (PLAN.md §9). Held-out: no other balloon of the 32 cached ja-fix pages or the other suite works joins (pixel-identical renders).
+ * One of several utterances of a balloon without lobes (`Unit.rooms`) is lettered as one block in the whole room or as a part per
+ * utterance in its own room, whichever fits larger: the largest size at which the block fits the whole room against the smallest
+ * at which a part fits its room, all measured the same way (one minimum, one ceiling, the same padding, no fill, spread or shared
+ * rule). A tie keeps one block. The usual size rules then apply to whichever was chosen.
  */
-const ONE_BLOCK = 1.3, SQUEEZED = 0.6;
 function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
-  const apart = layOut(units, W, H, id), joins = new Map<number[], Unit>();
-  const hull = (boxes: Unit["box"][]) => ({ x1: Math.min(...boxes.map((b) => b.x1)), y1: Math.min(...boxes.map((b) => b.y1)), x2: Math.max(...boxes.map((b) => b.x2)), y2: Math.max(...boxes.map((b) => b.y2)) });
-  for (const g of balloons(units.map((u) => (u.chat ? undefined : u.interior))).filter((g) => g.length > 1 && g.every((i) => !units[i]!.interior!.lobes))) {
-    const us = g.map((i) => units[i]!), interior = joinRows(us.map((u) => u.interior!));
-    if (interior) joins.set(g, { ...us[0]!, box: hull(us.map((u) => u.box)), area: hull(us.map((u) => u.area)), ...(us.every((u) => u.text) && { text: hull(us.map((u) => u.text!)) }), en: us.map((u) => u.en.trim()).filter(Boolean).join(" "), src: us.map((u) => u.src).join("\n"), interior });
-  }
-  const lettered = (gs: number[][]) => {
-    const drop = new Set(gs.flatMap((g) => g.slice(1))), keep = units.flatMap((_, i) => (drop.has(i) ? [] : [i]));
-    const { placed } = layOut(keep.map((i) => { const g = gs.find((q) => q[0] === i); return g ? joins.get(g)! : units[i]!; }), W, H, id);
-    return units.map((u, i): Placed => {
-      const g = gs.find((q) => q.includes(i)), k = keep.indexOf(i);
-      if (!g) return placed[k]!;
-      return i === g[0] ? { ...placed[k]!, members: g } : { u, lay: { size: 0, lines: [], w: 0, h: 0, cost: 0 }, cx: 0, cy: 0, bottom: 0, stroke: false, at: () => null, lead: g[0] };
-    });
+  const m = metrics(id), min = Math.max(6, W * 0.011);
+  const fits = (u: Unit) => {
+    const r = regionOf(u, W, H, 1), text = englishBreaks(u.en);
+    return largest((s) => { const pad = effectShare(u) * s; return layoutAt(text, m, { ...r, top: r.top + pad, bottom: r.bottom - pad, half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) }, s); }, 0.1, Math.max(min, W * 0.08))?.size ?? 0; // below the readable minimum too, as `layOut` falls back
   };
-  const tried = new Map<number[], Placed[]>();
-  const one = [...joins.keys()].filter((g) => {
-    const tight = Math.min(...g.map((i) => apart.placed[i]!.lay.size));
-    if (tight >= SQUEEZED * apart.target) return false;
-    tried.set(g, lettered([g]));
-    return tried.get(g)![g[0]!]!.lay.size >= ONE_BLOCK * tight;
-  });
-  return one.length ? { placed: one.length === 1 ? tried.get(one[0]!)! : lettered(one) } : apart;
+  return layOut(units.map((u) => {
+    if (!u.rooms) return u;
+    const parts = u.rooms.map((p) => fits({ ...u, en: p.en, interior: p.room })), cut = Math.min(...parts) > fits(u);
+    return { ...u, rooms: undefined, ...(cut && { parts: u.rooms }) };
+  }), W, H, id);
 }
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
@@ -450,16 +419,9 @@ const ring = (color: string, width = 0.09) => {
 };
 // per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
 // first view matches a cache replay); `erase`: each unit's decoded erase patch once known (null: it has none, the original stays);
-// `patched`: the patches in the layer. A unit appears with its erase, never before, and a balloon lettered as one block (see
-// `arrange`) with the erases of all its units or with none: the block covers each of their originals.
+// `patched`: the patches in the layer. A unit appears with its erase, never before.
 type Layer = { units: Unit[]; W: number; H: number; placed: Placed[]; erase: Map<number, string | null>; patched: Map<number, HTMLDivElement> };
 const layerUnits = new WeakMap<HTMLDivElement, Layer>();
-const blockOf = (s: Layer, i: number) => s.placed[i]!.lead ?? i;
-const membersOf = (s: Layer, i: number) => s.placed[blockOf(s, i)]!.members ?? [i];
-/** Every unit that unit `i`'s block letters over has its erase. */
-const revealable = (s: Layer, i: number) => membersOf(s, i).every((j) => s.erase.get(j));
-/** What unit `i` letters once it and every unit it letters over are erased (see `arrange`): its block and parts; nothing for a unit whose block is another's. */
-const lettersOf = (s: Layer, i: number) => { const p = s.placed[i]!; return p.lay.lines.length && revealable(s, i) ? [p, ...(p.more ?? [])] : []; };
 function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   const el = document.createElement("div");
   el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
@@ -483,30 +445,24 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
   return el;
 }
-/**
- * Puts up what `s.erase` now lets show of the balloons of `units`: the erase patches of every unit of each (below all text,
- * lettering of earlier batches included) and then its lettering.
- */
+/** Puts up what `s.erase` now lets show of `units`: the erase patches (below all text, lettering of earlier batches included) and then the lettering. */
 function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
-  const blocks = new Set<number>(), firstText = layer.querySelector(".tl-text");
-  for (const i of units) if (revealable(s, i)) blocks.add(blockOf(s, i));
-  for (const b of blocks) for (const j of membersOf(s, b)) {
-    if (s.patched.has(j)) continue;
-    const { x1, y1, x2, y2 } = s.units[j]!.box, patch = document.createElement("div");
+  const erased = [...units].filter((i) => s.erase.get(i)), firstText = layer.querySelector(".tl-text");
+  for (const i of erased) {
+    if (s.patched.has(i)) continue;
+    const { x1, y1, x2, y2 } = s.units[i]!.box, patch = document.createElement("div");
     patch.className = "tl-patch";
-    Object.assign(patch.style, { left: pct(x1, s.W), top: pct(y1, s.H), width: pct(x2 - x1, s.W), height: pct(y2 - y1, s.H), backgroundImage: `url("${s.erase.get(j)}")` });
+    Object.assign(patch.style, { left: pct(x1, s.W), top: pct(y1, s.H), width: pct(x2 - x1, s.W), height: pct(y2 - y1, s.H), backgroundImage: `url("${s.erase.get(i)}")` });
     layer.insertBefore(patch, firstText);
-    s.patched.set(j, patch);
+    s.patched.set(i, patch);
   }
-  for (const b of blocks) for (const p of lettersOf(s, b)) layer.append(textEl(p, s.W, s.H));
+  for (const i of erased) for (const p of [s.placed[i]!, ...(s.placed[i]!.more ?? [])]) layer.append(textEl(p, s.W, s.H));
 }
 /** Letter every unit afresh (a font change): the page's sizing is chosen again from all of them. */
 function lettering(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!;
   layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
   s.placed = arrange(s.units, s.W, s.H, font).placed;
-  // the balloons may join differently now: an erase whose block is not complete any more (a sibling is pending or has no patch) goes
-  for (const [j, patch] of s.patched) if (!revealable(s, j)) { patch.remove(); s.patched.delete(j); }
   reveal(layer, s, s.placed.keys());
 }
 // Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
