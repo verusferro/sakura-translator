@@ -11,7 +11,6 @@ export class ProviderError extends Error {
 }
 /** `onText` (optional) runs whenever reply text arrives and asks the server to stream the reply, so `complete()` can tell a slow reply from a dead one; without it the reply is requested whole. `onOpen` runs when the server starts answering (response headers), before any text. */
 export type Opts = { signal?: AbortSignal; onText?: () => void; onOpen?: () => void; /** sampling temperature of the OpenAI-style providers (default 0); the others ignore it */ temperature?: number };
-export interface Provider { chat(system: string, user: string, opts?: Opts): Promise<string> }
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
 function kindOf(status: number, detail: string): Kind {
@@ -246,7 +245,7 @@ const CHAT: Record<ProviderId, Chat> = {
   }),
 };
 
-export const provider = (id: ProviderId, c: ProviderConfig): Provider => ({ chat: (system, user, opts = {}) => CHAT[id](c, system, user, opts) });
+export const provider = (id: ProviderId, c: ProviderConfig) => ({ chat: (system: string, user: string, opts: Opts = {}) => CHAT[id](c, system, user, opts) });
 
 /** Providers a translation may use, in order: the default if set up, then (fallback on) the other set-up ones. */
 export async function usable(s: Settings): Promise<ProviderId[]> {

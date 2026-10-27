@@ -551,14 +551,9 @@ test("refusal-only or empty completions fail instead of caching an empty transla
   });
 });
 
-test("old settings migrate to ClinePass with OpenRouter as fallback; the cache tag follows provider and model", () => {
-  const old = normalize({ orKey: "or", clineKey: "cl", translator: "cline-pass/deepseek-v4.1-flash", caps: true });
-  expect(old).toMatchObject({
-    provider: "clinepass", fallback: true, font: "scanlation",
-    providers: { clinepass: { key: "cl", model: PROVIDERS.clinepass.model }, openrouter: { key: "or", model: PROVIDERS.openrouter.model } },
-  });
-  expect(normalize({ orKey: "", clineKey: "cl", translator: "whatever" })).toMatchObject({ provider: "clinepass", fallback: false });
-  expect(normalize(old)).toEqual(old); // the new shape is stable
+test("the cache tag follows provider and model, and a replaced default model moves to the current one once", () => {
+  const old = normalize(config("clinepass", { clinepass: "cl", openrouter: "or" }, true));
+  expect(normalize(old)).toEqual(old); // the stored shape is stable
   // the old ClinePass default (DeepSeek, which thinks for 7-25 s) moves to the new one once; DeepSeek chosen since (the rev is stored) or any other model stays
   const saved = { provider: "clinepass", providers: { clinepass: { key: "cl", model: " cline-pass/deepseek-v4.1-flash " } } };
   expect(normalize(saved).providers.clinepass.model).toBe(PROVIDERS.clinepass.model);
@@ -582,11 +577,8 @@ test("old settings migrate to ClinePass with OpenRouter as fallback; the cache t
   expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);
   expect(DEFAULTS.font).toBe("scanlation"); // no __WILD_WORDS__ define under bun test: a PERSONAL_BUILD=1 build defaults to "wildwords"
-  // the old `caps` boolean → a font; false was only the old default, so it takes the new one; a stored font wins over it
-  expect(normalize({ provider: "chatgpt", caps: false }).font).toBe("scanlation");
-  expect(normalize({ provider: "chatgpt", caps: true }).font).toBe("scanlation");
   expect(normalize({ font: "wildwords" }).font).toBe("scanlation"); // this build doesn't bundle Wild Words
-  expect(normalize({ font: "boogaloo", caps: true }).font).toBe("boogaloo");
+  expect(normalize({ font: "boogaloo" }).font).toBe("boogaloo");
   expect(normalize({ font: "nope" }).font).toBe("scanlation");
   // removed API-key-only providers: the saved default falls back to the build's default and their configs are dropped
   const dropped = normalize({ provider: "mistral", providers: { mistral: { key: "g", model: "m" }, openrouter: { key: "or", model: "" } } });

@@ -1,4 +1,4 @@
-/** Stable work/chapter key across single-page reader navigation; retain query parameters identifying the work. */
+/** Stable work/chapter key across single-page reader navigation; retain query parameters identifying the work. Not reader.ts chapter(): the chapters of a work all share this key, and `p` stays. */
 export function series(page: string): string {
   const u = new URL(page), segments = u.pathname.split("/").filter(Boolean);
   // gallery site gallery landing pages and MangaDex chapter landing pages must match their numbered reader pages.

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, isPinned, LIMITS, mergeGlossary, migrate, pinnedFixes, renameAll, renameWord, spellingOf, type Glossary } from "../src/glossary";
+import { applyEdit, cleanEntries, glossaryKey, isGlossaryKey, isPinned, LIMITS, mergeGlossary, pinnedFixes, renameAll, renameWord, spellingOf, type Glossary } from "../src/glossary";
 
 const g = (glossary: Record<string, string>, pinned: Glossary["pinned"] = {}): Glossary => ({ glossary, pinned });
 
@@ -52,12 +52,6 @@ test("a spelling is replaced only as a whole word, in any spacing, and never rea
   expect(renameWord("text", "", "X")).toBe("text");
   expect(renameWord("Anna", "Ann", "X")).toBe("Anna");
   expect(renameAll("Gong Gi met Kim Ji", [["Gong Gi", "Gongi"], ["Kim Ji", "Kimji"]])).toBe("Gongi met Kimji");
-});
-
-test("migration merges old ctx glossaries, oldest first, without overwriting the series row or reviving deleted names", () => {
-  const out = migrate(g({ C: "mine", A: "pinned A" }, { A: "pinned A", B: null }), [{ A: "v1", B: "v1", D: "v1" }, { A: "v2", D: "v2", E: "v2" }]);
-  expect(out).toEqual({ glossary: { A: "pinned A", D: "v2", E: "v2", C: "mine" }, pinned: { A: "pinned A", B: null } });
-  expect(migrate(undefined, [{ A: "x" }])).toEqual({ glossary: { A: "x" }, pinned: {} });
 });
 
 test("a pinned wrong English spelling fixes the English: the term as typed, any case, capital kept, whole words only", () => {

@@ -63,15 +63,6 @@ export function applyEdit(g: Glossary, entries: [string, string][]): Rename[] {
   return renames;
 }
 
-/** First-run merge of the glossaries found in the old per-version `ctx` rows (oldest version first) into the series glossary: what is already there, pinned or not, wins, and deleted terms stay deleted. */
-export function migrate(existing: Glossary | undefined, old: Record<string, string>[]): Glossary {
-  const g: Glossary = { glossary: {}, pinned: { ...existing?.pinned } };
-  for (const o of old) Object.assign(g.glossary, o);
-  Object.assign(g.glossary, existing?.glossary);
-  for (const [term, pin] of Object.entries(g.pinned)) if (pin === null) delete g.glossary[term];
-  return g;
-}
-
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
  * `from` → `to` where `from` stands as a whole word (a letter or digit on either side blocks it: "Gong Gi" is not in "Gong Gill"), any case;

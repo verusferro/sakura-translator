@@ -1,33 +1,48 @@
-// What the options page shows for the erase models: the LaMa download (like manga-ocr's) and, as a second line,
-// the text-mask model that is only fetched when the first see-through caption needs it.
+// What the options page shows for a downloaded model: manga-ocr's (`jocr`) and the erase models' (`erase`: the LaMa download and, as a
+// second line, the text-mask model that is only fetched when the first see-through caption needs it).
 import { cachedModel, hasModel, type ModelFile, type Store } from "./models";
 import type { MangaStatus } from "./manga-ocr";
 
 /** Stored under `erase`: LaMa's state, and `text` for the text-mask model (absent: not needed yet). */
 export type EraseStatus = MangaStatus & { text?: MangaStatus };
 
-/**
- * `write` receives the whole status after every change; download progress is passed on at most 4 times a second (`now`: the clock).
- * ponytail: the state lives in the background page only; a restart rebuilds it from what is stored (`ready` lines).
- */
-export function createEraseStatus(write: (s: EraseStatus) => void, now: () => number = Date.now) {
-  let lama: MangaStatus | undefined, text: MangaStatus | undefined, shown = 0;
-  const publish = (progress: boolean) => {
-    if (progress && now() - shown < 250) return;
+/** `write` receives every status change; download progress is passed on at most 4 times a second (`now`: the clock). */
+export function throttled(write: (s: MangaStatus) => void, now: () => number = Date.now) {
+  let shown = 0;
+  return (s: MangaStatus) => {
+    if (s.state === "downloading" && now() - shown < 250) return;
     shown = now();
-    if (lama || text) write({ ...(lama ?? { state: "ready" as const }), ...(text ? { text } : {}) });
-  };
-  return {
-    lama(s: MangaStatus) { lama = s; publish(s.state === "downloading"); },
-    text(s: MangaStatus) { text = s; publish(s.state === "downloading"); },
+    write(s);
   };
 }
 
-/** Make sure `f` is stored, reporting `ready` at once when it is, else `downloading` progress, then `ready` or `error` (and rejecting). */
-export async function ensureModel(f: ModelFile, report: (s: MangaStatus) => void, store?: Store): Promise<void> {
-  if (await hasModel(f, store)) { report({ state: "ready" }); return; }
+/**
+ * `write` receives the whole erase status after every change (progress throttled, see `throttled`).
+ * ponytail: the state lives in the background page only; a restart rebuilds it from what is stored (`ready` lines).
+ */
+export function createEraseStatus(write: (s: EraseStatus) => void, now: () => number = Date.now) {
+  let lama: MangaStatus | undefined, text: MangaStatus | undefined;
+  const publish = throttled(() => write({ ...(lama ?? { state: "ready" as const }), ...(text ? { text } : {}) }), now);
+  return {
+    lama(s: MangaStatus) { lama = s; publish(s); },
+    text(s: MangaStatus) { text = s; publish(s); },
+  };
+}
+
+/**
+ * Make sure every file of `files` is stored, reporting `ready` at once when they are, else `downloading` progress over all of them (one
+ * file at a time), then `ready` or `error` (and rejecting). Nothing is stored for a file that fails; the next start tries again.
+ */
+export async function ensureModel(files: ModelFile[], report: (s: MangaStatus) => void, store?: Store): Promise<void> {
   try {
-    await cachedModel(f, (done) => report({ state: "downloading", done, total: f.size }), store);
+    if (!(await Promise.all(files.map((f) => hasModel(f, store)))).every(Boolean)) {
+      const total = files.reduce((n, f) => n + f.size, 0);
+      let base = 0;
+      for (const f of files) {
+        await cachedModel(f, (done) => report({ state: "downloading", done: base + done, total }), store);
+        base += f.size;
+      }
+    }
     report({ state: "ready" });
   } catch (e) {
     report({ state: "error", error: String(e instanceof Error ? e.message : e) });

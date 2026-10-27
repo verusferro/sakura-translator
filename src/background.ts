@@ -2,7 +2,7 @@
 import "./ext";
 import type { Msg, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
 import { analyzeImage, type Context, type Env, type Img, type Unit } from "./pipeline";
-import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, migrate, pinnedFixes, renameAll, type Glossary, type Rename } from "./glossary";
+import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, renameAll, type Glossary, type Rename } from "./glossary";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
 import { modelTag, normalize, PROVIDERS, siteKey } from "./settings";
@@ -11,10 +11,10 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
-import { downloadManga, escalator, loadManga, mangaReady, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
+import { escalator, loadManga, mangaReady, MANGA_FILES, openWorker, withMangaOcr, type MangaStatus } from "./manga-ocr";
 import { cachedModel, hasModel, type ModelFile } from "./models";
 import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
-import { createEraseStatus, ensureModel } from "./erase-status";
+import { createEraseStatus, ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
@@ -49,27 +49,27 @@ const DETECTOR_DEADLINE = 60_000;
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
 const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, garbled, faint }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) }));
-// Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads once, never in a page's way: at every background start while it is not
-// stored (a failed download is shown in the options page, not retried until the next start). Until it is there a weak bubble keeps PP-OCR's
-// reading. Its sessions live in a dedicated worker that the first weakly read bubble opens and that is terminated after a minute without one.
-let mangaJob: Promise<void> | undefined, mangaFailed = false, mangaShown = 0;
-const mangaStatus = (s: MangaStatus) => {
-  if (s.state === "downloading" && Date.now() - mangaShown < 250) return; // progress at 4 Hz at most
-  mangaShown = Date.now();
-  void browser.storage.local.set({ jocr: s });
-};
-function prepareManga() {
-  if (mangaFailed) return;
-  mangaJob ??= mangaReady().then((ok) => (ok ? mangaStatus({ state: "ready" }) : downloadManga(mangaStatus)))
-    .catch((e) => { mangaFailed = true; mangaStatus({ state: "error", error: String(e instanceof Error ? e.message : e) }); })
-    .finally(() => { mangaJob = undefined; });
+// Models that are not in the XPI (models.ts) download once, never in a page's way: one download per model at a time, and a failed one
+// is shown in the options page (`failed`: why) and not retried until the next background start.
+const failed = new Map<string, string>(), fetching = new Set<string>();
+function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
+  const id = files[0]!.name;
+  if (failed.has(id) || fetching.has(id)) return;
+  fetching.add(id);
+  ensureModel(files, (s) => {
+    if (s.state === "error") { failed.set(id, s.error); console.warn(`[translator] ${id} download failed: ${s.error}`); }
+    report(s);
+  }).catch(() => undefined).finally(() => fetching.delete(id));
 }
+// Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads at every background start while it is not stored. Until it is there a weak
+// bubble keeps PP-OCR's reading. Its sessions live in a dedicated worker that the first weakly read bubble opens and that is terminated after a minute without one.
+const mangaStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
 const readManga = escalator(async () => {
-  if (!(await mangaReady())) { prepareManga(); throw new Error("the model is not downloaded yet"); }
+  if (!(await mangaReady())) { prefetch(MANGA_FILES, mangaStatus); throw new Error("the model is not downloaded yet"); }
   const [model, wasm] = await Promise.all([loadManga(), compileOrt()]);
   return openWorker({ script: browser.runtime.getURL("manga-ocr-worker.js"), wasmPaths: browser.runtime.getURL("ort/"), wasm, model });
 }, (m) => console.log(`[translator] ${m}`));
-prepareManga();
+prefetch(MANGA_FILES, mangaStatus);
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
@@ -79,41 +79,23 @@ const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => in
 // "Better erase over art" (inpaint.ts): LaMa repaints the lettering over art that AOT smears, comic-text-detector's glyph mask
 // narrows see-through captions. Both models download once (models.ts), never in a page's way: LaMa at background start, the
 // glyph model on the first see-through caption; until a model is there its units use AOT / the pixel mask. Each runs in its own
-// worker (one, as the AOT session is already ~400 MB), terminated after a minute (glyphs: 20 s) without a job. A call that
-// fails or takes too long falls back (inpaint.ts), so a broken model changes nothing for a page.
+// worker (one, as the AOT session is already ~400 MB), terminated after a minute (glyphs: 20 s) without a job, and restarted when a job gets no
+// answer for 120 s (glyphs: 30 s). A call that fails or takes too long falls back (inpaint.ts), so a broken model changes nothing for a page.
 const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
 const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
-const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, 60_000);
-const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, 20_000);
-/** Why a model's download failed (until the next background start); shown in the options page under `erase`. */
-const modelFailed = new Map<string, string>();
-/** Resolves when `f` is stored; else starts its download (once at a time) and rejects: its units use AOT / the pixel mask meanwhile. */
-async function present(f: ModelFile) {
-  if (await hasModel(f)) return;
-  const failed = modelFailed.get(f.name);
-  if (failed) throw new Error(failed);
-  void fetchModel(f);
-  throw new Error(`${f.name} model is not downloaded yet`);
-}
+const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, 60_000, 120_000);
+const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, 20_000, 30_000);
 // what the options page shows for the erase models (erase-status.ts)
 const eraseStatus = createEraseStatus((v) => void browser.storage.local.set({ erase: v }));
-const fetchModel = (f: ModelFile) => ensureModel(f, f === LAMA_MODEL ? eraseStatus.lama : eraseStatus.text).catch((e) => {
-  modelFailed.set(f.name, String(e instanceof Error ? e.message : e));
-  console.warn(`[translator] ${f.name} download failed: ${modelFailed.get(f.name)}`);
-});
-/** `work`, or a rejection and a stopped pool after `ms` of running: a session stuck on a huge window must not hold the page. */
-const guarded = <T>(work: () => Promise<T>, stop: () => void, ms: number) => {
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const t = setTimeout(() => { stop(); reject(new Error(`no answer in ${ms / 1000} s`)); }, ms);
-  work().then(resolve, reject).finally(() => clearTimeout(t));
-  return promise;
-};
-/** One job at a time per model, so `guarded` times a job from when it starts, not from when it was queued behind others. */
-const inOrder = () => {
-  let tail: Promise<unknown> = Promise.resolve();
-  return <T>(job: () => Promise<T>) => { const r = tail.then(job); tail = r.catch(() => undefined); return r; };
-};
-const lamaTurn = inOrder(), segTurn = inOrder();
+const fetchModel = (f: ModelFile) => prefetch([f], f === LAMA_MODEL ? eraseStatus.lama : eraseStatus.text);
+/** Resolves when `f` is stored; else starts its download and rejects (with why, once it failed): its units use AOT / the pixel mask meanwhile. */
+async function present(f: ModelFile) {
+  if (await hasModel(f)) return;
+  const why = failed.get(f.name);
+  if (why) throw new Error(why);
+  fetchModel(f);
+  throw new Error(`${f.name} model is not downloaded yet`);
+}
 // Android: at most one big inpaint model (AOT, LaMa or glyph segmentation, 340-400 MB each) is resident. A job of one kind waits for
 // the others' jobs, stops their workers (they boot again on demand) and runs; the glyph model is released right after its last job.
 const active = { aot: 0, lama: 0, seg: 0 }, waiting: (() => void)[] = [];
@@ -139,12 +121,12 @@ const betterInpaint: Env["inpaint"] = {
   run: (job) => resident("aot", () => inpaint.run(job)),
   lama: {
     maxSide: android ? 384 : 512,
-    run: async (job) => { await present(LAMA_MODEL); return resident("lama", () => lamaTurn(() => guarded(() => lamaWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out), lamaWorkers.stop, 120_000))); },
-    seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segTurn(() => guarded(() => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out), segWorkers.stop, 30_000))); },
+    run: async (job) => { await present(LAMA_MODEL); return resident("lama", () => lamaWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out)); },
+    seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out)); },
   },
 };
 // LaMa downloads at every background start while it is not stored; the glyph model only when the first see-through caption needs it
-void fetchModel(LAMA_MODEL);
+fetchModel(LAMA_MODEL);
 void hasModel(SEG_MODEL).then((has) => { if (has) eraseStatus.text({ state: "ready" }); }).catch(() => undefined);
 
 /**
@@ -266,24 +248,11 @@ async function patch(img: Img, b: Box, masks: Mask[]): Promise<string> {
 // one object. The Context handed out holds the series' one glossary object: every model tag and every running job sees the same entries and pins.
 const contexts = new Map<string, Promise<Context>>();
 const glossaries = new Map<string, Promise<Glossary>>();
-/** First run only: the glossaries in the old `ctx` rows (by version, oldest first) join the series' `gloss:` rows. Waits before any glossary is read, and before the old-version cleanup deletes the rows. */
-const glossariesMoved = (async () => {
-  const local = browser.storage.local;
-  if ((await local.get("glossMigrated")).glossMigrated === true) return;
-  const keys = (local.getKeys ? await local.getKeys() : Object.keys(await local.get(null))).filter((k) => /^ctx\d*:/.test(k));
-  const rows = await local.get(keys), bySeries = new Map<string, { version: number; glossary: Record<string, string> }[]>();
-  for (const k of keys) {
-    const m = /^ctx(\d*):.*?:(https?:\/\/.*)$/.exec(k), row = rows[k] as Partial<Context> | undefined, g = row?.glossary; // rows of the old shape carry their glossary
-    if (m && g && Object.keys(g).length) bySeries.set(m[2]!, [...(bySeries.get(m[2]!) ?? []), { version: Number(m[1]), glossary: g }]);
-  }
-  const existing = await local.get([...bySeries.keys()].map(glossaryKey));
-  const merged: Record<string, Glossary> = {};
-  for (const [s, old] of bySeries) merged[glossaryKey(s)] = migrate(existing[glossaryKey(s)] as Glossary | undefined, old.sort((a, b) => a.version - b.version).map((o) => o.glossary));
-  await local.set({ ...merged, glossMigrated: true });
-})().catch((e) => console.warn("[translator] glossary migration failed:", e));
+// getKeys() (Firefox 143+) reads no values; before it, `get(null)` loads every row once.
+const allKeys = async () => (browser.storage.local.getKeys ? browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null)));
 const glossaryOf = (key: string) => {
   let g = glossaries.get(key);
-  if (!g) glossaries.set(key, (g = glossariesMoved.then(() => browser.storage.local.get(key)).then((r): Glossary => {
+  if (!g) glossaries.set(key, (g = browser.storage.local.get(key).then((r): Glossary => {
     const saved = r[key] as Partial<Glossary> | undefined;
     return { glossary: { ...saved?.glossary }, pinned: { ...saved?.pinned } };
   })));
@@ -480,14 +449,14 @@ async function removeRows(keys: string[]): Promise<void> {
 }
 /** "Clear glossaries": every `gloss:` row, and the shared in-memory glossaries emptied in place (running translations hold them). */
 async function clearGlossaries(): Promise<void> {
-  const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
+  const keys = await allKeys();
   await removeRows(keys.filter(isGlossaryKey));
   for (const loaded of glossaries.values()) { const g = await loaded; replace(g.glossary, {}); replace(g.pinned, {}); }
 }
 
 /** "Clear translated pages": every cached page and its patches, all versions, and the in-memory copies (the pill's replies, finished jobs); settings and `ctx` rows stay. Jobs still running finish and cache normally. */
 async function clearPages(): Promise<void> {
-  const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
+  const keys = await allKeys();
   await removeRows(pageKeys(keys));
   replied.clear();
   for (const [key, job] of translations) if (!inFlight.has(job.src)) translations.delete(key);
@@ -517,16 +486,11 @@ browser.tabs.onUpdated.addListener((_id, info, tab) => {
 
 // Rows of an older CACHE_VERSION are never read again (each holds base64 patches) and `error:` rows describe pages long gone: drop both at start.
 // ponytail: current-version rows are kept forever (no size-based eviction); evict least-recently-read rows if storage use ever matters.
-// getKeys() (Firefox 143+) reads no values; before it, `get(null)` loads every row once.
 void (async () => {
-  await glossariesMoved; // the old ctx rows hold glossaries until they are merged into `gloss:` rows
-  const keys = browser.storage.local.getKeys ? await browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null));
+  const keys = await allKeys();
   const old = keys.filter((k) => { const m = /^(?:tl|ctx|story)(\d*):/.exec(k); return m ? m[1] !== String(CACHE_VERSION) : k.startsWith("error:"); });
   await removeRows(old);
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
-// The content script reads only the lettering font (own key `font`), never `settings` with its provider keys: settings saved before that carry it.
-void browser.storage.local.get(["settings", "font"]).then(({ settings, font }) => (font === undefined && settings ? browser.storage.local.set({ font: normalize(settings).font }) : undefined))
-  .catch((e) => console.warn("[translator] font migration failed:", e));
 
 browser.runtime.onMessage.addListener((msg: Msg, sender) => {
   if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels, msg.again === true);

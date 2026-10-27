@@ -1,6 +1,7 @@
 // Only explicit, same-chapter reader navigation; never guess page numbers or crawl a gallery.
 /** Opaque id of one page's pretranslation owner. `crypto.randomUUID` exists only in secure contexts, so it threw on plain-http reader sites; `getRandomValues` does not. */
 export const newOwner = (): string => crypto.getRandomValues(new Uint32Array(4)).join("-");
+// Not series(): there another chapter of the work is the same series, here it is another chapter (no next-page link into it), and `p` is a page number (pinned in reader.test.ts).
 function chapter(url: URL): string {
   const u = new URL(url);
   u.hash = "";

@@ -141,22 +141,14 @@ export const DEFAULTS: Settings = {
 /** Pages translated ahead of the reader (read by the content script, from its own storage key `ahead`): whole numbers 0..AHEAD_MAX, anything else is the default. */
 export const AHEAD_MAX = 10;
 export const aheadOf = (v: unknown): number => typeof v === "number" && !Number.isNaN(v) ? Math.min(AHEAD_MAX, Math.max(0, Math.round(v))) : DEFAULTS.ahead;
-type Stored = Partial<{ [K in keyof Settings]: unknown }> & { caps?: unknown; orKey?: unknown; clineKey?: unknown; translator?: unknown };
+type Stored = Partial<{ [K in keyof Settings]: unknown }>;
 const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback);
 
 /**
- * Saved settings → a complete Settings: fills gaps with DEFAULTS and migrates the pre-providers shape
- * ({orKey, clineKey, translator}) — ClinePass stays the default, OpenRouter becomes the fallback if it had a key — and a replaced
- * default model (see REV) to the current one.
+ * Saved settings → a complete Settings: fills gaps with DEFAULTS and moves a replaced default model (see REV) to the current one.
  */
 export function normalize(saved: unknown): Settings {
   const s = (saved && typeof saved === "object" ? saved : {}) as Stored;
-  if (!("providers" in s) && ("orKey" in s || "clineKey" in s || "translator" in s)) {
-    return normalize({
-      provider: "clinepass", fallback: text(s.orKey, "") !== "", caps: s.caps,
-      providers: { clinepass: { key: s.clineKey }, openrouter: { key: s.orKey } },
-    });
-  }
   const given = (s.providers && typeof s.providers === "object" ? s.providers : {}) as Record<string, Partial<ProviderConfig> | undefined>;
   const providers = Object.fromEntries(PROVIDER_IDS.map((id) => {
     const chosen = text(given[id]?.model, model(id)), since = REPLACED[id]?.[chosen];
@@ -171,9 +163,8 @@ export function normalize(saved: unknown): Settings {
     fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
     fallbackOrder: wholeOrder(s.fallbackOrder, provider),
     fallbackOff: PROVIDER_IDS.filter((id) => Array.isArray(s.fallbackOff) && s.fallbackOff.includes(id)),
-    // a saved font this build doesn't have (Wild Words in a public build) → the default. The old `caps` boolean: true was Wild Words
-    // ALL CAPS (Official look without it); false was just the old default, so it takes the new one
-    font: FONT_IDS.find((id) => id === s.font) ?? (s.caps === true ? (wildWords ? "wildwords" : "scanlation") : DEFAULTS.font),
+    // a saved font this build doesn't have (Wild Words in a public build) → the default
+    font: FONT_IDS.find((id) => id === s.font) ?? DEFAULTS.font,
     providers,
     ahead: aheadOf(s.ahead),
     editGlossary: s.editGlossary === true,

@@ -435,15 +435,6 @@ test("a page the reader moved past is cancelled before it starts, so the new pag
   await until(() => b.counts[9]?.provider === 1);
 });
 
-test("startup copies the lettering font of older settings to its own key (the one the content script reads), never over an existing one", async () => {
-  const old = background({ settings: { rev: 2, provider: "chatgpt", font: "boogaloo", providers: { chatgpt: { key: "secret" } } } });
-  await until(() => old.data.font === "boogaloo");
-  const kept = background({ settings: { rev: 2, font: "boogaloo" }, font: "comic" }), fresh = background();
-  for (let i = 0; i < 5; i++) await flush();
-  expect(kept.data.font).toBe("comic");
-  expect("font" in fresh.data).toBe(false);
-});
-
 const SERIES = "gloss:https://reader.test/g/123";
 type Row = { glossary: Record<string, string>; pinned: Record<string, string | null> };
 
@@ -467,22 +458,6 @@ test("the glossary lives in its own row: it survives another model and 'Clear tr
   expect(b.data[SERIES]).toBeUndefined();
   await b.translate(4);
   expect(b.glossSeen[4]).toEqual({});
-});
-
-test("first run: old ctx glossaries are merged into the series row before the old-version cleanup, keeping what is there and what was deleted, once", async () => {
-  const b = background({
-    "ctx1:tagA:https://reader.test/g/123": { previous: [], glossary: { A: "old", B: "older" } },
-    "ctx2:tagB:https://reader.test/g/123": { previous: [], glossary: { A: "newer" } },
-    [SERIES]: { glossary: { C: "mine" }, pinned: { C: "mine", B: null } },
-    "ctx3:tag:https://reader.test/other": { previous: [], glossary: { Z: "zed" } },
-  });
-  await until(() => b.data.glossMigrated === true);
-  expect(b.data[SERIES]).toEqual({ glossary: { A: "newer", C: "mine" }, pinned: { C: "mine", B: null } });
-  expect(b.data["gloss:https://reader.test/other"]).toEqual({ glossary: { Z: "zed" }, pinned: {} });
-  await until(() => !Object.keys(b.data).some((k) => /^ctx[123]:/.test(k))); // the old rows go only after the merge
-  const again = background({ glossMigrated: true, "ctx1:tagA:https://reader.test/g/123": { previous: [], glossary: { A: "stale" } } });
-  await flush(); await flush();
-  expect(again.data[SERIES]).toBeUndefined(); // already migrated: a cleared glossary does not come back
 });
 
 test("glossary editing: checked in the background, the series comes from the tab, edits are pinned and the model cannot undo them", async () => {

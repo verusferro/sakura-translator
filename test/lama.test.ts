@@ -3,8 +3,9 @@ import { clean } from "../src/clean";
 import { inpaint, LAMA_MIN, segMask, seeThrough, wantsLama, type Inpainter, type Route } from "../src/inpaint";
 import type { SegFn } from "../src/seg";
 import { createPool, type PoolHost } from "../src/pool";
-import { createEraseStatus, ensureModel } from "../src/erase-status";
-import type { Store } from "../src/models";
+import { createEraseStatus, ensureModel, throttled } from "../src/erase-status";
+import type { ModelFile, Store } from "../src/models";
+import type { MangaStatus } from "../src/manga-ocr";
 import { extractSeg } from "../src/seg";
 import { unfix } from "../src/lama";
 import type { Box, Mask } from "../src/pixels";
@@ -311,13 +312,13 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
   const written: unknown[] = [], status = createEraseStatus((v) => written.push(structuredClone(v)), () => (clock += 100)); // 100 ms per call: progress is throttled to every 3rd
   try {
     globalThis.fetch = asFetch(async () => chunks(bytes));
-    await ensureModel(f, status.lama, store);
+    await ensureModel([f], status.lama, store);
     expect(written.map((w) => (w as { state: string }).state)).toEqual(["downloading", "ready"]);
     expect(written[0]).toEqual({ state: "downloading", done: 750, total: 1000 }); // the 250 and 500 ticks fell inside the 250 ms window
     // already stored (a restart): ready at once, no download
     written.length = 0;
     globalThis.fetch = asFetch(async () => { throw new Error("must not download"); });
-    await ensureModel(f, status.lama, store);
+    await ensureModel([f], status.lama, store);
     expect(written).toEqual([{ state: "ready" }]);
     // the text-mask model is its own line next to LaMa's state
     written.length = 0;
@@ -327,14 +328,66 @@ test("the erase status goes downloading, ready, then the text-mask line on its o
     // a failed (wrong hash) download: error, nothing stored, rejects
     kv.clear(); written.length = 0; clock += 10_000;
     globalThis.fetch = asFetch(async () => chunks(new Uint8Array(1000).fill(4)));
-    await expect(ensureModel(f, status.lama, store)).rejects.toThrow(/sha256/);
+    await expect(ensureModel([f], status.lama, store)).rejects.toThrow(/sha256/);
     expect(written.at(-1)).toEqual({ state: "error", error: expect.stringContaining("sha256"), text: { state: "ready" } });
     expect(kv.size).toBe(0);
     // the next start retries and succeeds
     written.length = 0; clock += 10_000;
     globalThis.fetch = asFetch(async () => chunks(bytes));
-    await ensureModel(f, status.lama, store);
+    await ensureModel([f], status.lama, store);
     expect(written.at(-1)).toEqual({ state: "ready", text: { state: "ready" } });
     expect(kv.size).toBe(1);
   } finally { globalThis.fetch = real; }
+});
+
+test("ensureModel over several files: one progress total, a failed file keeps the verified ones, a stored set needs no fetch; the writer throttles progress only", async () => {
+  const hash = async (b: Uint8Array<ArrayBuffer>) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", b)), (x) => x.toString(16).padStart(2, "0")).join("");
+  const bodies = [Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5, 6, 7])];
+  const files: ModelFile[] = await Promise.all(bodies.map(async (b, i) => ({ name: `f${i}`, url: `https://models.test/f${i}`, size: b.length, sha256: await hash(b) })));
+  const kv = new Map<string, Uint8Array>(), store: Store = { has: async (k) => kv.has(k), get: async (k) => kv.get(k), put: async (k, v) => void kv.set(k, v) };
+  const real = globalThis.fetch;
+  let fetches = 0, bad = true;
+  try {
+    globalThis.fetch = asFetch(async (url: string) => { fetches++; const i = url.endsWith("f0") ? 0 : 1; return new Response(i === 1 && bad ? Uint8Array.from([9, 9, 9, 9]) : bodies[i]!); });
+    const seen: MangaStatus[] = [];
+    await expect(ensureModel(files, (s) => seen.push(s), store)).rejects.toThrow(/sha256/); // the second file fails its hash
+    expect(seen.map((s) => s.state)).toEqual(["downloading", "downloading", "error"]);
+    expect(seen[1]).toEqual({ state: "downloading", done: 7, total: 7 }); // progress runs over both files: 3 + 4
+    expect(kv.size).toBe(1);
+    bad = false; seen.length = 0;
+    await ensureModel(files, (s) => seen.push(s), store);
+    expect(seen.at(-1)).toEqual({ state: "ready" });
+    expect(kv.size).toBe(2);
+    expect(fetches).toBe(3); // the stored first file was not fetched again
+    seen.length = 0;
+    await ensureModel(files, (s) => seen.push(s), store);
+    expect(seen).toEqual([{ state: "ready" }]);
+    expect(fetches).toBe(3);
+  } finally { globalThis.fetch = real; }
+  let clock = 0;
+  const out: string[] = [], write = throttled((s) => out.push(s.state), () => (clock += 100));
+  write({ state: "downloading", done: 1, total: 9 }); write({ state: "downloading", done: 2, total: 9 }); write({ state: "downloading", done: 3, total: 9 }); write({ state: "ready" });
+  expect(out).toEqual(["downloading", "ready"]); // the first two progress lines fall inside 250 ms of the start, state changes always pass
+});
+
+test("a model pool (one worker, idle close, deadline) answers a hung job with a rejection, then reloads the model and boots a new worker", async () => {
+  const made: { terminated: boolean; posted: unknown[]; onmessage?: (e: { data: unknown }) => void }[] = [];
+  const host: PoolHost = {
+    worker: () => { const w = { terminated: false, posted: [] as unknown[], onmessage: undefined as ((e: { data: unknown }) => void) | undefined, postMessage(m: unknown) { w.posted.push(m); }, terminate() { w.terminated = true; } }; made.push(w); return w as unknown as Worker; },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  let loads = 0;
+  const p = createPool(host, "l.js", async () => { loads++; return new ArrayBuffer(8); }, 1, async () => ({}), 0, 60_000, 30);
+  const hung = p.run({ job: 1 }, []).then(() => "ran", (e: Error) => e.message);
+  expect(await hung).toMatch(/l\.js: no answer in 0\.03 s/);
+  expect(made[0]!.terminated).toBe(true);
+  const next = p.run<{ id: number }>({ job: 2 }, []);
+  while ((made[1]?.posted.length ?? 0) < 2) await Promise.resolve(); // boot message, then the job
+  expect(made.length).toBe(2);
+  expect(loads).toBe(2); // the idle pool moved the first bytes to its worker: the replacement reads the model again
+  const job = made[1]!.posted.at(-1) as { id: number };
+  made[1]!.onmessage!({ data: { id: job.id } });
+  expect((await next).id).toBe(job.id);
+  p.stop();
 });
