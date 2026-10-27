@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { clean } from "../src/clean";
+import { clean } from "./erase";
 import { inpaint, LAMA_MIN, segMask, seeThrough, wantsLama, type Inpainter, type Route } from "../src/inpaint";
 import type { SegFn } from "../src/seg";
 import { createPool, type PoolHost } from "../src/pool";

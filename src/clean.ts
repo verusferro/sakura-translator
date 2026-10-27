@@ -2,7 +2,7 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter, type Route } from "./inpaint";
-import { artMask, bounds, bubbleInterior, dilate, exclude, flatCaption, glyphMask, haloedGlyphs, inkOf, maskRing, outlinedLetters, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb } from "./pixels";
+import { artMask, bounds, bubbleInterior, components, count, dilate, exclude, FLAT_SURROUND, flatCaption, glyphMask, haloedGlyphs, HALO, inkOf, luma, maskRing, outlinedLetters, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
@@ -27,16 +27,11 @@ export type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [M
  * which bleeds the hidden 253s under a patch edge into the visible pixels beside it as a faint outline of its rectangle. */
 const SEAM = 2;
 /**
- * Share of the ring just outside a text box within 40 levels of its median colour from which that surface counts as flat (`ringStats`).
- * Separates a text box on a flat surface (a bubble, a flat panel: the lettering is traced against its real surface colour, so the trace
- * holds lettering and its decoration only, a partial share of the box is just bold lettering, see `seeThrough`) from one on art, where the
- * trace may hold scraps of art (the faces-and-outline retry below) or the box between glyphs. Inherited (it was the literal 0.8 of that
- * retry), not tuned. Units sent to LaMa from a detected bubble (interior not validated, mask 3000+ px): bench pages ja-fix 22 0.08,
- * zh-b1 13 0.68, korean 116 p2 0.70 (art), and 0.81 to 1.00 for es-strip es-120/121 and korean 116 p1 (the glowing-lettering ghosts: 0.87 to 0.99);
- * held-out (es-112 p1 0.28, es-119 p1 0.78 and 0.81+, es-118, stop-smoking): nearest fail 0.78, nearest pass 0.81, both within 3% of the cut-off.
- * No see-through caption page is in the fixtures, so the art side is only the three bench units above.
+ * How far (px) a bubble's outline reaches in from its detector box, antialiasing included. Ink within it of a bubble fill is the outline's
+ * own fringe (`fringe`, `unfleck`), and nothing is erased in a rejected bubble within it of the box (`band`, the halo's region), so
+ * dilating the lettering never eats into the outline. It was three separate 3s. Not measured separately: the suite never ran with another value.
  */
-const FLAT_SURROUND = 0.8;
+const EDGE = 3;
 
 /** Lossless patch pixels: opaque on what was painted and a SEAM-px copy of the page around it; the rest of the box (the
  * corners of a bubble's rectangular bounds) stays transparent. */
@@ -63,26 +58,26 @@ export function patchPixels(img: Page, box: Box, masks: Mask[]): { data: Uint8Cl
 /**
  * `s` plus the faint halo of its lettering on a flat surface `bg`: pixels inside `box` that are slightly off the surface
  * (every channel within `tol`, at least one by 1: JPEG ringing) and chained to `s` through gaps of up to 3 px. Dark
- * strokes (the outline) are further off and never join. Unchanged unless the pixels of `box` away from the lettering are 90% flat.
+ * strokes (the outline) are further off and never join. Unchanged unless the pixels of `box` away from the lettering (beyond `HALO`
+ * px of it) are 90% flat (within 12 levels of `bg`). Phase 3 measured the 48 suite calls (rounded to 0.02): the flat share is 0.90 to
+ * 1.00 on 32 (nearest pass 0.90) and 0.08 to 0.86 on 16 (nearest fail 0.86, 4% under the cut-off): a thin margin, unresolved (tuned
+ * on es-120 p1 in 0.3.5, no held-out of its own); the 30 and 12 were not varied.
  */
 export function haloMask(px: Page["data"], w: number, s: Mask, bg: Rgb, box: Box, tol = 30): Mask {
   const x1 = Math.max(s.x, box.x1), y1 = Math.max(s.y, box.y1), x2 = Math.min(s.x + s.w, box.x2), y2 = Math.min(s.y + s.h, box.y2);
   const off = (x: number, y: number) => { const i = (y * w + x) * 4; return Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])); };
-  const near = dilate(s, 8).m;
+  const near = dilate(s, HALO).m;
   let away = 0, flat = 0;
   for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) if (!near[(y - s.y) * s.w + x - s.x]) { away++; if (off(x, y) <= 12) flat++; }
   if (!away || flat < away * 0.9) return s;
-  const m = s.m.slice(), stack: number[] = [];
-  for (let p = 0; p < m.length; p++) if (m[p]) stack.push(p);
-  while (stack.length) {
-    const p = stack.pop()!, px0 = p % s.w, py0 = (p - px0) / s.w;
-    for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
-      const x = s.x + px0 + dx, y = s.y + py0 + dy, q = (y - s.y) * s.w + x - s.x;
-      if (x < x1 || x >= x2 || y < y1 || y >= y2 || m[q]) continue;
-      const o = off(x, y);
-      if (o >= 1 && o <= tol) { m[q] = 1; stack.push(q); }
-    }
+  const cand = new Uint8Array(s.m.length);
+  for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) {
+    const q = (y - s.y) * s.w + x - s.x, o = off(x, y);
+    if (!s.m[q] && o >= 1 && o <= tol) cand[q] = 1;
   }
+  // the chains of such pixels (gaps up to 3 px) that start at the lettering
+  const m = s.m.slice();
+  for (const comp of components(s.m.map((v, q) => v | cand[q]!), s.w, s.h, 3).comps) if (comp.some((q) => s.m[q])) for (const q of comp) m[q] = 1;
   return { ...s, m };
 }
 
@@ -104,18 +99,8 @@ const fringe = (a: Mask, b: Mask, r: number): Mask => {
  * (no 3×3 block of set pixels) and lie further than `r` px from every set pixel of `anchor` lose their pixels of `a`.
  */
 const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
-  const near = dilate(anchor, r), seen = new Uint8Array(whole.m.length), m = a.m.slice();
-  for (let p0 = 0; p0 < whole.m.length; p0++) {
-    if (!whole.m[p0] || seen[p0]) continue;
-    const piece = [p0];
-    seen[p0] = 1;
-    for (let i = 0; i < piece.length; i++) {
-      const x = piece[i]! % whole.w, y = (piece[i]! - x) / whole.w;
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const q = (y + dy) * whole.w + x + dx;
-        if (x + dx >= 0 && x + dx < whole.w && y + dy >= 0 && y + dy < whole.h && whole.m[q] && !seen[q]) { seen[q] = 1; piece.push(q); }
-      }
-    }
+  const near = dilate(anchor, r), m = a.m.slice();
+  for (const piece of components(whole.m, whole.w, whole.h, 1).comps) {
     const solid = piece.some((q) => {
       const x = q % whole.w, y = (q - x) / whole.w;
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (x + dx < 0 || x + dx >= whole.w || y + dy < 0 || y + dy >= whole.h || !whole.m[q + dy * whole.w + dx]) return false;
@@ -125,6 +110,38 @@ const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
   }
   return { ...a, m };
 };
+/**
+ * The lettering of `text` (`padded`: its box grown for tracing) as a mask, traced against the surface `bg`; null if there is none.
+ * `interior`: the bubble's flat interior was validated (the plain trace is exact there); `inBubble`: the unit lies in a detected
+ * bubble; `flat`: the ring just outside `text` is flat (`ringStats`).
+ */
+function traceLettering(data: Page["data"], W: number, H: number, text: Box, padded: Box, bg: Rgb, ignore: Box[], flat: number, interior: boolean, inBubble: boolean): Traced | null {
+  // Lettering is traced against the surface colour. In a rejected bubble, ink attached to its outline/panel is dropped
+  // by that trace (connected to the outside), so local-contrast pixels right beside the traced glyphs are added; local
+  // contrast alone would take the outline and the art around it for lettering.
+  let g = glyphMask(data, W, H, padded, bg, ignore);
+  if (!interior) g = haloedGlyphs(data, W, H, padded, bg, ignore, g);
+  // Faces in a thick contrasting outline over busy art trace as scraps of art against any one surface (a handful of dark
+  // pixels in a column of white letters): when the faces-and-outline trace finds far more, it is the lettering.
+  if (!interior && flat < FLAT_SURROUND) {
+    const outlined = outlinedLetters(data, W, H, padded, ignore), pixels = (t: { mask: Mask } | null) => (t ? count(t.mask.m) : 0);
+    if (outlined && pixels(outlined) > 2 * pixels(g)) g = outlined;
+  }
+  // Local contrast (`artMask`), where there is no validated interior: in a bubble it adds the ink attached to the outline that the
+  // trace dropped (within 4 px of the traced glyphs); with no trace at all it is the mask itself, if it takes under 45% of the text
+  // box (more is art, not lettering).
+  const local = !interior && (inBubble || !g) ? artMask(data, W, H, text, bg, ignore) : null;
+  if (g && local) {
+    const near = dilate(g.mask, 4), m = g.mask.m.slice();
+    for (let p = 0; p < local.mask.m.length; p++) {
+      if (!local.mask.m[p]) continue;
+      const x = local.mask.x + (p % local.mask.w) - g.mask.x, y = local.mask.y + Math.floor(p / local.mask.w) - g.mask.y;
+      if (x >= 0 && y >= 0 && x < g.mask.w && y < g.mask.h && near.m[y * g.mask.w + x]) m[y * g.mask.w + x] = 1;
+    }
+    g = { ...g, mask: { ...g.mask, m } };
+  } else if (!g && local && count(local.mask.m) < 0.45 * (text.x2 - text.x1) * (text.y2 - text.y1)) g = local;
+  return g;
+}
 /**
  * Erases lettering from `img` in place, a job at a time. `plan` analyses a job on the page as it is now, so plan every
  * job that may be painted before painting the first (neighbouring bubbles overlap); `paint` paints plans (fills and
@@ -145,30 +162,8 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
     if (interior) interior.mask = exclude(interior.mask, ignore); // watermark stamps inside a bubble are never painted
     const surround = ringStats(data, W, H, text, ignore);
     const bg = interior?.color ?? surround.bg;
-    // Lettering is traced against the surface colour. In a rejected bubble, ink attached to its outline/panel is dropped
-    // by that trace (connected to the outside), so local-contrast pixels right beside the traced glyphs are added; local
-    // contrast alone would take the outline and the art around it for lettering.
-    let g = glyphMask(data, W, H, padded, bg, ignore);
-    if (!interior) g = haloedGlyphs(data, W, H, padded, bg, ignore, g);
-    // Faces in a thick contrasting outline over busy art trace as scraps of art against any one surface (a handful of dark
-    // pixels in a column of white letters): when the faces-and-outline trace finds far more, it is the lettering.
-    if (!interior && surround.flat < FLAT_SURROUND) {
-      const outlined = outlinedLetters(data, W, H, padded, ignore), pixels = (t: { mask: Mask } | null) => t?.mask.m.reduce((a, v) => a + v, 0) ?? 0;
-      if (outlined && pixels(outlined) > 2 * pixels(g)) g = outlined;
-    }
-    if (bubble && !interior) {
-      const local = artMask(data, W, H, text, bg, ignore);
-      if (g && local) {
-        const near = dilate(g.mask, 4), m = g.mask.m.slice();
-        for (let p = 0; p < local.mask.m.length; p++) {
-          if (!local.mask.m[p]) continue;
-          const x = local.mask.x + (p % local.mask.w) - g.mask.x, y = local.mask.y + Math.floor(p / local.mask.w) - g.mask.y;
-          if (x >= 0 && y >= 0 && x < g.mask.w && y < g.mask.h && near.m[y * g.mask.w + x]) m[y * g.mask.w + x] = 1;
-        }
-        g = { ...g, mask: { ...g.mask, m } };
-      } else if (!g && local && local.mask.m.reduce((a, v) => a + v, 0) < 0.45 * (text.x2 - text.x1) * (text.y2 - text.y1)) g = local;
-    } else if (!g && !interior) g = artMask(data, W, H, text, bg, ignore);
-    const light = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 > 128;
+    const g = traceLettering(data, W, H, text, padded, bg, ignore, surround.flat, !!interior, !!bubble);
+    const light = luma(...bg) > 128;
     const out: Cleaned = { box: padded, erased: false, bg, fg: g?.ink ?? inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]), glyphH: g?.lineH };
     if (job.free) out.area = flatCaption(data, W, H, text) ?? undefined;
     if (g) {
@@ -202,7 +197,7 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
           const x = g!.mask.x + (p % g!.mask.w) - interior.mask.x, y = g!.mask.y + ((p / g!.mask.w) | 0) - interior.mask.y;
           return v && x >= 0 && y >= 0 && x < interior.mask.w && y < interior.mask.h && interior.mask.m[y * interior.mask.w + x] ? 1 : 0;
         }) };
-        rest = unfleck(fringe(rest, interior.mask, 3), g!.mask, inside, 3);
+        rest = unfleck(fringe(rest, interior.mask, EDGE), g!.mask, inside, EDGE);
       }
     }
     if (rest && rest.m.reduce((a, v) => a + v, 0) >= (interior ? 8 : 1)) {
@@ -212,7 +207,7 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
       const banded = bubble && !interior
         ? { ...raw, m: raw.m.map((v, p) => {
           const x = raw.x + p % raw.w, y = raw.y + Math.floor(p / raw.w);
-          return v && x >= bubble.x1 + 3 && x < bubble.x2 - 3 && y >= bubble.y1 + 3 && y < bubble.y2 - 3 ? 1 : 0;
+          return v && x >= bubble.x1 + EDGE && x < bubble.x2 - EDGE && y >= bubble.y1 + EDGE && y < bubble.y2 - EDGE ? 1 : 0;
         }) }
         : raw;
       // furigana beside the lettering: a ruby's halo is thinner than the trace's bridging, so the trace dropped it with
@@ -220,7 +215,7 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
       const ruby = !interior && g && job.ruby?.length ? rubyInk(data, W, H, job.ruby, bg, g.base ?? g.ink, ignore) : null;
       const mask = ruby ? unite(banded, ruby) : banded;
       // faint halo/JPEG ringing of the lettering, on a flat surface only, bounded to the text's own region (+12 px)
-      const widened = bubble && !interior ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + 3), y1: Math.max(text.y1 - 12, bubble.y1 + 3), x2: Math.min(text.x2 + 12, bubble.x2 - 3), y2: Math.min(text.y2 + 12, bubble.y2 - 3) }) : mask;
+      const widened = bubble && !interior ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + EDGE), y1: Math.max(text.y1 - 12, bubble.y1 + EDGE), x2: Math.min(text.x2 + 12, bubble.x2 - EDGE), y2: Math.min(text.y2 + 12, bubble.y2 - EDGE) }) : mask;
       const grown = widened === mask ? mask : exclude(widened, ignore);
       const ring = maskRing(data, W, grown, ignore);
       // The halo is on a flat surface by construction, so it takes a plain fill even where the lettering itself needs a
@@ -287,11 +282,4 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
     }
   };
   return { plan, paint: paintAll, finish };
-}
-
-/** Erase `jobs` from `img` in place, all at once (see `cleaner`). */
-export async function clean(img: Page, jobs: Job[], opts: Parameters<typeof cleaner>[1]): Promise<{ cleaned: Cleaned[]; finished: Promise<boolean[]> }> {
-  const c = cleaner(img, opts), plans = jobs.map(c.plan);
-  c.paint(plans);
-  return { cleaned: plans.map((p) => p.out), finished: c.finish(plans) };
 }

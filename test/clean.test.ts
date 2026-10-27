@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { bubbleInterior, flatCaption, glyphMask, interiorSpans, layoutRoom, maskRing, paint, paintPlane, roomSpans, rubyInk, smoothSurface } from "../src/pixels";
 import type { Box, Mask } from "../src/pixels";
 import { inpaint } from "../src/inpaint";
-import { clean, cleaner, haloMask, patchPixels } from "../src/clean";
+import { cleaner, haloMask, patchPixels } from "../src/clean";
+import { clean } from "./erase";
 
 test("patch cutouts copy painted pixels plus a 2 px seam, and leave the corners of their box and distant pixels transparent", () => {
   const img = { width: 24, height: 24, data: Uint8ClampedArray.from({ length: 24 * 24 * 4 }, (_, i) => i % 256) };

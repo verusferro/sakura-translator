@@ -1,4 +1,4 @@
-import type { Mask, Rgb } from "./pixels";
+import { components, delta, distance, exterior, median, type Mask, type Rgb } from "./pixels";
 
 /** Width and radius are source-image pixels. Glow radius is 2σ; strength is extrapolated radial
  * RGB opacity (0–1), an approximation rather than an exact CSS blur/convolution fit. `em`: the source glyph size in
@@ -10,77 +10,21 @@ export type LetterStyle = {
   glow?: { color: Rgb; radius: number; strength: number };
   em?: number;
 };
-const delta = (a: Rgb, b: Rgb) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-const median = (a: number[]) => a.sort((a, b) => a - b)[a.length >> 1] ?? 0;
 type Channels = [number[], number[], number[]];
 const channels = (): Channels => [[], [], []];
 const color = (a: Channels): Rgb => [median(a[0]), median(a[1]), median(a[2])];
 
-/** Two-pass chamfer distance; subpixel precision beyond this is not supported by compressed lettering. */
-export function distance(m: Uint8Array, w: number, h: number, value: number) {
-  const d = Float32Array.from(m, (v) => v === value ? 0 : 1e6);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const p = y * w + x;
-    if (x) d[p] = Math.min(d[p]!, d[p - 1]! + 1);
-    if (y) d[p] = Math.min(d[p]!, d[p - w]! + 1, x ? d[p - w - 1]! + Math.SQRT2 : 1e6, x + 1 < w ? d[p - w + 1]! + Math.SQRT2 : 1e6);
-  }
-  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
-    const p = y * w + x;
-    if (x + 1 < w) d[p] = Math.min(d[p]!, d[p + 1]! + 1);
-    if (y + 1 < h) d[p] = Math.min(d[p]!, d[p + w]! + 1, x ? d[p + w - 1]! + Math.SQRT2 : 1e6, x + 1 < w ? d[p + w + 1]! + Math.SQRT2 : 1e6);
-  }
-  return d;
-}
-
-/** Flooding the edge rather than counting mask holes also works with artMask's already-filled counters. */
-function exterior(wall: Uint8Array, w: number, h: number) {
-  const seen = new Uint8Array(wall.length), stack = new Int32Array(wall.length);
-  let n = 0;
-  const add = (p: number) => { if (!wall[p] && !seen[p]) { seen[p] = 1; stack[n++] = p; } };
-  for (let x = 0; x < w; x++) { add(x); add((h - 1) * w + x); }
-  for (let y = 0; y < h; y++) { add(y * w); add(y * w + w - 1); }
-  while (n) {
-    const p = stack[--n]!, x = p % w;
-    if (x) add(p - 1);
-    if (x + 1 < w) add(p + 1);
-    if (p >= w) add(p - w);
-    if (p + w < wall.length) add(p + w);
-  }
-  return seen;
-}
-
-/** Connected pieces of `on` as labels (1…n) and their areas; `eight`: diagonal neighbours join. */
-function pieces(on: Uint8Array, w: number, h: number, eight: boolean) {
-  const label = new Int32Array(on.length), areas = [0], stack: number[] = [];
-  for (let p0 = 0; p0 < on.length; p0++) {
-    if (!on[p0] || label[p0]) continue;
-    const id = areas.length;
-    let n = 0;
-    label[p0] = id; stack.push(p0);
-    while (stack.length) {
-      const p = stack.pop()!, x = p % w, y = (p - x) / w;
-      n++;
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const nx = x + dx, ny = y + dy, q = ny * w + nx;
-        if ((dx || dy) && (eight || !dx || !dy) && nx >= 0 && nx < w && ny >= 0 && ny < h && on[q] && !label[q]) { label[q] = id; stack.push(q); }
-      }
-    }
-    areas.push(n);
-  }
-  return { label, areas };
-}
-
 /** Share of `m`'s area in glyph pieces (8-connected) that enclose a hole of `inside` of at least 24 px. */
 function hollow(m: Uint8Array, inside: Uint8Array, w: number, h: number) {
-  const glyphs = pieces(m, w, h, true), holes = pieces(inside, w, h, false), held = new Set<number>(), seen = new Set<number>();
+  const glyphs = components(m, w, h, 1), holes = components(inside, w, h, 1, true), held = new Set<number>(), seen = new Set<number>();
   for (let p = 0; p < m.length; p++) {
     const hole = holes.label[p]!;
-    if (!hole || seen.has(hole) || holes.areas[hole]! < 24) continue;
+    if (!hole || seen.has(hole) || holes.comps[hole - 1]!.length < 24) continue;
     const x = p % w, next = [x ? p - 1 : -1, x + 1 < w ? p + 1 : -1, p >= w ? p - w : -1, p + w < m.length ? p + w : -1].find((q) => q >= 0 && m[q]);
     if (next !== undefined) { held.add(glyphs.label[next]!); seen.add(hole); }
   }
   let all = 0, hollowArea = 0;
-  for (const [id, area] of glyphs.areas.entries()) if (id) { all += area; if (held.has(id)) hollowArea += area; }
+  for (const [id, comp] of glyphs.comps.entries()) { all += comp.length; if (held.has(id + 1)) hollowArea += comp.length; }
   return hollowArea / Math.max(1, all);
 }
 
@@ -105,7 +49,6 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   const wall = new Uint8Array(m.length), tolerance = Math.max(30, Math.min(60, contrast * 0.4));
   let wallCount = 0;
   for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, ink) <= tolerance) { wall[p] = 1; wallCount++; }
-  if (wallCount < 20) return undefined;
   const inferOutline = (band: Rgb, kind: "ink" | "band" | "mask"): LetterStyle | undefined => {
     const bandWall = kind === "ink" ? wall : new Uint8Array(m.length);
     let count = kind === "ink" ? wallCount : 0;
@@ -215,7 +158,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
       tested++;
       if (Math.hypot(px[i]! - far[0] - predicted * vector[0]!, px[i + 1]! - far[1] - predicted * vector[1]!, px[i + 2]! - far[2] - predicted * vector[2]!) < 32) coherent++;
     }
-    if (sigma >= 1.8 && sigma <= glyphH * 0.3 && strength >= 0.12 && strength <= 1 && residual < 0.06 && tested >= 40 && coherent / tested > 0.6) {
+    if (strength >= 0.12 && strength <= 1 && residual < 0.06 && tested >= 40 && coherent / tested > 0.6) {
       result.fill = fill;
       result.glow = { color: fill, radius: Math.round(sigma * 20) / 10, strength: Math.round(strength * 100) / 100 };
       // A pale ring between an opaque coloured core and its halo is an outline, not antialiasing:
@@ -240,7 +183,9 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
  */
 export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
   const style = measure(px, W, mask, bg, ink, glyphH) ?? haloStyle(px, W, mask, bg, ink);
-  // an outlined face was read from what the outline encloses; any other face is the lettering's own core
+  // an outlined face was read from what the outline encloses; any other face is the lettering's own core. Only `fill` changes: a glow
+  // keeps the colour its fit was validated against (`measure`'s own fill: the halo's pixels lie on that colour's line to the
+  // surface), so `coreFace` replacing `fill` but not `glow.color` is intended.
   const face = style?.outline ? undefined : coreFace(px, W, mask, bg, ink);
   return style && face ? { ...style, fill: face.fill } : style ?? face;
 }
@@ -270,7 +215,6 @@ function coreFace(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg:
 
 function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, face: Rgb): LetterStyle | undefined {
   const { x, y, w, h, m } = mask;
-  if (w < 3 || h < 3 || m.length !== w * h) return undefined;
   const depth = distance(m, w, h, 0);
   let deepest = 0;
   for (let p = 0; p < m.length; p++) if (m[p]) deepest = Math.max(deepest, depth[p]!);
@@ -288,7 +232,7 @@ function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg
   const band = color(rim);
   // the face is the caller's; the outline is a rim lighter or darker than both it and the surface
   const v = bg.map((c, i) => c - face[i]!), r = band.map((c, i) => c - face[i]!), norm = v.reduce((s, c) => s + c * c, 0);
-  if (!norm || delta(band, face) < 120) return undefined;
+  if (!norm) return undefined;
   const alpha = r.reduce((s, c, i) => s + c * v[i]!, 0) / norm, off = Math.hypot(...r.map((c, i) => c - alpha * v[i]!));
   if (alpha < 1.15 && off < 40) return undefined; // between the face and the surface: antialiasing, not a halo
   let near = 0;

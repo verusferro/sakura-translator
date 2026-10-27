@@ -41,7 +41,10 @@ export type Route = { text: Box; free: boolean; interior: boolean; flat: boolean
  * is lettering over art with a mask of 3680 px or more, and every case where LaMa regrows faint ink (thin glyphs on a
  * white bubble: p4 1295 px, p17 two units of ~1700-2050, p68 1163, p36 78) is below it.
  * ponytail: a hard line tuned on the 46 bake-off cases (p13-1 at 3680 is the smallest AOT failure, p17's 2050 the largest regrowth:
- * little margin); when more cases show up, fit a rule on mask density and the ring's flatness too, or run LaMa and AOT and keep the cleaner result. */
+ * little margin); when more cases show up, fit a rule on mask density and the ring's flatness too, or run LaMa and AOT and keep the cleaner result.
+ * Phase 3 measured the 50-page suite: of the 45 masks that reached the router, the 39 without a validated interior are 4500 px or more
+ * (smallest 4500, ja-b1 p104, a free unit) and the 6 under 3000 are interior specks of 0-1000 px that never go to LaMa, so no suite
+ * unit lies within a factor of 4 of the cut-off: the suite neither supports nor challenges it, only the bake-off cases do. */
 export const LAMA_MIN = 3000;
 /** LaMa is for lettering over art: a unit whose bubble interior was not validated (free text, or a bubble over art) with a
  * large mask. Bubble fills (`interior`) leave only outline specks and stay with AOT, as does every small mask. */
@@ -57,12 +60,18 @@ const size = (m: Mask) => m.m.reduce((a, v) => a + v, 0);
  * trim its outline and glow off the mask, and LaMa regrows the lettering from what is left.
  * ponytail: the 0.4–0.9 band is tuned on three units of one page (senmanga p1: 0.57–0.77; SFX bubbles 1.0+); with more see-through
  * pages, replace it by a measured texture test of the box (art visible through it) or let the glyph mask decide per unit.
+ * Phase 3 measured the suite: of the 39 LaMa-bound units 12 are free text, 23 sit on a flat surround (es-strip es-120/121, korean-116
+ * p1/p3, shares 0.45-0.85: all would be inside the band without the `flat` gate) and 4 are neither: ja-fix p22 0.65, zh-b1 p13
+ * 0.45 and korean-116 p2 0.65 are in the band, ja-b1 p104 0.9 (rounded to 0.05) sits on its upper cut-off, within 3% of it.
  */
 export const seeThrough = (r: Route, n: number) => {
   const share = n / ((r.text.x2 - r.text.x1) * (r.text.y2 - r.text.y1));
   return !r.free && !r.flat && share >= 0.4 && share < 0.9;
 };
-/** The glyph mask must cover at least this share of the pixel mask, else the segmentation missed lettering and the pixel mask is kept. */
+/** The glyph mask must cover at least this share of the pixel mask, else the segmentation missed lettering and the pixel mask is kept.
+ * Three units were segmented in the suite (ja-fix p22, zh-b1 p13, korean-116 p2): the glyph mask covered 0.80, 0.95 and 1.0 of the
+ * pixel mask, so the cut-off has a pass 2.7 times above it and no fail on any fixture (nothing fell back); it guards a segmentation that
+ * returns almost nothing, which would leave the lettering unerased. Tuned on none (inherited). */
 const SEG_SHARE = 0.3;
 
 /**
