@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import type { Msg, TranslateReply } from "../src/ext";
-import { isPinned, type Pins } from "../src/glossary";
+import { mergeGlossary, type Pins } from "../src/glossary";
 
 let code: string;
 beforeAll(async () => {
@@ -40,7 +40,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
         count.provider++; previous[id] = ctx.previous;
         await wait("provider", id);
         if (failures.delete(id)) throw new Error("controlled provider failure");
-        for (const [term, english] of Object.entries(glossaryAdds[id] ?? {})) if (!isPinned(ctx.pinned, term)) ctx.glossary[term] = english; // the pipeline's own rule
+        mergeGlossary(ctx, glossaryAdds[id] ?? {}); // the pipeline's own rule
         glossSeen[id] = { ...ctx.glossary };
         return [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.chatgpt.model, pending: true }];
       },

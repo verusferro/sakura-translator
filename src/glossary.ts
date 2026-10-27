@@ -15,9 +15,11 @@ export const isGlossaryKey = (key: string) => key.startsWith("gloss:");
 
 export const isPinned = (pinned: Pins | undefined, term: string) => !!pinned && Object.hasOwn(pinned, term);
 
-/** Model-written entries into `target`, except the terms the user pinned or deleted. */
-export function mergeGlossary(target: { glossary: Record<string, string>; pinned?: Pins }, add: Record<string, string>) {
-  for (const [term, english] of Object.entries(add)) if (!isPinned(target.pinned, term)) target.glossary[term] = english;
+/** The one way model-written entries reach a glossary: into `target`, except the terms the user pinned or deleted and the ones `admit`
+ * (default: all) refuses. pipeline.ts admits a new name only when it is a key already or written twice (`attested`); the stored
+ * story of another page (background.ts) was vetted when it was made and is merged whole. */
+export function mergeGlossary(target: { glossary: Record<string, string>; pinned?: Pins }, add: Record<string, string>, admit: (term: string) => boolean = () => true) {
+  for (const [term, english] of Object.entries(add)) if (!isPinned(target.pinned, term) && admit(term)) target.glossary[term] = english;
 }
 
 /** The spelling of a glossary value ("Gongi; female; called unnie by Mina" → "Gongi"): what appears in the English text. */
