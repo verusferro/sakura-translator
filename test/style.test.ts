@@ -190,3 +190,53 @@ test("solid black glyphs with light halos and grey counters never become a white
   expect(style?.outline).toBeUndefined();
   expect(style?.fill ?? [10, 10, 10]).toEqual([10, 10, 10]);
 });
+
+// Guards that never fired on the 50-page suite, each kept for an off-suite case (see the doc comment on the guard).
+test("a frame of another colour round a face outside the mask is no outline when the mask holds none of the ink colour", () => {
+  const bg: Rgb = [40, 40, 40], f = image(bg), blue: Rgb = [20, 40, 230];
+  // a 3 px blue frame round a white face; the mask is the frame only and the caller's ink is the white face
+  for (let y = 30; y < 70; y++) for (let x = 60; x < 100; x++) {
+    const edge = x < 63 || x >= 97 || y < 33 || y >= 67;
+    f.put(x, y, edge ? blue : [255, 255, 255]);
+    f.mask.m[y * W + x] = edge ? 1 : 0;
+  }
+  expect(measureStyle(f.px, W, f.mask, bg, [255, 255, 255], 40)).toBeUndefined();
+  // the same frame read from its own colour is an outline round a white face
+  expect(measureStyle(f.px, W, f.mask, bg, blue, 40)?.outline?.color).toEqual(blue);
+});
+
+test("a mask with no unset pixel (1×1, or a solid rectangle) is no halo, and no depth layers are allocated for it", () => {
+  const from = Array.from;
+  for (const [w, h] of [[1, 1], [10, 10], [30, 20]] as const) {
+    const px = new Uint8Array(w * h * 4).fill(10), asked: number[] = [];
+    Array.from = ((a: ArrayLike<unknown>, ...rest: unknown[]) => { asked.push(a.length); return (from as (...v: unknown[]) => unknown[])(a, ...rest); }) as typeof Array.from;
+    try { expect(measureStyle(px, w, { x: 0, y: 0, w, h, m: new Uint8Array(w * h).fill(1) }, [255, 255, 255], [10, 10, 10], 10)).toBeUndefined(); } finally { Array.from = from; }
+    expect(Math.max(...asked, 0)).toBeLessThan(1000);
+  }
+});
+
+// grey-ish face bars with a 3 px rim above and below in four hues (the bar runs off the crop, so nothing is enclosed)
+function rimmed(face: Rgb, rims: Rgb[]) {
+  const f = image([255, 255, 255]);
+  for (let y = 30; y < 70; y++) for (let x = 0; x < W; x++) {
+    f.put(x, y, Math.min(y - 30, 69 - y) < 3 ? rims[(x + y) % rims.length]! : face);
+    f.mask.m[y * W + x] = 1;
+  }
+  return f;
+}
+
+test("a rim of scattered hues is no halo when its median is not 120 from the face, though every sample is", () => {
+  // face (128,128,128), rims (243,163,128), (243,128,163), (243,93,128), (243,128,93): each 120 from the face, their median 115
+  const face: Rgb = [128, 128, 128], f = rimmed(face, [[243, 163, 128], [243, 128, 163], [243, 93, 128], [243, 128, 93]]);
+  expect(measureStyle(f.px, W, f.mask, [255, 255, 255], face, 40)).toBeUndefined();
+  // a rim of one hue 122 from the face is a halo
+  const g = rimmed(face, [[250, 128, 128]]);
+  expect(measureStyle(g.px, W, g.mask, [255, 255, 255], face, 40)?.outline?.color).toEqual([250, 128, 128]);
+});
+
+test("a rim of four hues each 35 from its median is one band: the samples are paired as they are, not channel by channel after sorting", () => {
+  // equal shares of (243,163,128), (243,128,163), (243,93,128), (243,128,93): all within 45 of the median (243,128,128); sorted channel
+  // by channel the paired triples would put half of them 49 away
+  const face: Rgb = [110, 128, 128], f = rimmed(face, [[243, 163, 128], [243, 128, 163], [243, 93, 128], [243, 128, 93]]);
+  expect(measureStyle(f.px, W, f.mask, [255, 255, 255], face, 40)?.outline?.color).toEqual([243, 128, 128]);
+});

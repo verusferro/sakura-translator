@@ -212,6 +212,12 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
     if (Math.abs(c[0] - common[0]) + Math.abs(c[1] - common[1]) + Math.abs(c[2] - common[2]) <= 150) continue;
     // a halo is lighter than the surface when the strokes are darker than it, or the reverse: the surface lies between
     if ((c[0] + c[1] + c[2] - (bg[0] + bg[1] + bg[2])) * (common[0] + common[1] + common[2] - (bg[0] + bg[1] + bg[2])) >= 0) continue;
+    // a solid patch of art (a black block inside a larger white component, say) is no halo: a halo's group is thin. Never fired on
+    // the 50-page suite; kept for that patch, which would otherwise become the face.
+    const own = new Uint8Array(w * h);
+    for (const p of group) own[p] = 1;
+    const thick = distance(own, w, h, 0);
+    if (group.filter((p) => thick[p]! > 6).length > group.length * 0.1) continue;
     face = c; deepest = mean(group);
   }
   if (face !== common || !thin) return face;
@@ -479,6 +485,9 @@ function lineHeight(m: Uint8Array, w: number, h: number, fallback: number): numb
  */
 export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = []): Traced | null {
   const x1 = Math.max(0, b.x1 - 8), y1 = Math.max(0, b.y1 - 8), x2 = Math.min(w, b.x2 + 8), y2 = Math.min(h, b.y2 + 8), bw = x2 - x1, bh = y2 - y1;
+  // Guards the size: a box under 4 px a side is a strip of the page, not a place for lettering, yet three 1 px bars across a 3 px
+  // strip dilate into a 27 px mask that passes `n >= 12`, and the strip would be erased. Never fired on the 50-page suite; kept for it.
+  if (bw < 4 || bh < 4) return null;
   const r = Math.max(5, Math.min(20, Math.round(Math.min(bw, bh) * 0.3)));
   const rgb = [0, 1, 2].map(() => new Uint8Array(bw * bh));
   // Huang's running median: one 256-bin histogram per row start, slid one column at a time
@@ -616,11 +625,24 @@ function withinBudget(es: number[]): boolean {
   return es[Math.floor(es.length * 0.95)]! <= SURFACE_P95 && es[Math.floor(es.length * 0.99)]! <= SURFACE_P99;
 }
 
-/** Constant fill needs distributed evidence, not just a majority colour: the samples must agree with their median; gradients and
- * translucent art go to inpainting. */
-function flatSurface(px: Pixels, idx: number[]): Rgb | null {
-  const color = medianRgb(px, idx), base = lab(color);
-  return withinBudget(idx.map((i) => delta(lab([px[i]!, px[i + 1]!, px[i + 2]!]), base))) ? color : null;
+/** Constant fill needs distributed evidence, not just a majority colour: the samples (`idx`, RGBA offsets in a `w`-wide image, taken
+ * round or inside the box `b`) must agree with their median, and so must the median of each 3×3 tile of `b` holding samples; gradients
+ * and translucent art go to inpainting. Three guards on the evidence, none of which fired on the 50-page suite (kept for the cases
+ * below): at least 32 samples (one surviving white ring pixel over texture is not a surface), in at least two tiles of 4 or more
+ * (64 white samples in one tile say nothing of the rest of the mask, which may cross shading), and every such tile's median within
+ * `SURFACE_P95` of the global one (996 white samples and 4 black ones that are another tile's whole evidence pass the global
+ * percentiles). */
+function flatSurface(px: Pixels, w: number, idx: number[], b: Box): Rgb | null {
+  if (idx.length < 32) return null;
+  const color = medianRgb(px, idx), base = lab(color), off = (c: Rgb) => delta(lab(c), base);
+  const errors: number[] = [], tiles = Array.from({ length: 9 }, () => [] as number[]);
+  for (const i of idx) {
+    errors.push(off([px[i]!, px[i + 1]!, px[i + 2]!]));
+    const p = i / 4, tx = Math.min(2, Math.max(0, Math.floor(((p % w) - b.x1) * 3 / Math.max(1, b.x2 - b.x1)))), ty = Math.min(2, Math.max(0, Math.floor((Math.floor(p / w) - b.y1) * 3 / Math.max(1, b.y2 - b.y1))));
+    tiles[ty * 3 + tx]!.push(i);
+  }
+  const occupied = tiles.filter((t) => t.length >= 4);
+  return occupied.length >= 2 && withinBudget(errors) && !occupied.some((t) => off(medianRgb(px, t)) > SURFACE_P95) ? color : null;
 }
 
 /** Smooth RGB surface in mask-local normalised (u, v): coefficients of 1, u, v, uv, u², v² per channel. */
@@ -657,6 +679,10 @@ export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Pl
     ((x + y) % 2 ? train : held).push(samples.length);
     samples.push({ u: x / s.w, v: y / s.h, color: [px[i]!, px[i + 1]!, px[i + 2]!], tile });
   }
+  // Guards the evidence: a surface fitted to fewer than 64 training and 64 held-out pixels (a ring left by `ignore` boxes, a
+  // mask at the page edge) can pass the tile test on a few patches while the parts it never sampled cover different art. Never
+  // fired on the 50-page suite; kept for those patches.
+  if (train.length < 64 || held.length < 64) return null;
   const fit = (indices: number[]): Plane | null => {
     const a = Array.from({ length: K }, () => new Float64Array(K + 3));
     for (const i of indices) {
@@ -710,7 +736,8 @@ export function maskRing(px: Pixels, w: number, s: Mask, ignore: Box[] = [], rin
     if (!around[p] || s.m[p] || inAny(s.x + (p % s.w), s.y + ((p / s.w) | 0), ignore)) continue;
     idx.push(((s.y + ((p / s.w) | 0)) * w + s.x + (p % s.w)) * 4);
   }
-  return flatSurface(px, idx);
+  const b = bounds(s);
+  return b ? flatSurface(px, w, idx, b) : null;
 }
 
 /** `s` plus the pixels within `HALO` px of it that are within `tol` per channel of the surface colour `c`: the noise and faint
@@ -769,6 +796,15 @@ const BRIDGE = 8;
  */
 const PAPER = 25;
 
+/**
+ * The share of the detector box (its area) that the flooded interior may hold inside the box (±2 px) of a bubble: `[min, max]`. A flood
+ * of under a quarter of the box is a sliver (a closed pocket of the lettering, a counter) and the rest of the box is not paper; over
+ * 1.1 times the box the interior is another region than the detection (a 40×40 box in a closed 44×44 paper region, ratio 1.21, would
+ * repaint the strip round it). Inherited from the first version (the literals 0.25 and 1.1), never fired on the 50-page suite, so it
+ * has no nearest pass or fail on the fixture pages; kept for those two off-suite cases.
+ */
+const BOX_FILL = [0.25, 1.1] as const;
+
 /** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. */
 export type Interior = { mask: Mask; color: Rgb; shape?: true };
 
@@ -779,7 +815,7 @@ export type Interior = { mask: Mask; color: Rgb; shape?: true };
  * it still closes). Whatever the flood can't reach but the outside can't either (glyphs, counters) is interior
  * too; glyphs touching the outline stay (they're joined to the outside), and so does the outline. Null, and the
  * caller inpaints the glyphs instead, unless the interior is plainly one flat colour in a closed outline:
- * - the flood leaks far past the box (outline gap);
+ * - the flood leaks far past the box (outline gap) or fills a sliver of it, or more than the box (`BOX_FILL`);
  * - a much looser flood (±70) finds a lot more: a gradient, screentone or soft edge, not a crisp outline (unless that flood got
  *   out past the box: a hatched or dotted outline, which leaves only the `shape`, see below);
  * - glyph pixels are over 35% of it, or a lettering box barely lies inside it.
@@ -852,6 +888,9 @@ function detach(rgb: Uint8Array, bg: Rgb, tol: number, ts: Box[], cw: number, ch
 function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false): Interior | null {
   const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
+  // Guards the crop: under 16 px a side the page edge, which counts as a wall, closes the whole crop, so an isolated mark on a thin
+  // page would be "a bubble" and erased. Never fired on the 50-page suite; kept for a 10×80 page with a whole-page detection.
+  if (cw < 16 || ch < 16) return null;
   const rgb = new Uint8Array(n * 3);
   for (let y = 0; y < ch; y++)
     for (let x = 0; x < cw; x++) { const i = ((y1 + y) * w + x1 + x) * 4, o = (y * cw + x) * 3; rgb[o] = px[i]!; rgb[o + 1] = px[i + 1]!; rgb[o + 2] = px[i + 2]!; }
@@ -924,18 +963,18 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   }
   // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
   // is a gap in the outline, and the panel outside would be painted (with the outline's faint stretches, closed in
-  // between, painted over too)
-  let beyond = 0;
+  // between, painted over too). `left`: what the flood holds inside the box, see `BOX_FILL`.
+  let beyond = 0, left = 0;
   for (let p = 0; p < n; p++) {
     if (!shut[p]) continue;
     const x = p % cw, y = (p - x) / cw;
-    if (!hit(bx, x, y) && !os.some((o) => hit(o, x, y))) beyond++;
+    if (hit(bx, x, y)) left++; else if (!os.some((o) => hit(o, x, y))) beyond++;
   }
   const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
   let inkPixels = 0;
   for (let p = 0; p < n; p++) if (inner[p] && Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol) inkPixels++;
   if (!rectangle && beyond > box * 0.12 && leak) leak.leaked = true;
-  if ((!rectangle && beyond > box * 0.12) || inkPixels > area * 0.35) return null;
+  if ((!rectangle && (beyond > box * 0.12 || left < box * BOX_FILL[0] || left > box * BOX_FILL[1])) || inkPixels > area * 0.35) return null;
   if (rectangle) {
     const b = bounds({ x: x1, y: y1, w: cw, h: ch, m: inner });
     // Closure at the search/page edge is not evidence of a caption boundary. A rectangular component must fill its
@@ -958,7 +997,7 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // lettering that fills its bubble leaves no text-free margin: take the flood 3 px clear of any ink instead (the same
   // flatness test still has to pass, so a glow around the lettering fails it)
   if (idx.length < 32) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
-  const color = flatSurface(px, idx);
+  const color = flatSurface(px, w, idx, bubble);
   // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise):
   // nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
   return color && !soft ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };

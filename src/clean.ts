@@ -128,8 +128,10 @@ function traceLettering(data: Page["data"], W: number, H: number, text: Box, pad
     if (outlined && pixels(outlined) > 2 * pixels(g)) g = outlined;
   }
   // Local contrast (`artMask`), where there is no validated interior: in a bubble it adds the ink attached to the outline that the
-  // trace dropped (within 4 px of the traced glyphs); with no trace at all it is the mask itself, if it takes under 45% of the text
-  // box (more is art, not lettering).
+  // trace dropped (within 4 px of the traced glyphs); with no trace at all it is the mask itself. In a bubble that mask must take
+  // under 45% of the text box (more is the outline and the art round it, not lettering); free text has no outline to mistake and
+  // takes it at any size (artMask's own bound is 70% of its box). Never fired on the 50-page suite; kept for free text with no
+  // glyph or outlined trace whose mask takes about half its box, which is erased (a bubble's own limit would reject it).
   const local = !interior && (inBubble || !g) ? artMask(data, W, H, text, bg, ignore) : null;
   if (g && local) {
     const near = dilate(g.mask, 4), m = g.mask.m.slice();
@@ -139,7 +141,7 @@ function traceLettering(data: Page["data"], W: number, H: number, text: Box, pad
       if (x >= 0 && y >= 0 && x < g.mask.w && y < g.mask.h && near.m[y * g.mask.w + x]) m[y * g.mask.w + x] = 1;
     }
     g = { ...g, mask: { ...g.mask, m } };
-  } else if (!g && local && count(local.mask.m) < 0.45 * (text.x2 - text.x1) * (text.y2 - text.y1)) g = local;
+  } else if (!g && local && (!inBubble || count(local.mask.m) < 0.45 * (text.x2 - text.x1) * (text.y2 - text.y1))) g = local;
   return g;
 }
 /**

@@ -569,3 +569,19 @@ test("a single unset pixel across the interior is the flood's staircase and stay
   expect(grown.m[11 * s.w + 7]).toBe(1);
   expect({ x: grown.x, y: grown.y }).toEqual({ x: 12, y: 9 });
 });
+
+// Guard that never fired on the 50-page suite, kept for free text with no glyph trace whose local-contrast mask takes about half its box.
+test("free text with no glyph trace is erased from its local contrast mask at any size, a detected bubble's only under 45% of the box", async () => {
+  // lettering as a comb joined by a spine that crosses the whole box (no glyph trace takes it for lettering), on lightly textured art
+  const w = 200, h = 120, art = new Uint8ClampedArray(w * h * 4).fill(255), net = { maxSide: 512, run: async (j: { rgb: Uint8Array }) => new Uint8Array(j.rgb.length).fill(180) };
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) art[(y * w + x) * 4 + c] = 180 + ((x * 7 + y * 13) % 21) - 10;
+  for (let x = 40; x < 160; x++) for (let y = 44; y < 47; y++) for (let c = 0; c < 3; c++) art[(y * w + x) * 4 + c] = 20;
+  for (let x = 58; x < 142; x++) if ((x - 58) % 12 < 4) for (let y = 44; y < 76; y++) for (let c = 0; c < 3; c++) art[(y * w + x) * 4 + c] = 20;
+  const text = { x1: 60, y1: 40, x2: 140, y2: 80 };
+  const free = await clean({ data: art.slice(), width: w, height: h }, [{ text, free: true }], { bubbles: [], ignore: [], log: () => {}, net });
+  expect(free.cleaned[0]!.rejected).toBeUndefined();
+  expect(free.cleaned[0]!.erased).toBe(true);
+  const bubble = { x1: 40, y1: 30, x2: 160, y2: 90 };
+  const boxed = await clean({ data: art.slice(), width: w, height: h }, [{ text, free: false, bubble }], { bubbles: [bubble], ignore: [], log: () => {}, net });
+  expect(boxed.cleaned[0]!.rejected).toBeDefined();
+}, 30_000);

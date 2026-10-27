@@ -12,7 +12,8 @@ export type LetterStyle = {
 };
 type Channels = [number[], number[], number[]];
 const channels = (): Channels => [[], [], []];
-const color = (a: Channels): Rgb => [median(a[0]), median(a[1]), median(a[2])];
+/** The per-channel medians of `a`, which keeps its order: `median` sorts in place, and the samples are read pairwise (`rim`) after this. */
+const color = (a: Channels): Rgb => [median(a[0].slice()), median(a[1].slice()), median(a[2].slice())];
 
 /** Share of `m`'s area in glyph pieces (8-connected) that enclose a hole of `inside` of at least 24 px. */
 function hollow(m: Uint8Array, inside: Uint8Array, w: number, h: number) {
@@ -49,6 +50,10 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   const wall = new Uint8Array(m.length), tolerance = Math.max(30, Math.min(60, contrast * 0.4));
   let wallCount = 0;
   for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, ink) <= tolerance) { wall[p] = 1; wallCount++; }
+  // Guards the "ink" read against a mask that holds none of the ink colour: with no wall the flood reaches every pixel, and the
+  // secondary-band branch below can still read a band round the mask's unmasked interior (a blue frame round a white face, the
+  // caller's ink white, the face outside the mask) as an outline. Never fired on the 50-page suite; kept for that case.
+  if (wallCount < 20) return undefined;
   const inferOutline = (band: Rgb, kind: "ink" | "band" | "mask"): LetterStyle | undefined => {
     const bandWall = kind === "ink" ? wall : new Uint8Array(m.length);
     let count = kind === "ink" ? wallCount : 0;
@@ -216,6 +221,10 @@ function coreFace(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg:
 
 function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, face: Rgb): LetterStyle | undefined {
   const { x, y, w, h, m } = mask;
+  // Guards the mask: under 3 px a side it holds no stroke, and with no unset pixel (a 1×1 mask [1], or any solid rectangle) there is
+  // no rim, `distance` stays at its 1e6 sentinel, `deepest` passes the depth gate and `levels` allocates a million groups. Never
+  // fired on the 50-page suite; kept for those masks.
+  if (w < 3 || h < 3 || m.length !== w * h || !m.includes(0)) return undefined;
   const depth = distance(m, w, h, 0);
   let deepest = 0;
   for (let p = 0; p < m.length; p++) if (m[p]) deepest = Math.max(deepest, depth[p]!);
@@ -233,7 +242,10 @@ function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg
   const band = color(rim);
   // the face is the caller's; the outline is a rim lighter or darker than both it and the surface
   const v = bg.map((c, i) => c - face[i]!), r = band.map((c, i) => c - face[i]!), norm = v.reduce((s, c) => s + c * c, 0);
-  if (!norm) return undefined;
+  // The rim must also differ from the face as a whole: each rim sample is 120 from the face, yet their per-channel median need
+  // not be (four rims at (243,163,128), (243,128,163), (243,93,128), (243,128,93) round a face (128,128,128) have a median
+  // 115 away). Never fired on the 50-page suite; kept for that scatter of hues.
+  if (!norm || delta(band, face) < 120) return undefined;
   const alpha = r.reduce((s, c, i) => s + c * v[i]!, 0) / norm, off = Math.hypot(...r.map((c, i) => c - alpha * v[i]!));
   if (alpha < 1.15 && off < 40) return undefined; // between the face and the surface: antialiasing, not a halo
   let near = 0;

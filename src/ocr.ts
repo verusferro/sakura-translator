@@ -106,6 +106,22 @@ export function columnsWin(own: Stat, alt: Stat, text: string): boolean {
   const hearts = (text.match(/♥/g) ?? []).length, n = alt.n + hearts, sum = alt.sum + hearts;
   return n >= 2 * text.split("\n").length && sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + COLUMNS_MARGIN;
 }
+/** A rows reading of mean at least `ROWS_SURE` with its weakest glyph at least `ROWS_SURE_MIN` stands (see `rowsStand`): when columns set so tight
+ * that the detector joined them into rows come out in the wrong order, every glyph still reads as confidently (rows 0.94 mean / 0.9 min, the forced
+ * columns 0.995 on the same glyphs). Inherited (the first version's literals 0.93 and 0.5), not measured on the sweep. */
+const ROWS_SURE = 0.93, ROWS_SURE_MIN = 0.5;
+/**
+ * Whether the rows reading `own` is kept without a forced column reading (`readRows`): it averages above `1 - COLUMNS_MARGIN` (columns cannot beat
+ * it by the margin: no cut-off of its own), or it is a sure reading (`ROWS_SURE`, `ROWS_SURE_MIN`) of two or more glyphs. A single glyph has no
+ * order to scramble, so the columns can only add the glyph the rows lost: the sweep's one such case (zh-soshiki-2 p26, rows `是` at 0.934, columns
+ * `是吧` at 1.0) would be the only reading the sure-reading half changed, for the worse. That half never fired on the 50-page suite; kept for the
+ * transposed caption. Both halves are needed: the margin test covers a mean over 0.95 with a weak glyph (below ROWS_SURE_MIN), the other 0.93-0.95.
+ */
+export function rowsStand(own: Stat): boolean {
+  if (!own.n) return false;
+  const mean = own.sum / own.n;
+  return mean > 1 - COLUMNS_MARGIN || (own.n > 1 && mean >= ROWS_SURE && (own.min ?? 1) >= ROWS_SURE_MIN);
+}
 type Row = [number, number, number, number][];
 const cjk = (lang: Lang) => lang === "japanese" || lang === "chinese";
 /** Lettering is ink where a pixel's grey is further than INK from the surface `bg` (`sign`: -1 only darker, 1 only lighter, 0 either). One
@@ -179,8 +195,8 @@ const HEART_OPEN = 0.12;
 /** What a blob must look like to be compared with the heart templates (heartBoxes): at least HEART_MIN px a side, width over height within HEART_ASPECT, and
  * HEART_FILL of its box inked (thin strokes are no heart). Not tuned: the template comparison (HEART_IOU) is the decision; these only keep it off kana strokes. */
 const HEART_MIN = 5, HEART_ASPECT = [0.65, 1.8] as const, HEART_FILL = 0.15;
-/** Where a heart may sit on its line, in glyph sizes (see heartOwner): across the line, beyond its ends, and its width. */
-const HEART_ON = 0.6, HEART_REACH = 1.5, HEART_WIDTH = [0.4, 1.8] as const;
+/** Where a heart may sit on its line, in glyph sizes (see heartOwner): across the line (a row 0.6, a column 0.45), beyond its ends, and its width. */
+const HEART_ON = { row: 0.6, column: 0.45 }, HEART_REACH = 1.5, HEART_WIDTH = [0.4, 1.8] as const;
 /** Hearts in `img`, as boxes. `size`: the lettering's glyph size (column width, row height), which the opening radius follows. */
 export function heartBoxes(img: Rgba, size: number): Row {
   const r = Math.max(2, Math.round(HEART_OPEN * size));
@@ -246,16 +262,23 @@ export function heartBoxes(img: Rgba, size: number): Row {
  * a terminal symbol outside its text box); a decorative heart beside a balloon stays artwork (-1). `sizes`: the glyph size of each line (a column's width, a row's
  * height). In a column the heart must also be about one glyph wide (HEART_WIDTH): without it 15 kana became hearts; a row's height is not a glyph width (it takes in
  * ascenders), the same bound dropped the hearts of three Spanish lines. Columns and rows used two rules (0.45 across, 1.5 beyond the end and 1 before the start;
- * 0.6 across, 1.5 beyond either end): the row rule for both gave identical readings on the 101 heart pages of the OCR sweep. */
+ * 0.6 across, 1.5 beyond either end); the ends are now the row rule for both (identical readings on the 101 heart pages), but each keeps its own across bound:
+ * the row's 0.6 for a column attached a decorative heart at 0.55 of a glyph. Never fired on the 50-page suite or the sweep; kept for that heart. */
 export function heartOwner(b: Row[number], lines: Row, sizes: number[], vertical: boolean): number {
   const a = vertical ? 0 : 1, l = 1 - a, width = b[2] - b[0], mid = (r: Row[number], i: number) => (r[i]! + r[i + 2]!) / 2;
   let best = -1, near = Infinity;
   for (const [i, line] of lines.entries()) {
     const s = sizes[i]!, d = Math.abs(mid(b, a) - mid(line, a));
-    if (d <= HEART_ON * s && d < near && (!vertical || (width >= HEART_WIDTH[0] * s && width <= HEART_WIDTH[1] * s)) && mid(b, l) >= line[l]! - HEART_REACH * s && mid(b, l) <= line[l + 2]! + HEART_REACH * s) { best = i; near = d; }
+    if (d <= HEART_ON[vertical ? "column" : "row"] * s && d < near && (!vertical || (width >= HEART_WIDTH[0] * s && width <= HEART_WIDTH[1] * s)) && mid(b, l) >= line[l]! - HEART_REACH * s && mid(b, l) <= line[l + 2]! + HEART_REACH * s) { best = i; near = d; }
   }
   return best;
 }
+/**
+ * A row of lettering that is just its hearts `mine` and their glow: the hearts fill at least half of the row's `span`. It holds no letters, so
+ * the recognizer is not asked: the glow beyond the 20% padding blanked round each heart would be read as one (a heart filling 60% of its row).
+ * Never fired on the OCR sweep; kept for that row. 0.5 is the first version's literal, not measured.
+ */
+export const heartCovered = (mine: Row, span: Row[number]) => mine.reduce((s, b) => s + (b[2] - b[0]) * (b[3] - b[1]), 0) >= 0.5 * (span[2] - span[0]) * (span[3] - span[1]);
 /** The faces of outlined lettering (see `outlinedLetters`: light letters in a thick dark outline, or the reverse, over busy art) drawn
  * black on white, the rest of the crop blank; undefined when the crop has no such lettering. */
 function outlinedFaces(s: Rgba): Rgba | undefined {
@@ -870,7 +893,7 @@ export function createOcr(base: string) {
       let text = "", g = 0, h = 0, afterHeart = false;
       const space = (c: string) => { if (text && !text.endsWith(" ") && c !== " ") text += " "; };
       const heart = () => { text += "♥"; afterHeart = true; h++; };
-      for (const [c, x] of await recognize(line, lang, own)) {
+      for (const [c, x] of heartCovered(mine, spans[ri]!) ? [] : await recognize(line, lang, own)) {
         while (h < at.length && at[h]! < x) heart();
         let crossed = false;
         while (g < gaps.length && x > gaps[g]!) { g++; crossed = true; }
@@ -886,7 +909,7 @@ export function createOcr(base: string) {
       // Columns set so tight that the detector joined them into row-like boxes read as rows: right characters, transposed.
       // A reading is no evidence of its own direction (each glyph reads as confidently in the wrong order), so rows keep the
       // crop unless they read poorly and the columns clearly read better, with a column holding more than one glyph.
-      if (own.n && own.sum / own.n > 1 - COLUMNS_MARGIN) return undefined;
+      if (rowsStand(own)) return undefined;
       const alt: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, alt, true);
       if (!v?.text || !columnsWin(own, alt, v.text)) return undefined;
       return { r: flagged(v, alt, lang, true), stat: alt };

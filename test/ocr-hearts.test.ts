@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { columnsWin, createOcr, heartBoxes, heartOwner } from "../src/ocr";
+import { columnsWin, createOcr, heartBoxes, heartCovered, heartOwner, rowsStand } from "../src/ocr";
 
 // Synthetic block letters (no copyrighted art or font) with a filled heart set between two words, as in "AAH♥ AAH♥": the Latin
 // dictionary has no ♥ and read it as an O.
@@ -70,4 +70,35 @@ test("a heart is owned by the column or row it sits on or ends, the nearest one,
   expect(heartOwner([100, 104, 120, 126], rows, [30, 30], false)).toBe(1);
   expect(heartOwner([100, 82, 120, 98], rows, [30, 30], false)).toBe(-1); // in the gap: 25 px from both axes, over 0.6 glyphs
   expect(heartOwner([100, 54, 102, 76], rows, [30, 30], false)).toBe(0); // a row's height is no glyph width: no width bound there
+});
+
+// Guards that never fired on the 50-page suite or the OCR sweep, each kept for an off-suite case (see the doc comment on the guard).
+test("a decorative heart 0.55 of a glyph beside a column is art, in a row the same offset is the row's heart", () => {
+  const column: [number, number, number, number][] = [[100, 10, 130, 300]];
+  // 16.5 px from the column's axis (0.55 of its 30 px glyphs): beside the lettering, past the column's 0.45
+  expect(heartOwner([122, 150, 141, 170], column, [30], true)).toBe(-1); // centre 131.5, the axis 115
+  expect(heartOwner([118, 150, 137, 170], column, [30], true)).toBe(0); // centre 127.5: 12.5 px (0.42) off the axis is still the column's
+  const row: [number, number, number, number][] = [[0, 50, 200, 80]];
+  expect(heartOwner([100, 48 + 16.5, 120, 80 + 16.5], row, [30], false)).toBe(0); // a row takes up to 0.6 across: centre 15.5 below its axis (0.52, over a column's 0.45)
+});
+
+test("a row of at least 0.93 mean and 0.5 min of two glyphs or more stands against the forced columns, a single glyph does not", () => {
+  // the transposed caption: rows read 0.94 mean (min 0.9), the forced columns the same glyphs at 0.995 (columnsWin alone would take them)
+  const rows = { sum: 0.94 * 12, n: 12, min: 0.9 };
+  expect(columnsWin(rows, { sum: 0.995 * 12, n: 12, min: 0.99 }, "ABCDEF\nGHIJKL")).toBe(true);
+  expect(rowsStand(rows)).toBe(true);
+  expect(rowsStand({ sum: 0.94 * 12, n: 12, min: 0.4 })).toBe(false); // a weak glyph: no longer sure
+  expect(rowsStand({ sum: 0.92 * 12, n: 12, min: 0.9 })).toBe(false);
+  expect(rowsStand({ sum: 0.96 * 12, n: 12, min: 0.4 })).toBe(true); // over 1 - COLUMNS_MARGIN: columns cannot beat it by the margin
+  // one glyph has no order to scramble: `是` at 0.934 gives way to the columns' `是吧` (zh-soshiki-2 p26), `是` at 0.97 does not
+  expect(rowsStand({ sum: 0.934, n: 1, min: 0.934 })).toBe(false);
+  expect(rowsStand({ sum: 0.97, n: 1, min: 0.97 })).toBe(true);
+  expect(rowsStand({ sum: 0, n: 0 })).toBe(false);
+});
+
+test("a row whose hearts fill at least half of it holds no letters for the recognizer", () => {
+  expect(heartCovered([[10, 10, 70, 60]], [0, 0, 100, 50])).toBe(true); // 3000 of 5000 px
+  expect(heartCovered([[10, 10, 60, 50], [60, 10, 100, 50]], [0, 0, 100, 60])).toBe(true); // two hearts, 3600 of 6000 px
+  expect(heartCovered([[10, 10, 50, 40]], [0, 0, 100, 60])).toBe(false); // 1200 of 6000
+  expect(heartCovered([], [0, 0, 100, 60])).toBe(false);
 });
