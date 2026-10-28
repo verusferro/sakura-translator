@@ -77,6 +77,8 @@
   .font input { position: absolute; opacity: 0; pointer-events: none; }
   .font b { display: block; font-weight: 600; font-size: 14px; }
   .font .sample { display: block; margin-top: 2px; font-size: 20px; line-height: 1.15; overflow-wrap: anywhere; }
+  .font .remove { position: absolute; top: 4px; right: 4px; min-width: 40px; padding: 0; }
+  .font:has(.remove) { padding-right: 52px; }
   #ahead { flex: 1; min-width: 0; min-height: 40px; accent-color: var(--accent-ink); }
   #ahead-value { flex: none; min-width: 1.6em; text-align: right; font-weight: 600; }
   #path p { margin: 6px 0 0; }
@@ -153,6 +155,9 @@
     <details class="plain"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. More pages use more of your provider's quota and device memory.</p></details>
     <span class="field sep" id="fonts-label">Lettering font</span>
     <div id="fonts" role="radiogroup" aria-labelledby="fonts-label"></div>
+    <div class="row" style="margin-top: 8px"><button id="font-import" type="button">Import font</button><input id="font-file" type="file" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>
+    <p class="hint">A .ttf, .otf, .woff or .woff2 file, or the .zip a font comes in. Stays on this device.</p>
+    <label class="switch sep"><span><b>ALL CAPS</b><small>Sets the lettering in capitals, whatever the font.</small></span><input id="all-caps" type="checkbox" role="switch" /></label>
     <label class="switch sep"><span><b>Edit glossary on pages</b><small>Adds a book button to translated pages.</small></span><input id="glossary-edit" type="checkbox" role="switch" /></label>
   </section>
 

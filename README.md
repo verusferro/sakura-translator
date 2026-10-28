@@ -10,7 +10,7 @@ A Firefox extension, Android first, that translates manga, manhwa and manhua ima
 
 ## Features
 
-- **Lettering in place.** The original text is erased and the English is set in the bubble with a comic font (Bubblegum Sans, Boogaloo, Patrick Hand or Comic Neue Bold), sized to the space the original lettering left.
+- **Lettering in place.** The original text is erased and the English is set in the bubble with a comic font (Bubblegum Sans, Boogaloo, Patrick Hand or Comic Neue Bold, or a font you import: a .ttf, .otf, .woff or .woff2 file, or the .zip it came in, kept on the device), sized to the space the original lettering left.
 - **Long strips and paged readers.** Tall manhwa strips are cut at gutters and translated in pieces; paged viewers, including right-to-left ones, are followed as you turn pages.
 - **Translate ahead.** Upcoming pages are translated before you reach them (a slider, 0 to 10 pages, 3 by default).
 - **Glossary per series.** Names are remembered across pages and chapters. An optional book button on translated pages lets you fix a name or wrong English.

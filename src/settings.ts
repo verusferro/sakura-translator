@@ -37,9 +37,32 @@ export const FONTS = {
   comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 1.1 },
   wildwords: { label: "Wild Words", stack: "TLWW", caps: false, weight: 400, lh: 0.99 },
 } as const;
-export type FontId = keyof typeof FONTS;
+type BundledFont = keyof typeof FONTS;
+/**
+ * A font the user imported in the options page ("Import font"): its file is stored base64 under `userKey(id)`, the list of them under
+ * `userFonts`. It is set as written (a comic font's lowercase letters are usually its capitals again, as in Wild Words) unless the ALL CAPS
+ * switch is on. Its leading is measured at import the way the bundled faces' were: cap height (`cap`, "H") plus 0.17 em, plus the
+ * descender of "gjpqy" (`drop`) when lowercase letters are set; in em.
+ */
+export type UserFont = { id: `user:${string}`; name: string; cap: number; drop: number };
+export type FontId = BundledFont | UserFont["id"];
+export const isUserFont = (v: unknown): v is UserFont["id"] => typeof v === "string" && /^user:[0-9a-f]{16}$/.test(v);
+/** The CSS family and the storage key of an imported font. */
+export const userFace = (id: UserFont["id"]) => `TLU${id.slice(5)}`;
+export const userKey = (id: UserFont["id"]) => `userfont:${id.slice(5)}`;
+/** The stored list of imported fonts, entries that don't parse dropped. */
+export const userFontsOf = (v: unknown): UserFont[] =>
+  Array.isArray(v) ? v.filter((f): f is UserFont => isUserFont(f?.id) && typeof f.name === "string" && f.cap > 0 && f.drop >= 0) : [];
 /** The fonts this build offers: Wild Words only when it is bundled (its stack has no fallback, so it can never render as lowercase Bubblegum Sans). */
-export const FONT_IDS = (Object.keys(FONTS) as FontId[]).filter((id) => id !== "wildwords" || wildWords);
+export const FONT_IDS = (Object.keys(FONTS) as BundledFont[]).filter((id) => id !== "wildwords" || wildWords);
+/** How font `id` is set: a bundled one from FONTS, an imported one from its entry in `users` (one no longer imported: the default font);
+ * `allCaps` (the options switch) sets every font in capitals. */
+export function fontSpec(id: FontId, users: readonly UserFont[], allCaps: boolean): { label: string; stack: string; caps: boolean; weight: number; lh: number } {
+  const u = isUserFont(id) ? users.find((f) => f.id === id) : undefined;
+  if (!u) { const f = FONTS[isUserFont(id) ? DEFAULTS.font as BundledFont : id]; return { ...f, caps: f.caps || allCaps }; }
+  // the leading stays in a sane range for an odd font's measurements
+  return { label: u.name, stack: userFace(u.id), caps: allCaps, weight: 400, lh: Math.min(1.4, Math.max(0.8, u.cap + (allCaps ? 0 : u.drop) + 0.17)) };
+}
 
 export type ProviderConfig = { key: string; model: string };
 /**
@@ -64,6 +87,8 @@ export type Settings = {
   ahead: number;
   /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
   editGlossary: boolean;
+  /** sets the lettering in capitals in every font (read by the content script from its own storage key `allCaps`), see `fontSpec` */
+  allCaps: boolean;
   /** `key` is unused for chatgpt: its tokens come from "Sign in with ChatGPT" and live under the `chatgpt` storage key */
   providers: Record<ProviderId, ProviderConfig>;
   /** the REV these settings were normalized under */
@@ -135,6 +160,7 @@ export const DEFAULTS: Settings = {
   },
   ahead: 3,
   editGlossary: false,
+  allCaps: false,
   rev: REV,
 };
 
@@ -163,11 +189,12 @@ export function normalize(saved: unknown): Settings {
     fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
     fallbackOrder: wholeOrder(s.fallbackOrder, provider),
     fallbackOff: PROVIDER_IDS.filter((id) => Array.isArray(s.fallbackOff) && s.fallbackOff.includes(id)),
-    // a saved font this build doesn't have (Wild Words in a public build) → the default
-    font: FONT_IDS.find((id) => id === s.font) ?? DEFAULTS.font,
+    // a saved font this build doesn't have (Wild Words in a public build) → the default; an imported one is checked against `userFonts` where it is set
+    font: FONT_IDS.find((id) => id === s.font) ?? (isUserFont(s.font) ? s.font : DEFAULTS.font),
     providers,
     ahead: aheadOf(s.ahead),
     editGlossary: s.editGlossary === true,
+    allCaps: s.allCaps === true,
     rev: REV,
   };
 }

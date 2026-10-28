@@ -3,7 +3,8 @@ import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
 import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
-import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, siteKey, type FontId } from "./settings";
+import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
+import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
 import { pressGesture } from "./press";
@@ -27,11 +28,15 @@ let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font
 // "translate again" (long press on TL): "run" from the press until the new overlay is up, "done" for about 2 s after (see work(), settleRedo)
 let redo: "" | "run" | "done" = "";
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
-const fontOf = (v: unknown): FontId => FONT_IDS.find((id) => id === v) ?? DEFAULTS.font;
+// An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
+// list changes again, e.g. a re-import); `wanted` is the stored choice, kept for when the list changes.
+let userFonts: UserFont[] = [], wanted: unknown, allCaps = false; // `allCaps`: the options page's ALL CAPS switch (own storage key)
+const broken = new Set<string>();
+const fontOf = (v: unknown): FontId => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : DEFAULTS.font);
 let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
 let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key `editGlossary`, like the font and the look-ahead)
 
-// Line-height ratios live in FONTS, settings.ts: typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
+// Line-height ratios live in FONTS, settings.ts (an imported font's in its `userFonts` entry): typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
 // built detached and joined to the page by paint() once its site is enabled: on other pages nothing shows the extension is there.
 const style = document.createElement("style");
 style.textContent = `
@@ -136,10 +141,10 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 const isBubble = (kind: string) => /^(?:speech|thought|shout|whisper)$/.test(kind);
 
 // Canvas widths stand in for the DOM's: layout is computed once per unit and only the font-size scales on resize.
-const WIDTH = new Map<FontId, Map<string, number>>();
+const WIDTH = new Map<string, Map<string, number>>(); // by font and case
 const canvas = document.createElement("canvas").getContext("2d")!;
 function metrics(id: FontId): Metrics {
-  const f = FONTS[id], memo = WIDTH.get(id) ?? WIDTH.set(id, new Map()).get(id)!, spec = `${f.weight} 100px ${f.stack},sans-serif`;
+  const f = fontSpec(id, userFonts, allCaps), key = `${id} ${f.caps}`, memo = WIDTH.get(key) ?? WIDTH.set(key, new Map()).get(key)!, spec = `${f.weight} 100px ${f.stack},sans-serif`;
   const measure = (word: string) => {
     let w = memo.get(word);
     if (w === undefined) { canvas.font = spec; w = canvas.measureText(f.caps ? word.toUpperCase() : word).width / 100; memo.set(word, w); }
@@ -148,7 +153,7 @@ function metrics(id: FontId): Metrics {
   return { measure, space: measure(" "), lh: f.lh };
 }
 function styleFont(layer: HTMLDivElement) {
-  const f = FONTS[font];
+  const f = fontSpec(font, userFonts, allCaps);
   layer.classList.toggle("tl-caps", f.caps);
   layer.style.setProperty("--ff", `${f.stack},sans-serif`);
   layer.style.setProperty("--fw", String(f.weight));
@@ -162,14 +167,25 @@ const face = (name: string) => faces.get(name) ?? faces.set(name, (async () => {
   if (!r.ok) throw new Error(`fonts/${file}: HTTP ${r.status}`);
   document.fonts.add(await new FontFace(name, await r.arrayBuffer(), { weight: String(weight), ...(range && { unicodeRange: range }) }).load());
 })()).get(name)!;
+// an imported font comes from storage (options page, "Import font"), not the extension's files; a failed load is forgotten, so it can be tried again
+const userFaceOf = (id: UserFont["id"]) => faces.get(userFace(id)) ?? faces.set(userFace(id), (async () => {
+  const key = userKey(id), data = (await browser.storage.local.get(key))[key];
+  if (typeof data !== "string") throw new Error(`${id}: not stored`);
+  document.fonts.add(await new FontFace(userFace(id), fromBase64(data)).load());
+})().catch((e) => { broken.add(id); faces.delete(userFace(id)); fontsReady.delete(id); throw e; })).get(userFace(id))!;
 const fontsReady = new Map<FontId, Promise<unknown>>();
 function loadFonts(id: FontId) {
   if (!fontsReady.has(id)) {
     const timeout = Promise.withResolvers<void>();
-    setTimeout(timeout.resolve, 3000); // a missing face (AnimeAce and WildWords are optional) must not stall lettering
-    fontsReady.set(id, Promise.race([Promise.allSettled(FONTS[id].stack.split(",").map((name) => face(name))), timeout.promise]));
+    setTimeout(timeout.resolve, 3000); // a missing face (AnimeAce and WildWords are optional, an imported one may be gone) must not stall lettering
+    fontsReady.set(id, Promise.race([Promise.allSettled(isUserFont(id) ? [userFaceOf(id)] : FONTS[id].stack.split(",").map((name) => face(name))), timeout.promise]));
   }
   return fontsReady.get(id)!;
+}
+/** The lettering font, loaded; an imported one whose bytes can't be read gives way to the default font. */
+async function fontReady() {
+  await loadFonts(font);
+  if (font !== fontOf(wanted)) { font = fontOf(wanted); await loadFonts(font); }
 }
 
 // Centre and half-extent of where the English may go. The detected bubble box can include a tail or a neighbouring
@@ -745,7 +761,7 @@ async function work(img: PageEl, again = false) {
         await loaded.promise;
       }
       if (!widthOf(img)) throw unreadable;
-      await loadFonts(font);
+      await fontReady();
     })();
     void ready.catch(() => undefined); // a translation error need not wait for image readiness
     const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }) });
@@ -867,19 +883,25 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.ahead) lookahead = aheadOf(changes.ahead.newValue);
   if (changes.editGlossary) { glossaryOn = changes.editGlossary.newValue === true; paint(); }
   if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating
-  if (changes.font) {
-    font = fontOf(changes.font.newValue);
-    if (layers.size) void loadFonts(font).then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
+  if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); broken.clear(); }
+  if (changes.allCaps) allCaps = changes.allCaps.newValue === true;
+  if (changes.font || changes.userFonts || changes.allCaps) {
+    if (changes.font) wanted = changes.font.newValue;
+    font = fontOf(wanted);
+    if (layers.size) void fontReady().then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
-browser.storage.local.get([initialKey, "font", "ahead", "editGlossary"]).then((s) => {
+browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "ahead", "editGlossary"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
     paint();
   }
-  font = fontOf(s.font);
+  userFonts = userFontsOf(s.userFonts);
+  allCaps = s.allCaps === true;
+  wanted = s.font;
+  font = fontOf(wanted);
   lookahead = aheadOf(s.ahead);
   glossaryOn = s.editGlossary === true;
   paint();

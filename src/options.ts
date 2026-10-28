@@ -2,7 +2,8 @@
 // ChatGPT sign-in and the Test call, so tokens never reach this page.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { aheadOf, ANIME_ACE, FACES, faceCss, FONT_IDS, FONTS, fallbackList, isSetUp, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, type FontId, type ProviderId, type Settings } from "./settings";
+import { aheadOf, ANIME_ACE, DEFAULTS, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
+import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
 import type { MangaStatus } from "./manga-ocr";
 import type { EraseStatus } from "./erase-status";
@@ -17,14 +18,16 @@ const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error
 const name = (id: ProviderId) => PROVIDERS[id].label.replace(/ \(.*\)$/, ""); // the menu and headings say "Claude"; what a provider needs is under "About this provider"
 for (const id of PROVIDER_IDS) provider.add(new Option(name(id), id));
 
-let s: Settings = normalize(undefined);
+let s: Settings = normalize(undefined), userFonts: UserFont[] = [];
 let signedIn = false, planUsage = false, liveModels: string[] = [];
 let enabledKey: string | undefined, errorKey: string | undefined;
 
 // --- saving: every edit persists immediately so closing the popup cannot drop a pending change
 let shown = 0;
+const written = new Set<string>(); // settings this page saved, as stored: their change events are not another page's
 async function save() {
-  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary }); // the content script reads only `font`, `ahead` and `editGlossary`, never the settings (provider keys)
+  written.add(JSON.stringify(s));
+  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, allCaps: s.allCaps }); // the content script reads only `font`, `userFonts`, `allCaps`, `ahead` and `editGlossary`, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
@@ -170,6 +173,7 @@ $("fallback").onchange = () => { s.fallback = $("fallback").checked; hint(); com
 $("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
+$("all-caps").onchange = () => { s.allCaps = $("all-caps").checked; renderFonts(); commit(); };
 
 // --- quality: the background page downloads both models when it starts and one is not stored yet, and reports under the `jocr` / `erase` key
 const mb = (n: number) => (n / 1e6).toFixed(0);
@@ -201,8 +205,8 @@ document.head.append(Object.assign(document.createElement("style"), {
 }));
 function renderFonts() {
   // Anime Ace ships only in a personal build with your own copy; Wild Words is in FONT_IDS only when the build bundles it (see settings.ts)
-  $("fonts").replaceChildren(...FONT_IDS.map((id) => {
-    const f = FONTS[id];
+  $("fonts").replaceChildren(...[...FONT_IDS, ...userFonts.map((f) => f.id)].map((id: FontId) => {
+    const f = fontSpec(id, userFonts, s.allCaps);
     const label = document.createElement("label"), input = document.createElement("input"), text = document.createElement("span");
     const name = document.createElement("b"), sample = document.createElement("span");
     label.className = "font";
@@ -213,8 +217,65 @@ function renderFonts() {
     sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
     text.append(name, sample);
     label.append(input, text);
+    // a button inside a label does not select its radio
+    if (isUserFont(id)) label.append(Object.assign(el("button", "✕", "remove"), { type: "button", title: `Remove ${f.label}`, ariaLabel: `Remove ${f.label}`, onclick: () => void removeFont(id) }));
     return label;
   }));
+}
+// Imported fonts are declared in this page from their stored bytes, so each one previews in its own face.
+const declared = new Set<string>();
+const declare = async (id: UserFont["id"], bytes: Uint8Array<ArrayBuffer>) => {
+  if (declared.has(id)) return;
+  document.fonts.add(await new FontFace(userFace(id), bytes).load()); // rejects what this browser can't read as a font
+  declared.add(id);
+};
+/** Cap height and descender of an imported font, in em (settings.ts `UserFont`). */
+function measured(id: UserFont["id"]) {
+  const ctx = document.createElement("canvas").getContext("2d")!;
+  ctx.font = `400 100px ${userFace(id)}`;
+  return { cap: ctx.measureText("H").actualBoundingBoxAscent / 100, drop: Math.max(0, ctx.measureText("gjpqy").actualBoundingBoxDescent / 100) };
+}
+// The list of imported fonts is written only by an import or a removal, each from the stored list (another open options page may have
+// changed it), and kept in step with every list another page writes (see the storage listener).
+const storedFonts = async () => userFontsOf((await browser.storage.local.get("userFonts")).userFonts);
+const preview = () => browser.storage.local.get(userFonts.map((f) => userKey(f.id))).then((stored) =>
+  Promise.allSettled(userFonts.map((f) => typeof stored[userKey(f.id)] === "string" ? declare(f.id, fromBase64(stored[userKey(f.id)] as string)) : undefined)));
+$("font-import").onclick = () => $("font-file").click();
+$("font-file").onchange = async () => {
+  const picked = [...($("font-file").files ?? [])], added: UserFont[] = [], problems: string[] = [];
+  $("font-file").value = "";
+  userFonts = await storedFonts();
+  for (const file of picked) {
+    try {
+      const found = await fontsIn({ name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) });
+      if (!found.length) throw new Error("no .ttf, .otf, .woff or .woff2 font in it");
+      for (const f of found) {
+        // the same file imported twice is one entry: the id is a hash of its bytes
+        const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", f.bytes)).subarray(0, 8), id = `user:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}` as const;
+        if (userFonts.some((u) => u.id === id)) continue;
+        await declare(id, f.bytes).catch(() => { throw new Error(`${f.name} is not a font this browser can read`); });
+        await browser.storage.local.set({ [userKey(id)]: toBase64(f.bytes) }); // the bytes before the list: a listed font is always stored
+        const font = { id, name: f.name, ...measured(id) };
+        userFonts.push(font); added.push(font);
+      }
+    } catch (e) { problems.push(`${file.name}: ${e instanceof Error ? e.message : e}`); }
+  }
+  if (added.length) {
+    await browser.storage.local.set({ userFonts }); // listed before it is chosen
+    s.font = added[0]!.id; // a font is imported to be used
+    await save();
+  }
+  renderFonts();
+  message($("font-msg"), [added.length ? `Imported ${added.map((f) => f.name).join(", ")}.` : "", ...problems].filter(Boolean).join(" ") || "Already imported.", problems.length ? "bad" : "ok");
+};
+async function removeFont(id: UserFont["id"]) {
+  const gone = userFonts.find((f) => f.id === id);
+  userFonts = (await storedFonts()).filter((f) => f.id !== id);
+  await browser.storage.local.set({ userFonts }); // unlisted first: the content script never asks for a font that is not listed
+  if (s.font === id) { s.font = DEFAULTS.font; await save(); }
+  await browser.storage.local.remove(userKey(id));
+  renderFonts();
+  message($("font-msg"), `Removed ${gone?.name ?? "the font"}.`);
 }
 
 $("login").onclick = async () => {
@@ -252,21 +313,29 @@ async function load() {
     $("site-hint").textContent = "Translate every page of this site.";
     enabled.disabled = false;
   }
-  const data = await browser.storage.local.get(enabledKey ? ["settings", "jocr", "erase", enabledKey, errorKey!] : ["settings", "jocr", "erase"]);
+  const data = await browser.storage.local.get(["settings", "jocr", "erase", "userFonts", ...(enabledKey ? [enabledKey, errorKey!] : [])]);
   s = normalize(data.settings);
-  $("fallback").checked = s.fallback;
-  $("ahead").value = String(s.ahead);
-  $("ahead-value").textContent = String(s.ahead);
-  $("glossary-edit").checked = s.editGlossary;
+  userFonts = userFontsOf(data.userFonts);
+  if (isUserFont(s.font) && !userFonts.some((f) => f.id === s.font)) s.font = DEFAULTS.font;
+  showSettings();
   jocr = data.jocr as MangaStatus | undefined;
   showJocr();
   erase = data.erase as EraseStatus | undefined;
   showErase();
-  renderFonts();
-  render();
+  void preview(); // each imported font previews in its own face once its bytes are read (the cards show the fallback until then)
   if (enabledKey) { enabled.checked = data[enabledKey] === true; showError(String(data[errorKey!] || "")); }
   void refreshStorage(); void refreshModels(); // after the first render: counting the stored rows must not delay it
   await refreshChatgpt();
+}
+/** The settings' controls, from `s`. */
+function showSettings() {
+  $("fallback").checked = s.fallback;
+  $("ahead").value = String(s.ahead);
+  $("ahead-value").textContent = String(s.ahead);
+  $("glossary-edit").checked = s.editGlossary;
+  $("all-caps").checked = s.allCaps;
+  renderFonts();
+  render();
 }
 void load().catch((e) => showError(String(e)));
 
@@ -323,4 +392,8 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
   if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
   if (changes.erase || changes.jocr) void refreshModels(); // a model is downloading or finished
+  if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); renderFonts(); void preview(); } // also an import or removal in another options page
+  // another open options page saved: this one shows (and later saves) those settings, not its stale copy; this page's own saves, which can
+  // arrive after a newer edit (typing a key), are not taken back
+  if (changes.settings) { const json = JSON.stringify(changes.settings.newValue); if (!written.delete(json) && json !== JSON.stringify(s)) { s = normalize(changes.settings.newValue); showSettings(); } }
 });
