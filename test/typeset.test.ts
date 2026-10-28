@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, apart, within, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, type Rows } from "../src/typeset";
+import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -129,13 +129,17 @@ test("existing compound and honorific hyphens wrap without changing characters, 
 
 test("short tall dialogue can form a readable stack with discretionary English breaks", () => {
   const r = ellipseRegion(80, 180, 70, 170, 6);
-  const text = "The girls’ restroom…";
+  const text = "The girls’ bathroom…";
   const whole = largest((s) => layoutAt(text, m, r, s), 6, 80)!;
   const broken = largest((s) => layoutAt(englishBreaks(text), m, r, s), 6, 80)!;
   expect(broken.size).toBeGreaterThan(whole.size * 1.2);
   expect(broken.lines.join("").replaceAll("-", "")).toBe(text.replaceAll(" ", ""));
   expect(broken.lines.some((l) => l.endsWith("-"))).toBe(true);
-  expect(englishBreaks("restroom…")).toBe("rest\u00adroom…");
+  // The balanced cut is for a word the dictionary cannot break at all; where it breaks only too near an end ("ex-pect-ed", "re-stroom")
+  // the word stays whole, never "expe-cted".
+  expect(englishBreaks("expected")).toBe("expected");
+  expect(englishBreaks("restroom…")).toBe("restroom…");
+  expect(englishBreaks("ghghghghgh")).toBe("ghghg\u00adhghgh");
   // A usable dictionary break wins over the emergency midpoint.
   expect(englishBreaks("bathroom…")).toBe("bath\u00adroom…");
   expect(englishBreaks("something")).toBe("some\u00adthing");
@@ -143,6 +147,10 @@ test("short tall dialogue can form a readable stack with discretionary English b
   expect(englishBreaks("members.")).toBe("mem\u00adbers.");
   // a seven-letter word with no dictionary break stays whole (no sta-rted)
   for (const word of ["started", "shorter"]) expect(englishBreaks(word).replaceAll("\u00ad", "")).toBe(word);
+  // the emergency cut counts letters, not UTF-16 units: a word of nine Deseret letters (two units each) is cut 4 | 5, never inside a letter
+  const deseret = "\u{10428}".repeat(9), cut = englishBreaks(deseret);
+  expect(cut).toBe("\u{10428}".repeat(4) + "\u00ad" + "\u{10428}".repeat(5));
+  expect(cut.split("\u00ad").every((s) => s.isWellFormed())).toBe(true);
   expect(englishBreaks("started")).toBe("started");
   for (const dash of ["—", "–", "-"]) {
     const broken = englishBreaks(`announcement${dash}`);
@@ -177,20 +185,16 @@ test("a reserved central block is fitted before choosing its line stack", () => 
   expect(lay.lines.join(" ")).toBe(text);
 });
 
-test("a word is cut only when no stack of whole words fits at 70% of the cut size", () => {
-  const box = rectRegion(0, 0, 100, 120);
-  const sized = (text: string) => largest((s) => layoutAt(englishBreaks(text), m, box, s), 6, 60)!;
-  // "permission" is 5 em: whole at size 20, against ~29 with a cut: whole words win
-  const whole = sized("Without permission");
-  expect(whole.cut).toBe(false);
-  expect(whole.lines).toEqual(["Without", "permission"]);
-  // "masturbation" is 6 em: whole at size 16.5, under 70% of the cut size, so the word breaks
-  const cut = sized("Stop masturbation");
+test("at one size whole words win whenever a stack of them fits; `largest` takes the cut where it is bigger, `whole` the stack of whole words", () => {
+  const at = (s: number) => layoutAt(englishBreaks("Stop masturbation"), m, rectRegion(0, 0, 100, 120), s);
+  // "masturbation" is 6 em: whole words fit up to size 16.6, a cut up to 28.6
+  const cut = largest(at, 6, 60)!, whole = largest(at, 6, 60, true)!;
   expect(cut.cut).toBe(true);
-  expect(cut.lines.some((l) => l.endsWith("-"))).toBe(true);
   expect(cut.lines.join("").replaceAll("-", "")).toBe("Stopmasturbation");
-  // at one size the whole-word stack wins whenever it exists
-  expect(layoutAt(englishBreaks("Without permission"), m, box, 18)?.cut).toBe(false);
+  expect(whole.cut).toBeFalsy();
+  expect(whole.size).toBeCloseTo(16.6, 0);
+  expect(cut.size).toBeGreaterThan(whole.size * 1.5);
+  expect(at(16)?.cut).toBeFalsy();
 });
 
 test("a short word is never split, however narrow the box", () => {
@@ -205,18 +209,18 @@ test("an em dash is a break point and adds no hyphen", () => {
   const lay = layoutAt("finished—imperial ejaculation", m, rectRegion(0, 0, 130, 300), 20)!;
   expect(lay.lines.join("")).toBe("finished—imperialejaculation");
   expect(lay.lines.some((l) => l.endsWith("—"))).toBe(true);
-  expect(lay.cut).toBe(false);
+  expect(lay.cut).toBeFalsy();
 });
 
 test("a trailing run of 2+ hearts may leave its word, only where whole words don't fit, and no heart stands alone", () => {
   // "kitty♥♥" is 3.5 em, 35 px at size 10; "my kitty♥♥" is 52.5 px
   const whole = layoutAt("my kitty♥♥", m, rectRegion(0, 0, 40, 400), 10)!;
   expect(whole.lines).toEqual(["my", "kitty♥♥"]);
-  expect(whole.cut).toBe(false);
+  expect(whole.cut).toBeFalsy();
   // too narrow for the word and its hearts together: the run drops to the next line, no hyphen is added
   const cut = layoutAt("kitty♥♥", m, rectRegion(0, 0, 30, 400), 10)!;
   expect(cut.lines).toEqual(["kitty", "♥♥"]);
-  expect(cut.cut).toBe(true);
+  expect(cut.cut).toBeFalsy(); // a run of hearts dropped to the next line splits no word: not a hyphen
   // a run of one heart stays with its word
   expect(layoutAt("kitty♥", m, rectRegion(0, 0, 28, 400), 10)).toBeNull();
   // inside a run of 3+: breaks leave at least two hearts on the new line, never one alone
@@ -248,9 +252,9 @@ test("a long word joined to the next by a dash is hyphenated before the block sh
   expect(broken.cut).toBe(true);
   expect(broken.size).toBeGreaterThan(plain.size * 1.5);
   expect(broken.lines.join("").replaceAll("-", "").replace(/\s/g, "")).toBe(text.replaceAll("-", "").replace(/\s/g, ""));
-  // wide enough for the whole word at a fair size: no hyphen
-  const wide = largest((s) => layoutAt(englishBreaks(text), m, rectRegion(0, 0, 150, 250), s), 6, 60)!;
-  expect(wide.cut).toBe(false);
+  // in whole words, if asked: the word is not cut
+  const wide = largest((s) => layoutAt(englishBreaks(text), m, rectRegion(0, 0, 150, 120), s), 6, 60, true)!;
+  expect(wide.cut).toBeFalsy();
   expect(wide.lines).toContain("responsibility—");
   // names and compounds stay whole
   expect(englishBreaks("Setatoki-sensei")).toBe("Setatoki-sensei");
@@ -265,17 +269,16 @@ test("a short text in a narrow bubble may sit closer to the outline than the 6 p
   expect(airFor(0.1, 900, 900, true)).toBe(36);
 });
 
-test("size rule: fill at 0.95 of the largest fit, unless the source lettering is under 0.6 of it", () => {
+test("size rule: fill at 0.95 of the largest fit, unless the source lettering is under 0.59 of it", () => {
   expect(fillSize(40, 40)).toBeCloseTo(38, 6); // lettering as big as the bubble: fill it
-  expect(fillSize(40, 24)).toBeCloseTo(38, 6); // exactly 0.6: still fills
-  expect(fillSize(40, 23.9)).toBeUndefined(); // clearly small lettering keeps its whitespace
+  expect(fillSize(40, 23.6)).toBeCloseTo(38, 6); // exactly 0.59: still fills
+  expect(fillSize(40, 23.5)).toBeUndefined(); // clearly small lettering keeps its whitespace
   expect(fillSize(60, 12)).toBeUndefined();
   expect(fillSize(40, 30, 0.9, 0.8)).toBeUndefined(); // parameters
-  // against a real layout: the filled size lays out inside the region at 94% of its height
+  // against a real layout: the filled size lays out inside the region
   const r = rectRegion(0, 0, 200, 300), text = "Please stop pushing me around like this every single day";
   const full = largest((s) => layoutAt(text, m, r, s), 6, 80)!, size = fillSize(full.size, full.size)!;
-  const lay = layoutAt(text, m, r, size)!;
-  expect(lay.h).toBeLessThanOrEqual(300);
+  expect(layoutAt(text, m, r, size)!.h).toBeLessThanOrEqual(300);
   expect(size / full.size).toBeCloseTo(0.95, 6);
 });
 
@@ -289,7 +292,7 @@ test("tighter leading (an all-caps face's cap height plus a small gap) fits more
   expect(b.size).toBeGreaterThanOrEqual(a.size);
 });
 
-// A narrow bubble's English may run wider than its interior (src/content.ts `arrange`), which lets its size follow the height
+// A narrow bubble's English may run wider than its interior (src/content.ts `layOut`), which lets its size follow the height
 test("a widened narrow region gives the same text a bigger size, with the same axis and no room where there was none", () => {
   const spans: [number, number][] = [[0, 0], ...Array.from({ length: 30 }, (): [number, number] => [10, 80]), [0, 0]];
   const r = spanRegion(0, 10, spans, 45, 150, 4), w = widen(r, 8), text = "Catch your breath.";
@@ -323,14 +326,6 @@ test("a room cut between seeds gives each the pixels nearest to it, never shared
   expect(whole[1]).toEqual(room(() => 100));
 });
 
-test("a room clipped to the boxes of its bubble keeps what lies in them, and stays whole when they hold none of it", () => {
-  const top = within(step, [[0, 0, 300, 60]]); // rows 0..14 are the top lobe, y 0..60
-  expect(top.spans[0]).toEqual([100, 260]);
-  expect(top.spans[20]).toEqual([0, 0]);
-  expect(within(step, [[120, 0, 200, 200]]).spans[20]).toEqual([120, 160]); // both lobes, narrowed to the box
-  expect(within(step, [[1000, 1000, 1100, 1100]])).toBe(step);
-});
-
 test("rooms of different units that share pixels are cut apart, the others stay as they are", () => {
   const a = room(() => 100), b: Rows = { ...a, spans: a.spans.map(([l, x]): [number, number] => [l + 70, x + 70]) }, far: Rows = { ...a, spans: a.spans.map(([l, x]): [number, number] => [l + 400, x + 400]) };
   const [pa, pb, pf] = apart([a, b, far, undefined], [[80, 60], [150, 60], [450, 60], [0, 0]]);
@@ -359,3 +354,30 @@ test("a peanut balloon's English goes one part per lobe: the utterances when as 
   expect(balloonParts(room(() => 200), ["One.", "Two."], false)).toBeUndefined(); // no lobes: one block or `Unit.rooms`
 });
 
+
+test("a long word with an accent breaks like any other, and keeps three letters on each side", () => {
+  const broken = englishBreaks("the déshabillé arrived");
+  expect(broken).toBe("the désha\u00adbillé arrived");
+  for (const piece of broken.split(/\s+/)[1]!.split("\u00ad")) expect(piece.length).toBeGreaterThanOrEqual(3);
+});
+
+test("centred() takes a candidate that cuts no word over a bigger one that does", () => {
+  const oval = ellipseRegion(100, 100, 100, 100, 0);
+  // below the middle the word fits whole at 9; above it only cut, at 20
+  const lay = (r: { cy: number }) => (r.cy > 100 ? { size: 9, lines: ["masturbation"], w: 50, h: 10, cost: 0 } : { size: 20, lines: ["mas-", "turbation"], w: 50, h: 20, cost: 0, cut: true });
+  const got = centred(oval, lay, 0.15)!;
+  expect(got.fit.cut).toBeFalsy();
+  expect(got.fit.size).toBe(9);
+  // nowhere whole: the bigger cut wins as before
+  expect(centred(oval, () => ({ size: 20, lines: ["a-", "b"], w: 5, h: 5, cost: 0, cut: true }), 0.15)!.fit.cut).toBe(true);
+});
+
+test("a word is hyphenated where whole words reach under WHOLE_FROM times the readable minimum, and left whole from there", () => {
+  const at = (s: number) => layoutAt(englishBreaks("Stop masturbation"), m, rectRegion(0, 0, 100, 120), s); // whole words fit up to 16.6, a cut up to 28.6
+  expect(WHOLE_FROM).toBeGreaterThan(1.14);
+  expect(WHOLE_FROM).toBeLessThan(1.19);
+  expect(largest(at, 16, 60, true)!.cut).toBe(true); // 16.6 is 1.04 times the minimum
+  const whole = largest(at, 14, 60, true)!; // 16.6 is 1.19 times it
+  expect(whole.cut).toBeFalsy();
+  expect(whole.size).toBeCloseTo(16.6, 0);
+});

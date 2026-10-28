@@ -1,6 +1,6 @@
-// The steps of analyzeImage that stand alone: language vote, watermark columns, the paper test of one balloon, the one "same box" rule. Synthetic images only.
+// The steps of analyzeImage that stand alone: language vote, watermark columns, the paper test of one balloon, the one "same box" rule, the rooms of a balloon's utterances. Synthetic images only.
 import { expect, test } from "bun:test";
-import { analyzeImage, languageVote, lineStrips, sharePaper, watermarks, type Env, type Img } from "../src/pipeline";
+import { analyzeImage, languageVote, letterRooms, lineStrips, sharePaper, watermarks, type Env, type Img, type Lettering, type Unit } from "../src/pipeline";
 import { mergeGlossary } from "../src/glossary";
 import { DEFAULTS, PROVIDER_IDS, PROVIDERS, type Settings } from "../src/settings";
 
@@ -115,4 +115,31 @@ test("a reply item with no usable English is retried once, then left untranslate
     expect(calls).toBe(2);
     expect(logs.find((m) => m.startsWith("translation reply still defective"))).toContain("unusable #2");
   } finally { globalThis.fetch = realFetch; }
+});
+
+// A balloon of three utterances (its room x 100-400) beside a neighbour whose room reaches into it (x 380-600). Each utterance flooded its own
+// room, overlapping its siblings'.
+const rows = (x1: number, x2: number) => ({ y0: 200, step: 4, spans: Array.from({ length: 150 }, (): [number, number] => [x1, x2]) });
+const cell = (x: number) => ({ x1: x - 20, y1: 300, x2: x + 20, y2: 700 });
+const roomed = (floods: Lettering["floods"]) => {
+  const u = (interior: ReturnType<typeof rows>): Unit => ({ box: cell(0), area: cell(0), bg: [255, 255, 255], fg: [0, 0, 0], en: "", src: "", kind: "speech", chat: false, interior });
+  const units = [u(rows(100, 400)), u(rows(380, 600))];
+  const lettering: Lettering[] = [
+    { said: ["A", "B", "C"], seeds: [[150, 500], [250, 500], [350, 500]], texts: [cell(150), cell(250), cell(350)], srcs: ["あ", "い", "う"], floods, bubble: true, rtl: false },
+    { said: ["D"], seeds: [[500, 500]], texts: [cell(500)], srcs: ["え"], bubble: true, rtl: false },
+  ];
+  letterRooms(units, lettering, units.map((x) => ({ interior: x.interior })));
+  return units;
+};
+
+test("each utterance of a balloon gets its own flooded room, cut from its siblings' and from the neighbour's, or none when one flood failed", () => {
+  const [u, neighbour] = roomed([rows(100, 220), rows(180, 320), rows(280, 420)]);
+  expect(u!.rooms!.map((r) => r.en)).toEqual(["A", "B", "C"]);
+  const spans = u!.rooms!.map((r) => r.room.spans);
+  for (let i = 0; i < 150; i++) {
+    for (const [a, b] of [[0, 1], [0, 2], [1, 2]] as const) expect(Math.min(spans[a]![i]![1], spans[b]![i]![1]) - Math.max(spans[a]![i]![0], spans[b]![i]![0])).toBeLessThanOrEqual(0); // no shared pixel
+    expect(spans[2]![i]![1]).toBeLessThanOrEqual(neighbour!.interior!.spans[i]![0]); // never into the neighbour's room
+  }
+  expect(spans[0]![0]![0]).toBe(100); // the first keeps the left edge of its own flood
+  expect(roomed([rows(100, 220), undefined, rows(280, 420)])[0]!.rooms).toBeUndefined(); // one block where an utterance has no room of its own
 });

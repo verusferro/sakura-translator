@@ -2,8 +2,8 @@
 // detect (on-device model) → drop watermarks → read crops with on-device OCR → translate and label with the chosen
 // provider (rolling context; drops credits, watermarks, sound effects and OCR noise) → colors + cleaned patches.
 import { gutterRows, planCuts, quietRow } from "./strip";
-import { cleaner as makeCleaner, type Cleaned, type Job, type Plan } from "./clean";
-import { apart, balloonParts, partition, within, without, type Rows } from "./typeset";
+import { cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Plan } from "./clean";
+import { apart, balloonParts, without, type Rows } from "./typeset";
 import { components, dilate, growBlock, median, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
@@ -28,15 +28,15 @@ export type Analysis = {
 /**
  * One piece of translated text, in image pixels. `box` covers what was painted over: draw `patch` there (flat-filled
  * bubble interior, painted-out flat surface or inpainted art) or, without one, a solid `bg` box. `area` is where the
- * English goes, in `fg`. For a flat-filled bubble `interior` gives the room for lettering row by row (absent: use
+ * English goes, in `fg` (`contained`: a validated caption container bounds it; otherwise it is only the source's column and a guess). For a flat-filled bubble `interior` gives the room for lettering row by row (absent: use
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle };
 /** `u` moved `dy` px down: a window of a taller image is analysed in its own coordinates. */
 export const shifted = (u: Unit, dy: number): Unit => {
   const down = (b: Box): Box => ({ ...b, y1: b.y1 + dy, y2: b.y2 + dy }), rows = (r: Rows): Rows => ({ ...r, y0: r.y0 + dy }), each = (l: { en: string; room: Rows }[]) => l.map((p) => ({ ...p, room: rows(p.room) }));
-  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: each(u.rooms) }) };
+  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: u.rooms.map((p) => ({ ...p, box: down(p.box), room: rows(p.room) })) }) };
 };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
@@ -730,21 +730,26 @@ async function settle(env: Env, parts: Part[], ctx: Context) {
   }
 }
 
-type Lettering = { said: string[]; seeds: [number, number][]; boxes: number[][][]; bubble: boolean; rtl: boolean };
+/** `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own (see `unitsOf`). */
+export type Lettering = { said: string[]; seeds: [number, number][]; texts: Box[]; srcs: string[]; floods?: (Interior | undefined)[]; bubble: boolean; rtl: boolean };
 /** What each balloon holds once erased: the flood of one balloon can run through a neck into its neighbour's box, so rooms that share pixels
- * are cut apart between the units' lettering. Then each balloon says how it may be lettered: a peanut (lobes) one part per lobe; one of
- * several utterances without lobes may be one block or one part per utterance (`rooms`, which `content.ts` keeps where they letter bigger). */
-function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Cleaned[]) {
+ * are cut apart between the units' lettering. Then each balloon says how it may be lettered: a peanut (lobes) one part per lobe; several
+ * utterances without lobes one part per utterance (`rooms`: `content.ts` letters them as parts unless the parts cannot clear each other). */
+export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick<Cleaned, "interior">[]) {
   const rooms = apart(units.map((u) => u.interior), lettering.map((l) => [l.seeds.reduce((s, v) => s + v[0], 0) / l.seeds.length, l.seeds.reduce((s, v) => s + v[1], 0) / l.seeds.length]));
   for (const [k, u] of units.entries()) {
-    const room = rooms[k], { said, seeds, boxes, bubble, rtl } = lettering[k]!;
+    const room = rooms[k], { said, seeds, texts, srcs, floods, bubble, rtl } = lettering[k]!;
     if (!room) continue;
     u.interior = room;
     // a peanut's lobes come from the cleaner's uncut interior: they give up what `apart` gave the neighbours, too
     const others = rooms.flatMap((r, j) => (r && j !== k ? [r] : [])), lobes = cleaned[k]!.interior?.lobes?.map((l) => without(l, others));
     const parts = bubble ? balloonParts({ ...room, lobes }, said, rtl) : undefined;
     if (parts) { u.parts = parts; if (parts.length !== said.length) u.spread = true; }
-    else if (bubble && said.length > 1) u.rooms = partition(boxes.map((bs) => within(room, bs)), seeds).map((r, n) => ({ en: said[n]!, room: r }));
+    else if (bubble && said.length > 1 && floods?.every(Boolean)) {
+      // each utterance in the room of its own flood, cut against its sibling's (between the lettering) and against the neighbouring units' rooms
+      const own = apart(floods, seeds);
+      u.rooms = said.map((en, n) => { const r = without(own[n]!, others); return { en, box: texts[n]!, src: srcs[n]!, room: { y0: r.y0, step: r.step, spans: r.spans } }; });
+    }
   }
 }
 
@@ -762,10 +767,15 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
     const balloon = ps[0]!.balloon, members = balloon && [...new Set(ps.flatMap((p) => [...p.members!]))].map((i) => balloon.members.get(i)!);
     return { text: round(ps.map((p) => p.text).reduce(union)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble: round(members.map((m) => m.box).reduce(union)), columns: members.flatMap((m) => m.owned).map(round) }) };
   };
-  const groups: Part[][] = [], plans: Plan[] = [];
+  // `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own: the
+  // flood from its own lettering inside its own detector box, measured before anything is painted (the neighbours' erase changes the pixels).
+  const groups: Part[][] = [], plans: Plan[] = [], floods: ((Interior | undefined)[] | undefined)[] = [];
   for (const ps of Map.groupBy(todo, (p) => p.balloon ?? p).values()) {
-    const plan = cleaner.plan(jobOf(ps));
-    for (const sub of ps.length > 1 && (!plan.out.interior || plan.art) ? ps.map((p) => [p]) : [ps]) { groups.push(sub); plans.push(sub === ps ? plan : cleaner.plan(jobOf(sub))); }
+    const plan = cleaner.plan(jobOf(ps)), split = ps.length > 1 && (!plan.out.interior || plan.art);
+    for (const sub of split ? ps.map((p) => [p]) : [ps]) {
+      groups.push(sub); plans.push(sub === ps ? plan : cleaner.plan(jobOf(sub)));
+      floods.push(sub === ps && ps.length > 1 && !plan.out.interior!.lobes ? ps.map((p) => cleaner.plan(jobOf([p])).out.interior) : undefined);
+    }
   }
   cleaner.paint(plans);
   const cleaned = plans.map((p) => p.out), finished = cleaner.finish(plans);
@@ -789,8 +799,8 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
     // the patch covers whatever was painted, which can poke past the text box
     const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
     const text = round(ps.map((q) => q.text).reduce(union));
-    units.push({ box: c.box, area: a, bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style });
-    lettering.push({ said, seeds: ps.map((q): [number, number] => centre(q.text)), boxes: ps.map((q) => [...(q.members ?? [])].map((m) => { const b = q.balloon!.members.get(m)!.box; return [b.x1, b.y1, b.x2, b.y2]; })), bubble: !p.free && !chat, rtl: /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(p.src) });
+    units.push({ box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style });
+    lettering.push({ said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods: floods[i], bubble: !p.free && !chat, rtl: /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(p.src) });
   }
   letterRooms(units, lettering, cs);
   // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's

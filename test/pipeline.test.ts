@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { accessToken, login, logout, models, status } from "../src/chatgpt";
-import { analyzeImage, cutOffDash, type Context, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, cutOffDash, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
 import { series } from "../src/series";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
@@ -861,4 +861,18 @@ test("cutOffDash turns the trailing ellipsis of a ッ/っ cut-off into a dash an
     ["んふううッ\nおおおおお\nおおおッッ", "Nnghh…", "Nnghh…"],
   ];
   for (const [src, en, out] of cases) expect(cutOffDash(src, en)).toBe(out);
+});
+
+test("a unit moved down takes the text boxes of its parts and rooms with it", () => {
+  const box = { x1: 10, y1: 20, x2: 50, y2: 90 };
+  const rows = { y0: 20, step: 4, spans: [[10, 50]] as [number, number][] };
+  const u: Unit = { box, area: box, bg: [255, 255, 255], fg: [0, 0, 0], en: "a b", src: "あ", kind: "speech", chat: false, text: box, interior: rows, rooms: [{ en: "a", src: "あ", box, room: rows }, { en: "b", src: "あ", box: { x1: 60, y1: 30, x2: 80, y2: 70 }, room: rows }], parts: [{ en: "a", room: rows }] };
+  const down = shifted(u, 1000);
+  expect(down.rooms!.map((r) => [r.box.y1, r.box.y2])).toEqual([[1020, 1090], [1030, 1070]]);
+  expect(down.rooms!.map((r) => [r.box.x1, r.box.x2])).toEqual([[10, 50], [60, 80]]);
+  expect(down.parts![0]!.room.y0).toBe(1020);
+  expect(down.rooms!.map((r) => r.room.y0)).toEqual([1020, 1020]); // each utterance's own room moves too
+  expect(u.rooms![0]!.room.y0).toBe(20);
+  expect(down.interior!.y0).toBe(1020);
+  expect(u.rooms![0]!.box.y1).toBe(20); // the original is untouched
 });

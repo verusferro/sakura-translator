@@ -190,13 +190,13 @@ async function fontReady() {
 
 // Centre and half-extent of where the English may go. The detected bubble box can include a tail or a neighbouring
 // bubble, so the block is centred on the original lettering and only extends as far as the area allows on each side.
-function extent(u: Unit, W: number, H: number, grow: number) {
+function extent(u: Unit, W: number, H: number) {
   const b = u.box, a = u.area, cx = (b.x1 + b.x2) / 2, cy = (b.y1 + b.y2) / 2;
-  const hw = Math.max((b.x2 - b.x1) / 2, Math.min(cx - a.x1, a.x2 - cx)) * grow, hh = Math.max((b.y2 - b.y1) / 2, Math.min(cy - a.y1, a.y2 - cy)) * grow;
+  const hw = Math.max((b.x2 - b.x1) / 2, Math.min(cx - a.x1, a.x2 - cx)), hh = Math.max((b.y2 - b.y1) / 2, Math.min(cy - a.y1, a.y2 - cy));
   return { cx, cy, hw: Math.min(hw, cx, W - cx), hh: Math.min(hh, cy, H - cy) };
 }
-function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, shortText = false): Region {
-  if (u.interior && grow === 1) {
+function regionOf(u: Unit, W: number, H: number, airShare = 0.1, shortText = false): Region {
+  if (u.interior) {
     const { y0, step, spans } = u.interior;
     let sw = 0, sx = 0, sy = 0, widest = 0, rows = 0;
     spans.forEach(([l, r], i) => {
@@ -207,22 +207,18 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, s
     if (sw) {
       // breathing room off the outline, a share of the bubble's smaller side
       const air = airFor(airShare, Math.min(widest, rows * step), widest, shortText);
-      let cx = sx / sw, cy = sy / sw, region = spanRegion(y0, step, spans, cx, cy, air);
-      // A concave/joined interior's centroid can lie outside its spans. Centre in its longest roomy band instead.
-      if (!region.half(cy, cy)) {
-        let start = 0, best = 0;
-        for (let i = 0; i <= spans.length; i++) {
-          if (i < spans.length && spans[i]![1] - spans[i]![0] > widest * 0.6) continue;
-          if (i - start > best) {
-            best = i - start;
-            const [l, r] = spans[(start + i - 1) >> 1]!;
-            cx = clamp(sx / sw, l + air + 1, r - air - 1); cy = y0 + (start + i) * step / 2;
-          }
-          start = i + 1;
-        }
-        region = spanRegion(y0, step, spans, cx, cy, air);
+      const region = spanRegion(y0, step, spans, sx / sw, sy / sw, air);
+      if (region.half(sy / sw, sy / sw)) return region;
+      // A concave/joined interior's centroid can lie outside its spans. Centre in the middle of its longest run of roomy rows instead.
+      let from = 0, len = 0;
+      for (let i = 0, start = 0; i <= spans.length; i++) {
+        if (i < spans.length && spans[i]![1] - spans[i]![0] > widest * 0.6) continue;
+        if (i - start > len) { len = i - start; from = start; }
+        start = i + 1;
       }
-      return region;
+      if (!len) return region;
+      const [l, r] = spans[from + ((len - 1) >> 1)]!;
+      return spanRegion(y0, step, spans, clamp(sx / sw, l + air + 1, r - air - 1), y0 + (from + len / 2) * step, air);
     }
   }
   // A caption's layout area is the container, not the (possibly larger) OCR/erase rectangle.
@@ -231,7 +227,7 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, s
     const a = u.area, ax = (a.x2 - a.x1) * 0.04, ay = (a.y2 - a.y1) * 0.025;
     return rectRegion(Math.max(0, a.x1 + ax), Math.max(0, a.y1 + ay), Math.min(W, a.x2 - ax), Math.min(H, a.y2 - ay));
   }
-  const { cx, cy, hw, hh } = extent(u, W, H, grow);
+  const { cx, cy, hw, hh } = extent(u, W, H);
   // a speech bubble is an oval whose outline we can't see: letter inside the ellipse inscribed in its area (bigger would
   // leave rectangular captions, which are labelled speech too). Free text fills a rectangle, inset like the lettering
   // in a caption box (a snug fit looks cramped and touches the border).
@@ -241,8 +237,6 @@ function regionOf(u: Unit, W: number, H: number, grow: number, airShare = 0.1, s
 }
 
 type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
-// how far above the chapter's typical size a unit may go, by kind (default 1.5)
-const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15, sign: 1.15 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
 // mask itself (`style.em`) carries the source glyph size, because the unit's line height is no guide where the halo joins
 // a column's glyphs into one run; it is never thinner than 0.15 em, as the pale rim is what keeps dark lettering readable
@@ -250,42 +244,45 @@ const SPREAD: Record<string, number> = { shout: 1.8, whisper: 1, narration: 1.15
 const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
 const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
 const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? 0.09 : !isBubble(u.kind) && !u.chat ? 0.035 : 0);
-// Size rule (see `layOut`): fill the bubble at FILL of the largest fitting size, unless the source lettering is under SMALL of it
-const FILL = 0.95, SMALL = 0.6;
-// A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `layOut`
+// A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `layOut`. Measured to two
+// decimals only: of the 234 tall units, the nearest narrow have 0.07 (ja-fix p68, p69), the nearest wider 0.08 (ja-b1 p13,
+// zh-b1 p13, ja-fix p3, p5): within 10% of the cut-off, thin evidence (tuned on ja-fix).
 const NARROW_W = 0.08;
-function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[]; target: number } {
-  const m = metrics(id), min = Math.max(6, W * 0.011);
-  // A unit is one balloon (see `Unit`): its English is one block in its whole room, or, where the pipeline cut the balloon (a peanut,
-  // a pinched or stepped one), one part per lobe, each laid out like a lobe of a shared balloon in its own room (a unit's lines
-  // can never meet another's) and all at one size. The parts come after the units in `own`; `home` is the unit they belong to.
-  const own = units.slice(), group = new Map<number, number[]>(), count = units.length, home: number[] = [];
-  units.forEach((u, i) => {
-    if (!u.parts) return;
-    const members = [i];
-    u.parts.forEach(({ en, room }, k) => {
-      const part: Unit = { ...u, en, interior: room };
-      if (k) { members.push(own.length); home.push(i); own.push(part); } else own[i] = part;
-    });
-    for (const j of members) group.set(j, members);
-  });
+// The parts of a two-utterance balloon (see `layOut`). PART_GAP: the least gap between two lines of different parts, in em of the larger size (the user's
+// "about 0.3 em").
+const PART_GAP = 0.3;
+/**
+ * The lettering of every unit of a page. A unit is one balloon (see `Unit`): its English is one block in its whole room, or, where
+ * the pipeline cut the balloon (a peanut, a pinched or stepped one), one part per lobe, each laid out in its own room (a unit's lines
+ * can never meet another's). Of several utterances of a balloon without lobes (`Unit.rooms`) a part per utterance is made, each in its
+ * part of the room, and the balloon stays one block only where the parts cannot all reach the readable minimum
+ * without their lines coming nearer than `PART_GAP` (see `chosen`; the plans made for that are the ones used). The parts of one balloon share a size
+ * (`sharedSizes`). The parts come after the units in `own`; `home` is the unit they belong to.
+ */
+function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
+  const m = metrics(id), min = Math.max(6, W * 0.011), ceil = W * 0.08;
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
   const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
-  const items = own.map((u, i) => {
+  // Scanlation convention (Blambot's lettering guide: no hyphens in balloons) and the user's judgement (blind pairs, 2026-10-27/28): a word is cut only
+  // where no stack of whole words reaches `WHOLE_FROM` times the readable minimum (typeset.ts `largest`).
+  const biggest = (at: (size: number) => Layout | null, min: number, max: number) => largest(at, min, max, true);
+  // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
+  // utterance each), `others`: the other units of the page.
+  const plan = (u: Unit, shared: boolean, others: Unit[]) => {
     let text = u.en;
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
-    let region = regionOf(u, W, H, 1);
+    let region = regionOf(u, W, H);
     // A tall narrow bubble lettered in vertical CJK: its "glyph height" is a column's width or a fragment (6 to 149 px
     // measured on one page), no basis for a size, and the horizontal English takes the whole interior (the official
-    // releases fill ~70% of its width). Size it from the interior alone.
+    // releases fill ~70% of its width). Size it from the interior alone. 2.6: the middle of the gap between the nearest room not
+    // tall (2.46, ja-fix p12 "Wai—!!") and the nearest tall one (2.69, ja-fix p11), 5% from either; 299 CJK units on 50 pages.
     const tall = cjk && !u.chat && region.bottom - region.top > 2.6 * region.half(region.cy - 1, region.cy + 1);
-    const shared = !!u.spread && group.has(i); // one utterance spread over lobes is sized by what fits and shares a size; an utterance of its own part is sized as a unit of its own
     // scanlators set English about as tall as the source: a line's ink height (glyphH) is the em for CJK but only the
     // capital height (~0.7 em, set in capitals) for Spanish, so the Latin source gets the larger factor. Tiny readings
     // (furigana, one-glyph lines) get a floor so they don't shrink the text to a speck.
-    const cap = tall || shared ? W * 0.08 : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? 1.5 : 1.4), floor, W * 0.08) : W * 0.055;
+    const cap = tall || shared ? ceil : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? 1.5 : 1.4), floor, ceil) : W * 0.055;
     // A unit lettered much larger than the page's usual (a shout in big type) is sized from its own glyphs: its ceiling
     // grows with them and it gets less breathing room, instead of being held to the quiet bubbles' size.
     const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / 1.2, 1, 1.5) : 1;
@@ -293,90 +290,72 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Plac
     // Short phrases and existing name/honorific compounds need the same readable stack as long dialogue.
     // A lone exclamation still follows the page size, rather than filling a tall balloon.
     const narrowDialogue = (tall || shared) && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text));
-    if (loud > 1.3) region = regionOf(u, W, H, 1, 0.04);
+    if (loud > 1.3) region = regionOf(u, W, H, 0.04);
     // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%; a short
     // text in a narrow bubble (under ~85 px: its few short lines never get near the outline) keeps 4.5% of the width instead
     // of the floor, as a column's whole width is what it has
-    else if (tall || shared) region = regionOf(u, W, H, 1, longDialogue ? 0.04 : 0.06, text.length <= 24);
+    else if (tall || shared) region = regionOf(u, W, H, longDialogue ? 0.04 : 0.06, text.length <= 24);
     // A tall bubble under NARROW_W of the page's width (median interior row) is too narrow for English at the size the page
     // is lettered in: its longest word sets the size and the height goes unused. The block may run wider than the interior,
     // centred, by up to a quarter of the interior's width, as far as the outline's outer edge (the air plus 1% of the page)
-    // and never past a neighbouring unit's box.
+    // and never past a neighbouring unit's box. So is a tall unit with neither a measured interior nor a validated container (free text over art, an
+    // oval whose outline was not found): its area is only the source's column, and no outline stands in the way of a wider block.
     const rows = u.interior?.spans.map(([l, r]) => r - l).filter((w) => w > 0).sort((a, b) => a - b);
-    if (tall && !u.chat && (rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1)) < NARROW_W * W) {
-      const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => own.reduce((g, o, j) => j === i || !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
+    if (tall && !u.chat && ((!u.interior && !u.contained) || (rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1)) < NARROW_W * W)) {
+      const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => others.reduce((g, o) => !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
       region = widen(region, overflowBy(w0, region.air ?? 0, W, gap(-1), gap(1)));
     }
     if (!u.chat) text = englishBreaks(text); // a last resort: `layoutAt` breaks a word only where no stack of whole words fits
-    // `fill`: the block may take 94% of the region's height instead of the usual whitespace (see "Bubbles whose original
-    // lettering fills them" below)
+    // `fill`: the block may take 94% of the region's height instead of the usual whitespace (see "Size rule" below)
     const at = (r: Region, fill = false) => (s: number) => {
       const pad = effectShare(u) * s, room = r.bottom - r.top;
       // Limit the available height before breaking lines: rejecting the preferred stack afterward can discard a
       // perfectly fitting, shorter stack at the same size. Tall captions keep the same 20% breathing room as dialogue.
-      const blockH = fill ? room * 0.94 : tall || shared ? room * 0.8 : u.glyphH && sourceLines.length >= 2 ? clamp(sourceLines.length * u.glyphH * 1.5, room * 0.35, room * 0.8) : room * 0.75;
-      const limit = longDialogue || tall ? blockH : room;
+      const limit = longDialogue || tall ? room * (fill ? 0.94 : 0.8) : room;
       const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
       return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
     };
-    // `keep`: how much of the hyphenated size whole words must keep (typeset.ts `largest`)
-    const solve = (keep: number) => {
-      let r = region, fit = largest(at(r), min, Math.max(min, cap), keep), base: Region | undefined, reach = 0;
-      // A part cut off a shared balloon (see `groups`) is centred like a long tall dialogue: the cut is slanted, which pulls its centroid off its midline.
-      if (narrowDialogue || shared || tall) {
-        // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
-        // interior, on its midline at the block's rows (typeset.ts `centred`).
-        // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
-        // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
-        reach = shared ? 0.15 : 0.05;
-        const c = centred(r, (q) => largest(at(q), min, Math.max(min, cap), keep), reach);
-        if (c) { if (shared) base = r; r = c.region; fit = c.fit; } // `base`: the block is centred again at its final size, see `placed` below
+    let fit = biggest(at(region), min, Math.max(min, cap)), base: Region | undefined, reach = 0;
+    // A part of a balloon (a lobe, or one utterance of several) is centred like a long tall dialogue: its cut is slanted, which pulls its centroid off its midline.
+    if (narrowDialogue || shared || tall) {
+      // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
+      // interior, on its midline at the block's rows (typeset.ts `centred`).
+      // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
+      // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
+      reach = shared ? 0.15 : 0.05;
+      const c = centred(region, (q) => biggest(at(q), min, Math.max(min, cap)), reach);
+      if (c) { if (shared) base = region; region = c.region; fit = c.fit; } // `base`: the block is centred again at its final size, see `place` below
+    }
+    // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
+    if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
+      const b = u.box;
+      if (!others.some((o) => o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
+        const q = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = biggest(at(q), min, Math.max(min, cap));
+        if (f) { region = q; fit = f; }
       }
-      // Expansion is safe only inside the erased rectangle, never onto unexamined art or another unit.
-      if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
-        const b = u.box;
-        if (!own.some((o, j) => j !== i && o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
-          const q = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = largest(at(q), min, Math.max(min, cap), keep);
-          if (f) { r = q; fit = f; }
-        }
-      }
-      fit ??= largest(at(r), 0.1, min)!; // impossible at readable size: keep all text inside the region
-      return { region: r, fit, base, reach };
-    };
-    return { u, text, ...solve(0.7), solve, at, cap, up: 0, fill: undefined as number | undefined, stroke: !!u.stroke, loud, tall, narrowDialogue, shared };
-  });
-  // the page's typical size is the median of what the units can take; tall vertical bubbles count too (their text is
-  // width-limited, so a short line in one must not blow up next to them)
-  const sizes = items.filter((it) => !it.u.chat).map((it) => it.fit.size).sort((a, b) => a - b);
-  const target = sizes[(sizes.length - 1) >> 1] ?? Infinity;
-  // A unit held below the page's size by a whole word that hyphenating would let grow by 18% or more is hyphenated after all.
-  for (const it of items) {
-    if (it.u.chat || it.fit.size >= 0.9 * target) continue;
-    const again = it.solve(0.85);
-    if (again.fit.size > it.fit.size) Object.assign(it, again);
-  }
-  // Size rule: a unit fills its bubble by default, at `FILL` of the largest size that fits the whole region (edge margins as
-  // laid out). Only lettering that is clearly small for its bubble (the source's size under `SMALL` of that fit) keeps the
-  // whitespace it had: the unit's own size above, raised toward the source's size where that fits (`up`).
-  // The source's size: the lettering's own glyph height, or for vertical lettering (no usable glyph height) the OCR text box
-  // (typeset.ts `letteringEm`).
-  for (const it of items) {
-    if (it.u.chat) continue;
-    const src = it.u.src.split("\n").filter((l) => l.trim()), cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(it.u.src);
-    const orig = it.tall || it.shared ? (it.u.text && cjk ? clamp(letteringEm(it.u.text, src) * 1.4, min, W * 0.08) : 0) : it.cap;
-    // the unit's own fit may have hyphenated (a second pass): the largest fit is never below it. A short text in a roomy
-    // bubble stops at 1.3 times the source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px)
-    const full = largest(it.at(it.region, true), min, Math.max(min, W * 0.08)), fullSize = Math.max(full?.size ?? 0, it.fit.size);
-    const filled = fillSize(fullSize, orig, FILL, SMALL);
-    if (filled) it.fill = Math.min(filled, Math.max(1.3 * orig, it.fit.size));
-    else if (orig > it.fit.size * 1.02) it.up = largest(it.at(it.region, true), min, Math.max(min, orig))?.size ?? 0;
-  }
-  const placed = items.map(({ u, region: found, base, reach, fit, at: atIn, stroke, loud, tall, narrowDialogue, shared }, i): Placed => {
-    // The lobes of a balloon share a size (typeset.ts `sharedSizes`). Units that are not filling keep one size per page
-    // with some variation: a short bubble doesn't blow up next to a long one; shouts may exceed it and caption boxes (one
-    // lettering style) barely vary.
-    const members = items[i]!.u.spread ? group.get(i) ?? [i] : [i]; // only one utterance spread over lobes shares a size
-    const size = sharedSizes(members.map((j) => { const o = items[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, target * (o.tall ? 1.3 : (SPREAD[o.u.kind] ?? 1.5) * o.loud))); }))[members.indexOf(i)]!;
+    }
+    fit ??= largest(at(region), 0.1, min)!; // impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
+    // Size rule (typeset.ts `fillSize`): a unit fills its bubble by default, at 95% of the largest size that fits the whole region (edge
+    // margins as laid out). Only lettering that is clearly small for its bubble keeps the whitespace it had: the unit's own size above,
+    // raised toward the source's size where that fits (`up`). The source's size: the lettering's own glyph height, or for vertical lettering
+    // (no usable glyph height) the OCR text box (typeset.ts `letteringEm`).
+    const orig = tall || shared ? (u.text && cjk ? clamp(letteringEm(u.text, sourceLines) * 1.4, min, ceil) : 0) : cap;
+    // A short text in a roomy bubble stops at 1.3 times the source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px)
+    const full = u.chat ? fit.size : Math.max(biggest(at(region, true), min, Math.max(min, ceil))?.size ?? 0, fit.size);
+    const filled = u.chat ? undefined : fillSize(full, orig);
+    // the 5% under the layout's limit never takes a unit that reads at the minimum below it (whole words win down to the minimum, so a
+    // unit just above it must not end just under it)
+    const fill = filled && Math.min(Math.max(filled, Math.min(min, full)), Math.max(1.3 * orig, fit.size));
+    const up = !u.chat && !filled && orig > fit.size * 1.02 ? biggest(at(region, true), min, Math.max(min, orig))?.size ?? 0 : 0;
+    return { u, region, fit, base, reach, at, fill, up, orig, stroke: !!u.stroke, narrowDialogue, shared };
+  };
+  type Item = ReturnType<typeof plan> & { scale?: number };
+  const known = new Map<Unit, Item>(), planned = new Map<object, Item>(), group = new Map<number, number[]>();
+  const place = (its: Item[], i: number, together?: number[]): Placed => {
+    const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue } = its[i]!;
+    // The parts of a balloon share a size (typeset.ts `sharedSizes`). A unit that is not filling is kept to 1.3 times its source's size.
+    const members = together ?? (u.spread ? group.get(i) ?? [i] : [i]); // the parts of one balloon (`together`: those `chosen` is still lettering) and one utterance spread over lobes share a size
+    const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, 1.3 * (o.orig || Infinity))); }))[members.indexOf(i)]!;
     // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
     // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
     // block again for that size where it does.
@@ -384,46 +363,75 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): { placed: Plac
     const middle = base && size < fit.size - 0.01 ? centred(base, whole, reach) : null, region = middle?.region ?? found;
     const at = atIn(region, size > fit.size + 0.01);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size, tall || shared || items[i]!.fill ? 9000 : undefined) ?? fit;
+    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
+  };
+  // each line of a block as a rectangle, outline and glow included (lines are centred; a layout without line widths, a chat's, is one rectangle)
+  const lines = (p: Placed) => p.lay.lines.map((_, k) => {
+    const pad = effectShare(p.u) * p.lay.size, lh = p.lay.h / p.lay.lines.length, w = p.lay.ws?.[k] ?? p.lay.w, y = p.cy - p.lay.h / 2 + k * lh;
+    return [p.cx - w / 2 - pad, y - pad, p.cx + w / 2 + pad, y + lh + pad] as const;
   });
-  // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down
-  // past it while it stays in its area, the way English runs longer than the Japanese it replaces; otherwise the later
-  // block shrinks.
   const rect = (p: Placed) => {
     const pad = effectShare(p.u) * p.lay.size, x = p.u.chat ? p.cx : p.cx - p.lay.w / 2;
     return [x - pad, p.cy - p.lay.h / 2 - pad, x + p.lay.w + pad, p.cy + p.lay.h / 2 + pad] as const;
   };
+  // Several utterances in one balloon (`Unit.rooms`): one part each (the user's choice, "parts, unless they clash"), each in the room the pipeline flooded
+  // from its own lettering (cut apart from its siblings' where they overlap), lettered like a lobe of a peanut (`plan` with `shared`: the size of its own
+  // source, `Unit.rooms[].src`), all at one size (`sharedSizes`). Parts whose lines come nearer than `PART_GAP` shrink together; one merged block where
+  // a part would fall under the readable minimum doing so.
+  const chosen = units.map((u): Unit => {
+    if (!u.rooms) return u;
+    const { rooms, ...block } = u, rest = units.filter((o) => o !== u);
+    const parts = rooms.map((p) => plan({ ...block, en: p.en, interior: p.room, text: p.box, src: p.src, spread: true }, true, rest)), all = parts.map((_, j) => j);
+    const letter = (scale: number) => { const its = parts.map((p): Item => ({ ...p, scale })), laid = its.map((_, k) => place(its, k, all)); return { its, laid, boxes: laid.map(lines) }; };
+    const clear = ({ laid, boxes }: ReturnType<typeof letter>) => laid.every((q) => q.lay.size >= min) && laid.every((q, i) => laid.every((r, j) => j <= i || boxes[i]!.every((a) => boxes[j]!.every((b) => Math.hypot(Math.max(0, a[0] - b[2], b[0] - a[2]), Math.max(0, a[1] - b[3], b[1] - a[3])) >= PART_GAP * Math.max(q.lay.size, r.lay.size)))));
+    // Parts that come nearer than `PART_GAP` shrink together, 8% at a time as overprinting blocks do (see below), the last step landing on the readable minimum.
+    let best = letter(1), scale = 1, ok = clear(best);
+    while (!ok) {
+      const floor = min / (Math.min(...best.laid.map((q) => q.lay.size)) / scale); // the scale at which the smallest part is at the readable minimum
+      if (scale <= floor) break;
+      best = letter((scale = Math.max(scale * 0.92, floor)));
+      ok = clear(best);
+    }
+    if (ok) {
+      const list = rooms.map((p) => ({ en: p.en, room: p.room }));
+      list.forEach((p, k) => planned.set(p, best.its[k]!));
+      return { ...block, parts: list, spread: true };
+    }
+    known.set(block, plan(block, false, rest));
+    return block;
+  });
+  const own = chosen.slice(), count = chosen.length, home: number[] = [];
+  chosen.forEach((u, i) => {
+    if (!u.parts) return;
+    const members = [i];
+    u.parts.forEach((p, k) => {
+      const part: Unit = { ...u, en: p.en, interior: p.room };
+      if (planned.has(p)) known.set(part, planned.get(p)!);
+      if (k) { members.push(own.length); home.push(i); own.push(part); } else own[i] = part;
+    });
+    for (const j of members) group.set(j, members);
+  });
+  const items = own.map((u, i) => known.get(u) ?? plan(u, !!u.spread && group.has(i), own.filter((_, j) => j !== i)));
+  const placed = items.map((_, i) => place(items, i));
+  // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down
+  // past it while it stays in its area, the way English runs longer than the Japanese it replaces; otherwise the later
+  // block shrinks.
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
   for (let i = 0; i < placed.length; i++) {
     const p = placed[i]!;
     for (let n = 0, other: Placed | undefined; n < 16 && !p.u.chat && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint
       const dy = rect(other!)[3] - rect(p)[1];
       if (!isBubble(p.u.kind) && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy;
-      else p.lay = p.at(p.lay.size * 0.92) ?? p.lay;
+      else { // 8% smaller, never under the readable minimum (which itself is tried before stopping)
+        const to = Math.max(min, p.lay.size * 0.92), smaller = to < p.lay.size ? p.at(to) : null;
+        if (!smaller) break;
+        p.lay = smaller;
+      }
     }
   }
   for (const [k, h] of home.entries()) (placed[h]!.more ??= []).push(placed[count + k]!);
-  return { placed: placed.slice(0, count), target };
-}
-
-/**
- * One of several utterances of a balloon without lobes (`Unit.rooms`) is lettered as one block in the whole room or as a part per
- * utterance in its own room, whichever fits larger: the largest size at which the block fits the whole room against the smallest
- * at which a part fits its room, all measured the same way (one minimum, one ceiling, the same padding, no fill, spread or shared
- * rule). A tie keeps one block. The usual size rules then apply to whichever was chosen.
- */
-function arrange(units: Unit[], W: number, H: number, id: FontId): { placed: Placed[] } {
-  const m = metrics(id), min = Math.max(6, W * 0.011);
-  const fits = (u: Unit) => {
-    const r = regionOf(u, W, H, 1), text = englishBreaks(u.en);
-    return largest((s) => { const pad = effectShare(u) * s; return layoutAt(text, m, { ...r, top: r.top + pad, bottom: r.bottom - pad, half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) }, s); }, 0.1, Math.max(min, W * 0.08))?.size ?? 0; // below the readable minimum too, as `layOut` falls back
-  };
-  return layOut(units.map((u) => {
-    if (!u.rooms) return u;
-    const parts = u.rooms.map((p) => fits({ ...u, en: p.en, interior: p.room })), cut = Math.min(...parts) > fits(u);
-    return { ...u, rooms: undefined, ...(cut && { parts: u.rooms }) };
-  }), W, H, id);
+  return placed.slice(0, count);
 }
 
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
@@ -478,7 +486,7 @@ function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
 function lettering(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!;
   layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
-  s.placed = arrange(s.units, s.W, s.H, font).placed;
+  s.placed = layOut(s.units, s.W, s.H, font);
   reveal(layer, s, s.placed.keys());
 }
 // Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
@@ -506,7 +514,7 @@ function newLayer(img: PageEl, units: Unit[]): HTMLDivElement {
   const layer = document.createElement("div"), W = widthOf(img), H = heightOf(img);
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
   styleFont(layer);
-  layerUnits.set(layer, { units, W, H, placed: arrange(units, W, H, font).placed, erase: new Map(), patched: new Map() });
+  layerUnits.set(layer, { units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map() });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);

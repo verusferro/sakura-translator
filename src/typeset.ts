@@ -14,16 +14,19 @@ export function englishBreaks(text: string): string {
     const open = opens;
     if (token.trim()) opens = /[.!?…♥]["'”’)]*$/.test(token);
     return token.split(/([—–-])/).map((part, k) => {
-      const match = /^([A-Za-z][a-z]{6,})([^\p{L}\s]*)$/u.exec(part);
-      if (!match || (!(open && k === 0 && token === part) && /^[A-Z]/.test(part))) return part; // "Setatoki-sensei" is a name even at a sentence's start
-      const word = match[1]!;
+      const match = /^(\p{L}\p{Ll}{6,})([^\p{L}\s]*)$/u.exec(part);
+      if (!match || (!(open && k === 0 && token === part) && /^\p{Lu}/u.test(part))) return part; // "Setatoki-sensei" is a name even at a sentence's start
+      const word = match[1]!, chars = [...word]; // code points: a letter outside the BMP is two UTF-16 units, never cut between them
       let result = "", letters = 0;
-      for (const ch of hyphenateSync(word)) {
+      const dictionary = hyphenateSync(word);
+      for (const ch of dictionary) {
         if (ch !== "\u00ad") { result += ch; letters++; }
-        else if (letters >= 3 && word.length - letters >= 3) result += ch;
+        else if (letters >= 3 && chars.length - letters >= 3) result += ch;
       }
+      // Only a word the dictionary cannot break at all (a romanized name) gets the balanced cut: where it breaks the word and every break
+      // was too close to an end, the word stays whole ("expected" is ex-pect-ed, not "expe-cted").
       // ponytail: a balanced emergency cut is not always syllabic; use a compound-aware dictionary if that matters.
-      if (result === word && word.length >= 8) { const cut = Math.floor(word.length / 2); result = word.slice(0, cut) + "\u00ad" + word.slice(cut); }
+      if (!dictionary.includes("\u00ad") && chars.length >= 8) { const cut = chars.length >> 1; result = chars.slice(0, cut).join("") + "\u00ad" + chars.slice(cut).join(""); }
       return result + match[2];
     }).join("");
   }).join("");
@@ -33,8 +36,8 @@ export function englishBreaks(text: string): string {
  * ink covers image rows y0..y1 (0 when the shape has no room there). A measured interior (`spanRegion`) can also say
  * where its midline runs over some rows (`mid`) and give the same shape with the lines' common axis moved (`axis`). */
 export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region; air?: number };
-/** `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is broken. */
-export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean };
+/** `ws`: the width of each line. `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is hyphenated (a run of hearts dropped to the next line is not a cut: it splits no word). */
+export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean; ws?: number[] };
 export type Measure = (word: string) => number;
 export type Metrics = { measure: Measure; space: number; lh: number };
 
@@ -99,7 +102,7 @@ export const overflowBy = (width: number, air: number, page: number, left: numbe
  * on its midline over the rows each one covers (a tail or occluding art skews the centroid axis). Art over a bubble's
  * lower right pinches the rows there, so the size climbs steeply as the block rises: the largest candidate wins, and
  * of those within `tie` of its size the one nearest the middle. `fit` is the largest layout for a region (null: none
- * fits). */
+ * fits). Candidates whose layout cuts no word (`Layout.cut`) are all that count while there is one. */
 export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.05, tie = 0.03): { region: Region; fit: Layout } | null {
   const middle = (r.top + r.bottom) / 2, room = r.bottom - r.top, steps = 5;
   // 0, -1, +1, -2, +2 ... steps: nearest the middle first
@@ -113,8 +116,10 @@ export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.
     }
     return lay ? [{ region, fit: lay }] : [];
   });
-  const best = Math.max(0, ...tries.map((t) => t.fit.size));
-  return tries.find((t) => t.fit.size >= best * (1 - tie)) ?? null;
+  // a candidate whose layout cuts no word beats any that does, whatever their sizes: a hyphen is for where no centring reads whole
+  const pool = tries.some((t) => !t.fit.cut) ? tries.filter((t) => !t.fit.cut) : tries;
+  const best = Math.max(0, ...pool.map((t) => t.fit.size));
+  return pool.find((t) => t.fit.size >= best * (1 - tie)) ?? null;
 }
 
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;
@@ -172,7 +177,7 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
         let c = prev[i]! + 1000 * slack * slack + (j < n ? breakCost(words, j - 1) : 0);
         if (joined[j]) c += 900; // prefer whole words whenever they fit at the same size
         if (j - i === 1 && joined[i] === 3 && words[i]!.length === 1) continue; // a heart never stands alone
-        // a lone short word on a line ("time", "to") reads as an orphan unless the whole text is that short
+        // a lone short word on a line ("time", "to") reads as an orphan unless the whole text is that short; so does one in the middle
         if (j - i === 1 && n > 1 && words[i]!.replace(/\W/g, "").length < 5) c += 400;
         else if (j - i === 1 && n > 2 && k === L - 1) c += 150;
         if (j - i === 1 && k > 0 && k < L - 1 && n > L) c += 600;
@@ -230,18 +235,20 @@ function stack(text: string, m: Metrics, r: Region, size: number, soft: boolean)
     if (!res) continue;
     const lines: string[] = [];
     let width = 0;
+    const ws: number[] = [];
     for (let k = 0, i = 0; k < L; k++) {
       let text = words[i]!;
       for (let j = i + 1; j < res.ends[k]!; j++) text += (joined[j] ? "" : " ") + words[j]!;
       if (joined[res.ends[k]!] === 1) text += "-";
       lines.push(text);
-      width = Math.max(width, w.slice(i, res.ends[k]).reduce((a, b) => a + b, 0) + sp * joined.slice(i + 1, res.ends[k]).filter((v) => !v).length + (joined[res.ends[k]!] === 1 ? hyphen : 0));
+      ws.push(w.slice(i, res.ends[k]).reduce((a, b) => a + b, 0) + sp * joined.slice(i + 1, res.ends[k]).filter((v) => !v).length + (joined[res.ends[k]!] === 1 ? hyphen : 0));
+      width = Math.max(width, ws[k]!);
       i = res.ends[k]!;
     }
     // a line costs a little (a one-word-per-line stack isn't free); a block shaped like the room (a wide oval takes a
     // squat stack, a tall box a tall one) beats a wide two-liner on a big bubble
     const cost = res.cost + 100 * L + 300 * Math.log(width / (L * line) / roomAspect) ** 2;
-    if (!best || cost < best.cost) best = { size, lines, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1 || joined[e] === 3) };
+    if (!best || cost < best.cost) best = { size, lines, ws, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1) };
   }
   return best;
 }
@@ -275,13 +282,29 @@ const search = (at: (size: number) => Layout | null, min: number, max: number): 
   return ok;
 };
 
-/** Largest size in [min, max] at which `at` fits (feasibility is monotone in size), or null if even `min` doesn't. Where
- * that takes a cut word, whole words win if they fit at `keep` (70%) of that size or more: a hyphen is for words that
- * can't fit. */
-export function largest(at: (size: number) => Layout | null, min: number, max: number, keep = 0.7): Layout | null {
+/**
+ * How far above the readable minimum a stack of whole words must reach for no word to be cut (`largest`, `whole`), in times the minimum. The user
+ * wants whole words (Blambot's convention) unless they are too small to read; the cut is the fallback. It separates, on the whole-word layout's size over
+ * the page's readable minimum (plan level), the units he wanted hyphenated from those he wanted whole (blind pairs against the signed v0.4.2, and
+ * against variants of this constant, 2026-10-28/29): hyphen wanted at 1.00 ('Did you see some-thing?', ja-fix p3), 1.08 ('Vegu-naria', ja-fix p7) and
+ * 1.14 ('per-vert', ja-b1 p104; "not like I want it hyphenated but the other one is too small"); whole wanted at 1.19 ('hon-orary', ja-fix p8),
+ * 1.21 ('noth-ing', ja-fix p3; 'watch-ing', zh-soshiki p6) and 1.31 ('pro-vided', ja-fix p8). The cut-off sits in the gap between 1.14 and 1.19, 1.4% and
+ * 2.6% from its nearest pass and fail: THIN. Judged variants of the constant (round 9, blind): 1.4 lost to this value on 10 + 3 pairs against 1 + 1
+ * (all those units hyphenate bigger at 1.4), 1.0 lost on 3 + 2 against 1. Two units it gets wrong: ja-fix p39 'Expectation and impatience' (1.09,
+ * tuning: whole strongly better, hyphenated here) and ja-b1 p104 'Why am I doing something like this…!' (hyphen better at 21.5 over 17.5, a
+ * validation page; the user's reason was size, not the hyphen: that unit now gets room, see `NARROW_W`, and stays whole). No feature of the cut layout
+ * separates them (hyphens in it, the line of the first hyphen, its gain over the whole layout: ranges overlap, see REPORT.md), so no second rule.
+ * Tuned on ja-fix; zh-soshiki p6 and ja-b1 p104 are validation pages.
+ */
+export const WHOLE_FROM = 1.16;
+
+/** Largest size in [min, max] at which `at` fits (feasibility is monotone in size), or null if even `min` doesn't. With `whole`, a
+ * layout without a hyphenated word is taken wherever one fits at `WHOLE_FROM` times `min` or more, however much smaller than the largest that
+ * cuts words; below that the cut layout is taken. */
+export function largest(at: (size: number) => Layout | null, min: number, max: number, whole = false): Layout | null {
   const cut = search(at, min, max);
-  if (!cut?.cut) return cut;
-  return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, Math.max(min, cut.size * keep), cut.size) ?? cut;
+  if (!whole || !cut?.cut) return cut;
+  return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, WHOLE_FROM * min, cut.size) ?? cut;
 }
 
 /**
@@ -294,10 +317,18 @@ export const sharedSizes = (own: number[], ratio = 1.2): number[] => own.map((s)
 
 /**
  * The size rule: a unit fills its bubble, at `fill` of the largest size that fits (`full`), unless the source lettering
- * (`orig`, in the English size it maps to) is clearly small for the bubble, under `small` of `full`: then undefined, and
- * the caller keeps the whitespace the original had.
+ * (`orig`, in the English size it maps to) is clearly small for the bubble, under `small` of `full`: then undefined, and the caller
+ * keeps the whitespace the original had.
+ * Why `fill` stays under 1: at 1 the lines sit exactly on the layout's own limit (the largest size that fits). Measured on es-121 p2 'Oh, you
+ * two…' (62.5 px against 58.5 at the unit's cap): the second line's band ended at row 42 of its room for the layout, but at the DOM's
+ * half-pixel rounding it touched row 43, the one dent of that interior (a tail's art, run [105, 259]), and the harness counted the
+ * whole line 119 px outside its room. 5% below the limit keeps every line off the rows the layout judged.
+ * `small` 0.59 separates the 7 units of the suite that keep their whitespace (orig / full 0.36 to 0.557: a lone "is—" or "…" in a
+ * tall bubble, long English in a narrow one; all on ja-fix and ja-b1 p104) from the ~480 that fill (0.624 up). The gap between the nearest
+ * fail (ja-fix p4 "Geez♥ Making such…") and the nearest pass (korean-116 p2 "And all you can…") is 12% wide and holds no unit, so the
+ * cut-off sits in its middle, 6% from either side (measured with whole words first, as `layOut` sizes).
  */
-export const fillSize = (full: number, orig: number, fill = 0.95, small = 0.6): number | undefined => (orig >= small * full ? fill * full : undefined);
+export const fillSize = (full: number, orig: number, fill = 0.95, small = 0.59): number | undefined => (orig >= small * full ? fill * full : undefined);
 
 /**
  * Breathing room (px) between lettering and a bubble's outline: `share` of the bubble's smaller side, at least 6 px and at
@@ -320,8 +351,10 @@ export function letteringEm(box: { x1: number; y1: number; x2: number; y2: numbe
 }
 
 /** The layout near `size`: a slightly smaller size can break into much better lines (a one-word middle line at the
- * larger one), so every step down is charged (`stepCost` per 100% of size) and the cheapest total wins. */
-export function settle(at: (size: number) => Layout | null, size: number, stepCost = 3500): Layout | null {
+ * larger one), so every step down is charged (9000 per 100% of size) and the cheapest total wins. Without it the Spanish and
+ * Korean pages (37 units) get taller, narrower stacks that touch the outline of a wide oval (crops in REPORT.md). */
+export function settle(at: (size: number) => Layout | null, size: number): Layout | null {
+  const stepCost = 9000;
   let best: Layout | null = null, score = Infinity;
   for (const r of [1, 0.94, 0.88, 0.82]) {
     const l = at(size * r);
@@ -338,7 +371,7 @@ const spanAt = (r: Rows, y: number): [number, number] | undefined => { const s =
 /**
  * `rooms` kept apart: every pixel that two rooms share goes to the room whose seed is nearest to it (ties to the earlier), a row keeps
  * the longest run its room owns, and a room that would keep nothing keeps all it had. The parts never share a pixel, so no line of one
- * can touch a line of another. One room given once per seed is cut between the seeds (the utterances of one balloon).
+ * can touch a line of another.
  */
 export function partition(rooms: Rows[], seeds: [number, number][]): Rows[] {
   const dist = (k: number, x: number, y: number) => (x + 0.5 - seeds[k]![0]) ** 2 + (y - seeds[k]![1]) ** 2;
@@ -354,16 +387,6 @@ export function partition(rooms: Rows[], seeds: [number, number][]): Rows[] {
     });
     return roomArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
   });
-}
-
-/** `r` clipped to `boxes` ([x1, y1, x2, y2], image px): a row keeps the hull of what the boxes holding its middle leave of it, none where no box does.
- * A room that would keep nothing stays whole. */
-export function within(r: Rows, boxes: number[][]): Rows {
-  const spans = r.spans.map(([l, x], i): [number, number] => {
-    const y = r.y0 + (i + 0.5) * r.step, cut = boxes.filter((b) => y >= b[1]! && y < b[3]!).map((b): [number, number] => [Math.max(l, b[0]!), Math.min(x, b[2]!)]).filter((c) => c[1] > c[0]);
-    return cut.length ? [Math.min(...cut.map((c) => c[0])), Math.max(...cut.map((c) => c[1]))] : [0, 0];
-  });
-  return roomArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
 }
 
 /** `r` without the pixels any of `others` holds on the same image row: a row keeps the longest run left. A room that would keep nothing
