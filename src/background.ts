@@ -63,12 +63,13 @@ function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
 }
 // Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads at every background start while it is not stored. Until it is there a weak
 // bubble keeps PP-OCR's reading. Its sessions live in a dedicated worker (a one-worker pool) that the first weakly read bubble boots and that is terminated
-// after a minute without a read, or when a read gets no answer for 30 s (the first read waits for the boot inside that: the encoder moves to the worker, the decoder and vocab are copied).
+// after a minute without a read, or when a read gets no answer for 30 s. The first read of a new worker also builds the two sessions (117 MB, the encoder
+// moved to the worker, the decoder and vocab with it): it gets 60 s more, unmeasured on a phone, as the read deadline alone would kill a slow build every time.
 const mangaStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
 const mangaWorkers = pool("manga-ocr-worker.js", async () => {
   if (!(await mangaReady())) { prefetch(MANGA_FILES, mangaStatus); throw new Error("the model is not downloaded yet"); }
   return modelBytes(MANGA_FILES[0]!);
-}, 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ...(await loadMangaRest()) }), 0, 60_000, 30_000);
+}, 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ...(await loadMangaRest()) }), 0, 60_000, 30_000, 60_000);
 const readManga = escalator(mangaWorkers, (m) => console.log(`[translator] ${m}`));
 prefetch(MANGA_FILES, mangaStatus);
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on

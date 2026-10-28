@@ -1,7 +1,7 @@
 // Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
 // SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
 // starts `eager` workers up front and grows to `size` only while every worker is busy.
-type Slot = { worker: Worker; busy: number; timer?: ReturnType<typeof setTimeout>; pending: Map<number, { resolve(r: never): void; reject(e: Error): void }> };
+type Slot = { worker: Worker; busy: number; answered?: true; timer?: ReturnType<typeof setTimeout>; pending: Map<number, { resolve(r: never): void; reject(e: Error): void }> };
 type Boot = [model: ArrayBuffer, wasm: WebAssembly.Module, init: object];
 /** What a pool needs from its host (the extension's background page; a test passes fakes). */
 export type PoolHost = {
@@ -21,11 +21,13 @@ export type PoolHost = {
  * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. A worker
  * that raises an error event is dropped the same way at once. The
  * clock restarts whenever the worker answers, so it measures the running job, not the queue behind it. A job's boot (reading the
- * model, compiling ORT) has the same deadline: when it runs out the pool stops and the job is rejected.
+ * model, compiling ORT) has the same deadline: when it runs out the pool stops and the job is rejected. `bootMs`: added to the deadline
+ * until a new worker first answers, for a worker that builds its sessions after boot (a model that takes long to load on a phone would
+ * otherwise be killed while loading, every time).
  * `stop` terminates the workers, rejects their pending jobs and invalidates every boot still loading: a job that was waiting for
  * such a boot is rejected (its caller decides whether to ask again), never restarted, and a prewarm just gives up.
  */
-export function createPool(host: PoolHost, script: string, modelFile: string | (() => Promise<ArrayBuffer>), size: number, init: () => Promise<object>, eager = size, idleMs = 0, deadlineMs = 0) {
+export function createPool(host: PoolHost, script: string, modelFile: string | (() => Promise<ArrayBuffer>), size: number, init: () => Promise<object>, eager = size, idleMs = 0, deadlineMs = 0, bootMs = 0) {
   let boot: Promise<Boot> | null = null, nextId = 0, epoch = 0, idle: ReturnType<typeof setTimeout> | undefined;
   const slots: Slot[] = [];
   const model = () => (typeof modelFile === "string" ? host.packaged(modelFile) : modelFile());
@@ -47,7 +49,8 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
   const watch = (slot: Slot) => {
     clearTimeout(slot.timer);
     if (!deadlineMs || !slot.busy) return;
-    slot.timer = setTimeout(() => drop(slot, `${script}: no answer in ${deadlineMs / 1000} s, worker restarted`), deadlineMs);
+    const ms = deadlineMs + (slot.answered ? 0 : bootMs);
+    slot.timer = setTimeout(() => drop(slot, `${script}: no answer in ${ms / 1000} s, worker restarted`), ms);
   };
   const rest = () => { clearTimeout(idle); if (idleMs) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs); };
   // the boot counts against the deadline too: a model load that never ends (a stalled download) must not hold its callers
@@ -63,6 +66,7 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
       const p = slot.pending.get(e.data.id);
       slot.pending.delete(e.data.id);
       slot.busy--;
+      slot.answered = true;
       watch(slot);
       rest();
       if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data as never);

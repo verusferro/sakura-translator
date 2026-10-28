@@ -301,6 +301,23 @@ test("a worker that never answers is killed after the deadline, its job rejects,
   expect(made[1]!.terminated).toBe(false); // idle: no clock runs
 });
 
+test("a new worker's first answer gets the boot allowance on top of the deadline (it builds its sessions), later ones the deadline alone", async () => {
+  const made: { terminated: boolean; posted: unknown[]; onmessage?: (e: { data: unknown }) => void }[] = [];
+  const host: PoolHost = {
+    worker: () => { const w = { terminated: false, posted: [] as unknown[], onmessage: undefined as ((e: { data: unknown }) => void) | undefined, postMessage(m: unknown) { w.posted.push(m); }, terminate() { w.terminated = true; } }; made.push(w); return w as unknown as Worker; },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  const p = createPool(host, "b.js", "m.onnx", 1, async () => ({}), 0, 0, 30, 60);
+  const first = p.run<{ id: number }>({ job: 1 }, []);
+  await Bun.sleep(50); // past the 30 ms deadline, within deadline + boot
+  expect(made[0]!.terminated).toBe(false);
+  made[0]!.onmessage!({ data: { id: (made[0]!.posted.at(-1) as { id: number }).id } });
+  await first;
+  const hung = p.run({ job: 2 }, []).then(() => "ran", (e: Error) => e.message);
+  expect(await hung).toMatch(/b\.js: no answer in 0\.03 s/); // the worker has answered once: the deadline alone
+});
+
 test("a worker that raises an error event fails its jobs and is dropped even without a deadline: the next job boots a new worker and is answered", async () => {
   const made: { terminated: boolean; posted: unknown[]; onmessage?: (e: { data: unknown }) => void; onerror?: (e: { message: string }) => void }[] = [];
   const host: PoolHost = {
