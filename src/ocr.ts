@@ -4,7 +4,7 @@
 // 1.1–3 s network round trip.
 import * as ort from "onnxruntime-web/wasm";
 import { exclusive } from "./ort-wasm";
-import { outlinedLetters, type Box } from "./pixels";
+import { components, exterior, median, outlinedLetters, type Box } from "./pixels";
 import { cjkLine, cut, level, resize, unlevel, type Rgba } from "./resample";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
@@ -129,12 +129,34 @@ const cjk = (lang: Lang) => lang === "japanese" || lang === "chinese";
 const INK = 60;
 const luma = (d: ArrayLike<number>, p: number) => (d[p * 4]! + d[p * 4 + 1]! + d[p * 4 + 2]!) / 3;
 const inked = (v: number, bg: number, sign = 0) => (sign ? (v - bg) * sign > INK : Math.abs(v - bg) > INK);
+/** A w × h opaque image of the grey `bg`. */
+const blank = (w: number, h: number, bg: number): Rgba => {
+  const d = new Uint8ClampedArray(w * h * 4).fill(Math.round(bg));
+  for (let p = 3; p < d.length; p += 4) d[p] = 255;
+  return { d, w, h };
+};
+/** Slant (radians, the median axis of the line-shaped detector components of a crop, see `detections`) above which a crop is rotated level and detected again (stream chat, phone
+ * UI, a tilted caption). Real slants form a continuum: of 4279 crops 86 lie above (nearest 0.0505, +1%) and the nearest below is 0.0496 (-1%, ja-fix 0.0456 -9%); the cut only has
+ * to sit above the detector's jitter on level text (a rotation by under 3 degrees buys nothing). Not tuned further. */
+const LEVEL_SLANT = 0.05;
+/** The detector scale (a share of the usual one) of both retries: an empty CJK reading (tight columns merge into one blob at the usual scale) and a crop no language
+ * reads (`script`). Neither is a cut-off: they run only on a reading that came out empty. Deleting the first changed 41 readings on 104 pages, the second 25 (a name, a
+ * "10歳", whole dialogue lines read where nothing was; a few junk readings of 1-2 glyphs go with them): both kept. */
+const RETRY_SCALE = 0.5;
+/** PP-OCR's own DB post-processing cut-offs (its defaults `thresh` 0.3 and `box_thresh` 0.6; the model was trained with them, so they are not tuned here): a detector pixel is text
+ * from DET_PROB, and a component of them is a text box when its mean probability is at least DET_MEAN. */
+const DET_PROB = 0.3, DET_MEAN = 0.6;
 
-/** Ruby is smaller lettering immediately right of a vertical base, not another dialogue column. */
+/** Ruby is smaller lettering immediately right of a vertical base, not another dialogue column: at least `minWidth` px and `narrower` of the base's width, starting within `gap` base
+ * widths right of it, and within `reach` base widths of its top and bottom. Sweep (n, nearest pass / nearest fail; ratios of integer pixel sizes, so many sit on the cut-off itself):
+ * `minWidth` 14396 / 809, 5 px and 4 px (-20%, only whole pixels exist); `narrower` 751 / 13645, 0.55 and 0.5517 (+0.3%); `gap` 161 / 232, 0.6957 (ja-fix, -0.6%) and 0.7073 (+1%);
+ * `reach` 157 / 4 and 143 / 14, nearest 0.17 and 0.2 (pass) against 0.43 and 0.36 (fail), 20-70% away. The geometry of a printed furigana column is a continuum
+ * along `narrower` and `gap` (209 and 12 readings within 10%); what separates it from a dialogue column is the reading gate below (RUBY_MEAN / RUBY_MIN), not these. */
+const RUBY_BESIDE = { minWidth: 5, narrower: 0.55, gap: 0.7, reach: 0.25 } as const;
 export function rubyBeside(r: { x1: number; x2: number; y1: number; y2: number }, b: { x1: number; x2: number; y1: number; y2: number }): boolean {
   const rw = r.x2 - r.x1, bw = b.x2 - b.x1;
-  return rw >= 5 && rw <= 0.55 * bw && r.x1 >= b.x2 && r.x1 - b.x2 <= 0.7 * bw
-    && r.y1 >= b.y1 - 0.25 * bw && r.y2 <= b.y2 + 0.25 * bw;
+  return rw >= RUBY_BESIDE.minWidth && rw <= RUBY_BESIDE.narrower * bw && r.x1 >= b.x2 && r.x1 - b.x2 <= RUBY_BESIDE.gap * bw
+    && r.y1 >= b.y1 - RUBY_BESIDE.reach * bw && r.y2 <= b.y2 + RUBY_BESIDE.reach * bw;
 }
 
 // Standard two-lobe heart curve, sampled once at a few rotations and normalized to each silhouette's tight bounds.
@@ -156,26 +178,15 @@ const heartTemplates = [-0.4, -0.2, 0, 0.2, 0.4].map((angle) => {
   });
 });
 
-/** Best overlap of a heart silhouette with the templates that counts as a heart. The sweep's blobs form a continuum (1501 of 34623 within ±10%), but 0.72 (8% lower)
- * turned kana (屈, 痙, 砂) and art into hearts on 10 of the first 80 pages, so the cut sits where false hearts start. */
+/** Best overlap of a heart silhouette with the templates that counts as a heart. 739 blobs pass and 103383 fail; the IoUs form a continuum (5982 within 10%, nearest 0.7800 on both sides,
+ * ja-fix 0.7802 / 0.7796), so the cut is placed by the two sides it can move to: 0.72 (-8%) turned kana (屈, 痙, 砂) and art into hearts on 10 of the first 80 pages, and 0.84 (+8%)
+ * lost hearts in 186 readings of the 101 heart pages (none gained; ja-fix lines such as "でしょお?♥" fall to "でしょお?"). 0.78 is the bottom of the range where hearts still pass. */
 const HEART_IOU = 0.78;
 /** Recognize a heart silhouette, including outline hearts. The mask is one connected glyph, tightly cropped (the size and aspect gate is heartBoxes' prefilter).
  * Compare normalized silhouettes rather than OCR characters: a heart is otherwise often decoded as small kana. */
 export function heartGlyph(mask: Uint8Array, w: number, h: number): boolean {
   // Fill enclosed holes, so filled and outline hearts have the same silhouette.
-  const outside = new Uint8Array(w * h), queue: number[] = [];
-  for (let x = 0; x < w; x++) queue.push(x, (h - 1) * w + x);
-  for (let y = 0; y < h; y++) queue.push(y * w, y * w + w - 1);
-  while (queue.length) {
-    const p = queue.pop()!;
-    if (outside[p] || mask[p]) continue;
-    outside[p] = 1;
-    const x = p % w, y = (p - x) / w;
-    if (x) queue.push(p - 1);
-    if (x + 1 < w) queue.push(p + 1);
-    if (y) queue.push(p - w);
-    if (y + 1 < h) queue.push(p + w);
-  }
+  const outside = exterior(mask, w, h);
   let best = 0;
   // Upright and modestly tilted hearts share the same shape. A circle lacks the notch and a kana stroke lacks the lobes.
   for (const template of heartTemplates) {
@@ -193,13 +204,16 @@ export function heartGlyph(mask: Uint8Array, w: number, h: number): boolean {
 /** A solid heart is opened by this fraction of the glyph size, to cut it loose from strokes it touches (see heartBoxes). */
 const HEART_OPEN = 0.12;
 /** What a blob must look like to be compared with the heart templates (heartBoxes): at least HEART_MIN px a side, width over height within HEART_ASPECT, and
- * HEART_FILL of its box inked (thin strokes are no heart). Not tuned: the template comparison (HEART_IOU) is the decision; these only keep it off kana strokes. */
+ * HEART_FILL of its box inked (thin strokes are no heart). Not tuned: the template comparison (HEART_IOU) is the decision; these only keep it off kana strokes. HEART_FILL: 104122 blobs pass / 2928 fail, nearest 0.1500 and 0.1498 (1016 within 10%, a continuum, ja-fix 0.1503 / 0.1497). */
 const HEART_MIN = 5, HEART_ASPECT = [0.65, 1.8] as const, HEART_FILL = 0.15;
-/** Where a heart may sit on its line, in glyph sizes (see heartOwner): across the line (a row 0.6, a column 0.45), beyond its ends, and its width. */
+/** Where a heart may sit on its line, in glyph sizes (see heartOwner): across the line (a row 0.6, a column 0.45), beyond its ends, and its width. Across, 800 row candidates (443 pass / 357
+ * fail, nearest 0.5995 and 0.6031, ja-fix the same; 40 within 10%) and 1222 column candidates (478 / 744, nearest 0.4375, -2.8% on ja-fix 4, and 0.4518, +0.4%; 9 within 10%): continua of
+ * heart offsets. Reach and width were not instrumented (the ownership rules are listed with their deletions in the REPORT). */
 const HEART_ON = { row: 0.6, column: 0.45 }, HEART_REACH = 1.5, HEART_WIDTH = [0.4, 1.8] as const;
 /** Hearts in `img`, as boxes. `size`: the lettering's glyph size (column width, row height), which the opening radius follows. */
 export function heartBoxes(img: Rgba, size: number): Row {
   const r = Math.max(2, Math.round(HEART_OPEN * size));
+  // the surface is the commonest grey of the whole crop: the border median (surfaceOf) loses the hearts of 38 readings on ja-fix, where art reaches the crop's edge
   const hist = new Uint32Array(256);
   for (let p = 0; p < img.w * img.h; p++) hist[Math.round(luma(img.d, p))]!++;
   let bg = 0;
@@ -224,20 +238,9 @@ export function heartBoxes(img: Rgba, size: number): Row {
   };
   const boxes: Row = [];
   for (const mask0 of [ink, morph(morph(ink, false), true)]) {
-    const seen = Uint8Array.from(mask0);
-    for (let p = 0; p < seen.length; p++) {
-      if (seen[p] !== 1) continue;
-      const stack = [p], pixels: number[] = [];
-      seen[p] = 2;
+    for (const pixels of components(mask0, img.w, img.h, 1).comps) {
       let x1 = img.w, y1 = img.h, x2 = 0, y2 = 0;
-      while (stack.length) {
-        const q = stack.pop()!, x = q % img.w, y = (q - x) / img.w;
-        pixels.push(q); x1 = Math.min(x1, x); x2 = Math.max(x2, x + 1); y1 = Math.min(y1, y); y2 = Math.max(y2, y + 1);
-        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx, ny = y + dy, n = ny * img.w + nx;
-          if (nx >= 0 && nx < img.w && ny >= 0 && ny < img.h && seen[n] === 1) { seen[n] = 2; stack.push(n); }
-        }
-      }
+      for (const q of pixels) { const x = q % img.w, y = (q - x) / img.w; x1 = Math.min(x1, x); x2 = Math.max(x2, x + 1); y1 = Math.min(y1, y); y2 = Math.max(y2, y + 1); }
       const w = x2 - x1, h = y2 - y1;
       if (w < HEART_MIN || h < HEART_MIN || w / h < HEART_ASPECT[0] || w / h > HEART_ASPECT[1] || pixels.length < HEART_FILL * w * h) continue;
       const glyph = new Uint8Array(w * h);
@@ -273,12 +276,11 @@ export function heartOwner(b: Row[number], lines: Row, sizes: number[], vertical
   }
   return best;
 }
-/**
- * A row of lettering that is just its hearts `mine` and their glow: the hearts fill at least half of the row's `span`. It holds no letters, so
- * the recognizer is not asked: the glow beyond the 20% padding blanked round each heart would be read as one (a heart filling 60% of its row).
- * Never fired on the OCR sweep; kept for that row. 0.5 is the first version's literal, not measured.
- */
-export const heartCovered = (mine: Row, span: Row[number]) => mine.reduce((s, b) => s + (b[2] - b[0]) * (b[3] - b[1]), 0) >= 0.5 * (span[2] - span[0]) * (span[3] - span[1]);
+/** A heart's glow is blanked before its row is recognized (a glow reads as a letter): HEART_GLOW, the pad round the heart in heart heights (at least 2 px). A row of
+ * lettering that is just its hearts `mine` and their glow, the hearts filling at least HEART_COVER of the row's `span`, holds no letters: the recognizer is not asked (the
+ * glow beyond the padding would be read as one: a heart filling 60% of its row). Never fired on the OCR sweep; kept for that row. Both are the first version's literals, not measured. */
+const HEART_GLOW = 0.2, HEART_COVER = 0.5;
+export const heartCovered = (mine: Row, span: Row[number]) => mine.reduce((s, b) => s + (b[2] - b[0]) * (b[3] - b[1]), 0) >= HEART_COVER * (span[2] - span[0]) * (span[3] - span[1]);
 /** The faces of outlined lettering (see `outlinedLetters`: light letters in a thick dark outline, or the reverse, over busy art) drawn
  * black on white, the rest of the crop blank; undefined when the crop has no such lettering. */
 function outlinedFaces(s: Rgba): Rgba | undefined {
@@ -292,8 +294,14 @@ function outlinedFaces(s: Rgba): Rgba | undefined {
   }
   return { d, w: s.w, h: s.h };
 }
+/** TILT_MIN: the lean (radians, searched in 0.02 steps) from which it is tried at all: 690 leans pass / 3822 fail, nearest 0.10 and 0.08 (steps of 0.02: the next step down is -20%).
+ * TILT_GAIN: the projection must be spikier than upright by this much: 622 pass / 68 fail, nearest 1.020 and 1.019 (356 of 690 within 10%: a continuum). It is the first of three decisions
+ * on one question (is the lean real: gain, then the comparison of the two readings in `readLeaning`, then the language): deleting the gain changes 9 readings on 104 pages (mixed:
+ * kuaikan 003 gains a line, zh-b1 96 loses a heart and tofu 047 gains a "1："), deleting the lean (no lean path) 64 on 177 pages, always taking the lean reading (no comparison) 134:
+ * all three kept (the comparison decides 622 times: the leaning reading wins 218, the upright one 404). */
+const TILT_MIN = 0.1, TILT_GAIN = 1.02;
 /** How far the text's columns lean from vertical (radians, the angle `level` takes to stand them upright): 0 unless the lean is
- * clear (≥ 6° and the ink's projection across the columns measurably spikier than for upright columns). The projection is
+ * clear (≥ TILT_MIN and the ink's projection across the columns measurably spikier, by TILT_GAIN, than for upright columns). The projection is
  * spikiest (blank gaps deepest) when taken square to the columns, so the lean is the angle that maximizes its sum of squares.
  * A candidate only: whether the lean is real is decided by reading the crop both ways. */
 function columnTilt(img: Rgba, boxes: Row): number {
@@ -302,7 +310,8 @@ function columnTilt(img: Rgba, boxes: Row): number {
     const p = y * img.w + x;
     if (!seen[p]) { seen[p] = 1; at.push(x, y); lum.push(luma(img.d, p)); }
   }
-  const bg = [...lum].sort((p, q) => p - q)[lum.length >> 1] ?? 255, xs: number[] = [], ys: number[] = [];
+  // the surface is the median grey of the boxed pixels (the border median of surfaceOf changed 22 readings, mostly for the worse: the boxes are the text's own area)
+  const bg = median([...lum]), xs: number[] = [], ys: number[] = [];
   for (const [i, v] of lum.entries()) if (inked(v, bg)) { xs.push(at[2 * i]!); ys.push(at[2 * i + 1]!); }
   const score = (a: number) => {
     const c = Math.cos(a), s = Math.sin(a), bins = new Float64Array(img.w + 2 * img.h + 2);
@@ -312,13 +321,22 @@ function columnTilt(img: Rgba, boxes: Row): number {
   const upright = score(0);
   let best = 0, top = upright;
   for (let k = -20; k <= 20; k++) { const v = score(k * 0.02); if (v > top) { top = v; best = k * 0.02; } }
-  return Math.abs(best) >= 0.1 && top > 1.02 * upright ? best : 0;
+  return Math.abs(best) >= TILT_MIN && top > TILT_GAIN * upright ? best : 0;
+}
+/** The pixels a detector box covers in a w × h crop, [x1, y1, x2, y2] with x2 >= x1 and y2 >= y1: the detector's map is a multiple of 32 px, so a box in its last sliver can lie
+ * beyond the crop's edge, where it covers nothing (empty, never a negative size). */
+export function pixelBox(u: Row[number], w: number, h: number): Row[number] {
+  const x1 = Math.min(w, Math.max(0, Math.floor(u[0]))), y1 = Math.min(h, Math.max(0, Math.floor(u[1])));
+  return [x1, y1, Math.max(x1, Math.min(w, Math.ceil(u[2]))), Math.max(y1, Math.min(h, Math.ceil(u[3])))];
 }
 type Block = { u: Row[number]; m: Row };
 const boxW = (b: Row[number]) => b[2] - b[0], boxH = (b: Row[number]) => b[3] - b[1];
-/** A few short horizontal lines also stack up: their boxes are flat (≥ 3:1), a vertical block's rows are not. No sweep page has such a stack,
- * but nine lines of a caption would otherwise read down its columns (deleting this in phase 2 changed nothing on the suite or the sweep). */
-const flatBlock = (k: Block) => k.m.filter((b) => boxW(b) >= 3 * boxH(b)).length > k.m.length / 2;
+/** Detector boxes that stack up form a block when they overlap across by more than `across` of the narrower and lie closer than `gap` of the smallest of their sizes (merge:
+ * 4512 passes / 10382 fails, nearest 0.5 either side, ratios of integer sizes, 362 within 10%: a continuum). A block is a vertical block from `tall` (height over width: 6722 /
+ * 2520, nearest 1.601 / 1.600). A few short horizontal lines also stack up: their boxes are flat (`flat`, width over height, a block is flat when over half its boxes are:
+ * 3:1 is a line of text, a column's box is never flatter than 1:1; never fired on the 512 pages and kept for nine lines of caption: see the unit test). */
+const BLOCK = { across: 0.5, gap: 0.8, tall: 1.6, flat: 3 } as const;
+const flatBlock = (k: Block) => k.m.filter((b) => boxW(b) >= BLOCK.flat * boxH(b)).length > k.m.length / 2;
 /** Detector boxes that stack up (a column split in two, or one box per glyph or per row of a few columns) form a block; undefined when the
  * blocks aren't mostly tall (vertical text): the rows path reads the crop. `force`: the boxes' shapes didn't say vertical, but the crop may
  * be set so tight that the detector joined its columns into row-like boxes: the whole detected area is one block, the ink alone decides. */
@@ -330,25 +348,40 @@ export function blocksOf(boxes: Row, force: boolean): Block[] | undefined {
     for (let i = 0; i < blocks.length && !merged; i++) for (let j = i + 1; j < blocks.length && !merged; j++) {
       const a = blocks[i]!, c = blocks[j]!;
       const ox = Math.min(a.u[2], c.u[2]) - Math.max(a.u[0], c.u[0]), gy = Math.max(a.u[1], c.u[1]) - Math.min(a.u[3], c.u[3]);
-      if (ox > 0.5 * Math.min(boxW(a.u), boxW(c.u)) && gy < 0.8 * Math.min(boxH(a.u), boxH(c.u), boxW(a.u), boxW(c.u))) {
+      if (ox > BLOCK.across * Math.min(boxW(a.u), boxW(c.u)) && gy < BLOCK.gap * Math.min(boxH(a.u), boxH(c.u), boxW(a.u), boxW(c.u))) {
         [a.u[0], a.u[1], a.u[2], a.u[3]] = [Math.min(a.u[0], c.u[0]), Math.min(a.u[1], c.u[1]), Math.max(a.u[2], c.u[2]), Math.max(a.u[3], c.u[3])];
         a.m.push(...c.m); blocks.splice(j, 1); merged = true;
       }
     }
   }
-  const area = (k: Block) => boxW(k.u) * boxH(k.u), tall = blocks.filter((k) => boxH(k.u) >= 1.6 * boxW(k.u) && !flatBlock(k));
+  const area = (k: Block) => boxW(k.u) * boxH(k.u), tall = blocks.filter((k) => boxH(k.u) >= BLOCK.tall * boxW(k.u) && !flatBlock(k));
   return !force && (!tall.length || tall.reduce((s, k) => s + area(k), 0) <= blocks.reduce((s, k) => s + area(k), 0) / 2) ? undefined : blocks;
 }
+/** A JPEG-compressed thin stroke can have 1 px gaps, so ink within GAP_PX px of ink is one stroke (the border flood of a block, the neighbour test of the polarity wrap). MIN_INK:
+ * a pixel row or column holds lettering from this many ink pixels (a lone pixel is noise). Whole pixels, no measured margin; the border flood is tested by deleting it below. */
+const GAP_PX = 2, MIN_INK = 2;
+/** Polarity: the side whose edge the other side wraps more, by more than this share of the edge, is the ink (else the stronger side). 268 blocks have both sides far from the surface,
+ * 126 decide by the margin (nearest 0.2013, +0.6%) and 142 by the stronger side (nearest 0.2, -0.0%): a continuum (26 within 10%), ja-fix nearest 0.2099 / 0.1937 (+5% / -3%). Not tuned. */
+const POLARITY_MARGIN = 0.2;
+/** A dip of the x-projection splits two touching columns when it is under `depth` of the lower peak and neither peak is under `balance` of the other. 386 candidates split (nearest
+ * depth 0.0380, -5%) and 9504 do not (nearest 0.0417, +4%): within 10% of the cut on both sides, but only 13 of 9890 dips lie there (a dip is nearly blank or it is not; ja-fix 0.0370 / 0.0421);
+ * `balance` 0.2: 330 pass (0.2, ja-fix 0.2078) / 56 fail (0.1765, -12%). */
+const VALLEY = { depth: 0.04, balance: 0.2 } as const;
+/** The surface level of a rectangle: the median grey of its border (the lettering is the minority, and the blocks and lines carry a margin of blank surface). `sides` false: the top and
+ * bottom rows only, for a line of text whose left and right ends may be art (adding them flipped the surface of a row whose sides are black). */
+export const borderBg = (grey: (x: number, y: number) => number, x1: number, y1: number, x2: number, y2: number, sides = true) => {
+  const edge: number[] = [];
+  for (let x = x1; x < x2; x++) edge.push(grey(x, y1), grey(x, y2 - 1));
+  if (sides) for (let y = y1; y < y2; y++) edge.push(grey(x1, y), grey(x2 - 1, y));
+  return median(edge);
+};
 /** Where a block's lettering is: the surface level `bg` (median of the block's border) and `sign`, the side of it the lettering is on
  * (-1 darker, 1 lighter, 0 either). Black lettering with a thick white halo on grey (narration boxes, free text over art) has both sides
  * far from the surface; the halo merged the glyphs of a column (no blank rows to fit the pitch on) and read as garbage, so one side alone is
  * the ink. It is the side the other one wraps (its edge is next to the other side's ink), not the stronger side: black text with a white
  * outline on dark art has the brighter outline, and reading that as ink gave garbage. Without a clear difference the stronger side stays. */
 export function surfaceOf(grey: (x: number, y: number) => number, x1: number, y1: number, x2: number, y2: number): { bg: number; sign: number } {
-  const edge: number[] = [];
-  for (let x = x1; x < x2; x++) edge.push(grey(x, y1), grey(x, y2 - 1));
-  for (let y = y1; y < y2; y++) edge.push(grey(x1, y), grey(x2 - 1, y));
-  const bg = edge.sort((p, q) => p - q)[edge.length >> 1] ?? 255;
+  const bg = borderBg(grey, x1, y1, x2, y2);
   let dark = 0, light = 0;
   for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) { const v = grey(x, y) - bg; dark = Math.max(dark, -v); light = Math.max(light, v); }
   const wrapped = (s: number) => {
@@ -358,7 +391,7 @@ export function surfaceOf(grey: (x: number, y: number) => number, x1: number, y1
       if (!on(x, y) || (on(x - 1, y) && on(x + 1, y) && on(x, y - 1) && on(x, y + 1))) continue;
       edge++;
       let touches = false;
-      for (let dy = -2; dy <= 2 && !touches; dy++) for (let dx = -2; dx <= 2; dx++) if (x + dx >= x1 && x + dx < x2 && y + dy >= y1 && y + dy < y2 && inked(grey(x + dx, y + dy), bg, -s)) { touches = true; break; }
+      for (let dy = -GAP_PX; dy <= GAP_PX && !touches; dy++) for (let dx = -GAP_PX; dx <= GAP_PX; dx++) if (x + dx >= x1 && x + dx < x2 && y + dy >= y1 && y + dy < y2 && inked(grey(x + dx, y + dy), bg, -s)) { touches = true; break; }
       if (touches) wrappedEdge++;
     }
     return edge ? wrappedEdge / edge : 0;
@@ -366,7 +399,7 @@ export function surfaceOf(grey: (x: number, y: number) => number, x1: number, y1
   let sign = 0;
   if (dark > INK && light > INK) {
     const d = wrapped(-1), l = wrapped(1);
-    sign = Math.abs(d - l) > 0.2 ? (d > l ? -1 : 1) : dark >= light ? -1 : 1;
+    sign = Math.abs(d - l) > POLARITY_MARGIN ? (d > l ? -1 : 1) : dark >= light ? -1 : 1;
   }
   return { bg, sign };
 }
@@ -380,15 +413,15 @@ export function columnRuns(proj: number[], x0: number): [number, number][] {
     for (let x = a + 1; x < b - 1; x++) if (v < 0 || proj[x]! < proj[v]!) v = x;
     if (v < 0) return [[a, b]];
     const lo = Math.max(...proj.slice(a, v)), hi = Math.max(...proj.slice(v + 1, b));
-    return proj[v]! <= 0.04 * Math.min(lo, hi) && Math.min(lo, hi) >= 0.2 * Math.max(lo, hi) ? [...valley(a, v), ...valley(v + 1, b)] : [[a, b]];
+    return proj[v]! <= VALLEY.depth * Math.min(lo, hi) && Math.min(lo, hi) >= VALLEY.balance * Math.max(lo, hi) ? [...valley(a, v), ...valley(v + 1, b)] : [[a, b]];
   };
   const runs: [number, number][] = [];
   for (let x = 0, start = -1, end = 0, zero = 0; x <= proj.length; x++) {
-    if ((proj[x] ?? 0) >= 2) { if (start < 0) start = x; end = x + 1; zero = 0; }
-    else if (start >= 0 && (x === proj.length || ++zero >= 2)) {
+    if ((proj[x] ?? 0) >= MIN_INK) { if (start < 0) start = x; end = x + 1; zero = 0; }
+    else if (start >= 0 && (x === proj.length || ++zero >= MIN_INK)) {
       for (let [a, b] of valley(start, end)) {
-        while (a < b && proj[a]! < 2) a++;
-        while (b > a && proj[b - 1]! < 2) b--;
+        while (a < b && proj[a]! < MIN_INK) a++;
+        while (b > a && proj[b - 1]! < MIN_INK) b--;
         if (b > a) runs.push([x0 + a, x0 + b]);
       }
       start = -1;
@@ -396,6 +429,85 @@ export function columnRuns(proj: number[], x0: number): [number, number][] {
   }
   return runs;
 }
+/** Which narrow runs are columns. `NARROW`: a run of the x-projection is a column from this share of the glyph width `g` of its block (g is the median of the runs from this share of the
+ * widest run: one reference each, merging them into one changed 6 readings on 104 pages, all for the worse: more garbage columns), and a polarity-filtered column is kept from this share of
+ * the widest (21 pruned / 273 kept; nearest 0.4828 pruned, 0.5 kept; deleting the prune changed 9 readings on 158 pages, 7 for the worse). Runs: 7406 columns / 2899 slivers, nearest 0.5
+ * and 0.4884 (-2.3%): ratios of whole pixel widths, 133 of 10305 within 10%, a continuum. `LEAKED`: a sliver over this share of another column's width is that column's leaked ink, not
+ * furigana (1494 / 2612, nearest 0.625 and 0.5; 3 within 10%): without it 43 spurious ruby boxes appear on 34 pages (the column is erased), readings unchanged.
+ * `CORE`: the share of a block's short side its inflated box is trimmed by on each side: ink inside another block's trimmed box is that block's lettering, never border art. Deleting it
+ * changes 31 readings on 150 pages (about 20 for the worse: single glyphs lost where a column's ink was flooded as the next block's border); not a decision between two values, so no nearest
+ * pass or fail: the trim only has to clear the ≈¼ glyph margin the detector's unclip adds. Related deletions on 150 pages: the border flood itself 253 readings (essential), the halo blanking
+ * of the opposite polarity 28 (mostly junk glyphs), the neighbour clip of the cells 8 (6 for the worse). */
+const NARROW = 0.5, LEAKED = 0.5, CORE = 0.25;
+/** The glyph pitch down a column (line spacing can exceed the glyph width) is searched from `from` to `to` glyph widths; the smallest pitch whose ink score is within `tol` of the best
+ * wins (twice the pitch hits a subset of the same blank rows); the grid of cells may start up to `phase` pitches before the first ink; a trailing partial cell counts from `tail` of a
+ * pitch. Sweep: `tol` 3517 pass / 107850 fail, nearest 0.1500 on both sides (scores are sums of pixel counts over a median: 977 of 111367 within 10%, a continuum, ja-fix the same);
+ * `tail` 3931 / 3444, nearest 0.2000 on both sides (48 within 10%, ja-fix fail 0.1818, -9%). The range and `phase` are search windows, not decisions between readings. */
+const PITCH = { from: 0.7, to: 1.8, tol: 0.15, phase: 0.6, tail: 0.2 } as const;
+/** A cell is `w` glyph widths wide by `h` pitches tall (room for a glyph that overhangs its column or its grid), and the cells of a column are read side by side `gap` pitches apart
+ * (CTC merges glyphs that touch). Layout geometry, not a decision between readings: untuned; the retries of LOST read the same cells at other gaps. */
+const CELL = { w: 1.2, h: 1.1, gap: 0.35 } as const;
+/** The thickness of a thin stroke over the glyph width: a bar (the prolonged-sound mark in a cell) and a free-standing dash share it (one decision, two places). Sweep: bar cells 2448 pass /
+ * 34645 fail, dash candidates 4960 / 1930, nearest 0.300 pass and 0.301 fail (widths of whole pixels over a whole-pixel glyph width: 298 and 222 within 10%, a continuum; ja-fix 0.300 / 0.304). */
+const THIN = 0.3;
+/** A bar (ー, or the Chinese dash) in a cell is an unbroken stroke at most `thin` glyph widths wide, at least `tall` pitches tall and with `fill` of its box inked; dots (…) are specks at
+ * most `thin` wide, at least `tall` tall, whose longest unbroken run is at most `run` pitches. Sweep: `tall` 2172 pass / 276 fail, nearest 0.500 and 0.4925 (-1.5%, ja-fix 0.484 -3%);
+ * `fill` 1774 / 398, nearest 0.400 and 0.399 (521 of 2172 within 10%); dots `thin` 2918 / 33894, nearest 0.450 on both sides; `run` 1628 / 814, nearest 0.300 and 0.3008 (ja-fix fail
+ * 0.3333, +11%). All ratios of whole pixels: continua, no gap exists to put the cut in; bar-versus-digit is decided by BAR_DIGIT below. */
+const BAR = { thin: THIN, tall: 0.5, fill: 0.4 } as const, DOTS = { thin: 0.45, run: 0.3 } as const;
+/** CTC drops a glyph now and then, depending on the exact strip width: a cell with ink from `ink` of the glyph area (cw x pitch) and no character is read again with the cells set these
+ * `gaps` (pitches) apart, in turn, until it reads. Sweep: 1795 cells asked (704 columns); `ink` 1795 pass / 1002 fail, nearest 0.0803 and 0.0798 (96 within 10%, a continuum, ja-fix fail
+ * 0.0765, -4%); the three retries fill 173 (0.5), 72 (0.65) and 119 (0.2) cells. Keeping only [0.5, 0.2] / [0.5, 0.65] / [0.5] changes 22 / 44 / 66 readings on 211 pages, about half of
+ * them dropping a junk last glyph and half a real one ("w", ー), and the 113 hand-read crops read 164 / 163 / 163 errors against 164: no clear gain, so the retries are kept as they were. */
+const LOST = { ink: 0.08, gaps: [0.5, 0.65, 0.2] } as const;
+/** Latin set sideways in a column (a band name): only a column of at least `cells` cells is turned and read by the Latin recognizer (no reading depends on it: with the gate at 1 cell
+ * 0 readings changed on 150 pages; it keeps the Latin recognizer off the short columns, 6270 columns pass / 1105 stay under, whole numbers 3 and 2); its letters must read `sure` or
+ * better (444 pass / 3722 fail, nearest 0.9000 and 0.8996: 677 within 10%, a continuum, ja-fix 0.9 / 0.8987) and a run needs `letters` real letters (11 pass, all real runs; nearest fail
+ * 2 letters: two kana misread as letters passed as often as real words). A letter more than `gap` glyph widths from the last starts a new run (37 passes / 300 fails, nearest 1.624 and 1.459,
+ * +8% and -3%): no sweep reading depends on it (0 changes on 170 pages) but it is not dead: without it three isolated guesses far apart along a column merge into one run, pass the letter
+ * count, and the cells between them, real kana included, are blanked (unit test `sidewaysRuns`). It fired on 33 pages.
+ * Whether a run replaces the kana is decided by SIDEWAYS_KANA. Few cases (11 runs in 512 pages, none on ja-fix). */
+const SIDEWAYS = { cells: 3, sure: 0.9, gap: 1.5, letters: 3 } as const;
+/** The ink rows of a ruby column merge into glyph bands when the gap is at most `merge` of the ruby's glyph width (6757 pass / 179 fail, nearest 0.2500 and 0.2521, +0.8%: whole pixels,
+ * a continuum); a ruby that overlaps a sideways Latin run by `latin` of its span is that run's furigana (1 page, 1 case: kept for it; no reading is added). A band from `min` to `max`
+ * glyph widths is one glyph (`max`: 101 bands pass / 62 fail, nearest 1.556 and 1.636, ±3%; `min`: 163 / 29, nearest 0.4 and 0.345, +14% / -1.5%; 45 pages): touching or ambiguous groups stay unannotated. No
+ * sweep reading depends on it (0 changes on 511 pages: the accept gate needs one sure kana per band) but it also bounds the recognizer strip: a candidate 8 px wide with a 1000 px band would
+ * allocate 7 MB (4000 px: 113 MB) before the kana test runs. */
+const RUBY_BAND = { merge: 0.25, min: 0.35, max: 1.6, latin: 0.5 } as const;
+/** A dash ― ending the text is `min` to `max` glyph widths long (21 dashes: nearest pass 1.300 and 3.303, -5.6%; of 4939 other strokes the nearest is 1.297: whole pixels; no fail at the long
+ * end, the longest stroke in the sweep that is not a border is 3.3), with `fill` of its box inked (7 pass, nearest 0.98; 14 fail, nearest 0.7486, -6% on ja-fix 61: within 10% of the cut,
+ * a curved line is that dense, a straight dash is 1.0, so the cut sits in the empty 0.75-0.98); the search windows are `side` glyph widths either side of the column, `level` and `under`
+ * (pitches) along it, `centred`: the centre within that of the column, `spacing`: the column spacing when there is one column. Windows, not decisions between readings: untuned. */
+const DASH = { min: 1.3, max: 3.5, fill: 0.8, side: 0.6, level: 0.5, under: 1.1, centred: 0.3, spacing: 1.4 } as const;
+/** The runs of Latin letters in the reading `items` ([character, position across the strip 0 to 1, probability]) of a column stood on its side (`len` px long, `cw0` px wide): letters
+ * the recognizer is sure of (SIDEWAYS.sure) in a row, spaces inside the row allowed, and a letter more than SIDEWAYS.gap glyph widths from the last one starts a new run (isolated guesses far
+ * apart along a column are not a word, and a run would blank every cell between them, real kana included). A run needs SIDEWAYS.letters real letters (not counting plain strokes, which a
+ * turned 一, 二 or 三 also reads as). ponytail: a sideways two-letter word stays kana: two kana misread as letters passed as often as real words (sweep). */
+export function sidewaysRuns(items: [string, number, number][], len: number, cw0: number): [string, number, number][][] {
+  const runs: [string, number, number][][] = [];
+  let run: [string, number, number][] = [];
+  const close = () => {
+    while (run.at(-1)?.[0] === " ") run.pop();
+    if (run.filter(([ch]) => /[\p{L}\p{N}]/u.test(ch) && !/[Il1i|]/.test(ch)).length >= SIDEWAYS.letters) runs.push(run);
+    run = [];
+  };
+  for (const item of items) {
+    if (run.length && (item[1] - run.at(-1)![1]) * len > SIDEWAYS.gap * cw0) close();
+    if (/[\p{L}\p{N}]/u.test(item[0]) && item[2] >= SIDEWAYS.sure) run.push(item);
+    else if (item[0] === " " && run.length) run.push(item);
+    else close();
+  }
+  close();
+  return runs;
+}
+/** Where the words of a row of detector boxes (left to right) are apart, as shares (0 to 1) of the row's span [x1, x2]: the middle of each gap between two boxes that do not overlap. The
+ * boxes are grown by the DB unclip (about half a glyph a side), so two that still overlap hold one word split by the detector (a space there put "PREOCUP AN", "CUER DA" into Spanish
+ * lines), and two apart are two words. Used for every language but Chinese and Japanese. */
+export function wordGaps(row: Row, x1: number, x2: number): number[] {
+  return row.slice(1).flatMap((b, i) => (b[0] > row[i]![2] ? [((row[i]![2] + b[0]) / 2 - x1) / (x2 - x1)] : []));
+}
+/** A character that closes a word instead of starting one: a space is never written before it ("REPENTE. ." for "REPENTE.."). */
+export const CLOSING = /^[.,:;!?…·]$/;
 type DashColumn = { cx: number; y1: number; first: number; last: number; bg: number; sign: number; order: number };
 /** A dash ― ending the text (the sentence goes on in the next balloon) is a thin straight line the detector leaves out of every box, so the
  * columns never see it. It is kept when it is free-standing, 1.3–3.5 glyphs (`cw`) long and as thin as a stroke, and either hangs under a column's
@@ -423,17 +535,52 @@ export function trailingDash(img: Rgba, main: DashColumn[], cw: number, pitch: n
         }
       }
       const t = b.x2 - b.x1, l = b.y2 - b.y1;
-      if (!edge && t >= 2 && t <= 0.3 * cw && l >= 1.3 * cw && l <= 3.5 * cw && n >= 0.8 * t * l && ok(b)) found.push([c, b]);
+      if (!edge && t >= 2 && t <= THIN * cw && l >= DASH.min * cw && l <= DASH.max * cw && n >= DASH.fill * t * l && ok(b)) found.push([c, b]);
     }
   };
-  const last = main.at(-1)!, top = Math.min(...main.map((c) => c.y1 + c.first)), spacing = main.length > 1 ? (main[0]!.cx - last.cx) / (main.length - 1) : 1.4 * cw;
+  const last = main.at(-1)!, top = Math.min(...main.map((c) => c.y1 + c.first)), spacing = main.length > 1 ? (main[0]!.cx - last.cx) / (main.length - 1) : DASH.spacing * cw;
   const wx = last.cx - spacing;
-  bars(last, [wx - 0.6 * cw, top - 0.5 * cw, wx + 0.6 * cw, top + pitch], (b) => Math.abs((b.x1 + b.x2) / 2 - wx) <= 0.5 * cw && b.y1 >= top - 0.5 * cw && b.y1 <= top + pitch);
+  bars(last, [wx - DASH.side * cw, top - DASH.level * cw, wx + DASH.side * cw, top + pitch], (b) => Math.abs((b.x1 + b.x2) / 2 - wx) <= DASH.level * cw && b.y1 >= top - DASH.level * cw && b.y1 <= top + pitch);
   for (const c of main) {
     const end = c.y1 + c.last + 1;
-    bars(c, [c.cx - 0.6 * cw, end, c.cx + 0.6 * cw, end + 1.1 * pitch], (b) => b.y1 >= end && b.y1 - end <= 1.1 * pitch && Math.abs((b.x1 + b.x2) / 2 - c.cx) <= 0.3 * cw);
+    bars(c, [c.cx - DASH.side * cw, end, c.cx + DASH.side * cw, end + DASH.under * pitch], (b) => b.y1 >= end && b.y1 - end <= DASH.under * pitch && Math.abs((b.x1 + b.x2) / 2 - c.cx) <= DASH.centred * cw);
   }
   return found.length === 1 ? found[0]![0].order : undefined;
+}
+/** The detector's text boxes from its probability map `prob` (W × H, the crop scaled by `k`), in crop pixels (`iw` × `ih`), and the slant of the line-shaped ones
+ * (radians, y down). A 4-connected component of pixels at least DET_PROB is a text box when its mean is at least DET_MEAN and it spans 3 px each way; only clearly
+ * line-shaped ones (long axis at least 3x the short one) within half a radian of level vote on the slant. The box grows by area·1.5/perimeter (DB unclip). */
+export function detections(prob: ArrayLike<number>, W: number, H: number, k: number, iw: number, ih: number): { boxes: Row; slants: number[] } {
+  const boxes: Row = [], slants: number[] = [];
+  for (const comp of components(Uint8Array.from(prob, (v) => (v < DET_PROB ? 0 : 1)), W, H, 1, true).comps) {
+    let x1 = W, y1 = H, x2 = 0, y2 = 0, sum = 0, mx = 0, my = 0, mxx = 0, myy = 0, mxy = 0;
+    const n = comp.length;
+    for (const p of comp) {
+      const x = p % W, y = (p - x) / W;
+      x1 = Math.min(x1, x); x2 = Math.max(x2, x); y1 = Math.min(y1, y); y2 = Math.max(y2, y); sum += prob[p]!;
+      mx += x; my += y; mxx += x * x; myy += y * y; mxy += x * y;
+    }
+    if (sum / n < DET_MEAN || x2 - x1 < 3 || y2 - y1 < 3) continue;
+    const cxx = mxx / n - (mx / n) ** 2, cyy = myy / n - (my / n) ** 2, cxy = mxy / n - (mx / n) * (my / n);
+    const r = Math.hypot(cxx - cyy, 2 * cxy), l1 = (cxx + cyy + r) / 2, l2 = (cxx + cyy - r) / 2;
+    const a = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    if (l1 >= 9 * Math.max(l2, 0.01) && Math.abs(a) < 0.5) slants.push(a);
+    const bw = x2 - x1 + 1, bh = y2 - y1 + 1, u = (bw * bh * 1.5) / (2 * (bw + bh));
+    boxes.push([Math.max(0, (x1 - u) / k), Math.max(0, (y1 - u) / k), Math.min(iw, (x2 + 1 + u) / k), Math.min(ih, (y2 + 1 + u) / k)]);
+  }
+  return { boxes, slants };
+}
+/** Ink 5×5-connected (through ink, so across the 1 px gaps JPEG leaves in thin strokes) to the border of the w × h grid `ink`: bubble outline and art, not lettering. */
+export function edgeInk(ink: Uint8Array, w: number, h: number): Uint8Array {
+  const edge = new Uint8Array(ink.length);
+  let touches = false; // no ink on the border: nothing is border art, and the interior need not be labelled
+  for (let x = 0; x < w && !touches; x++) touches = ink[x] === 1 || ink[(h - 1) * w + x] === 1;
+  for (let y = 0; y < h && !touches; y++) touches = ink[y * w] === 1 || ink[y * w + w - 1] === 1;
+  if (!touches) return edge;
+  for (const comp of components(ink, w, h, GAP_PX).comps) {
+    if (comp.some((p) => { const x = p % w, y = (p - x) / w; return x === 0 || x === w - 1 || y === 0 || y === h - 1; })) for (const p of comp) edge[p] = 1;
+  }
+  return edge;
 }
 // CHW float in BGR order (PaddleOCR trains on cv2 images)
 function tensor(s: Rgba, mean: number[], std: number[]): ort.Tensor {
@@ -461,29 +608,7 @@ export function createOcr(base: string) {
     const W = Math.max(32, Math.round((img.w * k) / 32) * 32), H = Math.max(32, Math.round((img.h * k) / 32) * 32);
     const out = await exclusive(() => d.run({ [d.inputNames[0]!]: tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]) }));
     const prob = out[d.outputNames[0]!]!.data as Float32Array;
-    const seen = new Uint8Array(W * H), boxes: Row = [], slants: number[] = [];
-    for (let s = 0; s < W * H; s++) {
-      if (seen[s] || prob[s]! < 0.3) continue;
-      let x1 = W, y1 = H, x2 = 0, y2 = 0, sum = 0, n = 0, mx = 0, my = 0, mxx = 0, myy = 0, mxy = 0;
-      const stack = [s];
-      seen[s] = 1;
-      while (stack.length) {
-        const p = stack.pop()!, x = p % W, y = (p - x) / W;
-        x1 = Math.min(x1, x); x2 = Math.max(x2, x); y1 = Math.min(y1, y); y2 = Math.max(y2, y); sum += prob[p]!; n++;
-        mx += x; my += y; mxx += x * x; myy += y * y; mxy += x * y;
-        for (const q of [p - 1, p + 1, p - W, p + W])
-          if (q >= 0 && q < W * H && !seen[q] && prob[q]! >= 0.3 && Math.abs((q % W) - x) <= 1) { seen[q] = 1; stack.push(q); }
-      }
-      if (sum / n < 0.6 || x2 - x1 < 3 || y2 - y1 < 3) continue;
-      // principal axis of the component; only clearly line-shaped ones (long axis ≥ 3× the short one) vote
-      const cxx = mxx / n - (mx / n) ** 2, cyy = myy / n - (my / n) ** 2, cxy = mxy / n - (mx / n) * (my / n);
-      const r = Math.hypot(cxx - cyy, 2 * cxy), l1 = (cxx + cyy + r) / 2, l2 = (cxx + cyy - r) / 2;
-      const a = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
-      if (l1 >= 9 * Math.max(l2, 0.01) && Math.abs(a) < 0.5) slants.push(a);
-      // unclip ≈ area·1.5/perimeter, as in DB post-processing
-      const bw = x2 - x1 + 1, bh = y2 - y1 + 1, u = (bw * bh * 1.5) / (2 * (bw + bh));
-      boxes.push([Math.max(0, (x1 - u) / k), Math.max(0, (y1 - u) / k), Math.min(img.w, (x2 + 1 + u) / k), Math.min(img.h, (y2 + 1 + u) / k)]);
-    }
+    const { boxes, slants } = detections(prob, W, H, k, img.w, img.h);
     const rows: Row[] = [];
     for (const b of boxes.sort((a, c) => a[1] - c[1])) {
       const row = rows.find((r) => {
@@ -492,8 +617,7 @@ export function createOcr(base: string) {
       });
       if (row) row.push(b); else rows.push([b]);
     }
-    slants.sort((a, c) => a - c);
-    return [rows.sort((a, c) => a[0]![1] - c[0]![1]).map((r) => r.sort((a, c) => a[0] - c[0])), slants[slants.length >> 1] ?? 0, boxes];
+    return [rows.sort((a, c) => a[0]![1] - c[0]![1]).map((r) => r.sort((a, c) => a[0] - c[0])), median(slants), boxes];
   }
 
   /** Characters of one strip with their position across it (0–1), from the CTC timestep that emitted them. */
@@ -536,7 +660,7 @@ export function createOcr(base: string) {
     // of neighbouring columns overlap, so a border can cross the next column's glyphs: ink inside the interior of another
     // block (its box less the ≈¼ inflation margin) is that block's lettering and is never flooded.
     const dead = new Uint8Array(img.w * img.h);
-    const cores = blocks.map((k) => { const m = 0.25 * Math.min(boxW(k.u), boxH(k.u)); return [k.u[0] + m, k.u[1] + m, k.u[2] - m, k.u[3] - m]; });
+    const cores = blocks.map((k) => { const m = CORE * Math.min(boxW(k.u), boxH(k.u)); return [k.u[0] + m, k.u[1] + m, k.u[2] - m, k.u[3] - m]; });
     // `sign`: which side of the surface the lettering is on (-1 darker, 1 lighter, 0 either). Black lettering with a thick
     // white halo on grey (narration boxes, free text over art) has both sides far from the surface; the halo merged the
     // glyphs of a column (no blank rows to fit the pitch on) and read as garbage, so the stronger side alone is the ink.
@@ -549,36 +673,30 @@ export function createOcr(base: string) {
     // once the region is vertical, its short columns (a two-glyph column's box is nearly square) count too
     for (const [ki, k] of blocks.entries()) {
       if ((boxH(k.u) < boxW(k.u) || flatBlock(k)) && !force) continue;
-      const [x1, y1, x2, y2] = [Math.max(0, Math.floor(k.u[0])), Math.max(0, Math.floor(k.u[1])), Math.min(img.w, Math.ceil(k.u[2])), Math.min(img.h, Math.ceil(k.u[3]))];
+      const [x1, y1, x2, y2] = pixelBox(k.u, img.w, img.h);
       const excluded = (x: number, y: number) => dead[y * img.w + x] === 1;
       const foreign = (x: number, y: number) => cores.some((o, j) => j !== ki && x >= o[0]! && x < o[2]! && y >= o[1]! && y < o[3]!);
       const { bg, sign } = surfaceOf(grey, x1, y1, x2, y2);
-      const seeds: number[] = [];
-      for (let x = x1; x < x2; x++) seeds.push(y1 * img.w + x, (y2 - 1) * img.w + x);
-      for (let y = y1; y < y2; y++) seeds.push(y * img.w + x1, y * img.w + x2 - 1);
-      while (seeds.length) {
-        const p = seeds.pop()!, x = p % img.w, y = (p - x) / img.w;
-        if (x < x1 || x >= x2 || y < y1 || y >= y2 || dead[y * img.w + x] || foreign(x, y) || !isInk(x, y, bg, sign)) continue;
-        dead[y * img.w + x] = 1;
-        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) seeds.push((y + dy) * img.w + x + dx); // 5×5: JPEG leaves 1 px gaps in thin outline strokes
-      }
+      // the block's border, then every ink pixel 5×5-connected to it (JPEG leaves 1 px gaps in thin outline strokes)
+      const bw = x2 - x1, bh = y2 - y1, ink = new Uint8Array(bw * bh);
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) ink[y * bw + x] = isInk(x1 + x, y1 + y, bg, sign) && !dead[(y1 + y) * img.w + x1 + x] && !foreign(x1 + x, y1 + y) ? 1 : 0;
+      const edge = edgeInk(ink, bw, bh);
+      for (let p = 0; p < edge.length; p++) if (edge[p]) dead[(y1 + ((p / bw) | 0)) * img.w + x1 + (p % bw)] = 1;
       // x-projection of the block, cut into columns (see columnRuns)
       const proj: number[] = [];
       for (let x = x1; x < x2; x++) { let ink = 0; for (let y = y1; y < y2; y++) if (!excluded(x, y) && isInk(x, y, bg, sign)) ink++; proj.push(ink); }
       const runs = columnRuns(proj, x1);
-      const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), wide = runs.map(([a, b]) => b - a).filter((r) => r >= 0.5 * widest).sort((p, q) => p - q);
-      const g = Math.max(8, wide[wide.length >> 1] ?? 8);
+      const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), g = Math.max(8, median(runs.map(([a, b]) => b - a).filter((r) => r >= NARROW * widest)));
       for (const [a, b] of runs) {
         const c = { x1: a, x2: b, y1, y2, bg, sign, g, hearts: [] as Row };
-        if (b - a >= 0.5 * g) cols.push(c);
+        if (b - a >= NARROW * g) cols.push(c);
         else if (lang === "japanese") slivers.push({ ...c, g: b - a });
       }
     }
     if (!cols.length) return undefined;
     // OCR's line detector commonly leaves a terminal symbol outside its text box. Only attach a heart aligned with
     // a column and at normal glyph spacing; decorative hearts beside a balloon remain artwork.
-    const median = cols.map((c) => c.g).sort((a, b) => a - b)[cols.length >> 1]!;
-    for (const b of heartBoxes(img, median).sort((a, b) => a[1] - b[1])) {
+    for (const b of heartBoxes(img, median(cols.map((c) => c.g))).sort((a, b) => a[1] - b[1])) {
       const c = cols[heartOwner(b, cols.map((k) => [k.x1, k.y1, k.x2, k.y2]), cols.map((k) => k.g), true)];
       if (!c) continue;
       c.hearts.push(b);
@@ -590,7 +708,7 @@ export function createOcr(base: string) {
     const ruby = new Set<(typeof cols)[number]>();
     // a sliver lying over another column's own width is that column's ink leaking into this block (the blocks' inflated boxes
     // overlap), not furigana: furigana sits in the gap between columns, and erasing the leak as lettering erased the column
-    const leaked = (r: (typeof cols)[number]) => slivers.includes(r) && cols.some((o) => Math.min(o.x2, r.x2) - Math.max(o.x1, r.x1) > 0.5 * (r.x2 - r.x1));
+    const leaked = (r: (typeof cols)[number]) => slivers.includes(r) && cols.some((o) => Math.min(o.x2, r.x2) - Math.max(o.x1, r.x1) > LEAKED * (r.x2 - r.x1));
     if (lang === "japanese") for (const r of [...cols, ...slivers]) {
       const base = leaked(r) ? undefined : cols.filter((b) => rubyBeside(r, b)).sort((a, b) => b.x2 - a.x2)[0];
       if (base) { ruby.add(r); const rs = rubies.get(base) ?? []; rs.push(r); rubies.set(base, rs); }
@@ -606,7 +724,7 @@ export function createOcr(base: string) {
     // Polarity filtering may expose little isolated art/furigana blocks beside the actual lettering. Such slivers must
     // not outvote the glyph width when fitting the crop's common pitch (as within each DB block above).
     const widest = Math.max(...cols.map((c) => c.g));
-    for (let i = cols.length - 1; i >= 0; i--) if (cols[i]!.sign && cols[i]!.g < 0.5 * widest) cols.splice(i, 1);
+    for (let i = cols.length - 1; i >= 0; i--) if (cols[i]!.sign && cols[i]!.g < NARROW * widest) cols.splice(i, 1);
     cols.sort((p, q) => q.x1 + q.x2 - p.x1 - p.x2);
     const gs = cols.filter((c) => !ruby.has(c)).map((c) => c.g).sort((p, q) => p - q), cw = Math.round(gs[gs.length >> 1]!);
     // ink profile down each column
@@ -617,13 +735,13 @@ export function createOcr(base: string) {
         for (let x = c.x1; x < c.x2; x++) if (!deadFor(c, x, y) && isInk(x, y, c.bg, c.sign)) ink++;
         prof.push(ink);
       }
-      return { ...c, source: c, order, ruby: rubies.get(c) ?? [], sm: [] as number[], med: 1, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= 2), last: prof.findLastIndex((p) => p >= 2) };
+      return { ...c, source: c, order, ruby: rubies.get(c) ?? [], sm: [] as number[], med: 1, cx: Math.round((c.x1 + c.x2) / 2), prof, first: prof.findIndex((p) => p >= MIN_INK), last: prof.findLastIndex((p) => p >= MIN_INK) };
     }).filter((c) => c.first >= 0);
     // glyph pitch (line spacing can exceed the glyph width) and where the cells start: the grid of cell boundaries that
     // falls on the least ink. Twice the pitch hits a subset of the same blank rows, so the smallest good pitch wins.
     const fit = (c: (typeof infos)[number], P: number): [number, number, number] => {
       let best: [number, number, number] = [c.first, Infinity, 0];
-      for (let f = c.first; f >= c.first - Math.round(0.6 * P); f--) {
+      for (let f = c.first; f >= c.first - Math.round(PITCH.phase * P); f--) {
         let t = 0, n = 0;
         for (let y = f + P; y <= c.last; y += P) { t += (c.sm[Math.round(y)] ?? 0) / c.med; n++; }
         if (n === 0 || t / n < best[1] - 1e-9) best = [f, n ? t / n : 0, t];
@@ -632,24 +750,23 @@ export function createOcr(base: string) {
     };
     for (const c of infos) {
       c.sm = c.prof.map((_, y) => (c.prof[y - 1] ?? 0) + 2 * c.prof[y]! + (c.prof[y + 1] ?? 0));
-      const live = c.sm.filter((v) => v > 0).sort((p, q) => p - q);
-      c.med = Math.max(1, live[live.length >> 1] ?? 1);
+      c.med = Math.max(1, median(c.sm.filter((v) => v > 0)));
     }
     const main = infos.filter((c) => !ruby.has(c.source)), pending = infos.filter((c) => ruby.has(c.source));
     const accepted = new Set<(typeof cols)[number]>();
     const boundaries = (P: number) => main.reduce((s, c) => s + Math.max(0, Math.floor((c.last - c.first) / P)), 0);
     const cands: [number, number][] = [];
-    for (let P = Math.round(1.4 * cw) / 2; P <= 1.8 * cw; P += 0.5) cands.push([P, main.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
+    for (let P = Math.round(2 * PITCH.from * cw) / 2; P <= PITCH.to * cw; P += 0.5) cands.push([P, main.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
     const lowest = Math.min(...cands.map((c) => c[1]));
-    const pitch = boundaries(cw) >= 2 ? cands.find((c) => c[1] <= lowest + 0.15)![0] : cw, gap = Math.round(0.35 * pitch);
+    const pitch = boundaries(cw) >= 2 ? cands.find((c) => c[1] <= lowest + PITCH.tol)![0] : cw, gap = Math.round(CELL.gap * pitch);
     const out: string[] = Array(infos.length).fill("");
-    const cellW = Math.round(1.2 * cw), cellH = Math.round(1.1 * pitch);
+    const cellW = Math.round(CELL.w * cw), cellH = Math.round(CELL.h * pitch);
     // A geometrically small full column may be ordinary narrow kana. It is left out only once accepted as ruby annotation
     // or when it reads too weakly to be text (below).
     for (const c of [...main, ...pending]) {
       if (accepted.has(c.source)) continue;
       const phase = fit(c, pitch)[0], cuts: number[] = [];
-      for (let i = 0; i <= Math.ceil((c.last + 1 - phase) / pitch - 0.2); i++) cuts.push(Math.round(phase + i * pitch));
+      for (let i = 0; i <= Math.ceil((c.last + 1 - phase) / pitch - PITCH.tail); i++) cuts.push(Math.round(phase + i * pitch));
       // cells are wider than a glyph: a column set tight against this one reaches into them with its own ink
       const beside = infos.filter((o) => o !== c && o.y1 < c.y2 && o.y2 > c.y1);
       const lo = Math.min(c.x1, Math.max(-Infinity, ...beside.filter((o) => o.cx < c.cx).map((o) => o.x2))), hi = Math.max(c.x2, Math.min(Infinity, ...beside.filter((o) => o.cx > c.cx).map((o) => o.x1)));
@@ -659,36 +776,22 @@ export function createOcr(base: string) {
       // plain strokes, which a turned 一, 二 or 三 also reads as) is a candidate. Whether it is Latin is decided below, by the
       // kana reading of its cells.
       const sideRuns: { a: number; b: number; read: [number, string, number][] }[] = [], latin = new Map<number, string>(), latinStat: Stat = { sum: 0, n: 0 }, sides: [number, number][] = [];
-      if (n >= 3 && !ruby.has(c.source)) {
-        const cw0 = c.x2 - c.x1, len = c.y2 - c.y1, pad = Math.ceil(0.1 * cw0), turned: Rgba = { d: new Uint8ClampedArray(len * (cw0 + 2 * pad) * 4).fill(Math.round(c.bg)), w: len, h: cw0 + 2 * pad };
-        for (let p = 3; p < turned.d.length; p += 4) turned.d[p] = 255;
+      if (n >= SIDEWAYS.cells && !ruby.has(c.source)) {
+        const cw0 = c.x2 - c.x1, len = c.y2 - c.y1, pad = Math.ceil(0.1 * cw0), turned = blank(len, cw0 + 2 * pad, c.bg);
         for (let y = 0; y < cw0; y++) for (let x = 0; x < len; x++) {
           const px = c.x2 - 1 - y, py = c.y1 + x;
           if (!deadFor(c, px, py) && (!c.sign || (grey(px, py) - c.bg) * c.sign >= 0)) turned.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + pad) * len + x) * 4);
         }
         const at = (y: number) => Math.max(0, Math.min(n - 1, cuts.findLastIndex((k) => k <= y - c.y1)));
-        let run: [string, number, number][] = [];
-        const close = () => {
-          while (run.at(-1)?.[0] === " ") run.pop();
-          if (run.filter(([ch]) => /[\p{L}\p{N}]/u.test(ch) && !/[Il1i|]/.test(ch)).length >= 3) { // ponytail: a sideways two-letter word stays kana: two kana misread as letters passed as often as real words (sweep); upgrade needs a better test than counting
-            sideRuns.push({ a: at(c.y1 + run[0]![1] * len), b: at(c.y1 + run.at(-1)![1] * len), read: run.map(([ch, x, v]): [number, string, number] => [at(c.y1 + x * len), ch, v]) });
-          }
-          run = [];
-        };
-        for (const item of await recognize(turned, "latin")) {
-          if (run.length && (item[1] - run.at(-1)![1]) * len > 1.5 * cw0) close(); // the letters of a word sit a glyph apart; two read far apart are noise
-          if (/[\p{L}\p{N}]/u.test(item[0]) && item[2] >= 0.9) run.push(item);
-          else if (item[0] === " " && run.length) run.push(item);
-          else close();
+        for (const run of sidewaysRuns(await recognize(turned, "latin"), len, cw0)) {
+          sideRuns.push({ a: at(c.y1 + run[0]![1] * len), b: at(c.y1 + run.at(-1)![1] * len), read: run.map(([ch, x, v]): [number, string, number] => [at(c.y1 + x * len), ch, v]) });
         }
-        close();
       }
       // The recognizer reads what it was trained on: horizontal glyphs. Vertical lettering draws the prolonged-sound mark
       // ー (Chinese: the dash) as a thin bar and the ellipsis as a column of dots; those it reads as 1, l, |, : or nothing.
       const kinds: string[] = [], sizes: [number, number][] = [];
       for (let i = 0; i < n; i++) {
-        const cell: Rgba = { d: new Uint8ClampedArray(cellW * cellH * 4).fill(Math.round(c.bg)), w: cellW, h: cellH };
-        for (let p = 3; p < cell.d.length; p += 4) cell.d[p] = 255;
+        const cell = blank(cellW, cellH, c.bg);
         const top = c.y1 + cuts[i]!, rows = Math.min(cuts[i + 1]! - cuts[i]!, cellH), dy = (cellH - rows) >> 1, sx = c.cx - (cellW >> 1);
         const heart = c.hearts.some((b) => (b[1] + b[3]) / 2 >= top && (b[1] + b[3]) / 2 < top + rows);
         let ix1 = cellW, ix2 = -1, iy1 = rows, iy2 = -1, ink = 0, run = 0, longest = 0;
@@ -707,8 +810,8 @@ export function createOcr(base: string) {
         const bw = ix2 - ix1 + 1, bh = iy2 - iy1 + 1;
         sizes.push([bw, bh]);
         // a bar is one unbroken stroke (unlike ！, a bar and a dot); dots are short specks spread down the cell
-        kinds.push(heart ? "heart" : ink > 0 && bw <= 0.3 * cw && bh >= 0.5 * pitch && ink >= 0.4 * bw * bh && longest === bh ? "bar"
-          : ink > 0 && bw <= 0.45 * cw && bh >= 0.5 * pitch && longest <= 0.3 * pitch ? "dots" : "");
+        kinds.push(heart ? "heart" : ink > 0 && bw <= BAR.thin * cw && bh >= BAR.tall * pitch && ink >= BAR.fill * bw * bh && longest === bh ? "bar"
+          : ink > 0 && bw <= DOTS.thin * cw && bh >= BAR.tall * pitch && longest <= DOTS.run * pitch ? "dots" : "");
         cells.push(cell);
         inks.push(ink);
       }
@@ -716,8 +819,7 @@ export function createOcr(base: string) {
       const digit = new Set<number>();
       // the cells side by side, `g` px apart, read as one strip; each character belongs to the cell its CTC timestep falls in
       const decode = async (g: number, s?: Stat, heard?: number[][]) => {
-        const sw = n * (cellW + g) + g, strip: Rgba = { d: new Uint8ClampedArray(sw * cellH * 4).fill(Math.round(c.bg)), w: sw, h: cellH };
-        for (let p = 3; p < strip.d.length; p += 4) strip.d[p] = 255;
+        const sw = n * (cellW + g) + g, strip = blank(sw, cellH, c.bg);
         for (const [i, cell] of cells.entries()) for (let y = 0; y < cellH; y++) strip.d.set(cell.d.subarray(y * cellW * 4, (y + 1) * cellW * 4), (y * sw + g + i * (cellW + g)) * 4);
         const text = Array.from({ length: n }, () => "");
         for (const [ch, x, v] of await recognize(strip, lang, s)) {
@@ -737,8 +839,7 @@ export function createOcr(base: string) {
         if (v.reduce((s, t) => s + t, 0) > SIDEWAYS_KANA * v.length) continue;
         for (let i = a; i <= b; i++) {
           latin.set(i, "");
-          cells[i]!.d.fill(Math.round(c.bg));
-          for (let p = 3; p < cells[i]!.d.length; p += 4) cells[i]!.d[p] = 255;
+          cells[i] = blank(cellW, cellH, c.bg);
           inks[i] = 0; kinds[i] = "";
         }
         for (const [i, ch, p] of read) { latin.set(i, latin.get(i) + ch); latinStat.sum += p; latinStat.n++; latinStat.min = Math.min(latinStat.min ?? 1, p); }
@@ -753,8 +854,8 @@ export function createOcr(base: string) {
       }
       // CTC drops a glyph now and then, depending on the exact strip width ("てめぇ" read "てえ" at a gap of 0.35 pitch, "てめえ"
       // at 0.5, 0.6 and 0.2): a cell with real ink and no character is taken from another reading with different spacing
-      let lost = cell.flatMap((t, i) => (!t && !kinds[i] && inks[i]! >= 0.08 * cw * pitch ? [i] : []));
-      for (const g of [0.5, 0.65, 0.2]) {
+      let lost = cell.flatMap((t, i) => (!t && !kinds[i] && inks[i]! >= LOST.ink * cw * pitch ? [i] : []));
+      for (const g of LOST.gaps) {
         if (!lost.length) break;
         const again = await decode(Math.round(g * pitch));
         for (const i of lost) cell[i] = again[i]!;
@@ -766,17 +867,16 @@ export function createOcr(base: string) {
         for (let y = r.y1; y < r.y2; y++) {
           let ink = 0;
           for (let x = r.x1; x < r.x2; x++) if (!deadFor(r, x, y) && isInk(x, y, r.bg, r.sign)) ink++;
-          if (ink < 2) continue;
+          if (ink < MIN_INK) continue;
           const last = bands.at(-1);
-          if (last && y - last[1] <= 0.25 * r.g) last[1] = y + 1; else bands.push([y, y + 1]);
+          if (last && y - last[1] <= RUBY_BAND.merge * r.g) last[1] = y + 1; else bands.push([y, y + 1]);
         }
-        if (bands.length && sides.some(([a, b]) => Math.min(b, bands.at(-1)![1]) - Math.max(a, bands[0]![0]) >= 0.5 * (bands.at(-1)![1] - bands[0]![0]))) { accepted.add(r); continue; } // ruby of a Latin run: no reading to add it to
-        if (!bands.length || bands.some(([a, b]) => b - a < 0.35 * r.g || b - a > 1.6 * r.g)) continue;
+        if (bands.length && sides.some(([a, b]) => Math.min(b, bands.at(-1)![1]) - Math.max(a, bands[0]![0]) >= RUBY_BAND.latin * (bands.at(-1)![1] - bands[0]![0]))) { accepted.add(r); continue; } // ruby of a Latin run: no reading to add it to
+        if (!bands.length || bands.some(([a, b]) => b - a < RUBY_BAND.min * r.g || b - a > RUBY_BAND.max * r.g)) continue;
         const first = Math.floor((bands[0]![0] - c.y1 - phase) / pitch), last = Math.floor((bands.at(-1)![1] - 1 - c.y1 - phase) / pitch);
         if (first < 0 || last >= cell.length || !cell.slice(first, last + 1).every((t) => /^\p{Script=Han}+$/u.test(t))) continue;
         const size = Math.ceil(1.05 * Math.max(r.g, ...bands.map(([a, b]) => b - a))), rgap = Math.ceil(0.3 * size), sw = (size + rgap) * bands.length + rgap;
-        const strip: Rgba = { d: new Uint8ClampedArray(sw * size * 4).fill(Math.round(r.bg)), w: sw, h: size };
-        for (let p = 3; p < strip.d.length; p += 4) strip.d[p] = 255;
+        const strip = blank(sw, size, r.bg);
         for (const [i, [a, b]] of bands.entries()) {
           const glyph = cut(img, r.x1, a, r.x2, b), dx = rgap + i * (size + rgap) + ((size - glyph.w) >> 1), dy = (size - glyph.h) >> 1;
           for (let y = 0; y < glyph.h; y++) strip.d.set(glyph.d.subarray(y * glyph.w * 4, (y + 1) * glyph.w * 4), ((y + dy) * sw + dx) * 4);
@@ -835,22 +935,29 @@ export function createOcr(base: string) {
     const [rows, , boxes] = await lines(faces, scale), s: Stat = { sum: 0, n: 0 }, r = await readLeaning(faces, rows, boxes, lang, scale, s, levelled, false);
     return s.sum > kept.sum && s.sum / Math.max(1, s.n) >= CLEAN_FLOOR ? { r, stat: s } : undefined;
   }
+  /** The text lines of a crop, after rotating it level when its lines slant by more than LEVEL_SLANT (see `lines`): upright detection of slanted lines overlaps
+   * their neighbours. `img` is the crop as read (the rotated one when `tilted`), `back` takes a reading's furigana boxes back to the original crop. */
+  async function upright(source: Rgba, scale: number) {
+    let img = source, [rows, slant, boxes] = await lines(img, scale);
+    const tilted = Math.abs(slant) > LEVEL_SLANT;
+    if (tilted) [rows, , boxes] = await lines((img = level(source, slant)), scale);
+    const back = (r: OcrResult): OcrResult => (tilted ? { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) } : r);
+    return { img, rows, boxes, tilted, back };
+  }
 
   /** Text of one crop (RGBA), lines joined with \n. Each row is recognized as one strip (words of a row come back as
    * separate boxes; one run per word made a many-line Spanish bubble ~20 recognizer runs). The Korean model rarely
    * emits spaces in tight lettering ("나 이동운" came out "나이동운", read as a name), so a space also goes wherever the
-   * text crosses the gap between two of the row's word boxes (never in Chinese or Japanese). Tilted text (stream chat,
+   * text crosses the gap between two of the row's word boxes (`wordGaps`: boxes that still overlap after the unclip are one word the detector split, and no space goes before closing
+   * punctuation: it put "PREOCUP AN", "CUER DA", "ENTRENA DOR", "MOD E" and "VAYA. .." into Spanish and Latin readings; never in Chinese or Japanese). Tilted text (stream chat,
    * phone UI) is rotated level and detected again first: upright crops of slanted lines overlap their neighbours and
    * read as nothing. */
   async function read(img: Rgba, lang: Lang, stat?: Stat, scale = 1): Promise<OcrResult> {
-    const source = img;
-    let [rows, slant, boxes] = await lines(img, scale);
-    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
-    const back = (r: OcrResult): OcrResult => img === source ? r : { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) };
-    const first = cjk(lang) ? await readLeaning(img, rows, boxes, lang, scale, stat, Math.abs(slant) > 0.05) : await readRows(img, rows, boxes, lang, stat);
+    const { img: lv, rows, boxes, tilted, back } = await upright(img, scale);
+    const first = cjk(lang) ? await readLeaning(lv, rows, boxes, lang, scale, stat, tilted) : await readRows(lv, rows, boxes, lang, stat);
     const again = await rowsRead.get(first)?.(), r = again?.r ?? first;
     // Tight vertical columns can merge into a wide blob at the detector's usual scale. Retry only an empty CJK read.
-    return back(r.text || scale !== 1 || !cjk(lang) ? r : await read(img, lang, stat, 0.5));
+    return back(r.text || scale !== 1 || !cjk(lang) ? r : await read(lv, lang, stat, RETRY_SCALE));
   }
   // the Korean and Latin readings of one crop (language probe) look for the same hearts
   const heartMemo = new WeakMap<Rgba, [number, Row]>();
@@ -871,34 +978,29 @@ export function createOcr(base: string) {
     // The Latin and Korean dictionaries have no ♥ (a heart reads as O, or as nothing): hearts are found by shape, blanked out of
     // the line and written back where they stood. A heart belongs to the row it sits on (or ends).
     const spans = rows.map((row) => [Math.min(...row.map((b) => b[0])), Math.min(...row.map((b) => b[1])), Math.max(...row.map((b) => b[2])), Math.max(...row.map((b) => b[3]))].map(Math.round) as [number, number, number, number]);
-    const heights = spans.map((s) => s[3] - s[1]).sort((a, b) => a - b);
-    const hearts = cjk(lang) || !heights.length ? [] : heartsOf(img, heights[heights.length >> 1]!);
+    const hearts = cjk(lang) || !spans.length ? [] : heartsOf(img, median(spans.map((s) => s[3] - s[1])));
     const owner = hearts.map((b) => heartOwner(b, spans, spans.map((s) => s[3] - s[1]), false));
     for (const [ri, row] of rows.entries()) {
       const [x1, y1, x2, y2] = spans[ri]!;
       if (x2 - x1 < 4 || y2 - y1 < 4) continue;
-      const gaps = row.slice(1).map((b, i) => ((row[i]![2] + b[0]) / 2 - x1) / (x2 - x1));
+      const gaps = cjk(lang) ? [] : wordGaps(row, x1, x2);
       const line = cut(img, x1, y1, x2, y2), mine = hearts.filter((_, i) => owner[i] === ri), at: number[] = [];
       if (mine.length) {
-        const edge: number[] = [];
-        for (let x = 0; x < line.w; x++) for (const y of [0, line.h - 1]) edge.push(luma(line.d, y * line.w + x));
-        const bg = edge.sort((a, b) => a - b)[edge.length >> 1]!;
+        const bg = borderBg((x, y) => luma(line.d, y * line.w + x), 0, 0, line.w, line.h, false); // top and bottom edges only: a line's sides may be art
         for (const b of mine) {
           at.push(((b[0] + b[2]) / 2 - x1) / (x2 - x1));
-          const pad = Math.max(2, Math.round(0.2 * (b[3] - b[1]))); // a glow round the heart reads as a letter too
+          const pad = Math.max(2, Math.round(HEART_GLOW * (b[3] - b[1]))); // a glow round the heart reads as a letter too
           for (let y = Math.max(0, b[1] - y1 - pad); y < Math.min(line.h, b[3] - y1 + pad); y++) for (let x = Math.max(0, b[0] - x1 - pad); x < Math.min(line.w, b[2] - x1 + pad); x++) line.d.fill(bg, (y * line.w + x) * 4, (y * line.w + x) * 4 + 3);
         }
         at.sort((a, b) => a - b);
       }
-      let text = "", g = 0, h = 0, afterHeart = false;
-      const space = (c: string) => { if (text && !text.endsWith(" ") && c !== " ") text += " "; };
-      const heart = () => { text += "♥"; afterHeart = true; h++; };
+      let text = "", g = 0, h = 0;
+      const heart = () => { text += "♥"; h++; };
       for (const [c, x] of heartCovered(mine, spans[ri]!) ? [] : await recognize(line, lang, own)) {
         while (h < at.length && at[h]! < x) heart();
         let crossed = false;
         while (g < gaps.length && x > gaps[g]!) { g++; crossed = true; }
-        if ((crossed && !cjk(lang)) || afterHeart) space(c); // a space where the text crosses a gap between two word boxes, and after a heart
-        afterHeart = false;
+        if (crossed && text && !text.endsWith(" ") && c !== " " && !CLOSING.test(c)) text += " "; // a space where the text crosses a gap between two word boxes
         text += c;
       }
       while (h < at.length) heart();
@@ -925,15 +1027,13 @@ export function createOcr(base: string) {
    * reading is the text `read` would return for that language, so it comes back with the id (`<lang>\n<text>`) and the
    * caller needn't read the crop again. Chinese is read with the Japanese settings here (the vertical-bar mark differs),
    * so it comes back as its bare id. */
-  async function script(img: Rgba, scale = 1): Promise<OcrResult> {
-    const source = img;
-    let [rows, slant, boxes] = await lines(img, scale);
-    if (Math.abs(slant) > 0.05) [rows, , boxes] = await lines((img = level(img, slant)), scale);
+  async function script(source: Rgba, scale = 1): Promise<OcrResult> {
+    const { img, rows, boxes, tilted, back } = await upright(source, scale);
     const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; garbled?: true; faint?: true }>;
     let redo: (() => Promise<{ r: OcrResult; stat: Stat } | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
-      const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, Math.abs(slant) > 0.05, false) : await readRows(img, rows, boxes, lang, stat);
+      const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, tilted, false) : await readRows(img, rows, boxes, lang, stat);
       if (model === "cjk") { redo = rowsRead.get(r); cjkStat = stat; }
       reads[model] = { ...r, score: stat.sum, min: stat.min };
     }
@@ -941,11 +1041,10 @@ export function createOcr(base: string) {
     // the faces-only reading (see `cleanRead`) is tried when the CJK reading is the one that could win: its lettering may be what
     // made the crop read as nothing, so the language is decided again with it
     if (lang === "" || lang === "japanese") {
-      cleaned = await cleanRead(img, "japanese", scale, Math.abs(slant) > 0.05, cjkStat);
+      cleaned = await cleanRead(img, "japanese", scale, tilted, cjkStat);
       if (cleaned) { reads.cjk = { ...cleaned.r, score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
     }
-    const back = (r: OcrResult): OcrResult => img === source ? r : { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) };
-    if (!lang && scale === 1) return back(await script(img, 0.5));
+    if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [] };
     const r = reads[lang === "japanese" ? "cjk" : lang];
     const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, garbled, faint: dim } = again?.r ?? r;
