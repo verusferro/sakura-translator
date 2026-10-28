@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
@@ -27,6 +27,8 @@ let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
 let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, done = 0, lastError = "";
 // "translate again" (long press on TL): "run" from the press until the new overlay is up, "done" for about 2 s after (see work(), settleRedo)
 let redo: "" | "run" | "done" = "";
+// Speculation, look-ahead and new work run only while the site is on, not paused, the tab shown and no error standing.
+const active = () => auto && !paused && !document.hidden && !lastError;
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 // An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
 // list changes again, e.g. a re-import); `wanted` is the stored choice, kept for when the list changes.
@@ -38,19 +40,20 @@ let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key 
 
 // Line-height ratios live in FONTS, settings.ts (an imported font's in its `userFonts` entry): typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
 // built detached and joined to the page by paint() once its site is enabled: on other pages nothing shows the extension is there.
+// TEXT_STROKE: the lettering's CSS stroke, and the share of the size layout reserves around free text (`effectShare`). BG_RING: the ring in the page's background colour over rebuilt art.
+const TEXT_STROKE = 0.035, BG_RING = 0.09;
 const style = document.createElement("style");
 style.textContent = `
 .tl-layer{position:absolute;pointer-events:none;z-index:2147483000;overflow:hidden}
 .tl-layer.tl-hidden{display:none}
 .tl-patch{position:absolute;background-size:100% 100%}
-.tl-text{position:absolute;white-space:pre;text-align:center;transform:translate(-50%,-50%);font-family:var(--ff);font-weight:var(--fw);font-size:calc(var(--u,1px)*var(--s,16));line-height:var(--lh);-webkit-text-stroke:.035em currentColor}
+.tl-text{position:absolute;white-space:pre;text-align:center;transform:translate(-50%,-50%);font-family:var(--ff);font-weight:var(--fw);font-size:calc(var(--u,1px)*var(--s,16));line-height:var(--lh);-webkit-text-stroke:${TEXT_STROKE}em currentColor}
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 .tl-bar button.tl-on{background:#fdb8ca;color:#4a1026}
-`;
-style.textContent += glossaryCss;
+${glossaryCss}`;
 
 // Shown only after the popup enables this site. TL pauses this tab; Original hides existing overlays.
 const bar = document.createElement("div");
@@ -243,7 +246,7 @@ type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; st
 // over art, nor thicker than 0.25 em.
 const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
 const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
-const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? 0.09 : !isBubble(u.kind) && !u.chat ? 0.035 : 0);
+const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? BG_RING : !isBubble(u.kind) && !u.chat ? TEXT_STROKE : 0);
 // A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `layOut`. Measured to two
 // decimals only: of the 234 tall units, the nearest narrow have 0.07 (ja-fix p68, p69), the nearest wider 0.08 (ja-b1 p13,
 // zh-b1 p13, ja-fix p3, p5): within 10% of the cut-off, thin evidence (tuned on ja-fix).
@@ -437,7 +440,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
 // glyphs in Firefox; shadows leave the fill untouched and look the same everywhere. A thick ring (from 0.08 em) has 24
 // directions plus a second ring at half the radius: the offset copies of thin strokes would otherwise leave scallops.
-const ring = (color: string, width = 0.09) => {
+const ring = (color: string, width: number) => {
   const round = (r: number, n: number) => Array.from({ length: n }, (_, i) => `${(r * Math.cos((2 * Math.PI * i) / n)).toFixed(4)}em ${(r * Math.sin((2 * Math.PI * i) / n)).toFixed(4)}em ${color}`);
   return (width < 0.08 ? round(width, 16) : [...round(width, 24), ...round(width / 2, 12)]).join(",");
 };
@@ -461,7 +464,7 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
   const shadows: string[] = [];
   if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, outlineEm(u)));
-  else if (stroke) shadows.push(ring(`rgb(${u.bg})`));
+  else if (stroke) shadows.push(ring(`rgb(${u.bg})`, BG_RING));
   if (u.style?.glow) {
     const g = u.style.glow, radius = g.radius / sourceEm(u);
     shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`, `0 0 ${radius * 0.5}em rgba(${g.color},${g.strength})`);
@@ -578,8 +581,8 @@ function sigOf(el: PageEl): string {
   if (!el.width || !el.height) return "";
   try {
     const cx = thumb.getContext("2d")!;
-    cx.clearRect(0, 0, 64, 96);
-    cx.drawImage(el, 0, 0, 64, 96);
+    cx.clearRect(0, 0, thumb.width, thumb.height);
+    cx.drawImage(el, 0, 0, thumb.width, thumb.height);
     const url = thumb.toDataURL();
     return url === blankThumb ? "" : `${el.width}x${el.height}:${url}`;
   } catch { return ""; }
@@ -636,7 +639,7 @@ async function sendUpcoming() {
   if (readerSending || Date.now() < readerRetry) return;
   readerSending = true;
   try {
-    while (readerQueue.length && auto && !paused && !document.hidden && !lastError && !candidates().length) {
+    while (readerQueue.length && active() && !candidates().length) {
       const item = readerQueue[0]!;
       const accepted = await browser.runtime.sendMessage({ type: "prefetch", ...item });
       if (item.owner !== readerOwner) return;
@@ -646,17 +649,19 @@ async function sendUpcoming() {
   } catch { readerQueue.length = 0; }
   finally { readerSending = false; }
 }
+// A comic page is at least PAGE_W px wide as the file, and shown at least that wide or 60% of a narrow viewport.
+const PAGE_W = 400;
+const wide = (el: PageEl) => el.clientWidth >= Math.min(PAGE_W, document.documentElement.clientWidth * 0.6);
 /** The reader's image on screen: the first rendered, reader-sized, loaded image in view. */
 function shownReader() {
-  const vw = document.documentElement.clientWidth;
-  return [...document.images].find((img) => img.clientWidth >= Math.min(400, vw * 0.6) && img.naturalWidth >= 400 && onScreen(img.getBoundingClientRect()));
+  return [...document.images].find((img) => wide(img) && img.naturalWidth >= PAGE_W && onScreen(img.getBoundingClientRect()));
 }
 // Pages a single-page reader keeps loaded but hidden (see hiddenAhead) take the same speculative path as linked pages. They need no fetch, so
 // this runs on every tick while the visible page still works. Images may still be loading and such readers keep one URL: nothing is latched,
 // each call sends only the pages ahead of the page shown now that were not sent before. A blob:/data: page has no id until its PNG is encoded (srcOf is ""): a later tick sends it.
 function readAhead() {
   const shown = shownReader();
-  if (!shown || !auto || paused || document.hidden || lastError || nextReader(document, currentPage)) return;
+  if (!shown || !active() || nextReader(document, currentPage)) return;
   const pages = hiddenAhead(shown, document.images, lookahead).map((el) => ({ el, src: srcOf(el) })).filter((p) => p.src);
   readerQueue.splice(0, readerQueue.length, ...readerQueue.filter((q) => pages.some((p) => p.src === q.src))); // after a jump, queued pages no longer ahead stay unsent
   const owner = readerOwner ||= newOwner();
@@ -673,7 +678,7 @@ async function refreshAhead() {
   aheadBusy = true;
   try {
     let target = 0, ready = 0, srcs: string[] = [];
-    if (auto && !paused && !document.hidden && !lastError) {
+    if (active()) {
       const below = readingAhead();
       if (below.length) { target = below.length; ready = below.filter((el) => layers.has(el)).length; }
       else if (nextReader(document, currentPage)) { srcs = chain.slice(0, lookahead); target = Math.min(chainTarget, lookahead); }
@@ -694,12 +699,11 @@ async function refreshAhead() {
   finally { aheadBusy = false; }
 }
 async function pretranslateReader() {
-  if (!nextReader(document, currentPage)) return readAhead();
-  if (readerAttempt === currentPage) return;
-  readerAttempt = currentPage;
   const page = currentPage;
   let doc = document, next = nextReader(doc, page);
-  if (!next) return;
+  if (!next) return readAhead();
+  if (readerAttempt === page) return;
+  readerAttempt = page;
   const controller = new AbortController(), owner = newOwner();
   readerFetch = controller; readerOwner = owner;
   chainTarget = lookahead;
@@ -711,7 +715,7 @@ async function pretranslateReader() {
       if (!response.ok || response.url !== next || !response.headers.get("content-type")?.includes("text/html")) return;
       doc = new DOMParser().parseFromString(await response.text(), "text/html");
       const src = readerImage(doc, next);
-      if (!src || controller.signal.aborted || currentPage !== page || !auto || paused || document.hidden || lastError || candidates().length) return;
+      if (!src || controller.signal.aborted || currentPage !== page || !active() || candidates().length) return;
       // Do not wait for its provider: the next local analysis can overlap this page's network wait.
       readerQueue.push({ src, page: next, owner });
       chain.push(src);
@@ -723,22 +727,22 @@ async function pretranslateReader() {
 }
 addEventListener("pagehide", stopReader);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopReader(); });
-/** Reading-sized and not a known placeholder: what the translator takes for a comic page. Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least ~600 px wide. */
+/** Reading-sized and not a known placeholder: what the translator takes for a comic page. Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least PAGE_W px wide. */
 function pageSized(el: PageEl) {
   const w = widthOf(el);
-  if (el.clientWidth < Math.min(400, document.documentElement.clientWidth * 0.6) || (w && w < 400)) return false; // cheap checks first: a canvas is read only once it is page-sized
+  if (!wide(el) || (w && w < PAGE_W)) return false; // cheap checks first: a canvas is read only once it is page-sized
   const src = srcOf(el);
   return /^(?:https?:|px:)/.test(src) && !small.has(src);
 }
 const onScreen = ({ left, top, right, bottom }: Box) => right > 0 && left < document.documentElement.clientWidth && bottom > 0 && top < innerHeight;
 const pagesOnPage = () => [...document.querySelectorAll<PageEl>("img, canvas")].filter(pageSized).map((el) => ({ el, box: el.getBoundingClientRect() }));
 /** The pages not yet reached: below the screen, or past its side in the reading direction (left, in a right-to-left viewer; see pagesAhead), within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
-function readingAhead() {
-  return pagesAhead(pagesOnPage().filter((p) => state.get(p.el) !== "error"), { width: document.documentElement.clientWidth, height: innerHeight }, lookahead);
+function readingAhead(pages = pagesOnPage()) {
+  return pagesAhead(pages.filter((p) => state.get(p.el) !== "error"), { width: document.documentElement.clientWidth, height: innerHeight }, lookahead);
 }
 function candidates() {
-  const ahead = new Set(readingAhead());
-  return readingOrder(pagesOnPage()).filter(({ el, box }) => !(state.has(el) && sources.get(el) === srcOf(el)) && (onScreen(box) || ahead.has(el))).map((p) => p.el);
+  const pages = pagesOnPage(), ahead = new Set(readingAhead(pages));
+  return readingOrder(pages).filter(({ el, box }) => !(state.has(el) && sources.get(el) === srcOf(el)) && (onScreen(box) || ahead.has(el))).map((p) => p.el);
 }
 /** The image no longer shows what its translation was asked for: free its slot and tell the background to drop work not yet started. */
 function abandon(img: PageEl) {
@@ -824,11 +828,12 @@ async function work(img: PageEl, again = false) {
     tick();
   }
 }
+const dropLayer = (img: PageEl) => { resized.unobserve(img); layers.get(img)!.remove(); layers.delete(img); };
 /** The reader showed another page in the same <img> (or dropped it): its old English must go now, even while paused, and a translation still waiting its turn in the
  *  background is cancelled instead of delaying the new page. A swap to a known small placeholder keeps the job: the same src may come back. */
 function sync() {
   for (const [img, { src }] of working) if (!img.isConnected || (src !== srcOf(img) && !small.has(srcOf(img)))) abandon(img);
-  for (const [img, layer] of layers) if (sources.get(img) !== srcOf(img) || !img.isConnected) { resized.unobserve(img); layer.remove(); layers.delete(img); }
+  for (const img of layers.keys()) if (sources.get(img) !== srcOf(img) || !img.isConnected) dropLayer(img);
 }
 function tick() {
   const page = location.href.split("#")[0]!;
@@ -839,8 +844,8 @@ function tick() {
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
     lastError = ""; paused = pausedFor(key); original = false; done = 0; redo = "";
-    for (const [img, layer] of layers) { resized.unobserve(img); layer.remove(); }
-    layers.clear(); state = new WeakMap();
+    for (const img of layers.keys()) dropLayer(img);
+    state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });
     if (changedSite) {
       auto = false;
@@ -854,11 +859,10 @@ function tick() {
   sync();
   place();
   void refreshAhead();
-  if (!auto || paused || document.hidden || lastError) return;
+  if (!active()) return;
   // Pages translate in parallel in the background, with original-language context.
   for (const img of candidates().slice(0, Math.max(0, 4 - working.size))) void work(img);
-  if (!working.size && done && !candidates().length) void pretranslateReader();
-  else if (!candidates().length) readAhead(); // hidden pages need no fetch: look ahead while the visible page still works
+  if (!candidates().length) { if (!working.size && done) void pretranslateReader(); else readAhead(); } // hidden pages need no fetch: look ahead while the visible page still works
   if (readerQueue.length) void sendUpcoming();
 }
 setInterval(tick, 1000);
@@ -875,7 +879,7 @@ new MutationObserver((muts) => {
 document.addEventListener("load", (e) => {
   const img = e.target as HTMLImageElement;
   if (img.localName !== "img") return;
-  if (img.naturalWidth && img.naturalWidth < 400) small.add(srcOf(img));
+  if (img.naturalWidth && img.naturalWidth < PAGE_W) small.add(srcOf(img));
   nudge();
 }, true);
 
