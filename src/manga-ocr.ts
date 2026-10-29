@@ -24,7 +24,7 @@ export async function loadMangaRest(): Promise<{ decoder: Uint8Array; vocab: str
 }
 
 // --- reading: 224×224 grayscale ViT input, greedy cacheless decode
-export const SIZE = 224, START = 2, STOP = 3, MAX_TOKENS = 64;
+export const SIZE = 224, START = 2, STOP = 3, MAX_TOKENS = 64, SPECIAL = 4; // the model's own: 224 px input, token ids (ids up to SPECIAL are special tokens), a 64 token cap on a reading (a decode bound); not tuned
 /** CHW float input of a crop: luma on white, triangle-resized to 224², (x/255 − .5)/.5, the one gray channel repeated three times. */
 export function pixels(img: Img): Float32Array {
   const { width: w, height: h, data } = img, gray = new Float32Array(w * h);
@@ -64,7 +64,7 @@ export async function greedy(step: (ids: number[]) => Promise<Float32Array>, voc
     minP = Math.min(minP, 1 / z);
     ids.push(best);
   }
-  return { text: ids.slice(1).filter((i) => i > 4).map((i) => (vocab[i] ?? "").replace(/^##/, "")).join(""), minP };
+  return { text: ids.slice(1).filter((i) => i > SPECIAL).map((i) => (vocab[i] ?? "").replace(/^##/, "")).join(""), minP };
 }
 
 // --- running it: a one-worker pool (pool.ts) holds both sessions: opened on first use, closed after idle, killed when a call hangs
@@ -94,7 +94,9 @@ export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) =
  * それで…) also stay as drawn (regression suite: the floor refused 6 re-reads there and accepted none). Not deletable by skipping the re-read of
  * garbled and faint crops instead: manga-ocr was run over the 59 garbled or faint crops of the 512-page OCR sweep, 32 of them weak (so re-read), and
  * five of those it reads at 0.43-0.67, real lines PP-OCR read as junk (誰だテメー "襲文", やめっ!! "とン", あ…!!やめっ!! "-|V", んぁッ "1") and one art strip.
- * No gap: the nearest accepted is 0.432 (んぁッ), the nearest refused 0.336 (ちゃんと), then えくっ!!! 0.31, やっぱり 0.26, ゴホソ 0.23; 2 of the 32 within ±10% of 0.4. */
+ * No gap: the nearest accepted is 0.432 (んぁッ), the nearest refused 0.336 (ちゃんと), then えくっ!!! 0.31, やっぱり 0.26, ゴホソ 0.23; 2 of the 32 within ±10% of 0.4.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/SURE_P/): ja-fix pass 36% over the cut (オオマ 0.545, an art strip) / fail 16% under (ちゃんと 0.336), validation
+ * pass 7.9% (んぁッ 0.432, ja-b1 p115) / fail 22% (0.312, ja-b1 p97); on the 32 crops 5 pass (1 ja-fix, 4 validation) and 27 fail (11 ja-fix, 16 validation). */
 export const SURE_P = 0.4;
 /** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, vertical, a glyph under 0.4) with `read`. Horizontal crops,
  * other languages, a failed or doubtful read all keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading

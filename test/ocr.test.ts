@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { barGlyph, faint, pickLang, scribble, stray, type Reading } from "../src/ocr";
+import { barGlyph, faint, flagged, pickLang, scribble, stray, type Reading } from "../src/ocr";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
 
@@ -46,6 +46,22 @@ test("stray: a short vertical reading of Latin letters and digits only is stroke
   expect(stray("vツ")).toBe(false); // kana
   expect(stray("ＳＥＸ好き")).toBe(false);
   expect(stray("ab\ncd\nef")).toBe(false); // six glyphs
+});
+
+test("flags: a vertical Japanese reading with an unsure glyph is weak (re-read by manga-ocr), scribble and faint are told apart, a sideways Latin run or Chinese is left as read", () => {
+  const read = (text: string, st: object, lang: "japanese" | "chinese" | "latin", vertical: boolean) => flagged({ text, ruby: [] }, { sum: 3, n: 3, ...st }, lang, vertical);
+  expect(read("こんな", { min: 0.35 }, "japanese", true).weak).toBe(true);
+  expect(read("こんな", { min: 0.45 }, "japanese", true).weak).toBeUndefined(); // a surer weakest glyph
+  expect(read("こんな", { min: 0.35 }, "japanese", false).weak).toBeUndefined(); // only the vertical path is re-read
+  expect(read("こんな", { min: 0.35 }, "chinese", true)).toEqual({ text: "こんな", ruby: [] }); // Chinese keeps its reading
+  expect(read("FETHEL", { min: 0.35, sideways: true }, "japanese", true)).toEqual({ text: "FETHEL", ruby: [] }); // a Latin run is never re-read
+  expect(read("", { min: 0.1 }, "japanese", true)).toEqual({ text: "", ruby: [] });
+  expect(read("像地「ができ。", { letters: 6, peak: 0.47 }, "japanese", true).garbled).toBe(true);
+  expect(read("像地「ができ。", { letters: 6, peak: 0.47 }, "japanese", true).faint).toBeUndefined(); // one or the other
+  expect(read("之", { letters: 1, peak: 0.27 }, "japanese", true).faint).toBe(true);
+  expect(read("rc9", { letters: 3, peak: 0.9 }, "japanese", true).faint).toBe(true); // strokes read as Latin letters, however surely
+  expect(read("rc9", { letters: 3, peak: 0.9 }, "japanese", false).faint).toBeUndefined();
+  expect(read("Hello", { letters: 5, peak: 0.55 }, "latin", false).garbled).toBe(true);
 });
 
 test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {

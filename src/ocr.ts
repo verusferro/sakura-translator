@@ -30,7 +30,10 @@ export function barGlyph(before: string, after: string): string {
  * KANJI_AS_LARGE 0.9 sits 2% under the nearest pass and about 6% over the nearest fail, inside the 10% the cut-offs should keep. The 512-page sweep holds
  * only two カ after a kanji (ja-fix p12 全力, ja-b1 p138 魔力: 0.92 and 0.955 of the widest kanji, both are 力; without the rule both read カ), and no real
  * カ after a kanji to measure the fail side. The next kana's size as the reference does not separate them either (one of the two 力 is 0.96 of the next kana, が).
- * ponytail: カ only; ロ/口, エ/工, ニ/二, ト/卜 show no such size gap on the fixtures (or no kanji twin occurs), add them when a case does. */
+ * ponytail: カ only; ロ/口, エ/工, ニ/二, ト/卜 show no such size gap on the fixtures (or no kanji twin occurs), add them when a case does.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * KANJI_AS_LARGE: ja-fix pass 6.1% / fail none from the cut, validation 2.2% / none; -10% / +10% change 0 / 2 pages' readings, off 2.
+ * KANJI_AS_LARGE.column: ja-fix pass 6.3% / fail none from the cut, validation 16% / none; -10% / +10% change 0 / 1 pages' readings, off 0. */
 const KANJI_AS_LARGE = 0.9;
 export function kanjiTwins(cell: string[], sizes: [number, number][], cw: number): string[] {
   const han = (t: string | undefined) => /^\p{Script=Han}$/u.test(t ?? "");
@@ -39,7 +42,9 @@ export function kanjiTwins(cell: string[], sizes: [number, number][], cw: number
 }
 /** A Japanese reading by the vertical-column path is `weak` when its weakest glyph is below this probability: background.ts re-reads `weak` crops with
  * manga-ocr (~27% of bubbles). Chosen on 35 hand-picked bubbles. On the 512-page OCR sweep (2381 vertical readings) 138 lie within ±10% of it, real
- * lettering on both sides (0.364 クッソがあああ…, 0.422 似合ってねーよ): the readings form a continuum, the cut only decides which bubbles pay for a re-read. */
+ * lettering on both sides (0.364 クッソがあああ…, 0.422 似合ってねーよ): the readings form a continuum, the cut only decides which bubbles pay for a re-read.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * WEAK: ja-fix pass 1.1% / fail 0.3% from the cut, validation 1.0% / 0.4%; -10% / +10% change 16 / 27 pages' readings, off 87. */
 const WEAK = 0.4;
 /** `garbled`: scribble, not lettering. At least GARBLED_LETTERS letters were recognized and none above GARBLED_PEAK: even poor
  * handwriting has a letter the recognizer is sure of, while a bubble of overlapping hand-drawn strokes (a drawn sound effect read as
@@ -49,7 +54,11 @@ const WEAK = 0.4;
  * ("之", "c", "VC2Y" at 0.5x): a letter, none above GARBLED_FAINT. That much is also what a bold gasp the recognizer cannot read looks like
  * (誰だテメー read "襲文" at 0.22), so it is only evidence together with the size of the crop (pipeline.ts FAINT_SCRIBBLE).
  * GARBLED_FAINT 0.35: tuned on ja-fix p69 (its scribble's best glyph "之" at 0.27) and shrunk copies of p68/p69. Sweep (2865 readings with a letter):
- * 52 within ±10%, nearest 0.346 "分'" and 0.35 "EE". At 0.4 a real "ふむ……" (0.39) and a drawn あぁぁ effect turn faint: kept at 0.35. */
+ * 52 within ±10%, nearest 0.346 "分'" and 0.35 "EE". At 0.4 a real "ふむ……" (0.39) and a drawn あぁぁ effect turn faint: kept at 0.35.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * GARBLED_LETTERS: ja-fix pass 0.0% / fail 25% from the cut, validation 0.0% / 25%; -10% / +10% change 0 / 0 pages' readings, off 59.
+ * GARBLED_PEAK: ja-fix pass 1.4% / fail 8.5% from the cut, validation 1.3% / 0.4%; -10% / +10% change 2 / 5 pages' readings, off 6.
+ * GARBLED_FAINT: ja-fix pass 1.4% / fail 3.7% from the cut, validation 0.8% / 0.0%; -10% / +10% change 5 / 1 pages' readings, off 25. */
 const GARBLED_LETTERS = 4, GARBLED_PEAK = 0.6, GARBLED_FAINT = 0.35;
 type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sideways?: true }; // confidence mass, weakest emitted glyph; recognized letters and the surest of them; a sideways Latin run was read (see `vertical`)
 const absorb = (to: Stat, from: Stat) => {
@@ -60,33 +69,47 @@ const absorb = (to: Stat, from: Stat) => {
 export const scribble = (st: { letters?: number; peak?: number }) => (st.letters ?? 0) >= GARBLED_LETTERS && (st.peak ?? 1) < GARBLED_PEAK;
 export const faint = (st: { letters?: number; peak?: number }) => (st.letters ?? 0) >= 1 && (st.peak ?? 1) < GARBLED_FAINT;
 /** A scribble read smaller or recompressed does not always come out unsure: strokes read as a few Latin letters and digits ("rc9", "yー2",
- * "VC2Y", "u", "12"), sometimes at 0.9. Japanese lettering reads as kana or kanji, so a vertical reading of five glyphs or fewer with an ASCII
+ * "VC2Y", "u", "12"), sometimes at 0.9. Japanese lettering reads as kana or kanji, so a vertical reading of STRAY_GLYPHS glyphs or fewer with an ASCII
  * letter or digit and no kana or kanji is strokes misread (a sideways Latin run is the exception, see `flagged`). It is `faint` evidence: the
  * pipeline weighs it with the size of the crop, and manga-ocr must be sure (`SURE_P`) to replace it. Over 1563 vertical readings of three works it
  * matches 13, 2 of them in large crops. Phase 2 tried deleting it: no text sent to the translator changed on the sweep, but the sweep runs no
- * manga-ocr, and without `faint` a weak reading like "VC2Y" takes any manga-ocr reading, however unsure. */
-export const stray = (text: string) => !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(text) && /[A-Za-z0-9]/.test(text) && [...text.replace(/\s/g, "")].length <= 5;
-/** `st` reads surely: mean confidence at least `mean` and no glyph under `min`. */
-const sure = (st: Stat, mean: number, min: number) => st.n > 0 && st.sum / st.n >= mean && (st.min ?? 1) >= min;
+ * manga-ocr, and without `faint` a weak reading like "VC2Y" takes any manga-ocr reading, however unsure.
+ * STRAY_GLYPHS 5: a count of whole glyphs, so no margin in percent. The sweep's 46 Japanese-language readings with ASCII letters or digits and no kana or kanji (vertical or not):
+ * 41 hold up to 5 glyphs (20 of one, 14 of two, 2 of three, 3 of four, 2 of five: nearest pass "NEXCT", "………1：") and 5 more (nearest fail 6: "DC NEXT" and "cYawl d", Latin lettering
+ * read by the rows path, which `stray` never sees; then 15, 17 and 51 glyphs). Tuned on ja-fix p68 ("rc9") and p69 ("u"); no ja-fix reading lies at 5 or 6 glyphs, and `stray` only
+ * counts as evidence together with the size of the crop (pipeline FAINT_SCRIBBLE). */
+const STRAY_GLYPHS = 5;
+export const stray = (text: string) => !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(text) && /[A-Za-z0-9]/.test(text) && [...text.replace(/\s/g, "")].length <= STRAY_GLYPHS;
 /** What small furigana kana must read like to count: as an annotation (every band one sure kana), or, rejected as one, as a column of its own: mean RUBY_MEAN and no
  * glyph under RUBY_MIN. Sweep: the one annotation accepted reads 0.957 (min 0.743); of 51 ruby columns read as their own, the nearest kept averages 0.816 (min 0.705),
- * the nearest dropped 0.774 (min 0.774) and 0.743 (min 0.51). Few cases, so the margin is under 10% on the mean (0.774 against 0.8): not tuned further. */
+ * the nearest dropped 0.774 (min 0.774) and 0.743 (min 0.51). Few cases, so the margin is under 10% on the mean (0.774 against 0.8): not tuned further.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * RUBY_MEAN: ja-fix pass 2.9% / fail 3.3% from the cut, validation 2.0% / 2.4%; -10% / +10% change 0 / 1 pages' readings, off 0.
+ * RUBY_MIN: ja-fix pass 27% / fail none from the cut, validation 8.5% / none; -10% / +10% change 0 / 1 pages' readings, off 0. */
 const RUBY_MEAN = 0.8, RUBY_MIN = 0.65;
+export const rubySure = (st: Stat) => st.n > 0 && st.sum / st.n >= RUBY_MEAN && (st.min ?? 1) >= RUBY_MIN;
 /** A bar cell the recognizer reads as a digit at least this surely is that digit (ja-fix p75 `1名の雌`, hand-read crop 75.0: without it the 1 is written 一, one more error
- * in the suite's OCR score). No page of the 512-page sweep has one, so the evidence is that single crop. */
+ * in the suite's OCR score). No page of the 512-page sweep has one, so the evidence is that single crop.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * BAR_DIGIT: ja-fix pass 0.0% / fail 0.0% from the cut, validation 0.0% / 0.0%; -10% / +10% change 3 / 0 pages' readings, off 0. */
 const BAR_DIGIT = 0.7;
 /** A sideways Latin run replaces the kana reading of its cells only where that reading averages at most this: the cells of "SICK HACK" read 0.1 to 0.46, real
  * kana the Latin recognizer also reads as letters 0.93 to 1.00 (sweep: the three runs that replaced kana read 0.14-0.26, the three that did not 0.96-1.0), the
- * block letters of the unit test 0.76. 0.6 is the middle of the nearest replaced (0.46, SICK HACK) and nearest kept (0.76): 23% and 27% away; 0.7 was 9% from 0.76. */
+ * block letters of the unit test 0.76. 0.6 is the middle of the nearest replaced (0.46, SICK HACK) and nearest kept (0.76): 23% and 27% away; 0.7 was 9% from 0.76.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * SIDEWAYS_KANA: ja-fix pass none / fail none from the cut, validation 60% / 53%; -10% / +10% change 0 / 0 pages' readings, off 1. */
 const SIDEWAYS_KANA = 0.6;
 /** The faces-only retry of outlined lettering (see cleanRead). CLEAN_TRIGGER: a first reading averaging this or more is kept without trying (the sweep's 545 retries
  * start under 0.597, the 2756 skipped at 0.601 and up; trying every outlined crop changed 173 of 4030 readings, in both directions). CLEAN_FLOOR: the faces' reading
- * must itself be this sure, or an empty first reading is replaced by junk (alt readings of mean 0.05-0.12 outweigh a kept sum of 0); the 115 sweep wins average 0.55-0.99. */
+ * must itself be this sure, or an empty first reading is replaced by junk (alt readings of mean 0.05-0.12 outweigh a kept sum of 0); the 115 sweep wins average 0.55-0.99.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * CLEAN_TRIGGER: ja-fix pass 2.0% / fail 0.5% from the cut, validation 0.2% / 1.2%; -10% / +10% change 5 / 4 pages' readings, off 58.
+ * CLEAN_FLOOR: ja-fix pass 4.5% / fail 2.2% from the cut, validation 0.1% / 0.8%; -10% / +10% change 13 / 10 pages' readings, off 56. */
 const CLEAN_TRIGGER = 0.6, CLEAN_FLOOR = 0.55;
 /** `v`'s flags from its confidence `st`. Both paths: `garbled` (scribble), and `faint` for Japanese. The vertical path (Japanese only; Chinese keeps its
  * reading as it is) also sets `weak`. A sideways Latin run is read by the Latin recognizer, which manga-ocr can't match (it read a kanji for the H of a
  * band name): such a reading stays unflagged and is never re-read. */
-function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): OcrResult {
+export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): OcrResult {
   const japanese = lang === "japanese";
   if (!v.text || st.sideways || (vertical && !japanese)) return v;
   return {
@@ -95,37 +118,54 @@ function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): OcrResu
     ...(scribble(st) ? { garbled: true as const } : japanese && (faint(st) || (vertical && stray(v.text))) ? { faint: true as const } : {}),
   };
 }
+/** The least number of glyphs that has an order to scramble: a column of a forced column reading holds this many (`columnsWin`), and a sure rows reading is this long
+ * (`rowsStand`). A single glyph reads as confidently in any direction, so the columns can only add a glyph to it, never correct an order. Sweep, 223 forced readings (78 win):
+ * 101 hold a single glyph per column ("0", "▲", "日|■-": the cut at 2 glyphs a column, nearest pass 2, nearest fail 1: whole counts); in `rowsStand` one case in the sweep
+ * (zh-soshiki-2 p26, rows `是` at 0.934, columns `是吧` at 1.0: the columns are right).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * ORDER_GLYPHS: ja-fix pass 0.0% / fail 25% from the cut, validation 0.0% / 14%; -10% / +10% change 0 / 0 pages' readings, off 19.
+ * ORDER_GLYPHS.rows: ja-fix pass 100% / fail 0.0% from the cut, validation 100% / 0.0%; -10% / +10% change 0 / 0 pages' readings, off 1. */
+const ORDER_GLYPHS = 2;
 /** Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns carry at least the rows' confidence mass, read COLUMNS_MARGIN more
- * confidently on average, and hold more than one glyph per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`: counted
+ * confidently on average, and hold at least ORDER_GLYPHS glyphs per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`: counted
  * here as one sure glyph, else a letter above two hearts is one glyph and loses to the rows' reading of the hearts as "…". Rows against columns cannot be told by
  * confidence alone (each glyph reads as confidently in the wrong order), so all three clauses are needed. Sweep, 223 forced readings (78 win): 101 fail the glyph
- * count (single "0", "▲", "日|■-"), 21 the mass (dropping it turns a kuaikan caption into transposed junk and cuts a five-line caption to "R18"), 23 the margin:
- * nearest below 0.038, nearest pass 0.057, against 0.05. */
+ * count, 21 the mass (dropping it turns a kuaikan caption into transposed junk and cuts a five-line caption to "R18"), 23 the margin:
+ * nearest below 0.038, nearest pass 0.057, against 0.05. The mass test compares two measured sums (ratio 1, not tuned).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * COLUMNS_MARGIN: ja-fix pass 31% / fail 23% from the cut, validation 15% / 36%; -10% / +10% change 0 / 0 pages' readings, off 18. */
 const COLUMNS_MARGIN = 0.05;
 export function columnsWin(own: Stat, alt: Stat, text: string): boolean {
   const hearts = (text.match(/♥/g) ?? []).length, n = alt.n + hearts, sum = alt.sum + hearts;
-  return n >= 2 * text.split("\n").length && sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + COLUMNS_MARGIN;
+  return n >= ORDER_GLYPHS * text.split("\n").length && sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + COLUMNS_MARGIN;
 }
 /** A rows reading of mean at least `ROWS_SURE` with its weakest glyph at least `ROWS_SURE_MIN` stands (see `rowsStand`): when columns set so tight
  * that the detector joined them into rows come out in the wrong order, every glyph still reads as confidently (rows 0.94 mean / 0.9 min, the forced
- * columns 0.995 on the same glyphs). Inherited (the first version's literals 0.93 and 0.5), not measured on the sweep. */
+ * columns 0.995 on the same glyphs). Inherited (the first version's literals 0.93 and 0.5), not measured on the sweep.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * ROWS_SURE: ja-fix pass 0.0% / fail 0.2% from the cut, validation 0.1% / 0.1%; -10% / +10% change 2 / 0 pages' readings, off 2.
+ * ROWS_SURE_MIN: ja-fix pass 26% / fail 12% from the cut, validation 7.5% / 0.6%; -10% / +10% change 0 / 0 pages' readings, off 0. */
 const ROWS_SURE = 0.93, ROWS_SURE_MIN = 0.5;
 /**
- * Whether the rows reading `own` is kept without a forced column reading (`readRows`): it averages above `1 - COLUMNS_MARGIN` (columns cannot beat
- * it by the margin: no cut-off of its own), or it is a sure reading (`ROWS_SURE`, `ROWS_SURE_MIN`) of two or more glyphs. A single glyph has no
- * order to scramble, so the columns can only add the glyph the rows lost: the sweep's one such case (zh-soshiki-2 p26, rows `是` at 0.934, columns
- * `是吧` at 1.0) would be the only reading the sure-reading half changed, for the worse. That half never fired on the 50-page suite; kept for the
- * transposed caption. Both halves are needed: the margin test covers a mean over 0.95 with a weak glyph (below ROWS_SURE_MIN), the other 0.93-0.95.
+ * Whether the rows reading `own` is kept without a forced column reading (`readRows`): it averages above `1 - COLUMNS_MARGIN`, or it is a sure reading
+ * (`ROWS_SURE`, `ROWS_SURE_MIN`) of ORDER_GLYPHS or more glyphs. The first half is no cut-off of its own and decides nothing `columnsWin` would not: a column reading averages at most 1
+ * (hearts count as 1), so it can never beat a mean above `1 - COLUMNS_MARGIN` by the margin; the half only saves the forced column read of rows that are plainly right. A single glyph
+ * has no order to scramble, so the columns can only add the glyph the rows lost: the sweep's one such case (zh-soshiki-2 p26, rows `是` at 0.934, columns `是吧` at 1.0) would be the only
+ * reading the sure-reading half changed, for the worse. That half never fired on the 50-page suite; kept for the transposed caption. It is needed beside the first: a mean of 0.93 to
+ * 0.95 is one the columns can beat (0.995 on the same glyphs), and ROWS_SURE_MIN keeps a weak glyph (rows 0.94 mean with one glyph at 0.4) from standing.
  */
 export function rowsStand(own: Stat): boolean {
   if (!own.n) return false;
   const mean = own.sum / own.n;
-  return mean > 1 - COLUMNS_MARGIN || (own.n > 1 && mean >= ROWS_SURE && (own.min ?? 1) >= ROWS_SURE_MIN);
+  return mean > 1 - COLUMNS_MARGIN || (own.n >= ORDER_GLYPHS && mean >= ROWS_SURE && (own.min ?? 1) >= ROWS_SURE_MIN);
 }
 type Row = [number, number, number, number][];
 const cjk = (lang: Lang) => lang === "japanese" || lang === "chinese";
 /** Lettering is ink where a pixel's grey is further than INK from the surface `bg` (`sign`: -1 only darker, 1 only lighter, 0 either). One
- * cut for the heart search, the lean, the polarity and the columns. pixels.ts has its own. */
+ * cut for the heart search, the lean, the polarity and the columns. pixels.ts has its own.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * INK: ja-fix pass 0.0% / fail 0.0% from the cut, validation 0.0% / 0.0%; -10% / +10% change 117 / 122 pages' readings.
+ * INK.polar: ja-fix pass 6.7% / fail 1.7% from the cut, validation 0.6% / 0.0%; -10% / +10% change 11 / 11 pages' readings, off 37. */
 const INK = 60;
 const luma = (d: ArrayLike<number>, p: number) => (d[p * 4]! + d[p * 4 + 1]! + d[p * 4 + 2]!) / 3;
 const inked = (v: number, bg: number, sign = 0) => (sign ? (v - bg) * sign > INK : Math.abs(v - bg) > INK);
@@ -137,21 +177,48 @@ const blank = (w: number, h: number, bg: number): Rgba => {
 };
 /** Slant (radians, the median axis of the line-shaped detector components of a crop, see `detections`) above which a crop is rotated level and detected again (stream chat, phone
  * UI, a tilted caption). Real slants form a continuum: of 4279 crops 86 lie above (nearest 0.0505, +1%) and the nearest below is 0.0496 (-1%, ja-fix 0.0456 -9%); the cut only has
- * to sit above the detector's jitter on level text (a rotation by under 3 degrees buys nothing). Not tuned further. */
+ * to sit above the detector's jitter on level text (a rotation by under 3 degrees buys nothing). Mutation pass: 0.045 changes the readings of 4 pages (the four examples read closer: ¡OOOOH!, UWAAH,
+ * 你的东西……; all on validation pages, none on ja-fix), 0.055 of 7, never levelling 49; the cut is not tuned and no ja-fix page supports moving it (ja-fix 20 holds a slant in the 10% band and reads the same
+ * either way), so it stays at 0.05 (unit test: three lines turned 0.2 rad).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * LEVEL_SLANT: ja-fix pass 2.3% / fail 8.8% from the cut, validation 0.7% / 0.9%; -10% / +10% change 4 / 7 pages' readings, off 49. */
 const LEVEL_SLANT = 0.05;
 /** The detector scale (a share of the usual one) of both retries: an empty CJK reading (tight columns merge into one blob at the usual scale) and a crop no language
  * reads (`script`). Neither is a cut-off: they run only on a reading that came out empty. Deleting the first changed 41 readings on 104 pages, the second 25 (a name, a
- * "10歳", whole dialogue lines read where nothing was; a few junk readings of 1-2 glyphs go with them): both kept. */
+ * "10歳", whole dialogue lines read where nothing was; a few junk readings of 1-2 glyphs go with them): both kept. A scale of 0.45 or 0.55 changes the readings of 39 and 47 pages (junk or worse
+ * on sound effects and dialogue, one junk reading gone).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * RETRY_SCALE: a number in arithmetic (no pass or fail); -10% / +10% change 39 / 47 pages' readings. */
 const RETRY_SCALE = 0.5;
-/** PP-OCR's own DB post-processing cut-offs (its defaults `thresh` 0.3 and `box_thresh` 0.6; the model was trained with them, so they are not tuned here): a detector pixel is text
- * from DET_PROB, and a component of them is a text box when its mean probability is at least DET_MEAN. */
-const DET_PROB = 0.3, DET_MEAN = 0.6;
+/** PP-OCR's own DB post-processing numbers (its defaults `thresh` 0.3, `box_thresh` 0.6, `min_size` 3 and `unclip_ratio` 1.5; the model was trained with them, so they are not tuned here): a
+ * detector pixel is text from DET_PROB, a component of them is a text box when its mean probability is at least DET_MEAN and it spans at least DET_MIN_SIZE px each way, and the box grows by
+ * area·DET_UNCLIP/perimeter. Measured on the sweep (mutation pass): DET_MEAN moves the readings of 12 and 23 pages at -10% and +10% (a gain of 銀玉 for 金良玉 against a junk 网: noise either way),
+ * DET_PROB of 86 and 75 pages (a continuum: nearest pass and fail both at the cut, 0.0%), DET_MIN_SIZE of 2 or 4 px of 26 and 16 pages for the height, 5 and 11 for the width (whole pixels).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * DET_PROB: ja-fix pass 0.0% / fail 0.0% from the cut, validation 0.0% / 0.0%; -10% / +10% change 86 / 75 pages' readings.
+ * DET_MEAN: ja-fix pass 0.0% / fail 0.0% from the cut, validation 0.0% / 0.0%; -10% / +10% change 12 / 23 pages' readings, off 24.
+ * DET_MIN_SIZE.w: ja-fix pass 33% / fail 0.0% from the cut, validation 33% / 0.0%; -10% / +10% change 0 / 0 pages' readings, off 11.
+ * DET_MIN_SIZE.h: ja-fix pass 33% / fail 0.0% from the cut, validation 33% / 0.0%; -10% / +10% change 0 / 0 pages' readings, off 57. */
+const DET_PROB = 0.3, DET_MEAN = 0.6, DET_MIN_SIZE = 3, DET_UNCLIP = 1.5;
+/** Which detector components vote on a crop's slant (see `detections`): clearly line-shaped, their long axis at least `elongation` times the short one, and within `angle` radians of level.
+ * Both only keep the median off boxes that are not text lines (a square blob has no axis, a vertical bar leans 1.57 rad); continua of whole-pixel boxes (nearest pass and fail at the cut,
+ * 0.2% and 0.0% for the axis ratio, 0.3% and 0.1% for the angle). Not tuned: `elongation` moved by 10% changes the readings of 4 and 2 pages on the sweep (junk for junk, one 噫 lost), no
+ * ratio limit at all 49; `angle` 1 and 0, no angle limit 15.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * SLANT_VOTE.elongation: ja-fix pass 0.4% / fail 0.4% from the cut, validation 0.2% / 0.0%; -10% / +10% change 4 / 2 pages' readings, off 49.
+ * SLANT_VOTE.angle: ja-fix pass 5.0% / fail 18% from the cut, validation 0.3% / 0.1%; -10% / +10% change 1 / 0 pages' readings, off 15. */
+const SLANT_VOTE = { elongation: 3, angle: 0.5 } as const;
 
 /** Ruby is smaller lettering immediately right of a vertical base, not another dialogue column: at least `minWidth` px and `narrower` of the base's width, starting within `gap` base
  * widths right of it, and within `reach` base widths of its top and bottom. Sweep (n, nearest pass / nearest fail; ratios of integer pixel sizes, so many sit on the cut-off itself):
  * `minWidth` 14396 / 809, 5 px and 4 px (-20%, only whole pixels exist); `narrower` 751 / 13645, 0.55 and 0.5517 (+0.3%); `gap` 161 / 232, 0.6957 (ja-fix, -0.6%) and 0.7073 (+1%);
  * `reach` 157 / 4 and 143 / 14, nearest 0.17 and 0.2 (pass) against 0.43 and 0.36 (fail), 20-70% away. The geometry of a printed furigana column is a continuum
- * along `narrower` and `gap` (209 and 12 readings within 10%); what separates it from a dialogue column is the reading gate below (RUBY_MEAN / RUBY_MIN), not these. */
+ * along `narrower` and `gap` (209 and 12 readings within 10%); what separates it from a dialogue column is the reading gate below (RUBY_MEAN / RUBY_MIN), not these.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * RUBY_BESIDE.minWidth: ja-fix pass 0.0% / fail 20% from the cut, validation 0.0% / 20%; -10% / +10% change 0 / 0 pages' readings, off 20.
+ * RUBY_BESIDE.narrower: ja-fix pass 0.0% / fail 1.0% from the cut, validation 0.0% / 0.3%; -10% / +10% change 9 / 3 pages' readings, off 109.
+ * RUBY_BESIDE.gap: ja-fix pass 0.6% / fail 2.0% from the cut, validation 2.6% / 1.0%; -10% / +10% change 2 / 0 pages' readings, off 2.
+ * RUBY_BESIDE.reach: ja-fix pass 89% / fail 118% from the cut, validation 20% / 45%; -10% / +10% change 0 / 0 pages' readings, off 3. */
 const RUBY_BESIDE = { minWidth: 5, narrower: 0.55, gap: 0.7, reach: 0.25 } as const;
 export function rubyBeside(r: { x1: number; x2: number; y1: number; y2: number }, b: { x1: number; x2: number; y1: number; y2: number }): boolean {
   const rw = r.x2 - r.x1, bw = b.x2 - b.x1;
@@ -159,7 +226,9 @@ export function rubyBeside(r: { x1: number; x2: number; y1: number; y2: number }
     && r.y1 >= b.y1 - RUBY_BESIDE.reach * bw && r.y2 <= b.y2 + RUBY_BESIDE.reach * bw;
 }
 
-// Standard two-lobe heart curve, sampled once at a few rotations and normalized to each silhouette's tight bounds.
+// Standard two-lobe heart curve, sampled once at a few rotations and normalized to each silhouette's tight bounds. GRID: cells a side of the template and of the
+// silhouette sampled against it (a resolution, not a cut-off: not tuned).
+const GRID = 24;
 const heartTemplates = [-0.4, -0.2, 0, 0.2, 0.4].map((angle) => {
   const points = Array.from({ length: 80 }, (_, i) => {
     const t = i * Math.PI / 40, x = 16 * Math.sin(t) ** 3, y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
@@ -167,8 +236,8 @@ const heartTemplates = [-0.4, -0.2, 0, 0.2, 0.4].map((angle) => {
   });
   const x1 = Math.min(...points.map((p) => p[0])), x2 = Math.max(...points.map((p) => p[0]));
   const y1 = Math.min(...points.map((p) => p[1])), y2 = Math.max(...points.map((p) => p[1]));
-  return Uint8Array.from({ length: 24 * 24 }, (_, p) => {
-    const x = x1 + (p % 24 + 0.5) / 24 * (x2 - x1), y = y1 + (Math.floor(p / 24) + 0.5) / 24 * (y2 - y1);
+  return Uint8Array.from({ length: GRID * GRID }, (_, p) => {
+    const x = x1 + (p % GRID + 0.5) / GRID * (x2 - x1), y = y1 + (Math.floor(p / GRID) + 0.5) / GRID * (y2 - y1);
     let inside = false;
     for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
       const a = points[i]!, b = points[j]!;
@@ -180,7 +249,9 @@ const heartTemplates = [-0.4, -0.2, 0, 0.2, 0.4].map((angle) => {
 
 /** Best overlap of a heart silhouette with the templates that counts as a heart. 739 blobs pass and 103383 fail; the IoUs form a continuum (5982 within 10%, nearest 0.7800 on both sides,
  * ja-fix 0.7802 / 0.7796), so the cut is placed by the two sides it can move to: 0.72 (-8%) turned kana (屈, 痙, 砂) and art into hearts on 10 of the first 80 pages, and 0.84 (+8%)
- * lost hearts in 186 readings of the 101 heart pages (none gained; ja-fix lines such as "でしょお?♥" fall to "でしょお?"). 0.78 is the bottom of the range where hearts still pass. */
+ * lost hearts in 186 readings of the 101 heart pages (none gained; ja-fix lines such as "でしょお?♥" fall to "でしょお?"). 0.78 is the bottom of the range where hearts still pass.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * HEART_IOU: ja-fix pass 0.0% / fail 0.1% from the cut, validation 0.0% / 0.0%; -10% / +10% change 127 / 39 pages' readings, off 41. */
 const HEART_IOU = 0.78;
 /** Recognize a heart silhouette, including outline hearts. The mask is one connected glyph, tightly cropped (the size and aspect gate is heartBoxes' prefilter).
  * Compare normalized silhouettes rather than OCR characters: a heart is otherwise often decoded as small kana. */
@@ -191,28 +262,49 @@ export function heartGlyph(mask: Uint8Array, w: number, h: number): boolean {
   // Upright and modestly tilted hearts share the same shape. A circle lacks the notch and a kana stroke lacks the lobes.
   for (const template of heartTemplates) {
     let intersection = 0, union = 0;
-    for (let y = 0; y < 24; y++) for (let x = 0; x < 24; x++) {
-      const ink = !outside[Math.min(h - 1, Math.floor((y + 0.5) / 24 * h)) * w + Math.min(w - 1, Math.floor((x + 0.5) / 24 * w))];
-      if (ink && template[y * 24 + x]) intersection++;
-      if (ink || template[y * 24 + x]) union++;
+    for (let y = 0; y < GRID; y++) for (let x = 0; x < GRID; x++) {
+      const ink = !outside[Math.min(h - 1, Math.floor((y + 0.5) / GRID * h)) * w + Math.min(w - 1, Math.floor((x + 0.5) / GRID * w))];
+      if (ink && template[y * GRID + x]) intersection++;
+      if (ink || template[y * GRID + x]) union++;
     }
     best = Math.max(best, intersection / union);
   }
   return best >= HEART_IOU;
 }
 
-/** A solid heart is opened by this fraction of the glyph size, to cut it loose from strokes it touches (see heartBoxes). */
+/** A solid heart is opened by this fraction of the glyph size, to cut it loose from strokes it touches (see heartBoxes).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * HEART_OPEN: a number in arithmetic (no pass or fail); -10% / +10% change 0 / 0 pages' readings, off 3. */
 const HEART_OPEN = 0.12;
 /** What a blob must look like to be compared with the heart templates (heartBoxes): at least HEART_MIN px a side, width over height within HEART_ASPECT, and
- * HEART_FILL of its box inked (thin strokes are no heart). Not tuned: the template comparison (HEART_IOU) is the decision; these only keep it off kana strokes. HEART_FILL: 104122 blobs pass / 2928 fail, nearest 0.1500 and 0.1498 (1016 within 10%, a continuum, ja-fix 0.1503 / 0.1497). */
+ * HEART_FILL of its box inked (thin strokes are no heart). Not tuned: the template comparison (HEART_IOU) is the decision; these only keep it off kana strokes. HEART_FILL: 104122 blobs pass / 2928 fail, nearest 0.1500 and 0.1498 (1016 within 10%, a continuum, ja-fix 0.1503 / 0.1497).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * HEART_MIN: ja-fix pass 20% / fail 0.0% from the cut, validation 20% / 0.0%; -10% / +10% change 0 / 0 pages' readings, off 1.
+ * HEART_ASPECT.min: ja-fix pass 0.1% / fail 0.0% from the cut, validation 0.1% / 0.0%; -10% / +10% change 1 / 1 pages' readings, off 7.
+ * HEART_ASPECT.max: ja-fix pass 0.5% / fail 0.0% from the cut, validation 0.1% / 0.0%; -10% / +10% change 0 / 3 pages' readings, off 7.
+ * HEART_FILL: ja-fix pass 0.2% / fail 0.2% from the cut, validation 0.1% / 0.0%; -10% / +10% change 0 / 0 pages' readings, off 0. */
 const HEART_MIN = 5, HEART_ASPECT = [0.65, 1.8] as const, HEART_FILL = 0.15;
 /** Where a heart may sit on its line, in glyph sizes (see heartOwner): across the line (a row 0.6, a column 0.45), beyond its ends, and its width. Across, 800 row candidates (443 pass / 357
  * fail, nearest 0.5995 and 0.6031, ja-fix the same; 40 within 10%) and 1222 column candidates (478 / 744, nearest 0.4375, -2.8% on ja-fix 4, and 0.4518, +0.4%; 9 within 10%): continua of
- * heart offsets. Reach and width were not instrumented (the ownership rules are listed with their deletions in the REPORT). */
+ * heart offsets. Reach and width were not instrumented (the ownership rules are listed with their deletions in the REPORT).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * HEART_ON.column: ja-fix pass 2.8% / fail 22% from the cut, validation 3.4% / 0.4%; -10% / +10% change 0 / 0 pages' readings, off 5.
+ * HEART_ON.row: ja-fix pass 0.1% / fail 0.5% from the cut, validation 5.9% / 3.5%; -10% / +10% change 0 / 0 pages' readings, off 0.
+ * HEART_REACH: ja-fix pass 6.7% / fail 32% from the cut, validation 53% / 322%; -10% / +10% change 0 / 0 pages' readings, off 1.
+ * HEART_WIDTH.min: ja-fix pass 15% / fail 9.1% from the cut, validation 2.3% / 12%; -10% / +10% change 1 / 0 pages' readings, off 8.
+ * HEART_WIDTH.max: ja-fix pass 3.7% / fail 11% from the cut, validation 0.0% / 53%; -10% / +10% change 3 / 0 pages' readings, off 0. */
 const HEART_ON = { row: 0.6, column: 0.45 }, HEART_REACH = 1.5, HEART_WIDTH = [0.4, 1.8] as const;
+/** A heart of the opened mask is one flat tone: at least `share` of its pixels are at least `half` as strong (distance from the surface) as its core (the `core` percentile of its
+ * strengths), where a dense kanji's thick junctions (聞) mix the strokes with paler gaps. Sweep: the test reaches 14 pages (blobs of the opened mask), a blob passes on 5 of them and fails on 9; nearest pass 0.93 (ja-fix
+ * p47) and nearest fail 0.67 (ja-fix p16), 16% over and under the cut `share` 0.8 (tuning pages; no validation page holds one nearer). Without the test (off) the sweep turns a 聞 into
+ * a false ♥ (mutation pass). `half` (half the core's strength) and `core` (its 90th percentile) are not tuned.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * FLAT_HEART.half: ja-fix pass 0.4% / fail 0.4% from the cut, validation 0.0% / 0.4%; -10% / +10% change 0 / 0 pages' readings, off 1.
+ * FLAT_HEART.share: ja-fix pass 16% / fail 16% from the cut, validation 28% / 16%; -10% / +10% change 0 / 0 pages' readings, off 1. */
+const FLAT_HEART = { core: 0.9, half: 0.5, share: 0.8 } as const;
 /** Hearts in `img`, as boxes. `size`: the lettering's glyph size (column width, row height), which the opening radius follows. */
 export function heartBoxes(img: Rgba, size: number): Row {
-  const r = Math.max(2, Math.round(HEART_OPEN * size));
+  const r = Math.max(2, Math.round(HEART_OPEN * size)); // not tuned: the least opening radius, an erosion by 2 takes strokes under 5 px (a smaller glyph size would give 1)
   // the surface is the commonest grey of the whole crop: the border median (surfaceOf) loses the hearts of 38 readings on ja-fix, where art reaches the crop's edge
   const hist = new Uint32Array(256);
   for (let p = 0; p < img.w * img.h; p++) hist[Math.round(luma(img.d, p))]!++;
@@ -248,11 +340,10 @@ export function heartBoxes(img: Rgba, size: number): Row {
       // the original and the opened mask may both find one solid heart: keep it once
       if (!heartGlyph(glyph, w, h) || boxes.some((b) => Math.min(b[2], x2) > Math.max(b[0], x1) && Math.min(b[3], y2) > Math.max(b[1], y1))) continue;
       // the opened mask also leaves a dense kanji's thick junctions (聞) as a heart-shaped blob: a drawn heart is one flat tone, that
-      // blob mixes the strokes with the paler gaps between them. Of a heart's pixels at least 80% are half as strong as its core (p90);
-      // the fixtures' hearts reach 93%, the kanji 67%. (Plain ink is a whole connected glyph and an outline heart is thin: not tested.)
+      // blob mixes the strokes with the paler gaps between them (FLAT_HEART). (Plain ink is a whole connected glyph and an outline heart is thin: not tested.)
       if (mask0 !== ink) {
         const c = pixels.map((q) => Math.abs(luma(img.d, q) - bg)).sort((a, b) => a - b);
-        if (c.filter((v) => v >= c[Math.floor(0.9 * (c.length - 1))]! / 2).length < 0.8 * c.length) continue;
+        if (c.filter((v) => v >= FLAT_HEART.half * c[Math.floor(FLAT_HEART.core * (c.length - 1))]!).length < FLAT_HEART.share * c.length) continue;
       }
       boxes.push([x1, y1, x2, y2]);
     }
@@ -276,11 +367,9 @@ export function heartOwner(b: Row[number], lines: Row, sizes: number[], vertical
   }
   return best;
 }
-/** A heart's glow is blanked before its row is recognized (a glow reads as a letter): HEART_GLOW, the pad round the heart in heart heights (at least 2 px). A row of
- * lettering that is just its hearts `mine` and their glow, the hearts filling at least HEART_COVER of the row's `span`, holds no letters: the recognizer is not asked (the
- * glow beyond the padding would be read as one: a heart filling 60% of its row). Never fired on the OCR sweep; kept for that row. Both are the first version's literals, not measured. */
-const HEART_GLOW = 0.2, HEART_COVER = 0.5;
-export const heartCovered = (mine: Row, span: Row[number]) => mine.reduce((s, b) => s + (b[2] - b[0]) * (b[3] - b[1]), 0) >= HEART_COVER * (span[2] - span[0]) * (span[3] - span[1]);
+/** A heart's glow is blanked before its row is recognized (a glow reads as a letter): HEART_GLOW, the pad round the heart in heart heights (at least 2 px). The first version's literal, not
+ * measured; with the glow gone a row that is nothing but its hearts reads as the hearts alone (unit test `a row of nothing but a heart`). */
+const HEART_GLOW = 0.2;
 /** The faces of outlined lettering (see `outlinedLetters`: light letters in a thick dark outline, or the reverse, over busy art) drawn
  * black on white, the rest of the crop blank; undefined when the crop has no such lettering. */
 function outlinedFaces(s: Rgba): Rgba | undefined {
@@ -298,7 +387,10 @@ function outlinedFaces(s: Rgba): Rgba | undefined {
  * TILT_GAIN: the projection must be spikier than upright by this much: 622 pass / 68 fail, nearest 1.020 and 1.019 (356 of 690 within 10%: a continuum). It is the first of three decisions
  * on one question (is the lean real: gain, then the comparison of the two readings in `readLeaning`, then the language): deleting the gain changes 9 readings on 104 pages (mixed:
  * kuaikan 003 gains a line, zh-b1 96 loses a heart and tofu 047 gains a "1："), deleting the lean (no lean path) 64 on 177 pages, always taking the lean reading (no comparison) 134:
- * all three kept (the comparison decides 622 times: the leaning reading wins 218, the upright one 404). */
+ * all three kept (the comparison decides 622 times: the leaning reading wins 218, the upright one 404).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * TILT_MIN: ja-fix pass 0.0% / fail 20% from the cut, validation 0.0% / 20%; -10% / +10% change 0 / 2 pages' readings, off 22.
+ * TILT_GAIN: ja-fix pass 0.5% / fail 0.1% from the cut, validation 0.0% / 0.1%; -10% / +10% change 4 / 18 pages' readings, off 4. */
 const TILT_MIN = 0.1, TILT_GAIN = 1.02;
 /** How far the text's columns lean from vertical (radians, the angle `level` takes to stand them upright): 0 unless the lean is
  * clear (≥ TILT_MIN and the ink's projection across the columns measurably spikier, by TILT_GAIN, than for upright columns). The projection is
@@ -320,7 +412,7 @@ function columnTilt(img: Rgba, boxes: Row): number {
   };
   const upright = score(0);
   let best = 0, top = upright;
-  for (let k = -20; k <= 20; k++) { const v = score(k * 0.02); if (v > top) { top = v; best = k * 0.02; } }
+  for (let k = -20; k <= 20; k++) { const v = score(k * 0.02); if (v > top) { top = v; best = k * 0.02; } } // not tuned: the lean search grid, 41 steps of 0.02 rad (see TILT_MIN)
   return Math.abs(best) >= TILT_MIN && top > TILT_GAIN * upright ? best : 0;
 }
 /** The pixels a detector box covers in a w × h crop, [x1, y1, x2, y2] with x2 >= x1 and y2 >= y1: the detector's map is a multiple of 32 px, so a box in its last sliver can lie
@@ -334,9 +426,14 @@ const boxW = (b: Row[number]) => b[2] - b[0], boxH = (b: Row[number]) => b[3] - 
 /** Detector boxes that stack up form a block when they overlap across by more than `across` of the narrower and lie closer than `gap` of the smallest of their sizes (merge:
  * 4512 passes / 10382 fails, nearest 0.5 either side, ratios of integer sizes, 362 within 10%: a continuum). A block is a vertical block from `tall` (height over width: 6722 /
  * 2520, nearest 1.601 / 1.600). A few short horizontal lines also stack up: their boxes are flat (`flat`, width over height, a block is flat when over half its boxes are:
- * 3:1 is a line of text, a column's box is never flatter than 1:1; never fired on the 512 pages and kept for nine lines of caption: see the unit test). */
+ * 3:1 is a line of text, a column's box is never flatter than 1:1; 12 sweep pages hold a flat box (nearest 3.0 pass at +0.5%, nearest fail +1.0% under it) and no reading depends on it (off: 0 changes, kept for nine lines of caption: see the unit test), but 2.7 (-10%) scrambles one correctly read bubble: the cut sits at the bottom of the safe range.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * BLOCK.across: ja-fix pass 0.1% / fail 0.2% from the cut, validation 0.0% / 0.0%; -10% / +10% change 17 / 21 pages' readings, off 131.
+ * BLOCK.gap: ja-fix pass 0.4% / fail 2.2% from the cut, validation 0.9% / 0.4%; -10% / +10% change 3 / 3 pages' readings, off 131.
+ * BLOCK.tall: ja-fix pass 0.2% / fail 0.2% from the cut, validation 0.1% / 0.0%; -10% / +10% change 28 / 36 pages' readings, off 181.
+ * BLOCK.flat: ja-fix pass 0.5% / fail 1.7% from the cut, validation 0.8% / 7.4%; -10% / +10% change 1 / 0 pages' readings, off 0. */
 const BLOCK = { across: 0.5, gap: 0.8, tall: 1.6, flat: 3 } as const;
-const flatBlock = (k: Block) => k.m.filter((b) => boxW(b) >= BLOCK.flat * boxH(b)).length > k.m.length / 2;
+const flatBlock = (k: Block) => k.m.filter((b) => boxW(b) >= BLOCK.flat * boxH(b)).length > k.m.length / 2; // not tuned: over half the boxes (a majority)
 /** Detector boxes that stack up (a column split in two, or one box per glyph or per row of a few columns) form a block; undefined when the
  * blocks aren't mostly tall (vertical text): the rows path reads the crop. `force`: the boxes' shapes didn't say vertical, but the crop may
  * be set so tight that the detector joined its columns into row-like boxes: the whole detected area is one block, the ink alone decides. */
@@ -355,17 +452,29 @@ export function blocksOf(boxes: Row, force: boolean): Block[] | undefined {
     }
   }
   const area = (k: Block) => boxW(k.u) * boxH(k.u), tall = blocks.filter((k) => boxH(k.u) >= BLOCK.tall * boxW(k.u) && !flatBlock(k));
-  return !force && (!tall.length || tall.reduce((s, k) => s + area(k), 0) <= blocks.reduce((s, k) => s + area(k), 0) / 2) ? undefined : blocks;
+  return !force && (!tall.length || tall.reduce((s, k) => s + area(k), 0) <= blocks.reduce((s, k) => s + area(k), 0) / 2) ? undefined : blocks; // not tuned: the tall blocks hold at most half the area (a majority)
 }
 /** A JPEG-compressed thin stroke can have 1 px gaps, so ink within GAP_PX px of ink is one stroke (the border flood of a block, the neighbour test of the polarity wrap). MIN_INK:
- * a pixel row or column holds lettering from this many ink pixels (a lone pixel is noise). Whole pixels, no measured margin; the border flood is tested by deleting it below. */
+ * a pixel row or column holds lettering from this many ink pixels (a lone pixel is noise). Whole pixels, no measured margin; the border flood is tested by deleting it below.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * GAP_PX.flood: a number in arithmetic (no pass or fail); -10% / +10% change 0 / 0 pages' readings, off 72.
+ * GAP_PX.wrap: a number in arithmetic (no pass or fail); -10% / +10% change 0 / 0 pages' readings, off 15.
+ * MIN_INK: ja-fix pass 0.0% / fail 0.0% from the cut, validation 0.0% / 0.0%; -10% / +10% change 0 / 0 pages' readings.
+ * MIN_INK.gap: ja-fix pass 0.0% / fail 50% from the cut, validation 0.0% / 50%; -10% / +10% change 0 / 0 pages' readings, off 33. */
 const GAP_PX = 2, MIN_INK = 2;
 /** Polarity: the side whose edge the other side wraps more, by more than this share of the edge, is the ink (else the stronger side). 268 blocks have both sides far from the surface,
- * 126 decide by the margin (nearest 0.2013, +0.6%) and 142 by the stronger side (nearest 0.2, -0.0%): a continuum (26 within 10%), ja-fix nearest 0.2099 / 0.1937 (+5% / -3%). Not tuned. */
+ * 126 decide by the margin (nearest 0.2013, +0.6%) and 142 by the stronger side (nearest 0.2, -0.0%): a continuum (26 within 10%), ja-fix nearest 0.2099 / 0.1937 (+5% / -3%). Not tuned.
+ * Mutation pass: 0.18 changes the readings of 3 pages (zh-soshiki-2 007 reads more lines, 003 emoji junk for nothing, ja-fix 22 junk "正く" for a stray "L": the one ja-fix page is junk for junk), 0.22
+ * of 3, no margin (always the stronger side) of 15: no evidence on the tuning set for moving it.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * POLARITY_MARGIN: ja-fix pass 5.0% / fail 3.1% from the cut, validation 0.6% / 0.0%; -10% / +10% change 3 / 3 pages' readings, off 15. */
 const POLARITY_MARGIN = 0.2;
 /** A dip of the x-projection splits two touching columns when it is under `depth` of the lower peak and neither peak is under `balance` of the other. 386 candidates split (nearest
  * depth 0.0380, -5%) and 9504 do not (nearest 0.0417, +4%): within 10% of the cut on both sides, but only 13 of 9890 dips lie there (a dip is nearly blank or it is not; ja-fix 0.0370 / 0.0421);
- * `balance` 0.2: 330 pass (0.2, ja-fix 0.2078) / 56 fail (0.1765, -12%). */
+ * `balance` 0.2: 330 pass (0.2, ja-fix 0.2078) / 56 fail (0.1765, -12%).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * VALLEY.depth: ja-fix pass 7.4% / fail 5.3% from the cut, validation 5.1% / 4.2%; -10% / +10% change 3 / 4 pages' readings, off 49.
+ * VALLEY.balance: ja-fix pass 3.9% / fail 80% from the cut, validation 0.0% / 12%; -10% / +10% change 0 / 1 pages' readings, off 14. */
 const VALLEY = { depth: 0.04, balance: 0.2 } as const;
 /** The surface level of a rectangle: the median grey of its border (the lettering is the minority, and the blocks and lines carry a margin of blank surface). `sides` false: the top and
  * bottom rows only, for a line of text whose left and right ends may be art (adding them flipped the surface of a row whose sides are black). */
@@ -437,58 +546,117 @@ export function columnRuns(proj: number[], x0: number): [number, number][] {
  * `CORE`: the share of a block's short side its inflated box is trimmed by on each side: ink inside another block's trimmed box is that block's lettering, never border art. Deleting it
  * changes 31 readings on 150 pages (about 20 for the worse: single glyphs lost where a column's ink was flooded as the next block's border); not a decision between two values, so no nearest
  * pass or fail: the trim only has to clear the ≈¼ glyph margin the detector's unclip adds. Related deletions on 150 pages: the border flood itself 253 readings (essential), the halo blanking
- * of the opposite polarity 28 (mostly junk glyphs), the neighbour clip of the cells 8 (6 for the worse). */
+ * of the opposite polarity 28 (mostly junk glyphs), the neighbour clip of the cells 8 (6 for the worse).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * NARROW.ref: ja-fix pass 0.0% / fail 2.9% from the cut, validation 0.0% / 2.3%; -10% / +10% change 5 / 3 pages' readings, off 73.
+ * NARROW.run: ja-fix pass 0.0% / fail 2.9% from the cut, validation 0.0% / 2.3%; -10% / +10% change 14 / 15 pages' readings, off 139.
+ * NARROW.prune: ja-fix pass 31% / fail 100% from the cut, validation 3.4% / 0.0%; -10% / +10% change 1 / 1 pages' readings, off 6.
+ * LEAKED: ja-fix pass 64% / fail 101% from the cut, validation 25% / 0.0%; -10% / +10% change 1 / 0 pages' readings, off 63.
+ * CORE: a number in arithmetic (no pass or fail); -10% / +10% change 36 / 38 pages' readings, off 87. */
 const NARROW = 0.5, LEAKED = 0.5, CORE = 0.25;
 /** The glyph pitch down a column (line spacing can exceed the glyph width) is searched from `from` to `to` glyph widths; the smallest pitch whose ink score is within `tol` of the best
  * wins (twice the pitch hits a subset of the same blank rows); the grid of cells may start up to `phase` pitches before the first ink; a trailing partial cell counts from `tail` of a
  * pitch. Sweep: `tol` 3517 pass / 107850 fail, nearest 0.1500 on both sides (scores are sums of pixel counts over a median: 977 of 111367 within 10%, a continuum, ja-fix the same);
- * `tail` 3931 / 3444, nearest 0.2000 on both sides (48 within 10%, ja-fix fail 0.1818, -9%). The range and `phase` are search windows, not decisions between readings. */
-const PITCH = { from: 0.7, to: 1.8, tol: 0.15, phase: 0.6, tail: 0.2 } as const;
+ * `tail` 3931 / 3444, nearest 0.2000 on both sides (48 within 10%, ja-fix fail 0.1818, -9%). The range and `phase` are search windows, not decisions between readings. The pitch is only
+ * fitted when the main columns hold at least `boundaries` cell boundaries between them (a whole count: nearest pass 2, nearest fail 1); with fewer there is nothing to fit it on and the
+ * glyph width is the pitch: switching the test off changes 179 pages' readings (the truth gate: CER of the 1:1 matched readings +4.2 [0.5, 9.1], significantly worse).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * PITCH.tol: a number in arithmetic (no pass or fail); -10% / +10% change 53 / 40 pages' readings, off 148.
+ * PITCH.tail: a number in arithmetic (no pass or fail); -10% / +10% change 5 / 4 pages' readings, off 101.
+ * PITCH.boundaries: ja-fix pass 0.0% / fail 50% from the cut, validation 0.0% / 50%; -10% / +10% change 0 / 0 pages' readings, off 179. */
+const PITCH = { from: 0.7, to: 1.8, tol: 0.15, phase: 0.6, tail: 0.2, boundaries: 2 } as const;
 /** A cell is `w` glyph widths wide by `h` pitches tall (room for a glyph that overhangs its column or its grid), and the cells of a column are read side by side `gap` pitches apart
  * (CTC merges glyphs that touch). Layout geometry, not a decision between readings: untuned; the retries of LOST read the same cells at other gaps. */
 const CELL = { w: 1.2, h: 1.1, gap: 0.35 } as const;
 /** The thickness of a thin stroke over the glyph width: a bar (the prolonged-sound mark in a cell) and a free-standing dash share it (one decision, two places). Sweep: bar cells 2448 pass /
- * 34645 fail, dash candidates 4960 / 1930, nearest 0.300 pass and 0.301 fail (widths of whole pixels over a whole-pixel glyph width: 298 and 222 within 10%, a continuum; ja-fix 0.300 / 0.304). */
+ * 34645 fail, dash candidates 4960 / 1930, nearest 0.300 pass and 0.301 fail (widths of whole pixels over a whole-pixel glyph width: 298 and 222 within 10%, a continuum; ja-fix 0.300 / 0.304).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * THIN: ja-fix pass 0.0% / fail 1.4% from the cut, validation 0.0% / 0.3%; -10% / +10% change 13 / 9 pages' readings, off 45. */
 const THIN = 0.3;
 /** A bar (ー, or the Chinese dash) in a cell is an unbroken stroke at most `thin` glyph widths wide, at least `tall` pitches tall and with `fill` of its box inked; dots (…) are specks at
  * most `thin` wide, at least `tall` tall, whose longest unbroken run is at most `run` pitches. Sweep: `tall` 2172 pass / 276 fail, nearest 0.500 and 0.4925 (-1.5%, ja-fix 0.484 -3%);
  * `fill` 1774 / 398, nearest 0.400 and 0.399 (521 of 2172 within 10%); dots `thin` 2918 / 33894, nearest 0.450 on both sides; `run` 1628 / 814, nearest 0.300 and 0.3008 (ja-fix fail
- * 0.3333, +11%). All ratios of whole pixels: continua, no gap exists to put the cut in; bar-versus-digit is decided by BAR_DIGIT below. */
+ * 0.3333, +11%). All ratios of whole pixels: continua, no gap exists to put the cut in; bar-versus-digit is decided by BAR_DIGIT below.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * BAR.tall: ja-fix pass 0.0% / fail 3.2% from the cut, validation 0.0% / 1.5%; -10% / +10% change 7 / 5 pages' readings, off 57.
+ * BAR.fill: ja-fix pass 2.0% / fail 1.9% from the cut, validation 0.0% / 0.2%; -10% / +10% change 2 / 1 pages' readings, off 3.
+ * DOTS.thin: ja-fix pass 0.0% / fail 0.4% from the cut, validation 0.0% / 0.2%; -10% / +10% change 5 / 2 pages' readings, off 123.
+ * DOTS.run: ja-fix pass 2.4% / fail 11% from the cut, validation 0.0% / 0.3%; -10% / +10% change 7 / 2 pages' readings, off 122. */
 const BAR = { thin: THIN, tall: 0.5, fill: 0.4 } as const, DOTS = { thin: 0.45, run: 0.3 } as const;
 /** CTC drops a glyph now and then, depending on the exact strip width: a cell with ink from `ink` of the glyph area (cw x pitch) and no character is read again with the cells set these
  * `gaps` (pitches) apart, in turn, until it reads. Sweep: 1795 cells asked (704 columns); `ink` 1795 pass / 1002 fail, nearest 0.0803 and 0.0798 (96 within 10%, a continuum, ja-fix fail
  * 0.0765, -4%); the three retries fill 173 (0.5), 72 (0.65) and 119 (0.2) cells. Keeping only [0.5, 0.2] / [0.5, 0.65] / [0.5] changes 22 / 44 / 66 readings on 211 pages, about half of
- * them dropping a junk last glyph and half a real one ("w", ー), and the 113 hand-read crops read 164 / 163 / 163 errors against 164: no clear gain, so the retries are kept as they were. */
+ * them dropping a junk last glyph and half a real one ("w", ー), and the 113 hand-read crops read 164 / 163 / 163 errors against 164: no clear gain, so the retries are kept as they were.
+ * Mutation pass: `ink` 0.072 changes the readings of 6 pages, two of them ja-fix (39 gains a stray ">", 23 a stray "之": worse) and a real "/" and "！" picked up on validation pages; the last gap 0.18
+ * changes 14 pages, one on ja-fix (43 "きべ" for "き二": junk for junk) and, on validation pages, a spurious … gone and a spurious イ added: neutral overall. Neither moved.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * LOST.ink: ja-fix pass 0.8% / fail 4.4% from the cut, validation 0.3% / 0.1%; -10% / +10% change 6 / 1 pages' readings, off 62.
+ * LOST.gap0: a number in arithmetic (no pass or fail); -10% / +10% change 24 / 32 pages' readings, off 27.
+ * LOST.gap1: a number in arithmetic (no pass or fail); -10% / +10% change 14 / 14 pages' readings, off 11.
+ * LOST.gap2: a number in arithmetic (no pass or fail); -10% / +10% change 14 / 12 pages' readings, off 26. */
 const LOST = { ink: 0.08, gaps: [0.5, 0.65, 0.2] } as const;
-/** Latin set sideways in a column (a band name): only a column of at least `cells` cells is turned and read by the Latin recognizer (no reading depends on it: with the gate at 1 cell
- * 0 readings changed on 150 pages; it keeps the Latin recognizer off the short columns, 6270 columns pass / 1105 stay under, whole numbers 3 and 2); its letters must read `sure` or
- * better (444 pass / 3722 fail, nearest 0.9000 and 0.8996: 677 within 10%, a continuum, ja-fix 0.9 / 0.8987) and a run needs `letters` real letters (11 pass, all real runs; nearest fail
- * 2 letters: two kana misread as letters passed as often as real words). A letter more than `gap` glyph widths from the last starts a new run (37 passes / 300 fails, nearest 1.624 and 1.459,
- * +8% and -3%): no sweep reading depends on it (0 changes on 170 pages) but it is not dead: without it three isolated guesses far apart along a column merge into one run, pass the letter
- * count, and the cells between them, real kana included, are blanked (unit test `sidewaysRuns`). It fired on 33 pages.
- * Whether a run replaces the kana is decided by SIDEWAYS_KANA. Few cases (11 runs in 512 pages, none on ja-fix). */
-const SIDEWAYS = { cells: 3, sure: 0.9, gap: 1.5, letters: 3 } as const;
+/** Latin set sideways in a column (a band name) is turned and read by the Latin recognizer; its letters must read `sure` or better (444 pass / 3722 fail, nearest 0.9000 and 0.8996: 677 within 10%,
+ * a continuum, ja-fix 0.9 / 0.8987) and a run needs `letters` real letters (11 pass, all real runs; nearest fail 2 letters: two kana misread as letters passed as often as real words). A letter
+ * more than `gap` glyph widths from the last starts a new run (37 passes / 300 fails, nearest 1.624 and 1.459, +8% and -3%): no sweep reading depends on it (0 changes on 170 pages) but it is not
+ * dead: without it three isolated guesses far apart along a column merge into one run, pass the letter count, and the cells between them, real kana included, are blanked (unit test
+ * `sidewaysRuns`). It fired on 33 pages. Whether a run replaces the kana is decided by SIDEWAYS_KANA. Few cases (11 runs in 512 pages, none on ja-fix). A three-letter word set sideways in a
+ * column two glyphs long is read as Latin (unit test).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * SIDEWAYS.sure: ja-fix pass 0.0% / fail 0.1% from the cut, validation 0.0% / 0.0%; -10% / +10% change 0 / 1 pages' readings, off 12.
+ * SIDEWAYS.gap: ja-fix pass 10% / fail 2.7% from the cut, validation 8.3% / 3.8%; -10% / +10% change 0 / 0 pages' readings, off 0.
+ * SIDEWAYS.letters: ja-fix pass none / fail 33% from the cut, validation 0.0% / 33%; -10% / +10% change 0 / 0 pages' readings, off 192. */
+const SIDEWAYS = { sure: 0.9, gap: 1.5, letters: 3 } as const;
 /** The ink rows of a ruby column merge into glyph bands when the gap is at most `merge` of the ruby's glyph width (6757 pass / 179 fail, nearest 0.2500 and 0.2521, +0.8%: whole pixels,
  * a continuum); a ruby that overlaps a sideways Latin run by `latin` of its span is that run's furigana (1 page, 1 case: kept for it; no reading is added). A band from `min` to `max`
  * glyph widths is one glyph (`max`: 101 bands pass / 62 fail, nearest 1.556 and 1.636, ±3%; `min`: 163 / 29, nearest 0.4 and 0.345, +14% / -1.5%; 45 pages): touching or ambiguous groups stay unannotated. No
  * sweep reading depends on it (0 changes on 511 pages: the accept gate needs one sure kana per band) but it also bounds the recognizer strip: a candidate 8 px wide with a 1000 px band would
- * allocate 7 MB (4000 px: 113 MB) before the kana test runs. */
+ * allocate 7 MB (4000 px: 113 MB) before the kana test runs.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * RUBY_BAND.merge: ja-fix pass 0.0% / fail 0.8% from the cut, validation 0.0% / 1.7%; -10% / +10% change 0 / 0 pages' readings, off 1.
+ * RUBY_BAND.min: ja-fix pass 1.5% / fail 43% from the cut, validation 14% / 14%; -10% / +10% change 0 / 0 pages' readings, off 0.
+ * RUBY_BAND.max: ja-fix pass 13% / fail 2.8% from the cut, validation 2.3% / 6.3%; -10% / +10% change 0 / 0 pages' readings.
+ * RUBY_BAND.latin: ja-fix pass none / fail none from the cut, validation 100% / none; -10% / +10% change 0 / 0 pages' readings, off 0. */
 const RUBY_BAND = { merge: 0.25, min: 0.35, max: 1.6, latin: 0.5 } as const;
+/** The glyph bands of a ruby column of glyph width `g`: runs of the rows holding at least MIN_INK ink pixels (`rowInk[i]` for row `y0 + i`), runs at most RUBY_BAND.merge of `g` apart
+ * joined (a kana of several strokes is one band), as [y1, y2). */
+export function rubyBands(rowInk: number[], y0: number, g: number): [number, number][] {
+  const bands: [number, number][] = [];
+  for (const [i, ink] of rowInk.entries()) {
+    if (ink < MIN_INK) continue;
+    const y = y0 + i, last = bands.at(-1);
+    if (last && y - last[1] <= RUBY_BAND.merge * g) last[1] = y + 1; else bands.push([y, y + 1]);
+  }
+  return bands;
+}
+/** Whether every band of a ruby column (glyph width `g`) is one glyph, RUBY_BAND.min to RUBY_BAND.max glyph widths tall: a speck is no kana and a very tall band is touching or ambiguous
+ * glyphs (left unannotated), and its strip would be allocated (7 MB at 1000 px for a ruby 8 px wide). */
+export const rubyGlyphs = (bands: [number, number][], g: number) => bands.length > 0 && bands.every(([a, b]) => b - a >= RUBY_BAND.min * g && b - a <= RUBY_BAND.max * g);
 /** A dash ― ending the text is `min` to `max` glyph widths long (21 dashes: nearest pass 1.300 and 3.303, -5.6%; of 4939 other strokes the nearest is 1.297: whole pixels; no fail at the long
  * end, the longest stroke in the sweep that is not a border is 3.3), with `fill` of its box inked (7 pass, nearest 0.98; 14 fail, nearest 0.7486, -6% on ja-fix 61: within 10% of the cut,
- * a curved line is that dense, a straight dash is 1.0, so the cut sits in the empty 0.75-0.98); the search windows are `side` glyph widths either side of the column, `level` and `under`
- * (pitches) along it, `centred`: the centre within that of the column, `spacing`: the column spacing when there is one column. Windows, not decisions between readings: untuned. */
-const DASH = { min: 1.3, max: 3.5, fill: 0.8, side: 0.6, level: 0.5, under: 1.1, centred: 0.3, spacing: 1.4 } as const;
+ * a curved line is that dense, a straight dash is 1.0, so the cut sits in the empty 0.75-0.98) and at least `thick` px thick (whole pixels: nearest pass 2, nearest fail 1 px; a hairline is
+ * not a stroke); the search windows are `side` glyph widths either side of the column, `level` and `under`
+ * (pitches) along it, `centred`: the centre within that of the column, `spacing`: the column spacing when there is one column. Windows, not decisions between readings: untuned.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * DASH.min: ja-fix pass 2.6% / fail 1.1% from the cut, validation 0.0% / 0.2%; -10% / +10% change 0 / 0 pages' readings, off 49.
+ * DASH.max: ja-fix pass 38% / fail none from the cut, validation 5.6% / none; -10% / +10% change 0 / 0 pages' readings.
+ * DASH.fill: ja-fix pass none / fail 6.4% from the cut, validation 23% / 42%; -10% / +10% change 0 / 0 pages' readings, off 4.
+ * DASH.thick: ja-fix pass 0.0% / fail 50% from the cut, validation 0.0% / 50%; -10% / +10% change 0 / 0 pages' readings, off 0. */
+const DASH = { min: 1.3, max: 3.5, fill: 0.8, thick: 2, side: 0.6, level: 0.5, under: 1.1, centred: 0.3, spacing: 1.4 } as const;
+type Letter = [string, number, number];
+type Run = [Letter, ...Letter[]];
 /** The runs of Latin letters in the reading `items` ([character, position across the strip 0 to 1, probability]) of a column stood on its side (`len` px long, `cw0` px wide): letters
  * the recognizer is sure of (SIDEWAYS.sure) in a row, spaces inside the row allowed, and a letter more than SIDEWAYS.gap glyph widths from the last one starts a new run (isolated guesses far
  * apart along a column are not a word, and a run would blank every cell between them, real kana included). A run needs SIDEWAYS.letters real letters (not counting plain strokes, which a
- * turned 一, 二 or 三 also reads as). ponytail: a sideways two-letter word stays kana: two kana misread as letters passed as often as real words (sweep). */
-export function sidewaysRuns(items: [string, number, number][], len: number, cw0: number): [string, number, number][][] {
-  const runs: [string, number, number][][] = [];
-  let run: [string, number, number][] = [];
+ * turned 一, 二 or 三 also reads as). ponytail: a sideways two-letter word stays kana: two kana misread as letters passed as often as real words (sweep).
+ * A run is never empty (the type says so): it starts at a letter, and the letters it needs are counted in it, so with SIDEWAYS.letters at 3 an empty one could not pass; the type keeps the
+ * reader (`vertical`, which takes the first and last letter) safe for any value of the constant (at 0 the run built from nothing used to crash it). */
+export function sidewaysRuns(items: Letter[], len: number, cw0: number): Run[] {
+  const runs: Run[] = [];
+  let run: Letter[] = [];
   const close = () => {
     while (run.at(-1)?.[0] === " ") run.pop();
-    if (run.filter(([ch]) => /[\p{L}\p{N}]/u.test(ch) && !/[Il1i|]/.test(ch)).length >= SIDEWAYS.letters) runs.push(run);
+    const [first, ...rest] = run;
+    if (first && run.filter(([ch]) => /[\p{L}\p{N}]/u.test(ch) && !/[Il1i|]/.test(ch)).length >= SIDEWAYS.letters) runs.push([first, ...rest]);
     run = [];
   };
   for (const item of items) {
@@ -504,7 +672,7 @@ export function sidewaysRuns(items: [string, number, number][], len: number, cw0
  * boxes are grown by the DB unclip (about half a glyph a side), so two that still overlap hold one word split by the detector (a space there put "PREOCUP AN", "CUER DA" into Spanish
  * lines), and two apart are two words. Used for every language but Chinese and Japanese. */
 export function wordGaps(row: Row, x1: number, x2: number): number[] {
-  return row.slice(1).flatMap((b, i) => (b[0] > row[i]![2] ? [((row[i]![2] + b[0]) / 2 - x1) / (x2 - x1)] : []));
+  return row.slice(1).flatMap((b, i) => (b[0] > row[i]![2] ? [((row[i]![2] + b[0]) / 2 - x1) / (x2 - x1)] : [])); // not tuned: the middle of the gap
 }
 /** A character that closes a word instead of starting one: a space is never written before it ("REPENTE. ." for "REPENTE.."). */
 export const CLOSING = /^[.,:;!?…·]$/;
@@ -535,21 +703,21 @@ export function trailingDash(img: Rgba, main: DashColumn[], cw: number, pitch: n
         }
       }
       const t = b.x2 - b.x1, l = b.y2 - b.y1;
-      if (!edge && t >= 2 && t <= THIN * cw && l >= DASH.min * cw && l <= DASH.max * cw && n >= DASH.fill * t * l && ok(b)) found.push([c, b]);
+      if (!edge && t >= DASH.thick && t <= THIN * cw && l >= DASH.min * cw && l <= DASH.max * cw && n >= DASH.fill * t * l && ok(b)) found.push([c, b]);
     }
   };
   const last = main.at(-1)!, top = Math.min(...main.map((c) => c.y1 + c.first)), spacing = main.length > 1 ? (main[0]!.cx - last.cx) / (main.length - 1) : DASH.spacing * cw;
   const wx = last.cx - spacing;
-  bars(last, [wx - DASH.side * cw, top - DASH.level * cw, wx + DASH.side * cw, top + pitch], (b) => Math.abs((b.x1 + b.x2) / 2 - wx) <= DASH.level * cw && b.y1 >= top - DASH.level * cw && b.y1 <= top + pitch);
+  bars(last, [wx - DASH.side * cw, top - DASH.level * cw, wx + DASH.side * cw, top + pitch], (b) => Math.abs((b.x1 + b.x2) / 2 - wx) <= DASH.level * cw && b.y1 >= top - DASH.level * cw && b.y1 <= top + pitch); // not tuned: the bar's centre
   for (const c of main) {
     const end = c.y1 + c.last + 1;
-    bars(c, [c.cx - DASH.side * cw, end, c.cx + DASH.side * cw, end + DASH.under * pitch], (b) => b.y1 >= end && b.y1 - end <= DASH.under * pitch && Math.abs((b.x1 + b.x2) / 2 - c.cx) <= DASH.centred * cw);
+    bars(c, [c.cx - DASH.side * cw, end, c.cx + DASH.side * cw, end + DASH.under * pitch], (b) => b.y1 >= end && b.y1 - end <= DASH.under * pitch && Math.abs((b.x1 + b.x2) / 2 - c.cx) <= DASH.centred * cw); // not tuned: the bar's centre
   }
   return found.length === 1 ? found[0]![0].order : undefined;
 }
 /** The detector's text boxes from its probability map `prob` (W × H, the crop scaled by `k`), in crop pixels (`iw` × `ih`), and the slant of the line-shaped ones
- * (radians, y down). A 4-connected component of pixels at least DET_PROB is a text box when its mean is at least DET_MEAN and it spans 3 px each way; only clearly
- * line-shaped ones (long axis at least 3x the short one) within half a radian of level vote on the slant. The box grows by area·1.5/perimeter (DB unclip). */
+ * (radians, y down). A 4-connected component of pixels at least DET_PROB is a text box when its mean is at least DET_MEAN and it spans DET_MIN_SIZE px each way; only clearly
+ * line-shaped ones (long axis at least SLANT_VOTE.elongation times the short one) within SLANT_VOTE.angle of level vote on the slant. The box grows by area·DET_UNCLIP/perimeter (DB unclip). */
 export function detections(prob: ArrayLike<number>, W: number, H: number, k: number, iw: number, ih: number): { boxes: Row; slants: number[] } {
   const boxes: Row = [], slants: number[] = [];
   for (const comp of components(Uint8Array.from(prob, (v) => (v < DET_PROB ? 0 : 1)), W, H, 1, true).comps) {
@@ -560,12 +728,12 @@ export function detections(prob: ArrayLike<number>, W: number, H: number, k: num
       x1 = Math.min(x1, x); x2 = Math.max(x2, x); y1 = Math.min(y1, y); y2 = Math.max(y2, y); sum += prob[p]!;
       mx += x; my += y; mxx += x * x; myy += y * y; mxy += x * y;
     }
-    if (sum / n < DET_MEAN || x2 - x1 < 3 || y2 - y1 < 3) continue;
+    if (sum / n < DET_MEAN || x2 - x1 < DET_MIN_SIZE || y2 - y1 < DET_MIN_SIZE) continue;
     const cxx = mxx / n - (mx / n) ** 2, cyy = myy / n - (my / n) ** 2, cxy = mxy / n - (mx / n) * (my / n);
     const r = Math.hypot(cxx - cyy, 2 * cxy), l1 = (cxx + cyy + r) / 2, l2 = (cxx + cyy - r) / 2;
     const a = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
-    if (l1 >= 9 * Math.max(l2, 0.01) && Math.abs(a) < 0.5) slants.push(a);
-    const bw = x2 - x1 + 1, bh = y2 - y1 + 1, u = (bw * bh * 1.5) / (2 * (bw + bh));
+    if (l1 >= SLANT_VOTE.elongation ** 2 * Math.max(l2, 0.01) && Math.abs(a) < SLANT_VOTE.angle) slants.push(a); // not tuned: 0.01 keeps a perfectly thin blob's zero spread from dividing out (the ratio is of lengths, the variances are squares)
+    const bw = x2 - x1 + 1, bh = y2 - y1 + 1, u = (bw * bh * DET_UNCLIP) / (2 * (bw + bh)); // not tuned: the area-to-perimeter ratio of the DB unclip, half over the perimeter
     boxes.push([Math.max(0, (x1 - u) / k), Math.max(0, (y1 - u) / k), Math.min(iw, (x2 + 1 + u) / k), Math.min(ih, (y2 + 1 + u) / k)]);
   }
   return { boxes, slants };
@@ -585,10 +753,28 @@ export function edgeInk(ink: Uint8Array, w: number, h: number): Uint8Array {
 // CHW float in BGR order (PaddleOCR trains on cv2 images)
 function tensor(s: Rgba, mean: number[], std: number[]): ort.Tensor {
   const f = new Float32Array(3 * s.w * s.h), n = s.w * s.h;
-  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) f[c * n + i] = (s.d[i * 4 + (2 - c)]! / 255 - mean[c]!) / std[c]!;
+  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) f[c * n + i] = (s.d[i * 4 + (2 - c)]! / 255 - mean[c]!) / std[c]!; // not tuned: 3 colour channels, B first
   return new ort.Tensor("float32", f, [1, 3, s.h, s.w]);
 }
 
+/** The detector's input size: a crop is scaled so its short side reaches `short` px (a small bubble is enlarged, a larger crop is not shrunk for this) and its long side stays within `long`,
+ * then both are rounded to a multiple of `stride` (the model's downsampling, not tuned) and never under one stride. Where the first version took 320 and 960 is not recorded (not tuned on
+ * ja-fix). Mutation pass on the sweep: `short` 288 or 352 changes the readings of 197 and 195 pages (the examples gain 是, 的, 吧 and HARÉ and lose one 경→정), and the truth gate
+ * (40 validation pages) finds 288 significantly worse (CER, confident readings +0.8 [0.1, 1.7]) and 352 changes 9 pages without a significant difference; `long` 864 or 1056 changes 117 and 105
+ * pages (Spanish lines read better, Japanese strips worse). A continuum of whole-pixel crop sizes, no nearest pass or fail.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * DET_SIDE.short: a number in arithmetic (no pass or fail); -10% / +10% change 197 / 195 pages' readings.
+ * DET_SIDE.long: a number in arithmetic (no pass or fail); -10% / +10% change 117 / 105 pages' readings. */
+const DET_SIDE = { short: 320, long: 960, stride: 32 } as const;
+/** Detector boxes are on one row of text when their vertical overlap is more than this share of the shorter box's height (the words of a line come back as separate boxes, `lines`). Ratios of
+ * whole pixels, a continuum (nearest pass 0.0%, nearest fail 0.4% from the cut); the mutation pass: 0.45 or 0.55 changes the readings of 5 and 7 pages, switching the test off those of 93,
+ * and the truth gate finds that significantly worse (end-to-end CER +2.0 [0.2, 5.2]: garbled Spanish chat and staff lines).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * ROW_OVERLAP: ja-fix pass 0.3% / fail 0.5% from the cut, validation 0.1% / 0.4%; -10% / +10% change 5 / 7 pages' readings, off 93. */
+const ROW_OVERLAP = 0.5;
+/** The recognizer's input strip: `height` px high (the models' input) and as wide as the crop's aspect ratio makes it, within `minWidth` and `maxWidth` px (a bound on the allocation and the
+ * time of a very long strip). Model input, not tuned. */
+const REC_STRIP = { height: 48, minWidth: 16, maxWidth: 3200 } as const;
 /** `base`: URL of the ocr/ dir holding det.onnx, rec-<model>.onnx and dict-<model>.txt (model: korean, latin, cjk). */
 export function createOcr(base: string) {
   const session = (f: string) => fetch(base + f).then((r) => r.arrayBuffer()).then((b) => ort.InferenceSession.create(new Uint8Array(b), { executionProviders: ["wasm"] }));
@@ -603,9 +789,9 @@ export function createOcr(base: string) {
   // the median slant of the elongated lines (radians, y down)
   async function lines(img: Rgba, scale = 1): Promise<[Row[], number, Row]> {
     const d = await (det ??= session("det.onnx"));
-    // short side → 320 (small bubbles), long side ≤ 960, both multiples of 32
-    const k = Math.min(960 / Math.max(img.w, img.h), Math.max(1, 320 / Math.min(img.w, img.h))) * scale;
-    const W = Math.max(32, Math.round((img.w * k) / 32) * 32), H = Math.max(32, Math.round((img.h * k) / 32) * 32);
+    // short side → DET_SIDE.short (small bubbles), long side ≤ DET_SIDE.long, both multiples of DET_SIDE.stride
+    const k = Math.min(DET_SIDE.long / Math.max(img.w, img.h), Math.max(1, DET_SIDE.short / Math.min(img.w, img.h))) * scale;
+    const W = Math.max(DET_SIDE.stride, Math.round((img.w * k) / DET_SIDE.stride) * DET_SIDE.stride), H = Math.max(DET_SIDE.stride, Math.round((img.h * k) / DET_SIDE.stride) * DET_SIDE.stride);
     const out = await exclusive(() => d.run({ [d.inputNames[0]!]: tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]) }));
     const prob = out[d.outputNames[0]!]!.data as Float32Array;
     const { boxes, slants } = detections(prob, W, H, k, img.w, img.h);
@@ -613,7 +799,7 @@ export function createOcr(base: string) {
     for (const b of boxes.sort((a, c) => a[1] - c[1])) {
       const row = rows.find((r) => {
         const t = Math.max(...r.map((x) => x[1])), u = Math.min(...r.map((x) => x[3]));
-        return Math.min(u, b[3]) - Math.max(t, b[1]) > 0.5 * Math.min(u - t, b[3] - b[1]);
+        return Math.min(u, b[3]) - Math.max(t, b[1]) > ROW_OVERLAP * Math.min(u - t, b[3] - b[1]);
       });
       if (row) row.push(b); else rows.push([b]);
     }
@@ -623,8 +809,8 @@ export function createOcr(base: string) {
   /** Characters of one strip with their position across it (0–1), from the CTC timestep that emitted them. */
   async function recognize(img: Rgba, lang: Lang, stat?: Stat): Promise<[string, number, number][]> {
     const [s, chars] = await recOf(lang);
-    const W = Math.min(3200, Math.max(16, Math.round((48 * img.w) / img.h)));
-    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, 48), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) }));
+    const W = Math.min(REC_STRIP.maxWidth, Math.max(REC_STRIP.minWidth, Math.round((REC_STRIP.height * img.w) / img.h)));
+    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, REC_STRIP.height), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) }));
     const o = out[s.outputNames[0]!]!, [, T, C] = o.dims as number[], p = o.data as Float32Array;
     // CTC greedy decode: index 0 is blank, the last extra index is a space
     const text: [string, number, number][] = [];
@@ -672,7 +858,7 @@ export function createOcr(base: string) {
     const slivers: typeof cols = [];
     // once the region is vertical, its short columns (a two-glyph column's box is nearly square) count too
     for (const [ki, k] of blocks.entries()) {
-      if ((boxH(k.u) < boxW(k.u) || flatBlock(k)) && !force) continue;
+      if ((boxH(k.u) < boxW(k.u) || flatBlock(k)) && !force) continue; // not tuned: taller than wide (ratio 1)
       const [x1, y1, x2, y2] = pixelBox(k.u, img.w, img.h);
       const excluded = (x: number, y: number) => dead[y * img.w + x] === 1;
       const foreign = (x: number, y: number) => cores.some((o, j) => j !== ki && x >= o[0]! && x < o[2]! && y >= o[1]! && y < o[3]!);
@@ -686,7 +872,7 @@ export function createOcr(base: string) {
       const proj: number[] = [];
       for (let x = x1; x < x2; x++) { let ink = 0; for (let y = y1; y < y2; y++) if (!excluded(x, y) && isInk(x, y, bg, sign)) ink++; proj.push(ink); }
       const runs = columnRuns(proj, x1);
-      const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), g = Math.max(8, median(runs.map(([a, b]) => b - a).filter((r) => r >= NARROW * widest)));
+      const widest = Math.max(0, ...runs.map(([a, b]) => b - a)), g = Math.max(8, median(runs.map(([a, b]) => b - a).filter((r) => r >= NARROW * widest))); // not tuned: 8 px, the narrowest glyph width taken for a block
       for (const [a, b] of runs) {
         const c = { x1: a, x2: b, y1, y2, bg, sign, g, hearts: [] as Row };
         if (b - a >= NARROW * g) cols.push(c);
@@ -744,7 +930,7 @@ export function createOcr(base: string) {
       for (let f = c.first; f >= c.first - Math.round(PITCH.phase * P); f--) {
         let t = 0, n = 0;
         for (let y = f + P; y <= c.last; y += P) { t += (c.sm[Math.round(y)] ?? 0) / c.med; n++; }
-        if (n === 0 || t / n < best[1] - 1e-9) best = [f, n ? t / n : 0, t];
+        if (n === 0 || t / n < best[1] - 1e-9) best = [f, n ? t / n : 0, t]; // not tuned: 1e-9 only breaks float ties
       }
       return best;
     };
@@ -758,7 +944,7 @@ export function createOcr(base: string) {
     const cands: [number, number][] = [];
     for (let P = Math.round(2 * PITCH.from * cw) / 2; P <= PITCH.to * cw; P += 0.5) cands.push([P, main.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
     const lowest = Math.min(...cands.map((c) => c[1]));
-    const pitch = boundaries(cw) >= 2 ? cands.find((c) => c[1] <= lowest + PITCH.tol)![0] : cw, gap = Math.round(CELL.gap * pitch);
+    const pitch = boundaries(cw) >= PITCH.boundaries ? cands.find((c) => c[1] <= lowest + PITCH.tol)![0] : cw, gap = Math.round(CELL.gap * pitch);
     const out: string[] = Array(infos.length).fill("");
     const cellW = Math.round(CELL.w * cw), cellH = Math.round(CELL.h * pitch);
     // A geometrically small full column may be ordinary narrow kana. It is left out only once accepted as ruby annotation
@@ -776,7 +962,7 @@ export function createOcr(base: string) {
       // plain strokes, which a turned 一, 二 or 三 also reads as) is a candidate. Whether it is Latin is decided below, by the
       // kana reading of its cells.
       const sideRuns: { a: number; b: number; read: [number, string, number][] }[] = [], latin = new Map<number, string>(), latinStat: Stat = { sum: 0, n: 0 }, sides: [number, number][] = [];
-      if (n >= SIDEWAYS.cells && !ruby.has(c.source)) {
+      if (n > 0 && !ruby.has(c.source)) {
         const cw0 = c.x2 - c.x1, len = c.y2 - c.y1, pad = Math.ceil(0.1 * cw0), turned = blank(len, cw0 + 2 * pad, c.bg);
         for (let y = 0; y < cw0; y++) for (let x = 0; x < len; x++) {
           const px = c.x2 - 1 - y, py = c.y1 + x;
@@ -784,7 +970,8 @@ export function createOcr(base: string) {
         }
         const at = (y: number) => Math.max(0, Math.min(n - 1, cuts.findLastIndex((k) => k <= y - c.y1)));
         for (const run of sidewaysRuns(await recognize(turned, "latin"), len, cw0)) {
-          sideRuns.push({ a: at(c.y1 + run[0]![1] * len), b: at(c.y1 + run.at(-1)![1] * len), read: run.map(([ch, x, v]): [number, string, number] => [at(c.y1 + x * len), ch, v]) });
+          const slot = (x: number) => at(c.y1 + x * len), first = run[0], last = run.at(-1) ?? first;
+          sideRuns.push({ a: slot(first[1]), b: slot(last[1]), read: run.map(([ch, x, v]): [number, string, number] => [slot(x), ch, v]) });
         }
       }
       // The recognizer reads what it was trained on: horizontal glyphs. Vertical lettering draws the prolonged-sound mark
@@ -793,7 +980,7 @@ export function createOcr(base: string) {
       for (let i = 0; i < n; i++) {
         const cell = blank(cellW, cellH, c.bg);
         const top = c.y1 + cuts[i]!, rows = Math.min(cuts[i + 1]! - cuts[i]!, cellH), dy = (cellH - rows) >> 1, sx = c.cx - (cellW >> 1);
-        const heart = c.hearts.some((b) => (b[1] + b[3]) / 2 >= top && (b[1] + b[3]) / 2 < top + rows);
+        const heart = c.hearts.some((b) => (b[1] + b[3]) / 2 >= top && (b[1] + b[3]) / 2 < top + rows); // not tuned: the heart's centre lies in the cell
         let ix1 = cellW, ix2 = -1, iy1 = rows, iy2 = -1, ink = 0, run = 0, longest = 0;
         for (let y = 0; y < rows; y++) {
           let any = false;
@@ -863,33 +1050,32 @@ export function createOcr(base: string) {
       }
       for (const r of c.ruby) {
         // ponytail: separated kana only; touching/ambiguous glyph groups stay unannotated rather than inventing a reading.
-        const bands: [number, number][] = [];
+        const rowInk: number[] = [];
         for (let y = r.y1; y < r.y2; y++) {
           let ink = 0;
           for (let x = r.x1; x < r.x2; x++) if (!deadFor(r, x, y) && isInk(x, y, r.bg, r.sign)) ink++;
-          if (ink < MIN_INK) continue;
-          const last = bands.at(-1);
-          if (last && y - last[1] <= RUBY_BAND.merge * r.g) last[1] = y + 1; else bands.push([y, y + 1]);
+          rowInk.push(ink);
         }
+        const bands = rubyBands(rowInk, r.y1, r.g);
         if (bands.length && sides.some(([a, b]) => Math.min(b, bands.at(-1)![1]) - Math.max(a, bands[0]![0]) >= RUBY_BAND.latin * (bands.at(-1)![1] - bands[0]![0]))) { accepted.add(r); continue; } // ruby of a Latin run: no reading to add it to
-        if (!bands.length || bands.some(([a, b]) => b - a < RUBY_BAND.min * r.g || b - a > RUBY_BAND.max * r.g)) continue;
+        if (!rubyGlyphs(bands, r.g)) continue;
         const first = Math.floor((bands[0]![0] - c.y1 - phase) / pitch), last = Math.floor((bands.at(-1)![1] - 1 - c.y1 - phase) / pitch);
         if (first < 0 || last >= cell.length || !cell.slice(first, last + 1).every((t) => /^\p{Script=Han}+$/u.test(t))) continue;
-        const size = Math.ceil(1.05 * Math.max(r.g, ...bands.map(([a, b]) => b - a))), rgap = Math.ceil(0.3 * size), sw = (size + rgap) * bands.length + rgap;
+        const size = Math.ceil(1.05 * Math.max(r.g, ...bands.map(([a, b]) => b - a))), rgap = Math.ceil(0.3 * size), sw = (size + rgap) * bands.length + rgap; // not tuned: strip layout, 5% air round the largest band, a gap of 30% of it
         const strip = blank(sw, size, r.bg);
         for (const [i, [a, b]] of bands.entries()) {
           const glyph = cut(img, r.x1, a, r.x2, b), dx = rgap + i * (size + rgap) + ((size - glyph.w) >> 1), dy = (size - glyph.h) >> 1;
           for (let y = 0; y < glyph.h; y++) strip.d.set(glyph.d.subarray(y * glyph.w * 4, (y + 1) * glyph.w * 4), ((y + dy) * sw + dx) * 4);
         }
         const confidence: Stat = { sum: 0, n: 0 }, reading = (await recognize(strip, lang, confidence)).map(([t]) => t).join("");
-        if (confidence.n === bands.length && sure(confidence, RUBY_MEAN, RUBY_MIN) && /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u.test(reading)) {
+        if (confidence.n === bands.length && rubySure(confidence) && /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u.test(reading)) {
           cell[last] += `(${reading})`;
           accepted.add(r);
         }
       }
       // Ruby the annotation check above rejected is read here as a column of its own, and unclear furigana comes out as
       // unrelated kanji that was then translated as dialogue. Ordinary narrow kana reads as surely as an annotation must.
-      if (ruby.has(c.source) && !sure(own, RUBY_MEAN, RUBY_MIN)) continue;
+      if (ruby.has(c.source) && !rubySure(own)) continue;
       if (stat) absorb(stat, own);
       const written: string[] = [], read = kanjiTwins(cell, sizes, cw);
       for (const [i, t] of read.entries()) {
@@ -915,7 +1101,7 @@ export function createOcr(base: string) {
     let won = flat, kept = own;
     if (lean) {
       const lv = level(img, lean), [lrows, , lboxes] = await lines(lv, scale), s: Stat = { sum: 0, n: 0 }, r = await readRows(lv, lrows, lboxes, lang, s);
-      if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => unlevel(b, img, lv, lean)) }; kept = s; }
+      if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => unlevel(b, img, lv, lean)) }; kept = s; } // not tuned: the reading with more confidence mass wins (ratio 1, see TILT_GAIN)
     }
     if (clean) {
       const again = await cleanRead(img, lang, scale, levelled, kept);
@@ -933,7 +1119,7 @@ export function createOcr(base: string) {
     const faces = outlinedFaces(img);
     if (!faces) return undefined;
     const [rows, , boxes] = await lines(faces, scale), s: Stat = { sum: 0, n: 0 }, r = await readLeaning(faces, rows, boxes, lang, scale, s, levelled, false);
-    return s.sum > kept.sum && s.sum / Math.max(1, s.n) >= CLEAN_FLOOR ? { r, stat: s } : undefined;
+    return s.sum > kept.sum && s.sum / Math.max(1, s.n) >= CLEAN_FLOOR ? { r, stat: s } : undefined; // not tuned: more mass than the kept reading (ratio 1); the floor is CLEAN_FLOOR
   }
   /** The text lines of a crop, after rotating it level when its lines slant by more than LEVEL_SLANT (see `lines`): upright detection of slanted lines overlaps
    * their neighbours. `img` is the crop as read (the rotated one when `tilted`), `back` takes a reading's furigana boxes back to the original crop. */
@@ -982,21 +1168,21 @@ export function createOcr(base: string) {
     const owner = hearts.map((b) => heartOwner(b, spans, spans.map((s) => s[3] - s[1]), false));
     for (const [ri, row] of rows.entries()) {
       const [x1, y1, x2, y2] = spans[ri]!;
-      if (x2 - x1 < 4 || y2 - y1 < 4) continue;
+      if (x2 - x1 < 4 || y2 - y1 < 4) continue; // not tuned: a row under 4 px a side is no line the recognizer can read (degenerate-size guard)
       const gaps = cjk(lang) ? [] : wordGaps(row, x1, x2);
       const line = cut(img, x1, y1, x2, y2), mine = hearts.filter((_, i) => owner[i] === ri), at: number[] = [];
       if (mine.length) {
         const bg = borderBg((x, y) => luma(line.d, y * line.w + x), 0, 0, line.w, line.h, false); // top and bottom edges only: a line's sides may be art
         for (const b of mine) {
           at.push(((b[0] + b[2]) / 2 - x1) / (x2 - x1));
-          const pad = Math.max(2, Math.round(HEART_GLOW * (b[3] - b[1]))); // a glow round the heart reads as a letter too
+          const pad = Math.max(2, Math.round(HEART_GLOW * (b[3] - b[1]))); // a glow round the heart reads as a letter too; not tuned: 2 px, the least pad
           for (let y = Math.max(0, b[1] - y1 - pad); y < Math.min(line.h, b[3] - y1 + pad); y++) for (let x = Math.max(0, b[0] - x1 - pad); x < Math.min(line.w, b[2] - x1 + pad); x++) line.d.fill(bg, (y * line.w + x) * 4, (y * line.w + x) * 4 + 3);
         }
         at.sort((a, b) => a - b);
       }
       let text = "", g = 0, h = 0;
       const heart = () => { text += "♥"; h++; };
-      for (const [c, x] of heartCovered(mine, spans[ri]!) ? [] : await recognize(line, lang, own)) {
+      for (const [c, x] of await recognize(line, lang, own)) {
         while (h < at.length && at[h]! < x) heart();
         let crossed = false;
         while (g < gaps.length && x > gaps[g]!) { g++; crossed = true; }
@@ -1067,10 +1253,21 @@ const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
 /** One clearly recognized glyph cannot reach the two-character mass floor (PICK_FLOOR): it names its script when its weakest glyph reads at least
  * SINGLE_GLYPH_MIN and every other model's mass is at most SINGLE_GLYPH_LEAD of its own (one-letter Latin/art guesses read unsure or are shared). Sweep, 56 single-glyph
  * candidates: the six that pass read 0.94-1.0 with the other models at 0; where only the weakest-glyph cut decides, the nearest fail is 0.73 (元), and the rest
- * fail the lead (0.54 and more of the candidate's mass). SINGLE_GLYPH_MIN was 0.9, 4% under the nearest pass; 0.83 is 13% from both sides, no sweep reading lies between. */
+ * fail the lead (0.54 and more of the candidate's mass). SINGLE_GLYPH_MIN was 0.9, 4% under the nearest pass; 0.83 is 13% from both sides, no sweep reading lies between.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * SINGLE_GLYPH_MIN: ja-fix pass 15% / fail 13% from the cut, validation 1.1% / 2.6%; -10% / +10% change 0 / 0 pages' readings, off 6.
+ * SINGLE_GLYPH_LEAD: ja-fix pass none / fail 410% from the cut, validation 4.6% / 116%; -10% / +10% change 1 / 0 pages' readings, off 4. */
 const SINGLE_GLYPH_MIN = 0.83, SINGLE_GLYPH_LEAD = 0.25;
-/** Every other test is relative: a model wins the language when its mass is at least this share of the best model's, with the letters of its script to show. */
-const PICK_SHARE = 0.8, PICK_FLOOR = 1.5;
+/** Every other test is relative: a model wins the language when its mass is at least PICK_SHARE of the best model's, with at least PICK_LETTERS letters of its script to show (two kana or
+ * Han characters, two Hangul, two Latin letters: one is the single-glyph rule above; whole numbers, nearest pass 2 letters, nearest fail 1), and no model wins below the mass floor PICK_FLOOR
+ * (two characters' worth of probability). Mutation pass, sweep: PICK_FLOOR 1.35 / 1.65 changes the readings of 5 and 5 pages (hallucinated Latin on SFX against dropped junk), none at all 28;
+ * PICK_LETTERS 1 / 3 changes 19 and 35 pages, none at all 137 (truth gate: 5 of 40 pages change, none significantly); PICK_SHARE 0.72 / 0.88 changes 3 and 2 pages, none at all 16 (mostly readings
+ * of text that was missed, of mixed accuracy: the four examples judged better are on two validation pages, none on ja-fix).
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
+ * PICK_SHARE: ja-fix pass 14% / fail 3.4% from the cut, validation 0.0% / 0.5%; -10% / +10% change 3 / 2 pages' readings, off 16.
+ * PICK_FLOOR: ja-fix pass 2.9% / fail 8.3% from the cut, validation 1.2% / 0.2%; -10% / +10% change 5 / 5 pages' readings, off 28.
+ * PICK_LETTERS: ja-fix pass 0.0% / fail 50% from the cut, validation 0.0% / 50%; -10% / +10% change 0 / 0 pages' readings, off 137. */
+const PICK_SHARE = 0.8, PICK_FLOOR = 1.5, PICK_LETTERS = 2;
 /** Language from the three recognizers' readings of one crop (`score`: sum of the probabilities of its characters);
  * "" when none reads as anything. Hangul wins only if the Korean model reads it best, kana make Japanese, Han
  * characters alone Chinese, and Latin letters Latin: Han characters alone are no sign of Japanese (Korean crops read as
@@ -1087,9 +1284,9 @@ export function pickLang(r: Record<"korean" | "latin" | "cjk", Reading>): Lang |
       && Object.entries(r).every(([key, value]) => key === model || value.score <= candidate.score * SINGLE_GLYPH_LEAD)) return lang;
   }
   if (best < PICK_FLOOR) return "";
-  if (count(r.korean.text, /\p{Script=Hangul}/gu) >= 2 && r.korean.score >= PICK_SHARE * best) return "korean";
-  if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /[\p{Script=Hiragana}\p{Script=Katakana}]/gu) >= 2) return "japanese";
-  if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /\p{Script=Han}/gu) >= 2) return "chinese";
-  if (r.latin.score >= PICK_SHARE * best && count(r.latin.text, /\p{L}/gu) >= 2) return "latin";
+  if (count(r.korean.text, /\p{Script=Hangul}/gu) >= PICK_LETTERS && r.korean.score >= PICK_SHARE * best) return "korean";
+  if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /[\p{Script=Hiragana}\p{Script=Katakana}]/gu) >= PICK_LETTERS) return "japanese";
+  if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /\p{Script=Han}/gu) >= PICK_LETTERS) return "chinese";
+  if (r.latin.score >= PICK_SHARE * best && count(r.latin.text, /\p{L}/gu) >= PICK_LETTERS) return "latin";
   return "";
 }

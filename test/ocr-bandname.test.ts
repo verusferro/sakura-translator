@@ -44,3 +44,17 @@ test.skipIf(!have)("letters whose upright kana reading is sure stay as that read
   const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
   expect((await ocr(column("HELLHE"), "japanese")).text).not.toBe("HELLHE"); // the kana reading of these block letters averages 0.76
 }, 60_000);
+
+// Narrow block letters (22 px wide along the column, 44 across): three of them fill a column only two glyphs long.
+test.skipIf(!have)("a three-letter word set sideways in a column two glyphs long is read as Latin", async () => {
+  const LW = 22, N = LW + 8, H = 3 * N + 60, ink = new Uint8Array(W * H);
+  const r = (x: number, y: number, w: number, h: number) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) ink[(20 + i) * W + (30 + S - 1 - j)] = 1; };
+  const arm = (x: number) => { r(x, 0, 5, S); r(x, 0, LW, 5); };
+  arm(0); r(0, (S - 5) >> 1, LW - 4, 5); // F
+  r(N, 0, LW, 5); r(N + ((LW - 5) >> 1), 0, 5, S); // T
+  arm(2 * N); r(2 * N, (S - 5) >> 1, LW - 4, 5); r(2 * N, S - 5, LW, 5); // E
+  const img = { d: new Uint8ClampedArray(W * H * 4), w: W, h: H };
+  for (let p = 0; p < W * H; p++) img.d.set(ink[p] ? [10, 10, 10, 255] : [255, 255, 255, 255], p * 4);
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  expect((await ocr(img, "japanese")).text).toBe("FTE");
+}, 60_000);

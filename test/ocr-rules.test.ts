@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { blocksOf, borderBg, CLOSING, columnRuns, detections, edgeInk, pixelBox, sidewaysRuns, surfaceOf, wordGaps } from "../src/ocr";
+import { blocksOf, borderBg, CLOSING, columnRuns, columnsWin, detections, edgeInk, pixelBox, sidewaysRuns, surfaceOf, wordGaps } from "../src/ocr";
 
 test("columns: runs of ink split at blank columns; a dip nearly blank beside both peaks splits touching columns, a glyph's own gap does not", () => {
   expect(columnRuns([0, 0, 5, 6, 5, 0, 0, 4, 5, 0], 10)).toEqual([[12, 15], [17, 19]]);
@@ -105,6 +105,34 @@ test("sideways Latin: letters a glyph or so apart are one run, isolated guesses 
   expect(sidewaysRuns([hit("A", 0.1), hit("B", 0.14), hit("C", 0.9)], len, cw0)).toEqual([]);
   // a letter under the sure cut-off closes the run
   expect(sidewaysRuns([hit("A", 0.1), hit("B", 0.14), ["C", 0.18, 0.5], hit("D", 0.22)], len, cw0)).toEqual([]);
+});
+
+test("sideways Latin: whatever the letters, gaps and confidences, no run is empty, none ends in a space, each holds the letters it needs", () => {
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const pool = ["S", "I", "C", "K", " ", "|", "1", "a", "漢", "?"];
+  let seen = 0;
+  for (let k = 0; k < 600; k++) {
+    let x = 0;
+    const items = Array.from({ length: Math.floor(rnd() * 16) }, (): [string, number, number] => [pool[Math.floor(rnd() * pool.length)]!, (x += rnd() * 0.08), rnd() < 0.1 ? 0.5 : 0.9 + rnd() * 0.1]);
+    for (const run of sidewaysRuns(items, 300, 30)) {
+      seen++;
+      expect(run.length).toBeGreaterThan(0);
+      expect(run.at(-1)![0]).not.toBe(" ");
+      expect(run.filter(([ch]) => /[\p{L}\p{N}]/u.test(ch) && !/[Il1i|]/.test(ch)).length).toBeGreaterThanOrEqual(3);
+    }
+  }
+  expect(seen).toBeGreaterThan(20); // the generator does make runs
+});
+
+test("columns replace a rows reading only with enough glyphs per column, as much confidence mass and a clearly higher mean", () => {
+  const own = { sum: 4.5, n: 5, min: 0.8 }; // mean 0.90
+  expect(columnsWin(own, { sum: 4.95, n: 5, min: 0.95 }, "ABC\nDE")).toBe(true); // mean 0.99, five glyphs in two columns
+  expect(columnsWin(own, { sum: 2.97, n: 3, min: 0.99 }, "ABC\nDE")).toBe(false); // a glyph per column or so: no order to correct
+  expect(columnsWin({ sum: 9, n: 10, min: 0.8 }, { sum: 4.95, n: 5, min: 0.95 }, "ABC\nDE")).toBe(false); // less mass than the rows
+  expect(columnsWin(own, { sum: 4.65, n: 5, min: 0.9 }, "ABC\nDE")).toBe(false); // mean 0.93: under the 0.05 margin over 0.90
+  // a rows mean over 0.95 cannot be beaten by the margin by any reading (probabilities are at most 1): what `rowsStand` saves reading
+  expect(columnsWin({ sum: 0.97 * 8, n: 8, min: 0.9 }, { sum: 8, n: 8, min: 1 }, "ABCD\nEFGH")).toBe(false);
 });
 
 test("a border-art block: ink joined to the border is found, a block with no ink on its border returns at once", () => {

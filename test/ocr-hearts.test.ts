@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { columnsWin, createOcr, heartBoxes, heartCovered, heartOwner, rowsStand } from "../src/ocr";
+import { columnsWin, createOcr, heartBoxes, heartOwner, rowsStand } from "../src/ocr";
 
 // Synthetic block letters (no copyrighted art or font) with a filled heart set between two words, as in "AAH♥ AAH♥": the Latin
 // dictionary has no ♥ and read it as an O.
@@ -96,9 +96,21 @@ test("a row of at least 0.93 mean and 0.5 min of two glyphs or more stands again
   expect(rowsStand({ sum: 0, n: 0 })).toBe(false);
 });
 
-test("a row whose hearts fill at least half of it holds no letters for the recognizer", () => {
-  expect(heartCovered([[10, 10, 70, 60]], [0, 0, 100, 50])).toBe(true); // 3000 of 5000 px
-  expect(heartCovered([[10, 10, 60, 50], [60, 10, 100, 50]], [0, 0, 100, 60])).toBe(true); // two hearts, 3600 of 6000 px
-  expect(heartCovered([[10, 10, 50, 40]], [0, 0, 100, 60])).toBe(false); // 1200 of 6000
-  expect(heartCovered([], [0, 0, 100, 60])).toBe(false);
+// A heart drawn as a thin outline of heart shape is a balloon outline, not a heart (HEART_FILL: the stroke fills a share of its box); a heart outline with a stroke of lettering weight is one.
+const heartAt = (x: number, y: number, k: number) => { const u = (x - 55) / k, v = -(y - 52) / k + 0.15; return (u * u + v * v - 1) ** 3 - u * u * v ** 3 <= 0; };
+test("a heart outline with a lettering-weight stroke is a heart, a hairline ring of the same shape is not", () => {
+  const outline = (t: number) => canvas(110, 110, (x, y) => (heartAt(x, y, 44) && !heartAt(x, y, 44 - t) ? 40 : 255));
+  expect(heartBoxes(outline(12), 44)).toHaveLength(1);
+  expect(heartBoxes(outline(3), 44)).toEqual([]);
 });
+
+// With the glow blanked, a line that is nothing but a heart reads as the heart alone.
+test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-latin.onnx`))("a row of nothing but a heart reads as the heart and nothing else", async () => {
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  const only = { d: new Uint8ClampedArray(200 * 90 * 4), w: 200, h: 90 };
+  for (let p = 0; p < 200 * 90; p++) {
+    const u = ((p % 200) - 100) / 19, v = -(Math.floor(p / 200) - 45) / 19 + 0.15, t = (u * u + v * v - 1) ** 3 - u * u * v ** 3 <= 0 ? 60 : 255;
+    only.d.set([t, t, t, 255], p * 4);
+  }
+  expect((await ocr(only, "latin")).text).toBe("♥");
+}, 60_000);
