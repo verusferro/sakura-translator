@@ -7,8 +7,10 @@ export type Pins = Record<string, string | null>;
 export type Glossary = { glossary: Record<string, string>; pinned: Pins };
 export type Rename = [from: string, to: string];
 
+/** Size limits of an edited glossary (`cleanEntries`): at most 300 entries, a term of 80 characters, an English of 200. They bound the stored row and the glossary block sent with every call. Unmeasured (no glossary size was ever collected); the values only have to sit above real use. Behaviour test: test/rules-behaviour.test.ts "an edited glossary holds at most 300 entries, terms of 80 and English of 200 characters" (the limit passes, one over fails). */
 export const LIMITS = { entries: 300, term: 80, english: 200 } as const;
-/** Earlier source lines a series context keeps (`Context.previous`) vs. the last ones the model is sent. A glossary name must be written twice (pipeline.ts `attested`); the kept history is that evidence, so a name recurring every few dozen pages is still seen twice. ponytail: a flat cap; a name recurring less often than this many lines apart never enters the glossary. */
+/** Earlier source lines a series context keeps (`Context.previous`) vs. the last ones the model is sent. A glossary name must be written twice (pipeline.ts `attested`); the kept history is that evidence, so a name recurring every few dozen pages is still seen twice. ponytail: a flat cap; a name recurring less often than this many lines apart never enters the glossary.
+ * HISTORY 1000: bounds the stored row and the scan of `attested`; raised from 40 so ja-fix p79 spells the name of p35 (PLAN 0.3.16), not measured beyond that. SENT_LINES 40: how much earlier text the prompt carries (a size bound), unmeasured. Tests: reader-flow.test.ts "the series context keeps the last 1000 lines", test/rules-behaviour.test.ts "the model is sent the last 40 earlier lines". */
 export const HISTORY = 1000, SENT_LINES = 40;
 export const glossaryKey = (series: string) => `gloss:${series}`;
 export const isGlossaryKey = (key: string) => key.startsWith("gloss:");

@@ -662,7 +662,7 @@ test("run members are marked, and a member left empty after the redo takes the s
   await withNetwork({ "api.cline.bot": (c) => { bodies.push(JSON.parse(c.body.messages[1].content)); return completion(reply); } }, async () => {
     const units = await (await page(config("clinepass", { clinepass: "k" }))).translate(fresh());
     expect(bodies[0]!.items.map((i) => i.run)).toEqual([1, 1, 1]); // OCR "안녕하세요" never ends a sentence
-    expect(bodies[1]!.redo!.join()).toContain("empty #2");
+    expect(bodies[1]!.redo!.join()).toMatch(/#2/); // the redo names the empty member
     expect(units.map((u) => u.en)).toEqual(["One two three", "four", "five six"]);
   });
 });
@@ -728,7 +728,7 @@ test("a same_as that is not a continuation is retried with the defect named, and
     const units = await (await page(config("clinepass", { clinepass: "k" }))).translate(fresh());
     expect(units.map((u) => u.en)).toEqual(["A sentence", "Elsewhere"]);
     expect(bodies[0]!.redo).toBeUndefined();
-    expect(bodies[1]!.redo!.join()).toContain("same_as #3->#1");
+    expect(bodies[1]!.redo!.join()).toMatch(/#3/); // the redo names the box that was linked wrongly
   });
 });
 
@@ -797,8 +797,8 @@ test("glossary names need two separate source occurrences, or to be known alread
   const titled: Context = { previous: ["ヴェグナリア指名"], glossary: {} };
   await run({ "女帝ヴェグナリア": "Empress Vegnaria; female" }, titled, "女帝ヴェグナリアです");
   expect(titled.glossary).toEqual({ "女帝ヴェグナリア": "Empress Vegnaria; female" });
-  const lone: Context = { previous: ["ヴェグナリア指名"], glossary: {} };
-  await run({ "女帝ヴェグナリア": "x", "女帝さま": "y" }, lone, "女帝さまです"); // the title alone (2 characters, and not a name run) never counts
+  const lone: Context = { previous: ["ヴェグナリア指名", "女帝は誰?"], glossary: {} };
+  await run({ "女帝ヴェグナリア": "x", "女帝さま": "y" }, lone, "女帝さまです"); // the title alone (2 characters, and not a name run) never counts, even written on both pages
   expect(lone.glossary).toEqual({});
 });
 

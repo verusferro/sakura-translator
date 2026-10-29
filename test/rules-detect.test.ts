@@ -1,0 +1,209 @@
+// One behaviour test per cut-off of the detect, watermark and read steps of pipeline.ts (the named constants above `detectChunk`,
+// `watermarks`, `lineStrips`, `readPage`). Each case stands on both sides of its cut-off by a few percent, so a moved or deleted value
+// flips it. Synthetic images and detector replies only.
+import { expect, test } from "bun:test";
+import { analyzeImage, languageVote, lineStrips, watermarks, type Env, type Img } from "../src/pipeline";
+import { DEFAULTS } from "../src/settings";
+
+const W = 720;
+const page = (height: number, paint: [number, number, number, number, number][] = [], width = W): Img => {
+  const data = new Uint8ClampedArray(width * height * 4).fill(255);
+  for (const [x1, y1, x2, y2, v] of paint) for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) data.fill(v, (y * width + x) * 4, (y * width + x) * 4 + 3);
+  return { data, width, height };
+};
+const box = (x1: number, y1: number, x2: number, y2: number) => ({ x1, y1, x2, y2 });
+type Det = { labels: number[]; boxes: number[]; scores: number[] };
+
+/** The detector boxes (image px) of one page, tile by tile in the order the pipeline submits them; the OCR reads `text` whatever the crop. */
+const detected = async (tiles: Det[], height = 600, text = "そもそも") => {
+  let call = 0;
+  const env: Env = {
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => tiles[call++] ?? { labels: [], boxes: [], scores: [] },
+    ocr: async (_img, l) => ({ text: l === "auto" ? `japanese\n${text}` : text, ruby: [] }),
+  };
+  return (await analyzeImage(env, page(height))).regions.map((r) => r.box);
+};
+const one = (label: number, b: number[], score = 0.9): Det => ({ labels: [label], boxes: b, scores: [score] });
+const two = (a: [number, number[], number], b: [number, number[], number]): Det => ({ labels: [a[0], b[0]], boxes: [...a[1], ...b[1]], scores: [a[2], b[2]] });
+
+test("a detection below its class floor is dropped: bubbles need 0.5, text 0.4", async () => {
+  expect(await detected([one(2, [100, 100, 300, 200], 0.41)])).toHaveLength(1);
+  expect(await detected([one(2, [100, 100, 300, 200], 0.39)])).toHaveLength(0);
+  expect(await detected([one(1, [100, 100, 300, 200], 0.39)])).toHaveLength(0);
+  expect(await detected([one(0, [100, 100, 300, 200], 0.51)])).toHaveLength(1);
+  expect(await detected([one(0, [100, 100, 300, 200], 0.49)])).toHaveLength(0);
+});
+
+test("two same-class boxes with an IoU above 0.4 are one detection", async () => {
+  // two 200 x 100 boxes shifted by dx: IoU = (200 - dx) / (200 + dx)
+  const pair = (dx: number) => detected([two([2, [100, 100, 300, 200], 0.9], [2, [100 + dx, 100, 300 + dx, 200], 0.8])]);
+  expect(await pair(80)).toHaveLength(1); // IoU 0.43
+  expect(await pair(90)).toHaveLength(2); // IoU 0.38
+});
+
+test("a same-class box with 80% of its area inside a larger one is a duplicate, 75% is a second box", async () => {
+  // the small box is 200 x 100; the large one covers its rows from y to 200: (200 - y)% of it, and has a low IoU with it
+  const pair = (y: number) => detected([two([2, [100, 100, 300, 200], 0.9], [2, [100, y, 500, 400], 0.8])]);
+  expect(await pair(115)).toHaveLength(1); // 85%
+  expect(await pair(125)).toHaveLength(2); // 75%
+});
+
+test("the same line found as both text classes is one box above an IoU of 0.7, two below", async () => {
+  const pair = (dx: number) => detected([two([1, [100, 100, 300, 200], 0.9], [2, [100 + dx, 100, 300 + dx, 200], 0.8])]);
+  expect(await pair(30)).toHaveLength(1); // IoU 0.74
+  expect(await pair(45)).toHaveLength(2); // IoU 0.63
+});
+
+// A tall chunk is cut into square tiles 0.75 of the width apart: the tiles of a 720 x 1800 page start at 0, 540 and 1080 and are 720 tall, so
+// the seams are 540, 720, 1080, 1260. A box the seam cut in two comes back from the next tile whole; the cut half scores higher, the whole box
+// is dropped as its duplicate and the half must grow to the whole box.
+test("a duplicate of a box cut by a tile seam extends it, when its edge is within 4 px of the seam and the x extents agree within 25%", async () => {
+  const run = async (edge: number, wide: number) => (await detected([one(2, [100, 640, 300, edge], 0.95), one(2, [100, 100, 300 + wide, 260], 0.9)], 1800))[0]!;
+  expect((await run(716, 60)).y2).toBe(800); // 4 px short of the seam at 720: cut by it
+  expect((await run(715, 60)).y2).toBe(715); // 5 px short: an ordinary duplicate, dropped
+  expect((await run(716, 60)).x2).toBe(360); // x extents differ by 60 of 260 wide: 23%
+  expect((await run(716, 75)).x2).toBe(300); // 75 of 275: 27%
+});
+
+const stampedAt = (at: number[], w: number, count: number, h = 100, y = 500) => Array.from({ length: count }, (_, i) => ({ box: box(at[0]!, y + i * 400, at[0]! + w, y + i * 400 + h), cls: 2, score: 0.9 }));
+const wm = (dets: ReturnType<typeof stampedAt>, height = 4000) => { const w = watermarks(dets, W, height); return dets.map((d) => w.isWatermark(d)); };
+
+test("on a strip a narrow edge stamp needs three repeats, a mid-page one four", () => {
+  expect(wm(stampedAt([10], 40, 3)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([10], 40, 2)).some(Boolean)).toBe(false);
+  expect(wm(stampedAt([300], 80, 4)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([300], 80, 3)).some(Boolean)).toBe(false);
+});
+
+test("an edge stamp may be 0.4 of the width, a mid-page one 0.25", () => {
+  expect(wm(stampedAt([10], 0.39 * W, 3)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([10], 0.41 * W, 3)).some(Boolean)).toBe(false);
+  expect(wm(stampedAt([200], 0.24 * W, 4)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([200], 0.26 * W, 4)).some(Boolean)).toBe(false);
+});
+
+test("a box starting within 12% of the left edge (ending within 12% of the right edge) is an edge stamp, outside it a mid-page one", () => {
+  expect(wm(stampedAt([0.11 * W], 80, 3)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([0.13 * W], 80, 3)).some(Boolean)).toBe(false);
+  expect(wm(stampedAt([0.89 * W - 80], 80, 3)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([0.87 * W - 80], 80, 3)).some(Boolean)).toBe(false);
+});
+
+test("a single edge box taller than three widths is a stamp, 2.75 widths is not", () => {
+  expect(wm(stampedAt([10], 40, 1, 130)).every(Boolean)).toBe(true);
+  expect(wm(stampedAt([10], 40, 1, 110)).some(Boolean)).toBe(false);
+});
+
+test("only a page taller than three widths is a strip", () => {
+  const tall = stampedAt([10], 40, 1, 130);
+  expect(wm(tall, 3.1 * W)[0]).toBe(true);
+  expect(wm(tall, 2.9 * W)[0]).toBe(false);
+});
+
+test("a text row is carved out of the stamp column when its box is more than 20 px wider than the column", () => {
+  // the stamps' column is x 6 to 54 (their box 10 to 50, 4 px each side); the text starts inside it
+  const pieces = (w: number) => {
+    const dets = [...stampedAt([10], 40, 3), { box: box(20, 2000, 20 + w, 2060), cls: 2, score: 0.9 }];
+    return watermarks(dets, W, 4000).ignore.filter((b) => b.x1 === 6 && b.x2 === 54).length;
+  };
+  expect(pieces(69)).toBe(2); // 21 px wider than the column: the rows above and below it are ignored, its own rows are not
+  expect(pieces(67)).toBe(1); // 19 px: the column stays ignored from top to bottom
+});
+
+test("a bubble the detector found with no lettering box in it is read over its middle 80%", async () => {
+  expect(await detected([one(0, [100, 100, 500, 300])])).toEqual([box(140, 120, 460, 280)]);
+});
+
+// --- lineStrips: a wide box of CJK lines is cut at its blank rows
+const lines = (h: number[], v = 0, width = 4, gap = 25) => {
+  let y = 100;
+  const paint: [number, number, number, number, number][] = [];
+  for (const each of h) { for (let i = 0; i < 40; i++) paint.push([100 + i * 10, y, 100 + i * 10 + width, y + each, v]); y += each + gap; }
+  return { img: page(700, paint), det: { box: box(100, 100, 500, y - gap), cls: 2, score: 0.9 } };
+};
+const cut = (l: ReturnType<typeof lines>) => lineStrips(l.img, l.det).length;
+
+test("lines are cut from a box at least twice as wide as tall, not from a squarer one", () => {
+  const l = lines([25, 25]); // ink over x 100 to 494, rows 100 to 175: 394 wide
+  expect(lineStrips(l.img, { ...l.det, box: box(100, 100, 100 + 2.07 * 75, 175) })).toHaveLength(2);
+  expect(lineStrips(l.img, { ...l.det, box: box(100, 100, 100 + 1.93 * 75, 175) })).toHaveLength(0);
+});
+
+test("ink is a pixel more than 100 grey levels from the page, a row of 3 ink pixels is a line row, a line is 8 rows tall", () => {
+  expect(cut(lines([25, 25], 150))).toBe(2); // 105 levels dark
+  expect(cut(lines([25, 25], 160))).toBe(0); // 95
+  expect(cut({ ...lines([25, 25], 0, 1), img: page(700, [[100, 100, 103, 125, 0], [100, 150, 103, 175, 0]]) })).toBe(2); // one 3 px mark per row
+  expect(cut({ ...lines([25, 25], 0, 1), img: page(700, [[100, 100, 102, 125, 0], [100, 150, 102, 175, 0]]) })).toBe(0); // 2 px
+  expect(cut(lines([8, 8]))).toBe(2);
+  expect(cut(lines([7, 7]))).toBe(0);
+});
+
+test("the lines of one box are alike when none is under half or over twice the median height", () => {
+  expect(cut(lines([20, 20, 10]))).toBe(3);
+  expect(cut(lines([20, 20, 9]))).toBe(0);
+  expect(cut(lines([20, 20, 40]))).toBe(3);
+  expect(cut(lines([20, 20, 41]))).toBe(0);
+});
+
+// --- reading: language probes, the Latin fall-back and the bubble re-read
+test("only the three largest regions probe the page language", async () => {
+  const calls: string[] = [];
+  const env: Env = { settings: DEFAULTS, log() {}, patch: async () => "AA==", lang: "latin", detect: async () => ({ labels: [2, 2, 2, 2], boxes: [20, 20, 220, 120, 20, 200, 220, 300, 20, 380, 220, 480, 400, 20, 460, 60], scores: [0.9, 0.9, 0.9, 0.9] }), ocr: async (_i, l) => { calls.push(l); return { text: l === "auto" ? "latin\nHOLA" : "HOLA", ruby: [] }; } };
+  await analyzeImage(env, page(600));
+  expect(calls.filter((l) => l === "auto")).toHaveLength(3);
+});
+
+test("with the series language known a probe votes only with three letters of its own", () => {
+  expect(languageVote([["korean", "한안"]], [100], "latin")).toBe("latin");
+  expect(languageVote([["korean", "한안녕"]], [100], "latin")).toBe("korean");
+});
+
+/** One text box in a bubble: its own crop reads `first`; the re-read of the whole bubble (a crop wider than 300 px) reads `again`. */
+const bubbled = async (lang: Env["lang"], first: string, again: string) => {
+  const env: Env = {
+    settings: DEFAULTS, log() {}, patch: async () => "AA==", lang,
+    detect: async () => ({ labels: [0, 1], boxes: [100, 100, 500, 300, 250, 150, 350, 200], scores: [0.9, 0.9] }),
+    ocr: async (img, l) => { const text = img.width > 300 ? again : first; return { text: l === "auto" ? `${lang}\n${text}` : text, ruby: [] }; },
+  };
+  return (await analyzeImage(env, page(600))).regions.map((r) => r.src);
+};
+
+test("on a Latin page a reading whose words of 3+ letters hold 60% of its letters or less is read again over the bubble", async () => {
+  expect(await bubbled("latin", "ABC DEF GH IJ", "ABCDEFGHIJKLMN")).toEqual(["ABCDEFGHIJKLMN"]); // 6 of 10 letters
+  expect(await bubbled("latin", "ABC DEFG HI J", "ABCDEFGHIJKLMN")).toEqual(["ABC DEFG HI J"]); // 7 of 10
+  expect(await bubbled("latin", "ABCDEFGHIJKLMNOP AB CD EF GH I", "ABCDEFGHIJKLMNOPQRSTUVWXYZABC")).toEqual(["ABCDEFGHIJKLMNOP AB CD EF GH I"]); // 16 of 25: 64%
+});
+
+test("on a Korean page a reading of one or two letters in a bubble is read again, three are kept", async () => {
+  expect(await bubbled("korean", "아니", "아니 뭐야")).toEqual(["아니 뭐야"]);
+  expect(await bubbled("korean", "아니요", "아니요 뭐야")).toEqual(["아니요"]);
+});
+
+test("the re-read replaces the reading only when it has more letters", async () => {
+  expect(await bubbled("korean", "아", "니")).toEqual(["아"]);
+  expect(await bubbled("korean", "아", "아니")).toEqual(["아니"]);
+});
+
+test("with no language voted a reading whose letters are under 30% Hangul is read as Latin", async () => {
+  const final = async (text: string) => {
+    const env: Env = { settings: DEFAULTS, log() {}, patch: async () => "AA==", detect: async () => ({ labels: [2], boxes: [100, 100, 300, 200], scores: [0.9] }), ocr: async (_i, l) => ({ text: l === "auto" ? "" : text, ruby: [] }) };
+    return (await analyzeImage(env, page(600))).lang;
+  };
+  expect(await final("한".repeat(7) + "A".repeat(17))).toBe("latin"); // 7 of 24 letters: 29%
+  expect(await final("한".repeat(8) + "A".repeat(18))).toBe("korean"); // 8 of 26: 31%
+});
+
+// A lone small box wholly inside the outer 15% of a strip is a stamp even when nothing repeats (a stamp cut by a chunk edge has no twin); the same box on a book page is lettering.
+test("on a strip a lone box ending within 15% of the left edge, or starting within 15% of the right edge, is dropped", async () => {
+  const sources = async (box: number[], height = 4000) => {
+    let first = 1;
+    const env: Env = { settings: DEFAULTS, log() {}, lang: "latin", patch: async () => "AA==", detect: async () => (first-- > 0 ? { labels: [2], boxes: box, scores: [0.9] } : { labels: [], boxes: [], scores: [] }), ocr: async (_i, l) => ({ text: l === "auto" ? "latin\nHELLO" : "HELLO", ruby: [] }) };
+    return (await analyzeImage(env, page(height))).sources;
+  };
+  expect(await sources([10, 1000, 105, 1040])).toEqual([]); // right edge at 0.146 W
+  expect(await sources([10, 1000, 111, 1040])).toEqual(["HELLO"]); // 0.154 W
+  expect(await sources([616, 1000, 710, 1040])).toEqual([]); // left edge at 0.856 W
+  expect(await sources([608, 1000, 710, 1040])).toEqual(["HELLO"]); // 0.844 W
+  expect(await sources([10, 600, 100, 640], 1000)).toEqual(["HELLO"]); // 1.4 widths tall: a page
+});

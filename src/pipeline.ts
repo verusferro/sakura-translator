@@ -68,27 +68,34 @@ type Balloon = { members: Map<number, { box: Box; owned: Box[] }> };
 /** A `faint` reading (no sure letter, see ocr.ts) is scribble when its crop is a large balloon: at least this share of the page width squared,
  * which stays the same at any resolution of the page. Over 1746 Japanese readings of three works (445 pages) 42 were faint and 13 stray: the
  * 12 in crops of 3.5% or more are 11 drawn effects, scribbles and art and one notice board read as "要"; the 38 below (0.3% to 2.5%) are bold
- * gasps the recognizer cannot read and small art, which still go to the translator. Nearest dropped 3.5%, nearest kept 2.5% (both about
- * 17% from the cut-off). Tuning: ja-fix p68/p69 (fixture size and 0.4x to 0.9x copies). Held-out (ja-b1, ja-b2, zh, kuaikan,
- * 0.4.2 sweep of 512 pages): 8 texts no longer sent, all drawn effects; the notice board is not among them in the final sweep. */
+ * gasps the recognizer cannot read and small art, which still go to the translator. Tuning: ja-fix p68/p69 (fixture size and 0.4x to 0.9x copies);
+ * measured on the crop as OCR gets it (box plus margin) the nearest dropped is 0.0348 (ja-fix p56, 16% above the cut-off) and the nearest kept 0.0220 (ja-fix p72, 27% below), 6 dropped and 10 kept on ja-fix.
+ * Validation: nearest kept 0.0286 (ja-b1 p89, 4.8% below: THIN, a validation page, the evidence to move it is missing), nearest dropped 0.0359 (ja-b1 p94, 20%); held-out
+ * (ja-b1, ja-b2, zh, kuaikan, 0.4.2 sweep of 512 pages): 8 texts no longer sent, all drawn effects; the notice board is not among them in the final sweep. Mutation: 0.027 changes 2 of the 3
+ * pages in band (SW and 本器 dropped, 酒 added: unclear), no size test (every faint reading is scribble) 6+ of 9. */
 const FAINT_SCRIBBLE = 0.03;
 /** Ink is grown by this many px into the walls of the paper test of `sharePaper`: the narrowest neck that still joins two lettering boxes
  * is a little over twice that wide. `SENTENCE_WALL`: two columns of one sentence join into one part (a hole in a printed line or two
  * outlines touching must not join two sentences); phase-0 value, not retuned. The widest wall each of the 76 aligned, unframed column pairs of
  * the 512 sweep pages still connects through (capped at 8): 0 px 1 pair, 2 px 1, 3 px 1, 4 px 2, 5 px 4, 6 px 4, 7 px 8, 8 px or more 55. Nearest
  * pass 3 (ja-b1 p93 '安心しろ' beside 'これからは/男に虐げられ'), nearest fail 2 (ja-fix p37 'これこれ!!' beside 'その時の/気持ち/まんまw', a
- * jagged balloon): one px either side, within 10%, and by eye both are one balloon of consecutive sentences that either part count translates
- * fine; 73 pairs join at 4 px or more and one fails at 0. Kept: nothing on the suite or the sweep decides between 3 and 2 by what the English
+ * jagged balloon): one px either side (33% of the cut-off: the wall is a whole number of px, so adjacent values are as close as two classes can lie), and by
+ * eye both are one balloon of consecutive sentences that either part count translates fine; 73 pairs join at 4 px or more and one fails at 0. Kept: nothing on the suite or the sweep decides between 3 and 2 by what the English
  * needs. `BALLOON_WALL`: bubbles are one balloon (a layout and erase decision). Of the 64 overlapping pairs of lettering the suite
  * logged, the 14 that stop connecting at a wall of 1 to 3 (6 + 6 + 2) are all two balloons touching, by eye: speech bubbles whose tail or
  * edge meets the next (es-120 p2 'Repair?' and its neighbour, es-121 p1-p3, korean-116 p1 and p3), joined by a sliver of paper between
  * their outlines. Every pair that connects at 4 or more (one pair at 4, the kuaikan p3 cloud; the rest at 5 or more: every ja-fix column
- * pair, the stepped captions) is one balloon. Nearest pass 4 (1 pair), nearest fail 3 (2 pairs): one px of the cut-off, within 10%,
- * needs more evidence; the classes do not overlap on the suite. */
+ * pair, the stepped captions) is one balloon. Nearest pass 4 (1 pair), nearest fail 3 (2 pairs): one px, 25% of the cut-off, the closest an integer wall allows;
+ * the classes do not overlap on the suite. Tuning (ja-fix, 39 probed paper tests): every connected pair joins at 5 px or more at `BALLOON_WALL` except p37 (2 px), and the others
+ * are not connected at all (-1). Mutation: either wall ±1 changes the sent text on 4 of 224 sweep pages and no suite page. Behaviour tests: rules-group.test.ts "two aligned
+ * columns are one sentence through a neck of 7 px…" (fails at 2 and 4) and "two bubbles are one balloon through a neck of 9 px…" (fails at 3 and 5), detection.test.ts
+ * "overlapping bubbles are one part only while the paper between their lettering is connected". */
 const SENTENCE_WALL = 3, BALLOON_WALL = 4;
 /** A page taller than this many widths is a webtoon strip: its edge stamps are dropped (`watermarks`, `inEdgeStrip`). Was written twice as
  * `3 * W`. Over the 640 source pages of the corpus: nearest strip 3.47 widths (korean raw-review p2), nearest page 2.13 (es-112 p31; book
- * pages 1.3-1.9), 16% above and 29% below the cut-off. Not tuned: inherited. */
+ * pages 1.3-1.9), 16% above and 29% below the cut-off. Tuning (ja-fix): none decides it, its 86 pages are book pages (tallest 1.41 widths, p3, 53% below). Validation: all 207 strips
+ * decide by 15% or more. Mutation: 4 widths changes 2 of 3 pages in band (truth 1 of 40), no strip test changes 28+ of 113 (2 worse examples: junk readings of
+ * edge stamps; truth 0 of 40). Not tuned: inherited. */
 const STRIP = 3;
 /** Where a caption run stops: a box whose reading ends in one of these ends its sentence, and the next box starts a new run (`runsOf`).
  * `COLUMN_END`: where the column read first in one balloon ends an utterance, so the next column is a new utterance and not the rest of
@@ -107,7 +114,9 @@ const RUN_END = /[。．.!?！？…‥」』"”~～♥♡]\s*$/u, COLUMN_END =
  * in each 0.02 step from 0.80 to 0.85, 4 in 0.86, 11 in 0.88, 15 in 0.90), and of the 35 line pairs one flat test sees 2, 3 and 2 at 0.80, 0.82
  * and 0.84. The cut-off sits inside the continuum, not on a gap (parts on both sides within 0.02 of it: flagged, inherited, not tuned);
  * moving it to 0.8 would flip about 14 captions (3%), whose request only a live render can judge. Kept at the inherited 0.85; unifying
- * with `FLAT_SURROUND` is for blind judging (phase 7). */
+ * with `FLAT_SURROUND` is for blind judging (phase 7). Probe (45 pages, 194 free parts): ja-fix (21 parts) 17 pass (nearest 0.933, 9.7% above: p87) and 4 fail (nearest 0.779, 8.3% below:
+ * p85); validation nearest pass 0.8523 (0.3% above: ja-b1 p87), nearest fail 0.8492 (0.1% below: zh-soshiki-2 p23): THIN. Mutation: ±10% changes no sweep page, removing it 1 of 98. Behaviour
+ * test: rules-group.test.ts "free text on a flat surface is a caption…" (fails at 0 and at 1.1). Inherited (8772888). */
 const CAPTION_FLAT = 0.85;
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
 
@@ -117,8 +126,12 @@ const iou = (a: Box, b: Box) => overlap(a, b) / (area(a) + area(b) - overlap(a, 
 /** Two parts' boxes are the same text when the smaller is covered at least this much by the other: two boxes of one bubble that read the same line
  * (`add`), two readings of one block (`sameBlock`). One constant for the two, which were two 0.6s. Share of the smaller box covered, over the 512 sweep
  * pages: `add` pairs (overlapping boxes of one bubble) 0.00, 0.20, 0.25 fail, 0.90, 0.95, 1.00 pass; `sameBlock` pairs 0.00-0.30 fail (26) and 0.55 to
- * under 0.60 fail (6 pairs on ja-fix p1, zh-soshiki-2 p32, p34), 0.75 (ja-fix p87), 0.95, 1.00 pass: nothing lies between 0.60 and 0.75, so the nearest fail
- * is within 8% of the cut-off (flagged: any value in 0.60-0.75 gives the same result on every page, phase 7 may move it). The detector's own duplicate suppression
+ * under 0.60 fail (6 pairs on ja-fix p1, zh-soshiki-2 p32, p34), 0.66 (es-116 p9), 0.69 (es-114 p4), 0.75 (ja-fix p87), 0.95, 1.00 pass. Nearest pass 0.656 (9.4% above),
+ * nearest fail 0.596 (0.6% below: zh-soshiki-2 p34; ja-fix p1 0.563, 6.2% below): THIN on both sides, so it moves only with ja-fix evidence and a validation check
+ * (raising it past 0.656 flips es-116 p9). Tuning (ja-fix): `sameBlock` p87 passes, p1 fails; `add` has two fails and no pass. Validation: `sameBlock` 5 pass 15 fail, `add` 5 pass
+ * (nearest 0.93: zh-b1 p95) and 13 fail (nearest 0.28: ja-b1 p105). Mutation: `add` ±10% reaches no page, `sameBlock` ±10% changes the sent text on 3 and 2 sweep pages.
+ * Behaviour tests: pipeline-steps.test.ts "free boxes covering 60% or more of the smaller are one part, less is two" (fails at 0.4 and 0.8) and "a zero-area text box in a bubble…".
+ * The detector's own duplicate suppression
  * (`detectChunk`: IoU 0.4, containment 0.8, 0.7 between the two text classes) and block growth (`growFree`: 25% of the other box) are not folded into
  * it: with the detector's three rules replaced by this one, an OCR sweep over the 20 pages that changed lost real lines (ja-b2 p11
  * '僕が参加したらの話ね、', zh-b1 p63 '你这种混蛋') to boxes kept before; growth by this rule re-split a paragraph on b2 p9. */
@@ -142,6 +155,8 @@ function json(s: string) {
 }
 // A credit/site stamp, never plain dialogue: a URL, a whole-line single-case domain ("Mira.To", "basta.Me voy" are
 // speech), a "read first at"/"visit" marker, or a credits label followed by a handle, domain, group word or name.
+// not tuned: the numeric quantifiers of these credit patterns ({3,} label length, {0,40} and {0,30} between the two halves of a marker, {1,3} words of a name) are regex shape, not
+// score cut-offs: they decide on words, never on a measured value, and no corpus page reaches one of their edges (coverage036.test.ts pins what each pattern matches and rejects).
 const TLD = "com|net|org|co|io|me|xyz|gg|to|cc|site|online";
 const DOMAIN = new RegExp(`^\\W*(?:www\\.)?[a-z0-9-]{3,}(?:\\.[a-z0-9-]+)*\\.(?:${TLD})(?:/\\S*)?\\W*$`, "i");
 const MARKER = /https?:\/\/|www\.|discord\.gg\/|\b(?:lee(?:lo)? (?:antes|primero) en|read (?:it )?(?:first|earlier|ahead) at)\b|\b(?:link|enlace)\b.{0,40}\b(?:navegador|browser)\b|\b(?:visit|visita|lee|read)\b.{0,30}\b(?:mejor calidad|best quality)\b/iu;
@@ -152,19 +167,51 @@ export const isCredit = (s: string) => MARKER.test(s) || s.split("\n").some((l) 
   const v = LABEL.exec(l)?.[1]?.trim();
   return (/^[^\p{Ll}]*$|^[^\p{Lu}]*$/u.test(l) && DOMAIN.test(l)) || (v !== undefined && (CREDITED.test(v) || /^(?:\p{Lu}[\p{L}\d]*\s*){1,3}$/u.test(v)));
 });
-// Text entirely inside the outer 15% of the page width is a vertical site stamp (webtoon lettering is horizontal and
-// sits inward); stamps cut by a chunk edge slipped past the repeat check. Inherited, not tuned, and no sweep page reaches it: on the
-// 7 strips among the 512 sweep pages (korean raw-review, ko-strip-116) not one lettering box lies wholly inside the outer 30% of the width,
-// so there is no nearest pass or fail; the synthetic test in pipeline-steps.test.ts is its evidence. It is a different question from `atEdge` of
-// `watermarks` (12%: a box that touches the edge band and repeats, three times, or is a tall thin line): that band moves the repeat count
-// the stamp must reach and the width it may have, this one drops a lone box, so the two bands are not merged. Corpus gap: no strip with a
-// single cut stamp (phase 7: lockbox).
-const inEdgeStrip = (b: Box, W: number) => b.x2 <= W * 0.15 || b.x1 >= W * 0.85;
+/** A box wholly inside the outer 15% of a strip's width (left: right edge at or before 15%; right: left edge at or after 85%) is a site stamp and is dropped without a repeat check
+ * (`inEdgeStrip`): webtoon lettering is horizontal and sits inward, and a stamp cut by a chunk edge has no twin for `watermarks` to match. Another question than `EDGE`
+ * (12%: where a repeat of three is enough and a stamp may be 0.4 W wide), so the two bands are not merged. Inherited, not tuned. 116 strip pages of the corpus: one box falls in the left band
+ * (es-116 p16, right edge at 0.106 W: 29% inside the cut-off), the nearest left box that stays lettering ends at 0.234 W (es-115 p9, 56% outside); none in the right band, the nearest
+ * box that stays lettering starts at 0.814 W (es-114 p9: 4.2% inside the cut-off: THIN, no stamp of any page lies in that gap). No ja-fix page is a strip: the rule is inert there. Mutation: off adds
+ * a stray crop on 1 page (es-116 p16), a right band at 0.765 changes 11+ of 21 pages in band (short fragments no longer sent: iOF!, 8|, CH), truth 0 of 40; verdicts unclear. Test:
+ * rules-detect.test.ts "on a strip a lone box ending within 15% of the left edge, or starting within 15% of the right edge, is dropped". */
+const EDGE_STRIP = { left: 0.15, right: 0.85 };
+const inEdgeStrip = (b: Box, W: number) => b.x2 <= W * EDGE_STRIP.left || b.x1 >= W * EDGE_STRIP.right;
 
 // --- detection: square tiles (the model trained on 640×640 resizes of vertically split webtoons), then suppression.
 // All tiles are submitted at once: the environment runs them in parallel (background: a pool of workers).
+/** A box edge this many px from an internal tile seam was cut by the seam (`atSeam`): tiles overlap by a quarter of their height, so the next tile returns the box whole, and a seam-cut
+ * pair is unioned instead of one of them dropped (`CLIP_PAIR`). Measured on the overlapping same-class pairs whose x extents agree (the only pairs the test can change): nearest pass 3.906 px
+ * (es-114 p12, 2.3% inside the cut-off), nearest fail 4.121 (es-114 p8, 3.0% outside): THIN (counting every box edge, as the mutation pass did: 3.975 on es-112 p23 and 4.007 on es-118 p3). Tuning (ja-fix,
+ * 59 pages with such pairs): 154 pass, 53 fail, none within 10% (nearest 3.50 on p76, 4.57 on p68). Validation: 257 / 47, 1 / 1 within 10%. Mutation: 3 px changes 7 of 60 pages in band (examples: 2 better, an unread
+ * credit now read and link text closer, 1 neutral, none worse, none on ja-fix; it flips 3 ja-fix pairs, p68 3.14 px, p61 3.41, p76 3.50, and changes no reading there), 5 px 6 of 50, no seam rule 109+ of 351 (truth 1 of 40).
+ * Mis-set candidate L193 -1: its better examples are validation pages, ja-fix shows no gain, so not moved. */
+const SEAM_TOL = 4;
+/** Two seam-cut boxes are the halves of one box when their x extents (|dx1| + |dx2|) differ by at most this share of the wider box. Measured on the overlapping same-class pairs with an edge at a seam: nearest pass 0.2288
+ * (es-118 p3, 8.5% below the cut-off), nearest fail 0.2574 (es-120 p2, 3.0% above): THIN (counting every pair, as the mutation pass did: 0.2496 on ja-fix p13 and 0.2500 on ko-strip-116 p3). Tuning (ja-fix, 57 pages): 154 pairs
+ * pass, 28 fail, 0 / 3 within 10% (nearest pass 0.151 on p4, nearest fail 0.270 on p87: 8.0%). Validation: 257 / 30, 1 / 1 within 10%. Mutation: 0.225 changes 2+ of 30 pages in band, 0.275 4+ of 35 (examples at both: 1 better,
+ * none worse; the wider limit pulls a watermark line and a missing 是 / 的 into the crop), no clip rule 109+ of 328 (truth 1 of 40). Evidence to move it: ja-fix pairs near 0.25 plus a validation check. */
+const CLIP_PAIR = 0.25;
+/** Score floors of the detector's detections: a bubble below 0.5 (a 0.44 false bubble swallowed narration) and text below 0.4 (real narration scored 0.47) is dropped. Scores are continuous, so many
+ * lie close to both: bubble nearest pass 0.5009 (ja-fix p1, 0.2% above), nearest fail 0.4995 (es-116 p11, 0.1% below); text nearest pass 0.4000 (ko-strip-116 p3, under 0.01%), nearest fail 0.3996 (es-114 p15, 0.1%; ja-fix 0.3991 on p68,
+ * 0.2%): THIN. Tuning (ja-fix): bubbles 856 kept / 6521 dropped, 4 / 14 within 10%; text 896 / 45727, 10 / 10 within 10%. Validation (corpus): bubbles 92 / 88, text 262 / 314 within 10%. Mutation (truth gate, 40 pages): no
+ * move of 10% is significantly worse, no floor at all is (bubble: precision -21, text: recall -8 to -11), so the floors stay. Mis-set candidate L196.text -10% (0.36): 41+ of 210 pages in band change, 2 better examples (an accent PUÉS,
+ * a banner しーめ先生 partly read), 2 neutral, all on validation pages. ja-fix has 10 text detections scored 0.36 to 0.40 on 9 pages (crops: `TEXT_FLOOR/candidate-*`): 5 are drawn sound effects or art, 5 lettering; the mutant changes readings
+ * on only 3 of those pages, all junk or nothing (p68 sends '本是', p13 trades 'ッ' for '化ツ', p3 an empty crop). Not moved. */
+const BUBBLE_FLOOR = 0.5, TEXT_FLOOR = 0.4;
+/** Same-class detections with an IoU above this are one detection (the lower score is dropped). Nearest pass 0.4002 (es-112 p3, 0.04% above), nearest fail 0.3994 (zh-b1 p140, 0.2% below): THIN. Tuning (ja-fix, 81 pages): 486
+ * overlapping pairs pass, 183 fail, nearest 0.4162 (p44) and 0.3923 (p13), 5 / 5 within 10%. Validation (corpus) 61 / 77 within 10%. Mutation: 0.36 changes 2+ of 67 pages in band, 0.44 1+ of 54, no IoU rule 6+ of 419; examples 1 better
+ * 1 worse at 0.36 (a banner 有象利路先生 read, but a bubble gets the junk label 'chinese'). Evidence to move it: ja-fix pairs near 0.4 plus a validation check. */
+const DUP_IOU = 0.4;
+/** A same-class box with at least this share of its area inside another is a duplicate (not for a seam pair). Nearest pass 0.8001 (es-116 p12, 0.01% above), nearest fail 0.8000 (es-112 p9, 0.00% below): THIN. Tuning (ja-fix, 55 pages): 11 pairs
+ * pass, 160 fail, 0 / 1 within 10% (nearest 0.937 on p88, 0.755 on p87: 5.7%). Validation (corpus) 115 / 16705 pairs, 4 / 3 within 10%. Mutation: 0.72 changes 2+ of 7 pages in band, 0.88 1+ of 5, no containment rule 36+ of 81 (truth 1 of 40;
+ * adds partial credit readings and junk 'chinese' labels on bubbles). Kept as it is. */
+const DUP_CONTAIN = 0.8;
+/** The same line found as both text classes (text_bubble and text_free) is one box when their IoU is above this. Nearest pass 0.707 (es-120 p2, 1.1% above), nearest fail 0.688 (es-115 p2, 1.7% below): THIN. Tuning (ja-fix): 1 pair passes (p1),
+ * 1 fails (0.245, p87). Validation (corpus) 2 / 6 within 10%. Mutation: 0.63 changes 3+ of 7 pages in band (crops only), 0.77 2+ of 2, no such rule 37+ of 62 (truth 0 of 40); 0.77 turns a real banner 女子高生... into nothing (2 worse examples).
+ * Kept as it is. */
+const TWIN_IOU = 0.7;
 async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<Det[]> {
-  const W = img.width, H = y1 - y0, step = Math.round(W * 0.75), th = Math.min(W, H), tops: number[] = [];
+  const W = img.width, H = y1 - y0, step = Math.round(W * 0.75), th = Math.min(W, H), tops: number[] = []; // not tuned: geometry, tiles start 0.75 of their size apart
   for (let top = 0; ; top += step) {
     const t = Math.min(top, Math.max(0, H - W));
     tops.push(t);
@@ -173,9 +220,9 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
   const raw: Det[] = [];
   await Promise.all(tops.map(async (t) => {
     const chw = new Float32Array(3 * 640 * 640);
-    for (let py = 0; py < 640; py++) {
+    for (let py = 0; py < 640; py++) { // not tuned: model contract, the detector takes 640 x 640 pixels
       const row = (y0 + t + Math.floor((py * th) / 640)) * W;
-      for (let px = 0; px < 640; px++) {
+      for (let px = 0; px < 640; px++) { // not tuned: model contract (as above)
         const i = (row + Math.floor((px * W) / 640)) * 4, o = py * 640 + px;
         chw[o] = img.data[i]! / 255; chw[640 * 640 + o] = img.data[i + 1]! / 255; chw[2 * 640 * 640 + o] = img.data[i + 2]! / 255;
       }
@@ -190,14 +237,14 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
   // horizontal, so the pair shares its x-extent; a duplicate that doesn't (a box spanning two joined lobes) is only
   // dropped, as before: unioned, it made the upper lobe's box cover both lobes.
   const seams = tops.flatMap((t) => [y0 + t, y0 + t + th]).filter((y) => y > y0 && y < y1);
-  const atSeam = (b: Box) => seams.some((s) => Math.abs(b.y1 - s) <= 4 || Math.abs(b.y2 - s) <= 4);
-  const clipPair = (a: Box, b: Box) => (atSeam(a) || atSeam(b)) && Math.abs(a.x1 - b.x1) + Math.abs(a.x2 - b.x2) <= 0.25 * Math.max(a.x2 - a.x1, b.x2 - b.x1);
+  const atSeam = (b: Box) => seams.some((s) => Math.abs(b.y1 - s) <= SEAM_TOL || Math.abs(b.y2 - s) <= SEAM_TOL);
+  const clipPair = (a: Box, b: Box) => (atSeam(a) || atSeam(b)) && Math.abs(a.x1 - b.x1) + Math.abs(a.x2 - b.x2) <= CLIP_PAIR * Math.max(a.x2 - a.x1, b.x2 - b.x1);
   const kept: Det[] = [];
-  for (const d of raw.filter((d) => d.score >= (d.cls === 0 ? 0.5 : 0.4)).sort((a, b) => b.score - a.score)) {
+  for (const d of raw.filter((d) => d.score >= (d.cls === 0 ? BUBBLE_FLOOR : TEXT_FLOOR)).sort((a, b) => b.score - a.score)) {
     // a seam-cut pair shares its x-extent and overlaps in y: two halves of one box, whatever share of each overlaps
-    const same = kept.find((k) => k.cls === d.cls && (iou(k.box, d.box) > 0.4 || (clipPair(k.box, d.box) ? overlap(k.box, d.box) > 0 : overlap(k.box, d.box) >= 0.8 * Math.min(area(k.box), area(d.box)))));
+    const same = kept.find((k) => k.cls === d.cls && (iou(k.box, d.box) > DUP_IOU || (clipPair(k.box, d.box) ? overlap(k.box, d.box) > 0 : overlap(k.box, d.box) >= DUP_CONTAIN * Math.min(area(k.box), area(d.box)))));
     if (same) { if (clipPair(same.box, d.box)) same.box = union(same.box, d.box); continue; }
-    if (d.cls !== 0 && kept.some((k) => k.cls !== 0 && iou(k.box, d.box) > 0.7)) continue; // same line as both text_bubble and text_free
+    if (d.cls !== 0 && kept.some((k) => k.cls !== 0 && iou(k.box, d.box) > TWIN_IOU)) continue; // same line as both text_bubble and text_free
     kept.push(d);
   }
   return kept;
@@ -226,10 +273,11 @@ const romajiOf = (src: string) => {
  * English that is only the Hepburn spelling of its own kana ("ルツ" → "Rutsu") is a drawn sound effect that was
  * romanized, not translated. Spellings made only of voiced-interjection letters (h a e i o u n m: Ha, Haa, Nn, Hehe)
  * are kept: those are real laughs and gasps.
+ * No length floor is needed: a spelling of one letter (a i u e o n) is always such a voiced letter, so it never passes the last test.
  */
 const romanized = (src: string, en: string) => {
   const flat = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "").replace(/(.)\1+/g, "$1"), r = flat(romajiOf(src) ?? "");
-  return r.length >= 2 && r === flat(en) && /[^haeionum]/.test(r);
+  return r === flat(en) && /[^haeionum]/.test(r);
 };
 /**
  * A source line cut off by a small ッ/っ (optionally followed by ! ? and a closing quote or bracket) ends in a dash, not an
@@ -237,27 +285,41 @@ const romanized = (src: string, en: string) => {
  * ellipsis, and sources whose ッ is followed by a heart (a gasp), are left alone, and so are lines made only of vocal
  * sounds (はぁッ, んっ, おおおっ): a breath or gasp is not a broken sentence, only a kanji or a non-vocal kana is words.
  */
-export const cutOffDash = (src: string, en: string) =>
+export const cutOffDash = (src: string, en: string) => // not tuned: \.{3,} is three dots, an ellipsis
   /[ッっ][!?！？]*[」』"”’）)\]]*$/u.test(src.trimEnd()) && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(src.replace(/[あいうえおぁぃぅぇぉアイウエオァィゥェォんンはひふへほハヒフヘホっッゃゅょャュョーｰ〜～]/gu, ""))
     ? en.replace(/\s*(?:…|‥|\.{3,})+(?=[!?！？]*\s*$)/u, "—") : en;
+/** `boxy` calls a bubble box a rectangular caption frame when all four corner squares are mostly the box's median luminance: a pixel counts when it is within `BOXY_LUMA` levels
+ * (of 255) of that median, a square when `BOXY_SHARE` of its pixels count. An ellipse covers at most π/4 of its box, so its corners are paper and score near 0. Passes at 0.9 and more of
+ * the poorest corner. Of 466 bubble boxes on 71 probed pages 39 pass and 427 fail, and the shares run on with no gap (…0.889 0.889 0.889 0.893 0.899 | 0.902 0.909 0.910 0.929…): nearest pass
+ * 0.9025 (0.3% above: ja-b2 p14), nearest fail 0.8994 (0.1% below: ja-fix p12): THIN on both sides and inside the ja-fix set, so 0.9 stays as inherited until ja-fix evidence and a
+ * validation check say otherwise. ±10% of the luma level (36, 44) flips 1 of the 466 (ja-b1 p3: the poorest corner is 0.96 at 40 levels, 0.03 at 36). Tuning (ja-fix, 171 boxes): 24 pass,
+ * 147 fail. Validation (295 boxes): 15 pass, 280 fail. Mutation: either number moves the sent text on 3 to 5 sweep pages and no suite page. Behaviour test: pipeline.test.ts "runs span rectangular
+ * caption boxes only…" fails at a luma of 300 and at a share of 2 or below 0. Inherited (8772888), no tuning page recorded. */
+const BOXY_LUMA = 40, BOXY_SHARE = 0.9;
 /**
  * A rectangular frame (a caption box) fills its detector box into the corners; an elliptical balloon leaves them to the
  * panel (an ellipse covers at most π/4 of its box), and a tilted frame leaves them too. True when all four corner
  * squares are mostly the box's median luminance.
  */
 const boxy = (px: Uint8Array | Uint8ClampedArray, W: number, b: Box) => {
+  // not tuned: geometry, corner squares of 10% of the short side (at least 2 px) set 6% in (at least 3 px), clear of the outline
   const { x1, y1, x2, y2 } = round(b), side = Math.min(x2 - x1, y2 - y1), s = Math.max(2, Math.round(0.1 * side)), gap = Math.max(3, Math.round(0.06 * side));
   const lum = (x: number, y: number) => { const i = (y * W + x) * 4; return (px[i]! + px[i + 1]! + px[i + 2]!) / 3; };
-  if (side < 12) return false;
+  if (side < 12) return false; // not tuned: guard, a box under 12 px has no corner squares to sample
   const inner: number[] = [];
   for (let y = y1 + gap; y < y2 - gap; y += 3) for (let x = x1 + gap; x < x2 - gap; x += 3) inner.push(lum(x, y));
   const bg = median(inner);
   return [[x1 + gap, y1 + gap], [x2 - gap - s, y1 + gap], [x1 + gap, y2 - gap - s], [x2 - gap - s, y2 - gap - s]].every(([cx, cy]) => {
     let near = 0;
-    for (let y = cy!; y < cy! + s; y++) for (let x = cx!; x < cx! + s; x++) near += +(Math.abs(lum(x, y) - bg) <= 40);
-    return near >= 0.9 * s * s;
+    for (let y = cy!; y < cy! + s; y++) for (let x = cx!; x < cx! + s; x++) near += +(Math.abs(lum(x, y) - bg) <= BOXY_LUMA);
+    return near >= BOXY_SHARE * s * s;
   });
 };
+/** A caption box of fewer letters than this (any script) never opens or joins a run: a fragment of one to three letters ("はあ", "No") is its own item, not the head of a sentence that goes on in
+ * the next box (`runsOf`). Passes at 4 or more. Of 92 caption parts on 39 probed pages 71 pass (nearest exactly 4 letters, 0%: ja-fix p3, kuaikan-853722 p1) and 21 fail (nearest 3 letters, 25% below: ja-fix p17,
+ * kuaikan-853722 p1). The cut-off sits between two integers, so a letter is 25% and there is no finer margin. Tuning (ja-fix, 34 parts): 28 pass, 6 fail. Validation (58): 43 and 15. Mutation: 3 or 5 letters, or
+ * none, changes no page (invisible on the suite); kept for its behaviour test (pipeline.test.ts "runs span rectangular caption boxes only…": fails at 0 and at 9 letters). Inherited (8772888). */
+const RUN_MIN_LETTERS = 4;
 /**
  * Runs: consecutive caption/narration boxes (rectangular frames or free text on a flat surface; never balloons, never
  * fragments under 4 letters) in reading order whose src does not end a sentence flow into the next one, so a sentence
@@ -267,12 +329,20 @@ const runsOf = (parts: Part[]) => {
   const run: Record<number, number> = {};
   let q: Part | undefined;
   for (const p of parts) {
-    if (!p.caption || (p.src.match(/\p{L}/gu) ?? []).length < 4) continue;
+    if (!p.caption || (p.src.match(/\p{L}/gu) ?? []).length < RUN_MIN_LETTERS) continue;
     if (q && q.free === p.free && !RUN_END.test(q.src)) run[p.id] = run[q.id] ??= q.id;
     q = p;
   }
   return run;
 };
+/** A new glossary name is believed when `NAME_BLOCKS` (2) separate source blocks write it; a key with a title or suffix round the name (女帝ヴェグナリア) may
+ * stand for its longest single-script run (the core) when that has `NAME_CORE_MIN` (3) characters. Over the 15 suite pages that reach the test: keys in 2 blocks
+ * pass (5, nearest exactly 2: ja-b1 p37), keys in 1 block fail (24, 50% below: ja-fix p8, zh-soshiki-2 p6) or in none (2); of the 12 cores that reach the
+ * length test 3 characters pass (4, nearest 0%: ja-fix p8, es-121 p1), 2 fail (33% below: zh-soshiki-2 p6) and 1. Integer counts: one block or one character is
+ * 50% or 33% of the cut-off, so there is no finer margin. Tuning (ja-fix, 2 pages): one core passes at 3 (p8), one fails at 1 (p16), three names are written
+ * once. Validation (13 pages): the same split. Mutation: invisible on the suite (1 or 3 blocks, 2 or 4 characters change no page); kept for pipeline.test.ts
+ * "glossary names need two separate source occurrences…", which fails at 1 block and at a core of 2. Inherited (b20a7c1: ja-fix p79 against p35). */
+const NAME_BLOCKS = 2, NAME_CORE_MIN = 3;
 /**
  * A new glossary name is believed only when it is written in two separate source blocks (this page's non-chat text plus
  * every earlier line kept in `previous`: HISTORY lines, though the model is sent only SENT_LINES). One garbled occurrence
@@ -284,9 +354,9 @@ const runsOf = (parts: Part[]) => {
 const attested = (key: string, previous: string[], parts: Part[]) => {
   const flat = (s: string) => s.toLowerCase().replace(/\s+/g, ""), k = flat(key);
   const blocks = [...previous, ...parts.filter((p) => p.kind !== "chat").map((p) => p.src)].map(flat);
-  const twice = (s: string) => blocks.filter((b) => b.includes(s)).length >= 2;
+  const twice = (s: string) => blocks.filter((b) => b.includes(s)).length >= NAME_BLOCKS;
   const core = k.match(/[\p{Script=Katakana}ー]+|\p{Script=Hiragana}+|\p{Script=Han}+|\p{Script=Hangul}+|[\p{Script=Latin}\p{N}]+/gu)?.reduce((a, b) => (b.length > a.length ? b : a), "");
-  return !!k && (twice(k) || (!!core && core.length >= 3 && twice(core)));
+  return !!k && (twice(k) || (!!core && core.length >= NAME_CORE_MIN && twice(core)));
 };
 
 async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = []): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
@@ -328,6 +398,33 @@ const chunksOf = (img: Img): Box[] => {
   return cuts.slice(0, -1).map((y1, k) => ({ x1: 0, y1, x2: img.width, y2: cuts[k + 1]! }));
 };
 
+/** The edge bands of `watermarks`: a text box starting left of 12% of the page width, or ending right of 88%, is at the edge. There a stamp needs three repeats instead of four and may be 0.4 W wide instead of
+ * 0.25 W (`WM_REPEAT`, `STAMP_W`), and its column is carved out of the ignore band (`CARVE_REACH`). Two numbers, 88% is not 100 - 12. Inherited, not tuned. Only strips decide it (`STRIP`); every ja-fix
+ * page is a book page, so no ja-fix evidence. On the 116 strip pages the nearest left pass starts at 0.1200 W (es-113 p16, 0.02% inside the cut-off), the nearest left fail at 0.1207 (es-120 p2, 0.6% outside); right: pass ends at
+ * 0.8804 W (es-112 p3, 0.04%), fail at 0.8800 (es-114 p15, under 0.01%): THIN, 298 / 128 left and 1798 / 1071 right boxes within 10%. Mutation: left 0.108 / 0.132 change 1+ page (1 sent text each), right 0.792 / 0.968 change
+ * 4+ / 19+ pages, no edge band changes 32+ of 386 / 29+ of 450 pages (junk crops of the vertical stamp column), truth 0 of 40; verdicts unclear. */
+const EDGE = { left: 0.12, right: 0.88 };
+/** The widest a stamp may be, as a share of the page width: 0.4 at the edge, 0.25 elsewhere (`stampShape`; a wider box is dialogue or a banner, not a repeated stamp). Strips only. Edge: nearest pass 0.3996 (es-120 p3,
+ * 0.1% below the cut-off), nearest fail 0.4010 (es-114 p16, 0.2% above); inner: nearest pass 0.2496 (es-112 p9, 0.2%), nearest fail 0.2521 (es-113 p15, 0.8%): THIN, 200 / 140 edge and 128 / 76 inner boxes within 10% on 116
+ * strips. No ja-fix evidence (no strip). Mutation: edge 0.36 and 0.44 each change 1 page, no width limit changes 33+ of 519 pages (the vertical TEMPLESCANESP.NET stamp read as junk 'a' / '•': 2 worse examples), truth 0 of
+ * 40; inner 0.225 changes 1 page, 0.275 none, no limit 5+ of 468. */
+const STAMP_W = { edge: 0.4, inner: 0.25 };
+/** Boxes of one signature (`sig`: position and height on a coarse grid) that make a stamp on a strip: three at the edge, four mid-page (to avoid mistaking similarly sized dialogue for credits), one for a tall line hugging the
+ * edge (`STAMP_TALL`; the box counts itself, so that test cannot fail: a tall edge line needs no repeat). Strips only, no ja-fix evidence. Edge: nearest pass 3 repeats (ko-strip-116 p4, at the cut-off: 21 boxes pass, 9 of them at
+ * exactly 3), nearest fail 2 (es-118 p3, 33% below). Mid-page: no box on any of 61 strips reaches 4, the highest is 2 (es-112 p23, 50% below): never in band, kept because only this count drops a stamp repeated down the middle of a strip
+ * (synthetic test "on a strip a narrow edge stamp needs three repeats, a mid-page one four"). Mutation: edge 2 changes 4+ of 9 pages in band (6 worse examples: real captions lost), 4 changes 1+ of 2; tall 2 changes 19+ of 56 pages
+ * (vertical stamp crops read as junk 'a' '•' 'e'), no tall rule 26+ of 59 (truth 0 of 40 each). */
+const WM_REPEAT = { edge: 3, inner: 4, tall: 1 };
+/** An edge box taller than this many widths is a tall vertical line, a stamp on its own (`WM_REPEAT.tall`): webtoon dialogue is horizontal. Nearest pass 3.047 widths (es-114 p12, 1.6% above the cut-off), nearest fail 2.511
+ * (es-114 p9, 16% below). Strips only: 507 boxes pass, 795 fail over 115 strips, 9 within 10% (all pass side: THIN there). No ja-fix evidence (no strip). Mutation: 2 changes 4+ of 5 pages in band (drops junk readings on non-Latin art,
+ * once prepends 'latin' to a correct bubble: 3 neutral, 1 worse), 4 changes 4+ of 5 (crops only), no tall rule 24+ of 59 (truth 0 of 40 each). */
+const STAMP_TALL = 3;
+/** The carve of a stamp column: a text row is cut out of it (its rows stay un-ignored) when its own detected box enters the column and is wider than the column by more than this many px: wide text can cross the column,
+ * a stamp cut by a chunk edge stays inside it. Nearest fail 19.7 px wider (es-114 p8, 1.6% below the cut-off), nearest pass 26.3 (es-114 p9, 32% above; the mutation pass saw 20.4 on es-116 p4, 2.0%: THIN; a whole-page probe does not reproduce it).
+ * No ja-fix evidence (no strip), 111 pass / 30 fail over 25 probed strips. Mutation: 18 and 22 change no page, no carve changes 1 of 61 (a sent text). */
+const CARVE_REACH = 20;
+// not tuned: geometry, the column is the stamps' box widened by 4 px each side and a carved row is spared 8 px above and below
+const CARVE_PAD = 4, CARVE_ROW = 8;
 /**
  * Repeated narrow text is a watermark. A tall vertical line hugging the page edge is one on its own (webtoon
  * dialogue is horizontal; left/right stamps differ in size, so they never matched); other edge stamps need three
@@ -337,28 +434,25 @@ const chunksOf = (img: Img): Box[] => {
  * opens a gap. `ignore`: the boxes growth and erasing skip; `texts`: every non-stamp text box of the page.
  */
 export function watermarks(dets: Det[], W: number, H: number) {
-  const sig = (b: Box) => `${Math.round((b.x1 / W) * 20)},${Math.round((b.x2 / W) * 20)},${Math.round(((b.y2 - b.y1) / W) * 5)}`;
-  // Inherited 12%, not tuned. Stamps found on the sweep's 7 strips sit 2-5% from an edge (nearest pass 5%, korean-116 p4); the nearest narrow
-  // lettering box that stayed lettering starts at 10-11% (korean-116 p3/p4) and the next 13-14% (p4): within 10-15% of the cut-off on both sides
-  // (what the band moves is the count a repeat needs, 3 against 4, and the width a stamp may have, 0.4 W against 0.25 W): flagged for phase 7.
-  const atEdge = (b: Box) => b.x1 < W * 0.12 || b.x2 > W * 0.88;
-  const stampShape = (b: Box) => b.x2 - b.x1 < W * (atEdge(b) ? 0.4 : 0.25);
+  const sig = (b: Box) => `${Math.round((b.x1 / W) * 20)},${Math.round((b.x2 / W) * 20)},${Math.round(((b.y2 - b.y1) / W) * 5)}`; // not tuned: signature grid, 1/20 of the width across and 1/5 of the width high
+  const atEdge = (b: Box) => b.x1 < W * EDGE.left || b.x2 > W * EDGE.right;
+  const stampShape = (b: Box) => b.x2 - b.x1 < W * (atEdge(b) ? STAMP_W.edge : STAMP_W.inner);
   const sigCount: Record<string, number> = {};
   for (const d of dets) if (d.cls !== 0 && stampShape(d.box)) sigCount[sig(d.box)] = (sigCount[sig(d.box)] ?? 0) + 1;
   const isWatermark = (d: Det) =>
-    H > STRIP * W && d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (!atEdge(d.box) ? 4 : d.box.y2 - d.box.y1 > 3 * (d.box.x2 - d.box.x1) ? 1 : 3);
+    H > STRIP * W && d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (!atEdge(d.box) ? WM_REPEAT.inner : d.box.y2 - d.box.y1 > STAMP_TALL * (d.box.x2 - d.box.x1) ? WM_REPEAT.tall : WM_REPEAT.edge);
   const wm = dets.filter(isWatermark).map((d) => d.box);
   const ignore: Box[] = wm.map(round);
   const texts = dets.filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
-  for (const side of [wm.filter((b) => b.x1 < W * 0.12), wm.filter((b) => b.x2 > W * 0.88)]) {
+  for (const side of [wm.filter((b) => b.x1 < W * EDGE.left), wm.filter((b) => b.x2 > W * EDGE.right)]) {
     if (!side.length) continue;
-    const x1 = Math.max(0, Math.round(Math.min(...side.map((b) => b.x1)) - 4)), x2 = Math.min(W, Math.round(Math.max(...side.map((b) => b.x2)) + 4));
+    const x1 = Math.max(0, Math.round(Math.min(...side.map((b) => b.x1)) - CARVE_PAD)), x2 = Math.min(W, Math.round(Math.max(...side.map((b) => b.x2)) + CARVE_PAD));
     let y1 = 0;
     // carve only rows of wide text whose own detected box enters the column; nearby text leaves the stamps alone
-    const reach = texts.filter((t) => t.x2 - t.x1 > x2 - x1 + 20 && t.x1 < x2 && t.x2 > x1);
+    const reach = texts.filter((t) => t.x2 - t.x1 > x2 - x1 + CARVE_REACH && t.x1 < x2 && t.x2 > x1);
     for (const t of reach.sort((a, b) => a.y1 - b.y1)) {
-      if (t.y1 - 8 > y1) ignore.push({ x1, y1, x2, y2: Math.round(t.y1 - 8) });
-      y1 = Math.max(y1, Math.round(t.y2 + 8));
+      if (t.y1 - CARVE_ROW > y1) ignore.push({ x1, y1, x2, y2: Math.round(t.y1 - CARVE_ROW) });
+      y1 = Math.max(y1, Math.round(t.y2 + CARVE_ROW));
     }
     if (y1 < H) ignore.push({ x1, y1, x2, y2: H });
   }
@@ -369,61 +463,111 @@ const inside = (t: Box, b: Box) => { const [x, y] = centre(t); return x > b.x1 &
 // Joined lobes' boxes overlap: pick the bubble covering the largest share of `t` (ties: smaller bubble)
 const bubbleOf = (t: Box, bs: Det[]) =>
   bs.filter((b) => inside(t, b.box)).sort((a, b) => overlap(t, b.box) / area(t) - overlap(t, a.box) / area(t) || area(a.box) - area(b.box))[0];
+/** The share of a detected bubble's size cut from every side before the bubble is read whole, so the drawn outline is not read as a glyph: an empty bubble (`regionsOf`) and the re-read of a short reading (`readPage`, twice). One value, three
+ * sites. A size, not a pass/fail, so there is no nearest pass or fail. Inherited, not tuned. Mutation: 0.09 changes crops on 147+ of 259 pages in band (3 worse examples: outline or junk read, 3 neutral, the 2 on ja-fix neutral), 0.11 the same
+ * pages (truth 0 of 40 each), no inset 147+ (truth 1 of 40). Test: rules-detect.test.ts "a bubble the detector found with no lettering box in it is read over its middle 80%". */
+const BUBBLE_INSET = 0.1;
 /** A chunk's text boxes in reading order, plus a detected bubble with no text box in it read whole (inset past its outline): the detector
  * missed the lettering of short shouts in jagged bubbles ("¡KYAAT...!"), which then stayed untranslated. */
 const regionsOf = (ds: Det[], isWatermark: (d: Det) => boolean) => {
   const texts = ds.filter((d) => d.cls !== 0 && !isWatermark(d)), bubbles = ds.filter((d) => d.cls === 0);
-  const empty = bubbles.filter((d) => !texts.some((t) => bubbleOf(t.box, bubbles) === d)).map((d): Det => ({ box: inset(d.box, 0.1), cls: 1, score: d.score }));
+  const empty = bubbles.filter((d) => !texts.some((t) => bubbleOf(t.box, bubbles) === d)).map((d): Det => ({ box: inset(d.box, BUBBLE_INSET), cls: 1, score: d.score }));
   return [...texts, ...empty].sort((a, b) => a.box.y1 - b.box.y1 || a.box.x1 - b.box.x1);
 };
 
+/** The OCR crop's margin: `CROP_MARGIN` of the box's short side, at least `CROP_PAD_MIN` px. The detector's box can stop a few px short of the lettering and OCR takes ink touching the crop's edge for outline (a fixed 6 px read two clean
+ * vertical bubbles as 2-3 stray glyphs). Sizes, not pass/fail, so no nearest pass or fail (crops folder: before / after examples). Mutation: 0.135 changes the crops of 224+ of 577 pages (6 examples: 3 better, 2 neutral, 1 worse, none on ja-fix;
+ * truth 7 of 40 pages), 0.165 the same pages (truth 8 of 40), a fixed 6 px margin is significantly worse on the truth gate (truth 9 of 40, CER +0.2 [0.1, 0.5]); a floor of 5 or 7 px changes 46+ / 70+ pages (5 examples: 1 better, 2 neutral,
+ * 2 worse; truth 1 of 40), none 46+. Tuning (ja-fix): none recorded; inherited from the first reader. Test: detection.test.ts "OCR crops carry a margin proportional to the box's short side". */
+const CROP_MARGIN = 0.15, CROP_PAD_MIN = 6;
 /** The pixels of `b` plus a margin, for OCR, and the margin's origin. The detector's box can stop a few px short of the lettering, and the
  * OCR takes ink touching the crop's edge for outline: the margin is 15% of the box's short side (a fixed 6 px read two clean vertical
  * bubbles as 2-3 stray glyphs). */
 const crop = (img: Img, b: Box): [Img, number, number] => {
-  const W = img.width, H = img.height, pad = Math.max(6, Math.round(0.15 * Math.min(b.x2 - b.x1, b.y2 - b.y1)));
+  const W = img.width, H = img.height, pad = Math.max(CROP_PAD_MIN, Math.round(CROP_MARGIN * Math.min(b.x2 - b.x1, b.y2 - b.y1)));
   const x1 = Math.max(0, Math.round(b.x1) - pad), y1 = Math.max(0, Math.round(b.y1) - pad);
   const x2 = Math.min(W, Math.round(b.x2) + pad), y2 = Math.min(H, Math.round(b.y2) + pad), w = x2 - x1, h = y2 - y1;
   const data = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) data.set(img.data.subarray(((y1 + y) * W + x1) * 4, ((y1 + y) * W + x2) * 4), y * w * 4);
   return [{ data, width: w, height: h }, x1, y1];
 };
+/** `lineStrips` cuts a box only when it is at least this many times wider than tall (a tall narrow box is vertical columns, which the recognizer reads). Nearest pass 2.000 (kuaikan-853722 p7, a 76 x 38 box: at the cut-off), nearest fail 1.968
+ * (kuaikan p2, 1.6% below): THIN, both Chinese validation pages (1 / 2 boxes within 10%). Tuning (ja-fix): 30 boxes pass, 1094 fail, none within 10% (nearest pass 2.23 on p21, nearest fail 1.64 on p26). Mutation: 1 changes 22+ of 89 pages in band (6 worse
+ * examples: electric 電撃 and さっ / てっ crops lose or garble correct readings), 3 changes 11+ of 37 (truth 2 of 40), no ratio test 156+ of 418 (truth 5 of 40, CER +5.9 [0.9, 13.0]: significantly worse). */
+const LINES_WIDE = 2;
+/** A pixel is ink when its grey differs from the box's median grey by more than this. Pixel values are continuous, so many lie on both sides: on the 6 ja-fix pages with wide CJK boxes 16600 ink / 20566 non-ink pixels lie within 10% of it, on the
+ * validation pages 792082 / 193538 (THIN per pixel; the rows decide by `LINE_INK_PX` pixels). Mutation: 90 changes 6+ of 77 pages in band (4 examples: 1 better, 2 neutral, 1 worse; the worse and one neutral on ja-fix), 110 changes 3+ of 77 (2 worse; 一般
+ * becomes ー般 and a 戦乙女 title degrades), no ink test 15+ of 77 (truth 1 of 40; truth 0 of 40 at 90). Not moved. */
+const LINE_INK = 100;
+/** A row is part of a line when at least this many of its pixels are ink (`LINE_INK`); fewer ends the line. Whole numbers: rows of exactly 3 ink pixels (nearest pass, kuaikan p5 and ja-fix p44: at the cut-off) and of 2 (nearest fail, 33% below) both occur in
+ * the wide CJK boxes (ja-fix 4130 rows pass / 4036 fail, 20 / 16 at 3 or 2 within 10%; validation 28497 / 27994, 240 / 183). Mutation: 2 changes 10+ of 43 pages in band (6 examples: 2 better, 3 neutral, 1 worse: a dropped 人 returns, a trailing dot of
+ * 'EXPRIMIAN...' is lost), 4 changes 3+ of 40 (truth 0 of 40), no ink floor 15+ of 78 (truth 2 of 40). */
+const LINE_INK_PX = 3;
+/** A line is at least this many rows tall: shorter runs of ink are specks, not lines. Nearest pass 8 rows (kuaikan p7, at the cut-off), nearest fail 7 (b2 p10, kuaikan p5: 12.5% below): THIN. ja-fix: 91 runs pass, 3 fail (nearest pass 23 rows, fail 1 row: no
+ * run near 8). Mutation: 7 and 9 change no page in band (0 of 4, 0 of 3), no height floor 3+ of 30 (6 examples: 4 better, 1 neutral, 1 worse: a Chinese bubble scrambled; truth 1 of 40). */
+const LINE_MIN_H = 8;
+/** The lines of one box are alike when none is shorter than `min` or taller than `max` times their median height; otherwise the box is not lines at all (a title beside a paragraph, a stamp over art). min: nearest pass 0.532 (b2 p12, 6.5% above
+ * the cut-off), nearest fail 0.197 (kuaikan p5, 61% below); ja-fix: 80 lines pass, none fail, nearest 0.81 (p88). max: nearest pass 1.72 (ja-fix p88, 14% below), no line on any page is above 2: the fail side never occurs (synthetic test "the lines of
+ * one box are alike when none is under half or over twice the median height"). Mutation: min 0.55 changes 1 of 1 page in band (2 sent texts, 2 neutral examples), no min test 3+ of 4 (truth 1 of 40; invents '17mm 0000' on window art, drops a junk '5');
+ * max 1 changes 5+ of 29 (4 better, 1 neutral, 1 worse: longer merged crops read full multi-line bubbles, one Japanese line no longer read; 1 better and 1 worse on ja-fix), max 3 none. */
+const LINE_ALIKE = { min: 0.5, max: 2 };
 /** A wide box of CJK text is horizontal lines (an afterword, a caption), but the recognizer reads a block of tight
  * lines as stacked vertical columns and returns garbage for it. Its lines are cut at the blank rows between them and
  * each read alone. Returns nothing unless the box holds ≥2 lines of alike height. */
 export const lineStrips = (img: Img, d: Det): Det[] => {
   const W = img.width, H = img.height, x1 = Math.max(0, Math.round(d.box.x1)), y1 = Math.max(0, Math.round(d.box.y1)), x2 = Math.min(W, Math.round(d.box.x2)), y2 = Math.min(H, Math.round(d.box.y2));
-  if (x2 - x1 < 2 * (y2 - y1)) return [];
+  if (x2 - x1 < LINES_WIDE * (y2 - y1)) return [];
   const grey = (x: number, y: number) => { const i = (y * W + x) * 4; return (img.data[i]! + img.data[i + 1]! + img.data[i + 2]!) / 3; };
   const sample: number[] = [];
-  for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) sample.push(grey(x, y));
+  for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) sample.push(grey(x, y)); // not tuned: geometry, the median grey is taken on every second pixel
   const bg = median(sample), runs: [number, number][] = [];
   let start = -1;
   for (let y = y1; y <= y2; y++) {
     let ink = 0;
-    if (y < y2) for (let x = x1; x < x2; x++) if (Math.abs(grey(x, y) - bg) > 100) ink++;
-    if (ink >= 3 && start < 0) start = y;
-    else if (ink < 3 && start >= 0) { if (y - start >= 8) runs.push([start, y]); start = -1; }
+    if (y < y2) for (let x = x1; x < x2; x++) if (Math.abs(grey(x, y) - bg) > LINE_INK) ink++;
+    if (ink >= LINE_INK_PX && start < 0) start = y;
+    else if (ink < LINE_INK_PX && start >= 0) { if (y - start >= LINE_MIN_H) runs.push([start, y]); start = -1; }
   }
   const med = median(runs.map(([a, b]) => b - a));
-  return runs.length >= 2 && runs.every(([a, b]) => b - a >= 0.5 * med && b - a <= 2 * med) ? runs.map(([a, b]): Det => ({ box: { x1, y1: a, x2, y2: b }, cls: d.cls, score: d.score })) : [];
+  // not tuned: `runs.length >= 2` is the definition of "lines" (one run is the whole box, there is nothing to cut); with the box holding one line the cut is the box trimmed to its ink rows, which only moved crops (L409.lines -1: 2 worse examples)
+  return runs.length >= 2 && runs.every(([a, b]) => b - a >= LINE_ALIKE.min * med && b - a <= LINE_ALIKE.max * med) ? runs.map(([a, b]): Det => ({ box: { x1, y1: a, x2, y2: b }, cls: d.cls, score: d.score })) : [];
 };
 
 const letters = (s: string) => (s.match(/\p{L}/gu) ?? []).length;
 const hangul = (s: string) => (s.match(/\p{Script=Hangul}/gu) ?? []).length;
-const latinLooking = (s: string, min: number) => letters(s) >= min && hangul(s) < letters(s) * 0.3;
-// a reading that is fragments ("V / É -ESP E" for "¡E-ESPERA...!": the box covered half the lettering); Korean words are too short for it
-const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.match(/\p{L}{3,}/gu) ?? []).join("").length <= l * 0.6; };
+/** A reading is Latin when fewer than this share of its letters are Hangul. Asked only when no language was voted (every probe read nothing) and the page was read as Korean first: a Latin page then reads as at most a few stray Hangul glyphs. Five
+ * pages reach it, none within 10%: nearest pass share 0.015 (es-114 p13, 95% below the cut-off), nearest fail 0.5 (ja-fix p29, 67% above), also fail 1.0 (ja-b1 p4: a lone 공). ja-fix: 3 pages (1 Latin, 2 Korean-looking, nearest fail p29), validation 2.
+ * Mutation: no Hangul test (every reading Latin) changes 1 of 2 pages in band (a stray 들 invented on a Japanese sound effect, worse; a junk 'd' removed, better: both on ja-fix), 0.27 / 0.33 no page. Never in band: synthetic test "with no language
+ * voted a reading whose letters are under 30% Hangul is read as Latin". No letter at all is not Latin: 0 < 0 * 0.3 is false. */
+const HANGUL_SHARE = 0.3;
+const latinLooking = (s: string) => hangul(s) < letters(s) * HANGUL_SHARE;
+/** A reading is fragments when its words of three or more letters hold at most this share of its letters ("V / É -ESP E" for "¡E-ESPERA...!": the box covered half the lettering); Korean words are too short for it, so only Latin pages ask. Nearest pass 0.600
+ * (ja-b1 p95, at the cut-off), nearest fail 0.615 (es-121 p2, 2.6% above; es-114 p9 0.625, 4.2%): THIN, validation only (ja-fix: 3 readings pass, 6 fail, nearest fail 0.90 on p1). Validation (corpus): 12 / 13 within 10%. Mutation: 0.54 changes 5+ of 10 pages in
+ * band (a worse example: clear bubble text no longer read), 0.66 6+ of 22 (crops only), no test 19+ of 34 (3 worse examples: HIJO DE PERRA, MMM, YA BASTA lost; truth 0 of 40 each). */
+const FRAGMENT_SHARE = 0.6;
+// not tuned: guard, `l > 0`: an empty reading is not fragments (it has its own re-read below)
+const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.match(/\p{L}{3,}/gu) ?? []).join("").length <= l * FRAGMENT_SHARE; };
+/** With the series language known, a probe votes only with this many letters of its own: one or two stray glyphs read off art ("한\n안" off a Spanish page's artwork) are too weak a reading to overrule it. Reached on 8 suite pages (series known): all 32
+ * probes pass, the nearest at exactly 3 letters (ko-strip-116 p2 in the suite's windows, at the cut-off; 4 letters in a whole-page probe), none fails, so the fail side is never in band; no ja-fix page has a series (so no ja-fix evidence). Mutation: 2 and 4 change no page. Kept, not deleted:
+ * without it a two-glyph probe overrules the series (synthetic test "with the series language known a probe votes only with three letters of its own"). */
+const VOTE_LETTERS = 3;
 /** The page language: each probe (the language its region's text reads as, then that text) votes with its region's area. With the series
  * language known, one or two stray glyphs read off art ("한\n안" from a Spanish page's artwork) are too weak a reading to overrule it.
  * Nothing readable: the series language, else undefined. */
 export const languageVote = (probes: string[][], areas: number[], series?: Lang): Lang | undefined => {
   const votes: Partial<Record<Lang, number>> = {};
-  for (const [i, [l, ...text]] of probes.entries()) if (LANGS.includes(l!) && (!series || letters(text.join("")) >= 3)) votes[l as Lang] = (votes[l as Lang] ?? 0) + areas[i]!;
+  for (const [i, [l, ...text]] of probes.entries()) if (LANGS.includes(l!) && (!series || letters(text.join("")) >= VOTE_LETTERS)) votes[l as Lang] = (votes[l as Lang] ?? 0) + areas[i]!;
   return (Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? series) as Lang | undefined;
 };
 const key = (b: Box) => `${b.x1},${b.y1},${b.x2},${b.y2}`;
 
+/** How many of the largest regions (by box area) are asked which language their text is; they vote with their area (`languageVote`). A count, not a measurement of a page: no nearest pass or fail. Mutation: 2 changes 210+ of 619 pages (5 neutral
+ * examples), 4 changes 201+ (truth 0 of 40 each). Not tuned. Test: "only the three largest regions probe the page language". */
+const PROBES = 3;
+/** On a page that is not Latin, a reading of this many letters or fewer inside a bubble is read again over the bubble (`BUBBLE_INSET`: a lone "아" for a longer "…아니"); the re-read is kept only if it has more letters. Letters are whole numbers, so the margin is a
+ * step: nearest pass 2 (ja-b1 p103, ja-fix p32: at the cut-off), nearest fail 3 (50% above). Tuning (ja-fix): 78 readings pass, 529 fail, 40 of the passes at 2; validation (corpus): 259 / 1709, 121 within 10%. Mutation: 1 changes 76+ of 174 pages in band (5 worse examples:
+ * correct crops dropped), 3 changes 45+ of 211, none 123+ of 218 (truth 0 of 40 at ±1, 1 of 40 with none). The keep test (`letters(alt) > letters(read)`) compares two measured counts; one more letter was the only test tried (10% mutant: 3 unclear examples, 2 on ja-fix). */
+const SHORT_READING = 2;
 /**
  * OCR needs no story context, so every region is read now, in parallel (the background runs it in its worker pool); translation stays
  * in order. Language: the three largest regions are each asked which language their text is ("auto": all three recognizers read the crop
@@ -453,18 +597,18 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   // a big region whose own language is the page's was read by its probe: it isn't read again (one split into lines is)
   const probed = new Map<Det, string>();
   const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => (cjk(lang) && lineStrips(img, d).length ? undefined : probed.get(d)) ?? ocr(d, lang)))));
-  const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, 3);
+  const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, PROBES);
   const probes = (await Promise.all(big.map((d) => ocr(d, "auto")))).map((v) => v.split("\n"));
   let lang = languageVote(probes, big.map((d) => area(d.box)), env.lang);
   for (const [i, [l, ...text]] of probes.entries()) if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
   let read = await readAll(lang ?? "korean");
-  if (!lang && latinLooking(read.flat().join(""), 1)) { lang = "latin"; read = await readAll("latin"); }
+  if (!lang && latinLooking(read.flat().join(""))) { lang = "latin"; read = await readAll("latin"); }
   const final: Lang = lang ?? "korean";
   await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
     const b = bubbleOf(d.box, dets[k]!.filter((x) => x.cls === 0)), s = read[k]![i]!;
-    if (b && (final === "latin" ? fragmented(s) : letters(s) <= 2)) {
-      const alt = await ocr({ box: inset(b.box, 0.1), cls: 1, score: d.score }, final);
-      if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box, 0.1) }; }
+    if (b && (final === "latin" ? fragmented(s) : letters(s) <= SHORT_READING)) {
+      const alt = await ocr({ box: inset(b.box, BUBBLE_INSET), cls: 1, score: d.score }, final);
+      if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box, BUBBLE_INSET) }; }
     }
     // Still nothing in the page's language: the lettering may be another one (signs, borrowed words, a bubble in a
     // second language), which a page-language vote must not discard. Only an identified different language counts.
@@ -482,34 +626,56 @@ const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
   return { root, join: (i: number, j: number) => { parent[root(j)] = root(i); } };
 };
+/** `aligned`: two columns side by side may be one sentence cut in two. `ALIGN_SPAN`: the shorter column's height is covered by the other more than this share; `ALIGN_GAP`: the space between
+ * them is under this many widths of the narrower one (an overlap is negative); both must hold. 74 probed pairs on 36 pages that stand close: 26 pass the span test, 48 fail, nearest pass 0.804
+ * (0.5% above: ja-b1 p62) and nearest fail 0.796 (0.5% below: ja-b1 p137, ja-fix p17): THIN on both sides and in ja-fix (nearest ja-fix pass 18.9% above: p16). Of the 27 pairs that span alike 26 pass the
+ * gap test (nearest 0.926 widths, 7.4% below: ja-b2 p16) and 1 fails (1.163, 16.3% above, the same page): THIN on the pass side. Neither moves without ja-fix evidence and a validation
+ * check. Mutation: span ±10% regroups the sent lines on 2 of 30 / 2 of 36 sweep pages (no crops, by eye neutral); gap -10% changes 0 of 5. Behaviour test: rules-group.test.ts "columns that span alike
+ * and stand close are one part; staggered or distant ones are two" fails at a span of 0.5 and 0.95 and at a gap of 0.5 and 4. Inherited (406b4ec). */
+const ALIGN_SPAN = 0.8, ALIGN_GAP = 1;
 // Two columns side by side that span ≥80% alike may be one sentence cut in two: one part. (Staggered or stacked columns
 // are separate utterances of the balloon.)
 const aligned = (a: Box, b: Box) => {
   const gx = Math.max(a.x1, b.x1) - Math.min(a.x2, b.x2), gy = Math.max(a.y1, b.y1) - Math.min(a.y2, b.y2);
-  return gy < -0.8 * Math.min(a.y2 - a.y1, b.y2 - b.y1) && gx < Math.min(a.x2 - a.x1, b.x2 - b.x1);
+  return gy < -ALIGN_SPAN * Math.min(a.y2 - a.y1, b.y2 - b.y1) && gx < ALIGN_GAP * Math.min(a.x2 - a.x1, b.x2 - b.x1);
 };
+/** `framed`: a straight dark line down the gap between the lettering of two overlapping caption boxes is the side of a frame, and the boxes stay two. A pixel is dark when its three channels sum
+ * under `FRAME_INK` (mean 110); the line is a column run of dark pixels at least `FRAME_RUN` px (the floor) and `FRAME_RUN_SHARE` of the shorter lettering's height long: for lettering of 120 px or more the
+ * share governs (69 of the 96 probed pairs), under it the floor (27). Passes (framed) at a run of 1.0 times that need. Of 96 pairs on 46 pages 39 are framed (runs of 32 px and up, median 86) and 57
+ * are not (glyph strokes and steps, up to 65 px, each under its need): nearest pass 1.052 times (5.2% above: ja-fix p59; zh-soshiki-2 p11 1.076), nearest fail 0.9995 (0.1% below: ja-b1 p52; ja-fix p23
+ * 0.903): THIN. ±10% of the ink level (297, 363) flips 2 of the 96 (ja-b1 p116 1.10 → 0.97, zh-soshiki-2 p11 1.16 → 0.85). Tuning (ja-fix, 38 pairs): 12 framed, 26 not. Validation (58): 27 and 31.
+ * Mutation: the ink level ±10% regroups the sent lines on 5 to 6 sweep pages, the run ±10% on 1, removing the test on 12 and 9 (no crops; suite: only the removal changes 1 of 31 pages). Behaviour tests: rules-group.test.ts "a dark straight line
+ * down the gap keeps two caption boxes apart…" (fails at an ink of 250 and 400, a floor of 20 and 40, a share of 0 and 0.4) and detection.test.ts "a frame side between two overlapping bubbles keeps them
+ * separate". Inherited (8772888; its note: a frame side is 51 px, a glyph stroke up to 14). */
+const FRAME_INK = 330, FRAME_RUN = 30, FRAME_RUN_SHARE = 0.25;
 // A straight dark line (the side of a frame: much longer than a glyph stroke) runs down the gap between the lettering of two
 // overlapping rectangular caption boxes: each keeps its own side, however the paper connects round the line's ends.
 const framed = (img: Img, a: Box, b: Box) => {
   const W = img.width, H = img.height, y1 = Math.max(0, Math.round(Math.min(a.y1, b.y1))), y2 = Math.min(H, Math.round(Math.max(a.y2, b.y2))), minH = Math.min(a.y2 - a.y1, b.y2 - b.y1);
+  // not tuned: search margins, 8 px of columns round the gap between the lettering
   const bx1 = Math.round(Math.min(a.x2, b.x2)) - 8, bx2 = Math.round(Math.max(a.x1, b.x1)) + 8;
   for (let x = Math.max(0, Math.min(bx1, bx2)); x <= Math.min(W - 1, Math.max(bx1, bx2)); x++) {
     let run = 0;
-    for (let y = Math.max(0, y1 - 30); y < Math.min(H, y2 + 30); y++) { // a frame's step sticks out past the lettering
+    for (let y = Math.max(0, y1 - 30); y < Math.min(H, y2 + 30); y++) { // not tuned: margin, a frame's step sticks out past the lettering
       const o = (y * W + x) * 4;
-      run = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < 330 ? run + 1 : 0;
-      if (run >= Math.max(30, 0.25 * minH)) return true;
+      run = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < FRAME_INK ? run + 1 : 0;
+      if (run >= Math.max(FRAME_RUN, FRAME_RUN_SHARE * minH)) return true;
     }
   }
   return false;
 };
+/** `sharePaper`: a pixel is ink (outline, grown into a wall) when its three channels sum under this (mean 200); lighter is paper. A light-grey fuzz line counts as an outline, a pale tint as paper. Of the 90 paper
+ * tests on the 45 probed pages 1 changes its answer at ±10% (540, 660): ja-b1 p52, a pair whose paper needs a wall of 3 to join, which joins at 540: THIN on the fail side, with no further evidence. Pixels at
+ * exactly the cut-off are no margin (0.1% of those compared). Tuning (ja-fix, 39 tests): 0 flips; validation (51): 1. Mutation: ±10% and removing it change the sent text on 4 sweep pages (no crops); removing it also changes 1 of 28 suite
+ * pages. Behaviour test: rules-group.test.ts "the paper test counts mid-grey lines as outlines and pale ones as paper" (fails at 300 and 750). Inherited (8772888). */
+const PAPER_INK = 600;
 /** The paper round the lettering `a` and `b` is one connected area. Ink grown by `wall` px stands for the outlines (also the light-grey fuzz
  * of a thought cloud): a hole in a printed line or two outlines touching must not join balloons. */
 export const sharePaper = (img: Img, a: Box, b: Box, wall: number) => {
   const u = union(a, b), x1 = Math.max(0, Math.round(u.x1)), y1 = Math.max(0, Math.round(u.y1)), w = Math.min(img.width, Math.round(u.x2)) - x1, h = Math.min(img.height, Math.round(u.y2)) - y1;
-  if (w * h > 600_000) return false;
+  if (w * h > 600_000) return false; // not tuned: allocation/time bound on the union box (about 775 px a side)
   const ink: Mask = { x: x1, y: y1, w, h, m: new Uint8Array(w * h) };
-  for (let p = 0; p < w * h; p++) { const o = ((y1 + Math.floor(p / w)) * img.width + x1 + (p % w)) * 4; ink.m[p] = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < 600 ? 1 : 0; }
+  for (let p = 0; p < w * h; p++) { const o = ((y1 + Math.floor(p / w)) * img.width + x1 + (p % w)) * 4; ink.m[p] = img.data[o]! + img.data[o + 1]! + img.data[o + 2]! < PAPER_INK ? 1 : 0; }
   const { label } = components(dilate(ink, wall).m.map((v) => 1 - v), w, h, 1, true);
   // the paper component covering most of each text box
   const main = (t: Box) => {
@@ -551,20 +717,42 @@ function balloonSets(img: Img, bubbles: Det[], regions: Det[], read: string[]) {
 // Vertical lettering is manga: bands of boxes with overlapping heights (a row of panels or bubbles) read top to
 // bottom, each band right to left. Sorting every tall box by x alone put the bubbles of a page's lower rows ahead
 // of its upper ones. Everything else reads top to bottom, left to right.
-const tall = (b: Box) => b.y2 - b.y1 >= 1.6 * (b.x2 - b.x1);
+/** A box is a vertical column when it is at least this many times as high as wide (`readingOrder`; `growFree` leaves such a free box alone: it already spans its column). Of 551 probed boxes on 65 pages 361
+ * pass and 190 fail with no gap between them: nearest pass 1.600 (0.0% above: ja-fix p23; zh-soshiki-2 p31 1.605), nearest fail 1.594 (0.3% below: ja-fix p59; ja-b2 p11 1.599): THIN on both sides and in
+ * ja-fix, a continuum no value separates. It stays until ja-fix evidence and a validation check move it. Mutation: -10% and +10% change the order or the sent text on 18 of 177 and 28 of 190 sweep pages and on at least 1 of 22 and 1 of 24 suite pages; +10% changes
+ * the truth gate on 2 of 40 pages, removing it on 4. Behaviour tests: rules-group.test.ts "a page of which exactly half the boxes are tall…" (fails at 4 and 0.3) and pipeline.test.ts "a free vertical CJK column keeps its
+ * own box…". Inherited (c2e2dd8). */
+const TALL_BOX = 1.6;
+/** A page of Japanese or Chinese is read in vertical bands only when more than this share of its boxes are tall; at exactly half (a tie) the detector's order by top edge stands. Of 74 probed chunks 47 pass (nearest
+ * 0.538 or 7 of 13: 7.7% above, zh-soshiki-2 p23 and p33) and 27 fail (nearest exactly 0.5: 4 chunks tie, ja-b1 p3 and p45, zh-soshiki-2 p5 and p19; the 512-page sweep logged 71): THIN on both sides, as a tie is
+ * common. ja-fix (19 chunks): 14 pass (nearest 25% above: p37), 5 fail (14% below: p39). Mutation: -10% and +10% change the sent text on 11 and 3 of 54 sweep pages. Behaviour test: rules-group.test.ts "a page of which exactly
+ * half the boxes are tall…" (fails at 0.4 and 0.7). Inherited (cf26ace). */
+const VERTICAL_PAGE = 0.5;
+/** In a vertical page a box joins the band above it when it overlaps the band's lowest edge by more than this share of its own height; otherwise it starts the next band. Of 360 probed boxes on 44 pages 234 join
+ * (nearest 0.2521, 0.8% above: ja-fix p42; ja-b1 p7 0.2528) and 126 start a band (nearest 0.2492, 0.3% below: ja-fix p10; zh-b1 p47): a continuum, THIN on both sides and in ja-fix. Mutation: -10% changes the
+ * order on 5 of 22 sweep pages, +10% on 3 of 15; removing it changes 106 of 280 sweep pages and 4 of 40 truth pages. Behaviour test: rules-group.test.ts "a box joins a band only when it overlaps the band by more than
+ * a quarter of its own height" (fails at 0.1 and 0.4). Inherited (cf26ace). */
+const BAND_OVERLAP = 0.25;
+const tall = (b: Box) => b.y2 - b.y1 >= TALL_BOX * (b.x2 - b.x1);
 const readingOrder = (regions: Det[], final: Lang) => {
   const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
-  if (cjk(final) && order.filter(([d]) => tall(d.box)).length * 2 > order.length) {
+  if (cjk(final) && order.filter(([d]) => tall(d.box)).length > VERTICAL_PAGE * order.length) {
     const bands: (typeof order)[] = [];
     for (const r of order) {
       const band = bands.at(-1);
-      if (band && r[0].box.y1 < Math.max(...band.map(([d]) => d.box.y2)) - 0.25 * (r[0].box.y2 - r[0].box.y1)) band.push(r); else bands.push([r]);
+      if (band && r[0].box.y1 < Math.max(...band.map(([d]) => d.box.y2)) - BAND_OVERLAP * (r[0].box.y2 - r[0].box.y1)) band.push(r); else bands.push([r]);
     }
     return bands.flatMap((band) => band.sort((a, b) => b[0].box.x1 - a[0].box.x1));
   }
   return order;
 };
 
+/** `sameBlock`: two touching free boxes are one block read twice when at least this share of the shorter reading's words occur in the longer. Only the 32 sweep
+ * pages that reach it decide anything (no suite page): one pair passes with every word (43% above the cut-off, es-113 p1), 70 evaluations fail, the nearest 2 of
+ * 3 words (4.8% below: ja-fix p1, es-115 p11): THIN, so it moves only with ja-fix evidence and a validation check. Tuning (ja-fix p1): two fails. Validation (31
+ * pages): 1 pass, 68 fails. Mutation: ±10% changes the sent text of 1 to 2 of those pages, no crop to judge. Behaviour test: pipeline-steps.test.ts "touching free
+ * boxes are one block when the shorter reading's words are in the longer" fails at 0 and at 1.1. Inherited (184fce1). */
+const SAME_WORDS = 0.7;
 /** Overlapping boxes for one block get read twice, not always identically: same block = boxes touch and either ≥60% of the smaller is
  * covered or ≥70% of the shorter reading's words appear in the longer; the longer reading is kept. Bubble parts are already grouped. */
 const sameBlock = (x: Part, a: Part) => {
@@ -576,17 +764,25 @@ const sameBlock = (x: Part, a: Part) => {
   const longWords: Record<string, true> = {};
   for (const w of words(long.src)) longWords[w] = true;
   const sw = words(short.src);
-  return sw.length > 0 && sw.filter((w) => longWords[w]).length >= 0.7 * sw.length;
+  return sw.length > 0 && sw.filter((w) => longWords[w]).length >= SAME_WORDS * sw.length;
 };
 const mergeBlocks = (parts: Part[]) => {
   for (let i = parts.length - 1; i >= 0; i--) {
     const a = parts[i]!, b = parts.find((x) => x !== a && sameBlock(x, a));
     if (!b) continue;
-    if (a.src.length > b.src.length) { b.src = a.src; b.kind = a.kind; }
+    if (a.src.length > b.src.length) { b.src = a.src; b.kind = a.kind; } // not tuned: keeps the longer of the two readings
     b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby); b.garbled &&= a.garbled;
     parts.splice(i, 1);
   }
 };
+/** `growFree` keeps a free line's own box when growing it takes more than `GROW_MAX` times its area (a credits list under one title line). Passes (grows) up to 4 times.
+ * `GROW_NEST`: …or when the grown box covers more than this share of another detected text box (the detector already boxed that line). Of 115 probed free lines on 35
+ * pages, growth is refused at 4.2 times and more (14 lines; nearest 5.0% above: es-113 p1) and made at 3.99 times and less (101 lines; nearest 0.2% below:
+ * kuaikan-853722 p20): THIN on that side. ja-fix (13 lines) is clear (nearest refusal 18% above: p85, growth 15% below: p88). `GROW_NEST`: refused at a share of 0.266 and
+ * more (6.5% above: es-116 p16), allowed at 0.21 and less (17% below: es-114 p6); ja-fix shows 0 and 0.83. Mutation: ±10% moves 0 to 1 sent texts, removing either
+ * rule 1 to 2 pages. Behaviour tests: rules-group.test.ts "a free line grows over the second line of its block, not over a block of five" (fails at 2 and 6),
+ * detection.test.ts "a free line does not grow over another detected text box" (fails at 5). Inherited (GROW_NEST: 8772888; GROW_MAX: no origin recorded). */
+const GROW_MAX = 4, GROW_NEST = 0.25;
 /** Free text grows over the rest of its block (a box covering one line of two left the other untouched). Growth past 4× the area swallowed
  * a whole credits list or recruiting block under one title line: keep the box then. A vertical CJK column's box already spans the whole
  * column, and growing by rows (horizontal lines) walked it up over the artwork (a free column beside a blurred figure grew from 277 to
@@ -595,12 +791,18 @@ const growFree = (img: Img, parts: Part[], final: Lang, ignore: Box[]) => {
   const before = new Map(parts.map((p) => [p, p.text]));
   for (const p of parts.filter((p) => p.free && !(cjk(final) && tall(p.text)))) {
     const g = growBlock(img.data, img.width, img.height, round(p.text), ignore);
-    if (area(g) > 4 * area(p.text)) continue;
+    if (area(g) > GROW_MAX * area(p.text)) continue;
     // …nor over another text box: the detector already boxed that line, and the two boxes then nested on a paragraph page
-    if (parts.some((q) => q !== p && overlap(g, before.get(q)!) > 0.25 * area(before.get(q)!))) continue;
+    if (parts.some((q) => q !== p && overlap(g, before.get(q)!) > GROW_NEST * area(before.get(q)!))) continue;
     p.text = p.layout = g;
   }
 };
+/** A free line "continues" the one above it when the columns overlap by more than this share of the narrower one (and the gap is under the shorter line height, and the
+ * surface under both is flat). Of 67 probed pairs on 26 pages with a close gap, 31 pass and 36 fail: nearest pass 0.3006 (0.2% above: es-113 p1), nearest fail 0.278 (7.3% below:
+ * es-114 p1): THIN on the pass side. ja-fix (7 pairs): all pass, at nearly full overlap. Mutation: ±10% and off change no page (invisible), yet without it a
+ * line beside another is offered as a continuation, so it stays on its behaviour test (rules-group.test.ts "a free line directly below another continues it…": fails
+ * at 0.01 and at 1.1). Inherited (MVP 184fce1). */
+const CONTINUE_OVERLAP = 0.3;
 /** Free text on a flat surface is a caption; a free line directly below another on the same surface continues it (two boxed narration
  * captions stacked on a black page were merged and the white boxes were painted black under the joined English). */
 const markCaptions = (img: Img, parts: Part[], ignore: Box[]) => {
@@ -611,10 +813,16 @@ const markCaptions = (img: Img, parts: Part[], ignore: Box[]) => {
     if (!q || !q.free || !p.free) continue;
     const lineH = Math.min(q.text.y2 - q.text.y1, p.text.y2 - p.text.y1);
     const xOverlap = Math.min(q.text.x2, p.text.x2) - Math.max(q.text.x1, p.text.x1);
-    p.continues = p.text.y1 - q.text.y2 < lineH && xOverlap > 0.3 * Math.min(q.text.x2 - q.text.x1, p.text.x2 - p.text.x1) && flat(union(q.text, p.text));
+    // not tuned: geometry, the line below starts less than one (shorter) line height under the one above
+    p.continues = p.text.y1 - q.text.y2 < lineH && xOverlap > CONTINUE_OVERLAP * Math.min(q.text.x2 - q.text.x1, p.text.x2 - p.text.x1) && flat(union(q.text, p.text));
   }
 };
 
+/** A bubble's lettering area when no interior is known (`Unit.area`, what lettering falls back to) is the detector box shrunk by this share on every side: the outline and the
+ * tail lie inside the box's edge. An allowance, not a decision, so it has no pass or fail side. Moving it ±10% or removing it changes `area` on 15 units of the 49 suite pages
+ * and nothing the OCR sweep sees (it decides layout only). Inherited (MVP 184fce1), no tuning page recorded. Test: rules-group.test.ts "a bubble's lettering area
+ * lies inside its box by about an eighth on every side" (fails at 0 and at 0.3). */
+const LAYOUT_INSET = 0.12;
 /** One chunk's parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as). Returns
  * them with the chunk's detected bubble boxes. Ids come from `id`, one counter for the whole page. */
 function chunkParts(pg: Page, k: number, id: () => number) {
@@ -636,7 +844,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
       if (!dup) p.src += "\n" + src;
       else if (src.length > p.src.length) p.src = src;
       p.text = union(p.text, text);
-      p.layout = union(p.layout, inset(bubbles[own]!.box, 0.12));
+      p.layout = union(p.layout, inset(bubbles[own]!.box, LAYOUT_INSET));
       p.members!.add(own);
       p.ruby.push(...ruby);
       p.garbled &&= bad;
@@ -644,7 +852,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     }
     const b = own >= 0 ? bubbles[own]!.box : null;
     // provisional kind; the translator labels the real one
-    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, 0.12) : text, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
+    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
     parts.push(p);
     if (bi >= 0) byBubble[bi] = p;
   };
@@ -702,7 +910,7 @@ function applyReply(parts: Part[], byId: Record<number, TlItem>) {
 function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, merged: Set<Part>) {
   for (const p of parts) {
     const q = parts.slice(0, parts.indexOf(p)).findLast((x) => run[x.id] === run[p.id]), words = q?.en?.trim().split(/\s+/) ?? [];
-    if (!q || run[p.id] == null || p.en?.trim() || words.length < 2 || junk.has(p) || merged.has(p) || merged.has(q)) continue;
+    if (!q || run[p.id] == null || p.en?.trim() || words.length < 2 || junk.has(p) || merged.has(p) || merged.has(q)) continue; // not tuned: guard, one word cannot be halved
     let cut = 1, best = Infinity, at = 0;
     for (const [k, w] of words.slice(0, -1).entries()) { at += w.length + 1; const off = Math.abs(at - words.join(" ").length / 2); if (off < best) { best = off; cut = k + 1; } }
     q.en = words.slice(0, cut).join(" "); p.en = words.slice(cut).join(" ");
@@ -713,7 +921,7 @@ function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, m
 async function settle(env: Env, parts: Part[], ctx: Context) {
   let redo: string[] = [];
   const run = runsOf(parts);
-  for (let attempt = 0; parts.length && attempt < 2; attempt++) {
+  for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
     const tl = await translate(env, parts, ctx, redo);
     const { byId, issues, merges } = checkReply(parts, tl.items, run);
     if (issues.length) {
@@ -753,6 +961,19 @@ export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick
   }
 }
 
+/** A unit is a chat (left-aligned "name: message" lines, `Unit.chat`) when the translator calls it chat and gives `CHAT_MIN_LINES` lines or more, or calls it anything else and
+ * gives `CHAT_MIN_LINES_PLAIN`, and at least `CHAT_NAMED` of the lines start with a name of 1 to `CHAT_NAME_MAX` characters and a colon (a gasp in a speech bubble once came back as
+ * "chat" and was lettered left-aligned and overflowing). The suite pages reach only the plain arm: 14 pass at exactly 3 lines (ja-fix p5, zh-b1 p119) and 432 fail with
+ * 2 lines (33% below) or 1; the chat-kind line count, the named share and the name length are never in the band on any page (every fail has no named line), so no nearest
+ * value exists. Inherited (184fce1, 64a9100). Mutation: invisible. Each number has a synthetic case in rules-group.test.ts "a chat needs the lines to be named messages…"
+ * that fails when it moves one step (2 to 1 or 3, 3 to 2 or 4, half to 0.2 or 0.9, 24 to 20 or 30). */
+const CHAT_MIN_LINES = 2, CHAT_MIN_LINES_PLAIN = 3, CHAT_NAMED = 0.5, CHAT_NAME_MAX = 24;
+const CHAT_LINE = new RegExp(`^[^:]{1,${CHAT_NAME_MAX}}:`), CHAT_BREAK = new RegExp(`\\s+(?=[^\\s:\\n]{1,${CHAT_NAME_MAX}}:\\s)`, "g");
+/** Erased free text without a validated container may be lettered beyond its own box: by `FREE_GROW_X` of its width on each side and `FREE_GROW_Y` of its height above and below,
+ * the room its surroundings leave. An allowance, not a decision: no pass or fail side, no nearest value. Moving either by ±10% or removing it changes `Unit.area` on the 6
+ * suite pages that reach it and nothing else. Inherited (184fce1), no tuning page recorded. Test: rules-group.test.ts "free text on a flat page is lettered in an area wider
+ * and taller than its box" (fails at 0, at 0.3 and at 0.9). */
+const FREE_GROW_X = 0.08, FREE_GROW_Y = 0.35;
 /**
  * One unit per balloon (its translated parts together, in reading order: one erase, one block of lettering) and per free part. A
  * balloon the erase cannot flood as one room (a lobe with no validated interior, or glyphs left to rebuild as art: that is inpainted with
@@ -785,16 +1006,16 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
   const units: Unit[] = [], lettering: Lettering[] = [];
   for (const [k, i] of kept.entries()) {
     const ps = groups[i]!, p = ps[0]!, c = cs[k]!, chatKind = p.kind === "chat";
-    if (chatKind) p.en = p.en!.replace(/\s+(?=[^\s:\n]{1,24}:\s)/g, "\n");
+    if (chatKind) p.en = p.en!.replace(CHAT_BREAK, "\n");
     const lines = p.en!.split("\n");
     // left-aligned message layout only for text that is actually "name: message" lines; the translator sometimes calls
     // an ordinary bubble "chat" (seen: a gasp in a speech bubble rendered left-aligned and overflowing)
-    const chat = ps.length === 1 && (chatKind ? lines.length >= 2 : lines.length >= 3) && lines.filter((l) => /^[^:]{1,24}:/.test(l)).length * 2 >= lines.length;
+    const chat = ps.length === 1 && (chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length;
     const said = ps.map((q) => (chat ? q.en! : q.en!.replace(/\s*\n\s*/g, " ")));
     const layout = ps.map((q) => q.layout).reduce(union), lw = layout.x2 - layout.x1, lh = layout.y2 - layout.y1;
     // Validated caption containers bound the lettering; only unbounded erased art may grow.
     const a = p.free && c.area ? c.area : p.free && c.erased && !chat
-      ? round({ x1: Math.max(0, layout.x1 - lw * 0.08), y1: Math.max(0, layout.y1 - lh * 0.35), x2: Math.min(W, layout.x2 + lw * 0.08), y2: Math.min(H, layout.y2 + lh * 0.35) })
+      ? round({ x1: Math.max(0, layout.x1 - lw * FREE_GROW_X), y1: Math.max(0, layout.y1 - lh * FREE_GROW_Y), x2: Math.min(W, layout.x2 + lw * FREE_GROW_X), y2: Math.min(H, layout.y2 + lh * FREE_GROW_Y) })
       : p.free ? c.box : round(layout);
     // the patch covers whatever was painted, which can poke past the text box
     const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };

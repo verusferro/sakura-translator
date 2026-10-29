@@ -27,11 +27,14 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
   const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string> = {};
   const glossSeen: Record<number, Record<string, string>> = {}, temps: Record<number, (number | undefined)[]> = {}, replyEn: Record<number, string> = {};
+  const removals: number[] = [], sleeps: number[] = []; // rows per storage `remove`; every wait under 20 s (image retries), run at once
+  const tall: Record<number, { height: number; units: (top: number, height: number) => number[] }> = {}; // tall[id]: a strip of that height; units(): centre row (window coordinates) of each unit a window of it returns
   let listener: (m: Msg, sender: { tab?: { url?: string } }) => Promise<unknown>;
   const wait = async (stage: string, id: number) => { await gates.get(`${stage}:${id}`)?.promise; };
-  const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } }; temperature?: number }, img: { data: Uint8ClampedArray }) {
-    const id = img.data[0]!, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 };
+  const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } }; temperature?: number }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
+    const id = img.id, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 }; // `data` holds one byte of the id: too few for a thousand pages
     count.ocr++;
+    const ys = tall[id]?.units(img.top ?? 0, img.height ?? 0) ?? [undefined];
     (temps[id] ??= []).push(env.temperature);
     if (analysisFailures.delete(id)) throw new Error("ocr worker died");
     await wait("analysis", id);
@@ -42,23 +45,25 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
         if (failures.delete(id)) throw new Error("controlled provider failure");
         mergeGlossary(ctx, glossaryAdds[id] ?? {}); // the pipeline's own rule
         glossSeen[id] = { ...ctx.glossary };
-        return [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.chatgpt.model, pending: true }];
+        return ys.map((y) => ({ box: { x1: 0, y1: (y ?? 5) - 5, x2: 10, y2: (y ?? 5) + 5 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.chatgpt.model, pending: true }));
       },
       patches: async () => {
         count.inpaint++;
         await wait("patch", id);
-        return { 0: patchFailures.delete(id) ? null : "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3Cpath fill='white' d='M0 0h1v1H0z'/%3E%3C/svg%3E" };
+        const failed = patchFailures.delete(id);
+        return Object.fromEntries(ys.map((_, i) => [i, failed ? null : "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3Cpath fill='white' d='M0 0h1v1H0z'/%3E%3C/svg%3E"]));
       },
     };
   } };
   class Canvas {
-    id = 0;
+    id = 0; top = 0;
     constructor(public width: number, public height: number) {}
-    getContext() { return { drawImage: (bmp: { id: number }) => { this.id = bmp.id; }, getImageData: () => ({ width: 720, height: 1000, data: new Uint8ClampedArray([this.id]) }) }; }
+    getContext() { return { drawImage: (bmp: { id: number }, _x: number, y: number) => { this.id = bmp.id; this.top = y; }, getImageData: () => ({ width: 720, height: this.height, top: this.top, id: this.id, data: new Uint8ClampedArray([this.id]) }) }; }
   }
   runInNewContext(code, {
     fixture, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
-    OffscreenCanvas: Canvas, WebAssembly, URL, setTimeout, clearTimeout, crypto, // crypto is a real background-page global (chatgpt.ts reads it at load)
+    OffscreenCanvas: Canvas, WebAssembly, URL, clearTimeout, crypto, // crypto is a real background-page global (chatgpt.ts reads it at load)
+    setTimeout: (fn: () => void, ms = 0) => { if (ms > 0 && ms < 20_000) { sleeps.push(ms); return setTimeout(fn, 0); } return setTimeout(fn, ms); },
     fetch: async (url: string) => {
       if (!url.startsWith("asset:")) fetched.push(url);
       const r = replies[url]?.(fetched.filter((u) => u === url).length), blob = async () => ({ id: Number(url.split("/").pop()) });
@@ -69,19 +74,19 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
     },
     createImageBitmap: async (blob: { id: number }) => {
       if (Number.isNaN(blob.id)) throw new Error("The image could not be decoded"); // an SVG logo
-      return { id: blob.id, width: 720, height: 1000, close() {} };
+      return { id: blob.id, width: 720, height: tall[blob.id]?.height ?? 1000, close() {} };
     },
     browser: { runtime: { getURL: (p: string) => `asset:${p}`, onMessage: { addListener: (fn: typeof listener) => { listener = fn; } } },
       storage: { local: {
         get: async (keys: string | string[] | null) => keys === null ? structuredClone(data) : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((key) => [key, structuredClone(data[key])])),
         ...(keysApi ? { getKeys: async () => Object.keys(data) } : {}),
         set: async (values: Record<string, unknown>) => { Object.assign(data, structuredClone(values)); },
-        remove: async (keys: string | string[]) => { for (const k of [keys].flat()) delete data[k]; },
+        remove: async (keys: string | string[]) => { removals.push([keys].flat().length); for (const k of [keys].flat()) delete data[k]; },
       }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } }, tabs: { onUpdated: { addListener() {} } },
     },
   });
   const send = (m: Msg, url?: string) => listener(m, url ? { tab: { url } } : {});
-  return { data, counts, previous, glossSeen, temps, replyEn, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send,
+  return { data, counts, previous, glossSeen, temps, replyEn, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
     translate: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>,
     again: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>,
@@ -513,4 +518,72 @@ test("translate again skips the cached reply, asks with temperature 0.7 for that
   expect(b.temps[2]).toEqual([undefined]);
   const story = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { previous: string[] };
   expect(story.previous.filter((l) => l === "source 1")).toHaveLength(1); // not added twice
+});
+
+test("an image that always answers 5xx is tried 6 times, 1, 2, 4, 8 and 16 s apart", async () => {
+  const b = background();
+  b.replies["https://images.test/5"] = () => ({ status: 503 });
+  expect(await b.translate(5)).toEqual({ error: "HTTP 503", image: true });
+  expect(b.fetched.filter((u) => u.endsWith("/5"))).toHaveLength(6);
+  expect(b.sleeps).toHaveLength(5);
+  for (const [i, ms] of b.sleeps.entries()) { // 75..125% jitter around 1 s x 2^i
+    expect(ms).toBeGreaterThanOrEqual(1000 * 2 ** i * 0.75);
+    expect(ms).toBeLessThanOrEqual(1000 * 2 ** i * 1.25);
+  }
+});
+
+test("a 429 waits Retry-After, at most 10 s", async () => {
+  const b = background();
+  b.replies["https://images.test/8"] = (nth) => (nth === 1 ? { status: 429, retryAfter: "3" } : undefined);
+  expect("units" in await b.translate(8)).toBe(true);
+  b.replies["https://images.test/9"] = (nth) => (nth === 1 ? { status: 429, retryAfter: "3600" } : undefined);
+  expect("units" in await b.translate(9)).toBe(true);
+  expect(b.sleeps).toEqual([3000, 10_000]);
+});
+
+test("the series context keeps the last 1000 lines", async () => {
+  const b = background();
+  for (let id = 1; id <= 1002; id++) await b.translate(id);
+  expect(b.previous[1001]).toHaveLength(1000);
+  expect(b.previous[1001]![0]).toBe("source 1"); // 1000 earlier pages: all kept
+  expect(b.previous[1002]).toHaveLength(1000);
+  expect(b.previous[1002]![0]).toBe("source 2"); // 1001 earlier pages: the oldest is dropped
+});
+
+test("a strip taller than one window is cut in overlapping windows and each unit is kept once", async () => {
+  const b = background();
+  // 20000 px: windows [0, 16384) and [15872, 20000). A unit belongs to the window holding its centre, 256 px from each cut inside the 512 px overlap.
+  b.tall[20] = { height: 20000, units: (top) => (top === 0 ? [100, 15972, 16200] : [100, 328, 4000]) };
+  const reply = await b.translate(20);
+  if (!("units" in reply)) throw new Error(reply.error);
+  expect(b.counts[20]!.ocr).toBe(2);
+  // window 0 keeps centres below 16384 - 256, window 1 those from 256 on: 15972 is seen twice (window 1: 100) and kept once
+  expect(reply.units.map((u) => (u.box.y1 + u.box.y2) / 2)).toEqual([100, 15972, 328, 4000]);
+  b.tall[21] = { height: 16384, units: () => [] }; // one window holds exactly 16384 px
+  await b.translate(21);
+  expect(b.counts[21]!.ocr).toBe(1);
+  b.tall[22] = { height: 16385, units: () => [] };
+  await b.translate(22);
+  expect(b.counts[22]!.ocr).toBe(2);
+});
+
+test("clearing rows removes at most 100 at a time", async () => {
+  const old = Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`tl1:old:https://images.test/${i}`, []]));
+  const b = background(old); // the start-up cleanup drops rows of other cache versions
+  await until(() => b.removals.length >= 3);
+  expect(b.removals).toEqual([100, 100, 50]);
+});
+
+test("a strip's windows are translated four at a time", async () => {
+  const b = background();
+  b.tall[30] = { height: 5 * 15872 + 600, units: () => [] }; // six windows
+  b.hold("provider", 30);
+  const reply = b.translate(30);
+  await until(() => b.counts[30]?.provider === 4);
+  for (let i = 0; i < 10; i++) await flush();
+  expect(b.counts[30]!.ocr).toBe(6);
+  expect(b.counts[30]!.provider).toBe(4); // the other two wait for a free call
+  b.release("provider", 30);
+  expect("units" in await reply).toBe(true);
+  expect(b.counts[30]!.provider).toBe(6);
 });

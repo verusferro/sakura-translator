@@ -14,11 +14,13 @@ export type Opts = { signal?: AbortSignal; onText?: () => void; onOpen?: () => v
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
 function kindOf(status: number, detail: string): Kind {
-  if (status === 401 || (status === 400 && /valid api key|API_KEY_INVALID/i.test(detail))) return "auth"; // Google answers a wrong key with 400
+  if (status === 401 || (status === 400 && /valid api key|API_KEY_INVALID/i.test(detail))) return "auth"; // not tuned: HTTP status codes; Google answers a wrong key with 400
   if (status === 429 || status === 402 || (status < 500 && LIMIT.test(detail))) return "limit";
-  if (status === 403) return "auth";
+  if (status === 403) return "auth"; // not tuned: HTTP status code
   return status >= 500 || status === 408 ? "transient" : "bad";
 }
+/** Characters of a vendor's error text kept in a ProviderError and shown to the user: one readable message. Unmeasured (a size bound, no error body was ever measured against it). Test: test/rules-behaviour.test.ts "error text is kept to 200 characters, and 80 of it reach the log". */
+const ERROR_DETAIL = 200;
 /** Error bodies differ per vendor ({error:{message}}, {detail}, [{error:{status}}]): keep every readable field. */
 function httpError(label: string, status: number, body: string): ProviderError {
   let detail = body;
@@ -27,18 +29,20 @@ function httpError(label: string, status: number, body: string): ProviderError {
     const e = (Array.isArray(j) ? j[0] : j)?.error ?? j;
     detail = [e?.code, e?.type, e?.status, e?.message ?? e?.detail ?? j?.detail, e?.param].filter((x) => typeof x === "string" && x).join(" ") || body;
   } catch { /* not JSON: the raw text is the detail */ }
-  detail = detail.slice(0, 200);
+  detail = detail.slice(0, ERROR_DETAIL);
   const kind = kindOf(status, detail);
   const hint = /usage_limit/.test(detail) ? " (see chatgpt.com/settings/usage)"
     : label === "Claude" && /credit balance/i.test(detail) ? " (claim your Max plan's monthly API credits at claude.ai under Settings, Billing, or add credits at platform.claude.com/settings/billing)"
-    // Google's 429 RESOURCE_EXHAUSTED names the quota in the body (quotaId …PerDay… / …PerMinute…), often past the 200 characters kept in `detail`
+    // not tuned: HTTP status 429. Google's 429 RESOURCE_EXHAUSTED names the quota in the body (quotaId …PerDay… / …PerMinute…), often past the 200 characters kept in `detail`
     : label === "Gemini" && status === 429 ? (/per.?day|daily/i.test(body) ? " (the Gemini daily free quota is used up; it resets at midnight Pacific time)" : /per.?minute/i.test(body) ? " (the Gemini per-minute rate limit was hit; it clears within a minute)" : " (the Gemini quota or rate limit is used up)") : "";
   return new ProviderError(`${label} HTTP ${status}: ${detail}${hint}`, kind, status);
 }
 const asProviderError = (e: unknown, label: string) => e instanceof ProviderError ? e : new ProviderError(`${label}: ${e instanceof Error ? e.message : e}`, "transient");
 
+/** Hard limit of one provider request (connect, reasoning and streaming together), so a request that never ends frees its caller. Named in PLAN 3.2, never measured: DeepSeek's hidden reasoning took 7-25 s and a few replies up to 77 s (PLAN 0.3.3), so the slowest of those are cut. Test: providers.test.ts "(c)" (a silent stall is cut at 60 s: sends at 0 and 64 s, the 4 s backoff after the cut). */
+const REQUEST_LIMIT = 60_000;
 async function post(label: string, url: string, headers: Record<string, string>, body: object, o: Opts): Promise<Response> {
-  const timeout = AbortSignal.timeout(60_000);
+  const timeout = AbortSignal.timeout(REQUEST_LIMIT);
   let r: Response;
   try {
     r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: o.signal ? AbortSignal.any([o.signal, timeout]) : timeout });
@@ -53,7 +57,7 @@ type InBody = { data?: Completion; error?: { code?: number | string; message?: s
 /** Errors may arrive inside a 200 (or as a stream event). */
 function bodyError(label: string, error: NonNullable<InBody["error"]>): ProviderError {
   const code = Number(error.code);
-  return httpError(label, code >= 400 ? code : 502, JSON.stringify({ error }));
+  return httpError(label, code >= 400 ? code : 502, JSON.stringify({ error })); // not tuned: HTTP status (a code below 400 is no error status; 502 stands for a bad upstream)
 }
 const emptyReply = (label: string, why?: string | null) => new ProviderError(`${label}: ${why || "empty response"}`, "transient");
 
@@ -168,6 +172,8 @@ function claudeStream(onText: () => void): (e: unknown) => string | undefined {
   };
 }
 
+/** Output cap of a Claude request (the API requires one; a cap, not a cost): the largest cached page reply is about 1.5k tokens, so 8192 leaves room (see `claude`). Never measured against a live request; test/rules-behaviour.test.ts "Claude is asked for at most 8192 output tokens". */
+const CLAUDE_MAX_TOKENS = 8192;
 /**
  * Claude Messages API with the user's own API key (a Max plan's monthly API credits are spent by keys of its linked Console organization; the
  * plan login and Claude Code tokens are not used). Facts from the docs 2026-10-25, no live request yet: `x-api-key`, `anthropic-version: 2023-06-01`
@@ -181,7 +187,7 @@ async function claude(c: ProviderConfig, system: string, user: string, o: Opts):
   return lenient(`claude:${c.model}`, [{ thinking: { type: "disabled" } }, { thinking: { type: "between_tools" } }, {}], async (x) => {
     const r = await post("Claude", "https://api.anthropic.com/v1/messages",
       { "x-api-key": c.key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true", ...(o.onText ? { Accept: "text/event-stream" } : {}) },
-      { model: c.model, max_tokens: 8192, system, messages: [{ role: "user", content: user }], ...x, ...(o.onText ? { stream: true } : {}) }, o);
+      { model: c.model, max_tokens: CLAUDE_MAX_TOKENS, system, messages: [{ role: "user", content: user }], ...x, ...(o.onText ? { stream: true } : {}) }, o);
     if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, claudeStream(o.onText), "Claude");
     const body = await r.json() as { content?: { type?: string; text?: string }[]; stop_reason?: string };
     const text = claudeReply((body.content ?? []).map((b) => (b.type === "text" ? b.text ?? "" : "")).join(""), body.stop_reason);
@@ -205,7 +211,7 @@ const openrouterFree: Chat = (c, system, user, o) => {
   return lenient("openrouter:free", [{ ...list, reasoning: { enabled: false } }, list],
     (x) => completions("OpenRouter", OPENROUTER, { ...c, model: FREE_MODELS[0] }, system, user, x, o))
     .catch((e) => {
-      // the 429 body only says which pool was busy; name the limits that decide whether waiting helps
+      // not tuned: HTTP status 429. The 429 body only says which pool was busy; name the limits that decide whether waiting helps
       throw e instanceof ProviderError && e.kind === "limit" && e.status === 429
         ? new ProviderError(`OpenRouter free limit reached (free models allow 20 requests a minute and 50 a day, 1,000 once 10 credits were ever bought, and their upstream pools are shared and often busy): ${e.message}`, "limit", 429)
         : e;
@@ -239,7 +245,7 @@ const CHAT: Record<ProviderId, Chat> = {
       return events(r.body!, responses(o.onText), "ChatGPT");
     };
     try { return await call(false); } catch (e) {
-      if (e instanceof ProviderError && e.status === 401) return call(true); // the token was revoked or rotated: refresh once
+      if (e instanceof ProviderError && e.status === 401) return call(true); // not tuned: HTTP status 401; the token was revoked or rotated: refresh once
       throw e;
     }
   }),
@@ -254,7 +260,7 @@ export async function usable(s: Settings): Promise<ProviderId[]> {
 }
 
 const sleep = (ms: number) => { const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, ms); return promise; };
-/** Longest silence tolerated once a reply has started streaming (healthy streams pause for well under a second). */
+/** Longest silence tolerated once a reply has started streaming (healthy streams pause for well under a second, unmeasured beyond that). Test: providers.test.ts "(e)" (cut at 15 s, restarted). */
 export const STREAM_GAP = 15_000;
 /** Longest silence before the first text when another provider can take over. Only reasoning models are ever this slow (qwen3.7-plus
  * starts in under 3 s): ClinePass DeepSeek's hidden reasoning takes 7-25 s typically, 30 s+ for a few percent of pages (97 cached replies)
@@ -297,6 +303,16 @@ function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () =>
   return Promise.any([first, second]).finally(() => ctl.forEach((c) => c.abort()));
 }
 
+/** A duplicate request goes out only when no response headers (and no text) arrived within this time. Measured headers: DeepSeek 0.9-2.1 s, qwen 1.6-2.5 s (PLAN 3.2), so the nearest pass is 2.5 s (38% under the cut-off); no late header was ever measured, the nearest fail is "no headers at all". Test: providers.test.ts "nobody answers at all" (duplicate at 4 s) and "a healthy answer that starts at once ... is sent once". */
+const HEDGE_DELAY = 4_000;
+/** The same wait for ChatGPT, whose duplicate spends plan usage: a longer wait. Unmeasured; test/rules-behaviour.test.ts "a ChatGPT duplicate goes out after 6 s, not 4". */
+const HEDGE_DELAY_CHATGPT = 6_000;
+/** Wait before retry round n of a provider with no alternative: 2 s x 2^n (4, 8, 16 s). PLAN 3.2 ("backoff rounds of 4, 8 and 16 s"); never measured. Test: providers.test.ts "(c)". */
+const BACKOFF = 2_000;
+/** Retry rounds after the first attempt (4 attempts in all), only for a provider that has no other provider to hand over to. PLAN 3.2, never measured. Test: providers.test.ts "(c)". */
+const MAX_RETRIES = 3;
+/** Characters of an error message put in a log line (and of the Test button's reply shown): one log line. Unmeasured. Test: the same "error text is kept to 200 characters, and 80 of it reach the log". */
+const LOG_TEXT = 80;
 /**
  * One translation call with the default provider, then the others if `fallback` is on. `parse` turns the whole reply into
  * the result; it runs after the hedge, never inside it, so a reply that arrived complete but is unusable (not JSON, empty,
@@ -314,25 +330,25 @@ export async function complete<T>(s: Settings, system: string, user: string, par
     // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone. A ChatGPT duplicate spends plan usage: wait longer.
     // An OpenRouter Free or Gemini duplicate spends the daily free quota (OpenRouter's 50 a day; Gemini's 500 a day on its free tier): never send one.
     const free = (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE) || id === "gemini";
-    const hedge = free ? Infinity : id === "chatgpt" ? 6_000 : 4_000;
+    const hedge = free ? Infinity : id === "chatgpt" ? HEDGE_DELAY_CHATGPT : HEDGE_DELAY;
     const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen, temperature }).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0, unusable = 0; ; attempt++) {
-        if (attempt) await sleep(2_000 * 2 ** attempt);
+        if (attempt) await sleep(BACKOFF * 2 ** attempt);
         let text: string;
         try { text = await hedged(once, hedge, next ? FIRST_TEXT : undefined); } catch (e) {
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind);
           // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled
           // one already cost up to a minute) and the backoff rounds are only for a provider that has no alternative
-          if (attempt >= 3 || next || error.kind === "auth" || error.kind === "bad") throw error;
-          log(`${label} failed (${error.message.slice(0, 80)}), retrying`);
+          if (attempt >= MAX_RETRIES || next || error.kind === "auth" || error.kind === "bad") throw error;
+          log(`${label} failed (${error.message.slice(0, LOG_TEXT)}), retrying`);
           continue;
         }
         try { return parse(text); } catch (e) {
           const error = asProviderError(e, label);
-          if (attempt >= 3 || next || unusable++) throw error;
-          log(`${label} reply unusable (${error.message.slice(0, 80)}), asking once more`);
+          if (attempt >= MAX_RETRIES || next || unusable++) throw error;
+          log(`${label} reply unusable (${error.message.slice(0, LOG_TEXT)}), asking once more`);
         }
       }
     } catch (e) {
@@ -346,10 +362,12 @@ export async function complete<T>(s: Settings, system: string, user: string, par
   throw new ProviderError(failures.join("; "), kind);
 }
 
+/** Limit of the options page's Test call (it has no retry or hedge). A size bound for a tiny request, never measured. Test: test/rules-behaviour.test.ts "the Test button gives up after 30 s". */
+const PING_LIMIT = 30_000;
 /** The Test button: one tiny translation with exactly this provider (no hedge, retry or fallback). */
 export async function ping(s: Settings, id: ProviderId): Promise<{ ms: number; text: string }> {
   if (!(await usable({ ...s, provider: id, fallback: false })).length) throw new Error(id === "chatgpt" ? "Sign in first" : "Enter a key first");
   const t = Date.now();
-  const text = await provider(id, s.providers[id]).chat("Translate the user's Korean text into English. Reply with the translation only.", "안녕하세요", { signal: AbortSignal.timeout(30_000) }).catch((e) => { throw asProviderError(e, PROVIDERS[id].label); });
-  return { ms: Date.now() - t, text: text.trim().slice(0, 80) };
+  const text = await provider(id, s.providers[id]).chat("Translate the user's Korean text into English. Reply with the translation only.", "안녕하세요", { signal: AbortSignal.timeout(PING_LIMIT) }).catch((e) => { throw asProviderError(e, PROVIDERS[id].label); });
+  return { ms: Date.now() - t, text: text.trim().slice(0, LOG_TEXT) };
 }

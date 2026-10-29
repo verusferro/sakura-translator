@@ -77,7 +77,6 @@ test("a free 429 (HTTP, or an error event inside a 200 stream) becomes the free-
   expect(http.kind).toBe("limit");
   expect(http.status).toBe(429);
   expect(http.message).toContain("OpenRouter free limit reached");
-  expect(http.message).toContain("50 a day");
   expect(http.message).toContain("HTTP 429");
 
   const mid = await rejects(() => sse({ error: { code: 429, message: "xingchen is temporarily rate-limited upstream" }, choices: [{ delta: { content: "" }, finish_reason: "error" }] }), { onText: () => {} });

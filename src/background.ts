@@ -39,7 +39,9 @@ type DropFirst<T extends unknown[]> = T extends [unknown, ...infer R] ? R : neve
 // a time). A 2500 px page is 5 tiles: 6 workers detect it in one round; 10 workers were no faster on a 6-core CPU.
 // Keep six on 8-core Android too: fewer workers sacrifice warm parallelism. Shared code lowers measured Firefox RSS;
 // Firefox exposes cores but no deviceMemory, so do not invent a physical-RAM estimate from the core count.
-const WORKERS = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
+/** Most detector/OCR workers (reasoning above): a 2500 px page is 5 tiles, 6 workers detect it in one round, 10 were no faster on a 6-core (PLAN 2.10, one exploratory run); never measured on a phone. */
+const MAX_WORKERS = 6;
+const WORKERS = Math.max(1, Math.min(MAX_WORKERS, (navigator.hardwareConcurrency || 2) - 1)); // not tuned: one core is left to the page, and 2 cores are assumed when the browser hides the count
 let lastLang: string | undefined; // last value written to storage "lang"
 // A detector/OCR run that never settles blocks its worker for good (ORT's one run at a time), and with it the page and the analyses queue.
 // ponytail: 60 s is a guess, about 10x the slowest phone run seen (a 2500 px tile, 4-6 s); lower it once hang timings are measured. A restart
@@ -65,19 +67,23 @@ function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
 // bubble keeps PP-OCR's reading. Its sessions live in a dedicated worker (a one-worker pool) that the first weakly read bubble boots and that is terminated
 // after a minute without a read, or when a read gets no answer for 30 s. The first read of a new worker also builds the two sessions (117 MB, the encoder
 // moved to the worker, the decoder and vocab with it): it gets 60 s more, unmeasured on a phone, as the read deadline alone would kill a slow build every time.
+/** manga-ocr worker: ended after MANGA_IDLE ms without a read, restarted after MANGA_DEADLINE ms without an answer; its first read gets MANGA_BOOT ms more (sessions build). Guesses, unmeasured on a phone (above). */
+const MANGA_IDLE = 60_000, MANGA_DEADLINE = 30_000, MANGA_BOOT = 60_000;
 const mangaStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
 const mangaWorkers = pool("manga-ocr-worker.js", async () => {
   if (!(await mangaReady())) { prefetch(MANGA_FILES, mangaStatus); throw new Error("the model is not downloaded yet"); }
   return modelBytes(MANGA_FILES[0]!);
-}, 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ...(await loadMangaRest()) }), 0, 60_000, 30_000, 60_000);
+}, 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ...(await loadMangaRest()) }), 0, MANGA_IDLE, MANGA_DEADLINE, MANGA_BOOT);
 const readManga = escalator(mangaWorkers, (m) => console.log(`[translator] ${m}`));
 prefetch(MANGA_FILES, mangaStatus);
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
 const android = /Android/i.test(navigator.userAgent);
-const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", android ? 1 : 2, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0);
-const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
+/** AOT inpaint workers at most (~400 MB each, see above) and the longest side (px) of a crop sent to the AOT and LaMa models (sharpness of the erased art against memory); a phone gets less of both. Unmeasured memory bounds. */
+const INPAINT_WORKERS = android ? 1 : 2, INPAINT_SIDE = android ? 384 : 512;
+const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", INPAINT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0);
+const inpaint: Env["inpaint"] = { maxSide: INPAINT_SIDE, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
 // "Better erase over art" (inpaint.ts): LaMa repaints the lettering over art that AOT smears, comic-text-detector's glyph mask
 // narrows see-through captions. Both models download once (models.ts), never in a page's way: LaMa at background start, the
 // glyph model on the first see-through caption; until a model is there its units use AOT / the pixel mask. Each runs in its own
@@ -85,8 +91,10 @@ const inpaint: Env["inpaint"] = { maxSide: android ? 384 : 512, run: (job) => in
 // answer for 120 s (glyphs: 30 s). A call that fails or takes too long falls back (inpaint.ts), so a broken model changes nothing for a page.
 const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
 const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
-const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, 60_000, 120_000);
-const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, 20_000, 30_000);
+/** LaMa worker: ended after LAMA_IDLE ms without a job, restarted after LAMA_DEADLINE ms silent; glyph-segmentation worker: SEG_IDLE / SEG_DEADLINE (comment above). Guesses, unmeasured. */
+const LAMA_IDLE = 60_000, LAMA_DEADLINE = 120_000, SEG_IDLE = 20_000, SEG_DEADLINE = 30_000;
+const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, LAMA_IDLE, LAMA_DEADLINE);
+const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, SEG_IDLE, SEG_DEADLINE);
 // what the options page shows for the erase models (erase-status.ts)
 const eraseStatus = createEraseStatus((v) => void browser.storage.local.set({ erase: v }));
 const fetchModel = (f: ModelFile) => prefetch([f], f === LAMA_MODEL ? eraseStatus.lama : eraseStatus.text);
@@ -122,7 +130,7 @@ const betterInpaint: Env["inpaint"] = {
   maxSide: inpaint.maxSide,
   run: (job) => resident("aot", () => inpaint.run(job)),
   lama: {
-    maxSide: android ? 384 : 512,
+    maxSide: INPAINT_SIDE,
     run: async (job) => { await present(LAMA_MODEL); return resident("lama", () => lamaWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out)); },
     seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out)); },
   },
@@ -143,34 +151,44 @@ function publicUrl(src: string): boolean {
   if (!/^https?:$/.test(u.protocol) || host.startsWith("[") || !host.includes(".") || /\.local(?:host)?$/.test(host)) return false;
   const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host); // the URL parser has already turned 2130706433, 0x7f.1, … into dotted decimal
   if (!v4) return true;
-  const a = Number(v4[1]), b = Number(v4[2]);
+  const a = Number(v4[1]), b = Number(v4[2]); // not tuned: the return below lists the standard private and reserved IPv4 ranges
   return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168));
 }
 
+/** Tries to download an image (network error, 5xx, 408) and the first wait between them (IMAGE_BACKOFF x 2^i, 75-125% jitter: 1 s, 2 s, 4 s, 8 s, 16 s). Chosen for the manhwa site's Cloudflare 520s, otherwise unmeasured. Test: reader-flow.test.ts "an image that always answers 5xx is tried 6 times, 1, 2, 4, 8 and 16 s apart". */
+const IMAGE_TRIES = 6, IMAGE_BACKOFF = 1000;
+/** Longest wait a 429's Retry-After is obeyed (one retry): a guess, no host's value was measured. Test: reader-flow.test.ts "a 429 waits Retry-After, at most 10 s". */
+const RETRY_AFTER_CAP = 10_000;
 /**
  * fetch with exponential backoff + jitter on network errors, 5xx and 408 (the manhwa site's Cloudflare 520s). A 429 gets one retry after its
  * Retry-After (at most 10 s). Any other 4xx (hotlink 403, expired 404…) and a redirect to a non-public address fail at once.
  */
-async function get(url: string, tries = 6): Promise<Response> {
+async function get(url: string, tries = IMAGE_TRIES): Promise<Response> {
   let limited = false;
   for (let i = 0; ; i++) {
-    let wait = 1000 * 2 ** i * (0.75 + Math.random() / 2), failure: unknown, final = false;
+    let wait = IMAGE_BACKOFF * 2 ** i * (0.75 + Math.random() / 2), failure: unknown, final = false;
     try {
       const r = await fetch(url);
       if (r.ok && publicUrl(r.url || url)) return r;
       failure = new Error(r.ok ? "The image redirected to a non-public address" : `HTTP ${r.status}`);
-      if (r.status === 429 && !limited) { limited = true; wait = Math.min(10_000, Number(r.headers.get("Retry-After")) * 1000 || wait); }
-      else final = r.ok || (r.status < 500 && r.status !== 408);
+      if (r.status === 429 && !limited) { limited = true; wait = Math.min(RETRY_AFTER_CAP, Number(r.headers.get("Retry-After")) * 1000 || wait); } // not tuned: HTTP status 429
+      else final = r.ok || (r.status < 500 && r.status !== 408); // not tuned: HTTP status (a 4xx fails at once, 5xx and 408 are retried)
     } catch (e) { failure = e; }
     if (final || i >= tries - 1) throw failure;
     await new Promise((res) => setTimeout(res, wait));
   }
 }
 
-// Desktop canvases take far taller images than Android's 4096 px; one window per image means one detection pass with
-// every chunk in parallel and one translate call (a 9000 px page as three 4096 px windows took 6.6–9.8 s, in series)
+/**
+ * WINDOW: tallest slice (px) of an image analysed and translated in one call (a taller strip is cut into windows); OVERLAP: what consecutive windows share (a unit belongs to the
+ * window holding its centre, half the overlap each side). Desktop canvases take far taller images than Android's 4096 px; one window per image means one detection pass with
+ * every chunk in parallel and one translate call (a 9000 px page as three 4096 px windows took 6.6–9.8 s, in series). 16384 and 512 themselves were never measured.
+ * Test: reader-flow.test.ts "a strip taller than one window is cut in overlapping windows and each unit is kept once".
+ */
 const WINDOW = 16384, OVERLAP = 512;
-const analyses = queue(1), network = queue(4), upcomingDownloads = queue(1, true);
+/** Provider (translate) calls at once, one per analysed window; unmeasured. The analyses and speculative-download queues are serial by design (`queue(1)`: local analyses one at a time, foreground first). Test: reader-flow.test.ts "a strip's windows are translated four at a time". */
+const NETWORK_CALLS = 4;
+const analyses = queue(1), network = queue(NETWORK_CALLS), upcomingDownloads = queue(1, true);
 let foregroundPreparing = 0;
 /**
  * Fetch, decode, analyse every window, and translate each window as soon as it is analysed. The context a window gets
@@ -221,7 +239,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
   for (const [w, { top, height, units: local }] of windows.entries()) {
     // A unit belongs to the window whose middle part (not the overlap with its neighbours) holds its centre.
     const from = top ? OVERLAP / 2 : 0, to = top + height < H ? height - OVERLAP / 2 : height;
-    for (const [i, u] of (await local).entries())
+    for (const [i, u] of (await local).entries()) // not tuned: a box's centre is the midpoint of its y range
       if ((u.box.y1 + u.box.y2) / 2 >= from && (u.box.y1 + u.box.y2) / 2 < to) {
         units.push(shifted(u, top));
         owners.push([w, i]);
@@ -241,7 +259,7 @@ async function patch(img: Img, b: Box, masks: Mask[]): Promise<string> {
   cv.getContext("2d")!.putImageData(new ImageData(pixels.data as Uint8ClampedArray<ArrayBuffer>, pixels.width, pixels.height), 0, 0);
   const bytes = new Uint8Array(await (await cv.convertToBlob({ type: "image/png" })).arrayBuffer());
   let s = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); // not tuned: 32768 bytes per call keeps the argument list under the engine's limit
   return btoa(s);
 }
 
@@ -283,9 +301,11 @@ type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
 /** Keys of images whose translation returned units (a page still inpainting counts): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean };
-/** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
+/** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. 0.7 is unmeasured (no run compared other values). Test: reader-flow.test.ts "translate again skips the cached reply, asks with temperature 0.7 ...". */
 const RETRANSLATE_TEMPERATURE = 0.7;
 const translations = new Map<string, Translation>();
+/** Speculative pre-translations running at once; a further `prefetch` is refused and the page asks again on its next tick. "Three speculative pipelines overlap network waits" (comment at the use), unmeasured. Test: reader-flow.test.ts "three future pages overlap providers ..." (a fourth is refused). */
+const PREFETCH_CAP = 3;
 let prefetching = 0;
 /** Images with a translate() call still running (any caller): what the pill's `ready` query calls pending; no reply and not in flight means failed. */
 type ReadyState = "ready" | "pending" | "failed";
@@ -445,9 +465,11 @@ async function saveGlossary(sender: { tab?: { url?: string } }, raw: unknown): P
   for (const owner of prefetchOwners.values()) for (const [ctxKey, copy] of owner.contexts) if (ctxKey.endsWith(`:${at.series}`)) { const c = await copy; replace(c.glossary, at.g.glossary); replace(c.pinned ??= {}, at.g.pinned); }
   return { renames };
 }
+/** Rows per `remove()` call (the reason is in the comment below). A round number far under the 4,044-row case, never tuned. Test: reader-flow.test.ts "clearing rows removes at most 100 at a time". */
+const REMOVE_BATCH = 100;
 /** Removes rows in batches of 100: one `remove` of thousands of page rows reads every old value for its `onChanged` payload (4,044 rows, 437 MB: a 4.4 GB memory peak and a 2 s freeze of every extension page in Firefox 155). */
 async function removeRows(keys: string[]): Promise<void> {
-  for (let i = 0; i < keys.length; i += 100) await browser.storage.local.remove(keys.slice(i, i + 100));
+  for (let i = 0; i < keys.length; i += REMOVE_BATCH) await browser.storage.local.remove(keys.slice(i, i + REMOVE_BATCH));
 }
 /** "Clear glossaries": every `gloss:` row, and the shared in-memory glossaries emptied in place (running translations hold them). */
 async function clearGlossaries(): Promise<void> {
@@ -504,7 +526,7 @@ browser.runtime.onMessage.addListener((msg: Msg, sender) => {
   if (msg.type === "ready") return (readyTag ??= loadSettings().then(modelTag)).then((tag) => msg.srcs.map((src): ReadyState => replied.has(`tl${CACHE_VERSION}:${tag}:${src}`) ? "ready" : inFlight.has(src) ? "pending" : "failed"));
   if (msg.type === "prefetch") {
     // Three speculative pipelines overlap network waits; local analyses remain serial and foreground-first.
-    if (prefetching >= 3) return Promise.resolve(false);
+    if (prefetching >= PREFETCH_CAP) return Promise.resolve(false);
     prefetching++;
     let owner = prefetchOwners.get(msg.owner);
     if (!owner) prefetchOwners.set(msg.owner, (owner = { cancelled: false, contexts: new Map() }));

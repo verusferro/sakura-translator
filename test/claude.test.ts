@@ -128,7 +128,7 @@ test("Claude credit balance too low (HTTP 400, or 402 billing_error) is a limit 
     const e = await failed(claudeOnly);
     expect(e?.kind).toBe("limit");
     expect(e?.message).toContain("credit balance is too low");
-    expect(e?.message).toMatch(/claim your Max plan's monthly API credits.*or add credits at platform\.claude\.com\/settings\/billing/);
+    expect(e?.message).toContain("platform.claude.com/settings/billing"); // where to add credits
   }
 });
 

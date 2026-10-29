@@ -5,7 +5,7 @@ import type { Unit } from "./pipeline";
 import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
-import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
+import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
 import { pressGesture } from "./press";
 import { glossaryCss, glossaryUi } from "./glossary-panel";
@@ -649,8 +649,8 @@ async function sendUpcoming() {
   } catch { readerQueue.length = 0; }
   finally { readerSending = false; }
 }
-// A comic page is at least PAGE_W px wide as the file, and shown at least that wide or 60% of a narrow viewport.
-const PAGE_W = 400;
+// A comic page is at least PAGE_W (reader.ts `PAGE_MIN_WIDTH`) px wide as the file, and shown at least that wide or 60% of a narrow viewport.
+const PAGE_W = PAGE_MIN_WIDTH;
 const wide = (el: PageEl) => el.clientWidth >= Math.min(PAGE_W, document.documentElement.clientWidth * 0.6);
 /** The reader's image on screen: the first rendered, reader-sized, loaded image in view. */
 function shownReader() {
