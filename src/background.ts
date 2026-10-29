@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 61; // restructure: the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
+const CACHE_VERSION = 62; // restructure: a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -50,7 +50,7 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, weak, garbled, faint }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, weak, short, garbled, faint }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(weak ? { weak } : {}), ...(short ? { short } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) }));
 // Models that are not in the XPI (models.ts) download once, never in a page's way: one download per model at a time, and a failed one
 // is shown in the options page (`failed`: why) and not retried until the next background start.
 const failed = new Map<string, string>(), fetching = new Set<string>();

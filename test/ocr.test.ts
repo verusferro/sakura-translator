@@ -62,6 +62,12 @@ test("flags: a vertical Japanese reading with an unsure glyph is weak (re-read b
   expect(read("rc9", { letters: 3, peak: 0.9 }, "japanese", true).faint).toBe(true); // strokes read as Latin letters, however surely
   expect(read("rc9", { letters: 3, peak: 0.9 }, "japanese", false).faint).toBeUndefined();
   expect(read("Hello", { letters: 5, peak: 0.55 }, "latin", false).garbled).toBe(true);
+  // `short`: a weak reading of fewer than 4 letters is too little for scribble by itself, manga-ocr's own doubt completes it (manga-ocr.ts)
+  expect(read("正く", { min: 0.13, letters: 2, peak: 0.64 }, "japanese", true).short).toBe(true); // ja-fix p22's jagged balloon: two letters, the surest 0.64
+  expect(read("333\n2", { min: 0.23 }, "japanese", true).short).toBe(true); // no letter at all
+  expect(read("こんなだ", { min: 0.35, letters: 4, peak: 0.9 }, "japanese", true).short).toBeUndefined(); // four letters
+  expect(read("正く", { min: 0.45, letters: 2, peak: 0.64 }, "japanese", true).short).toBeUndefined(); // not weak, never re-read
+  expect(read("正く", { min: 0.13, letters: 2, peak: 0.64 }, "japanese", false).short).toBeUndefined();
 });
 
 test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {

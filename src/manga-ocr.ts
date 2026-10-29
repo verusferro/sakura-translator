@@ -69,16 +69,17 @@ export async function greedy(step: (ids: number[]) => Promise<Float32Array>, voc
 
 // --- running it: a one-worker pool (pool.ts) holds both sessions: opened on first use, closed after idle, killed when a call hangs
 /** A function reading one crop through `pool` (its worker answers `{ img }` with a Reading); undefined whenever it cannot help (the
- * model won't load, the read fails or hangs past the pool's deadline, empty text), so the caller keeps PP-OCR's reading. Reads run one
- * at a time. Any failure stops the pool: a crashed or hung worker is already dropped by the pool, but one whose boot failed stays alive
- * and answers every job with an error, so it must not be reused. Escalation then pauses for `retryMs`. */
+ * model won't load, the read fails or hangs past the pool's deadline, empty text), so the caller keeps PP-OCR's reading. Whether the
+ * reading is good enough to use is the caller's call (`withMangaOcr`). Reads run one at a time. Any failure stops the pool: a crashed
+ * or hung worker is already dropped by the pool, but one whose boot failed stays alive and answers every job with an error, so it
+ * must not be reused. Escalation then pauses for `retryMs`. */
 export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) => void = () => {}, retryMs = 30_000) {
-  let queue: Promise<string | undefined> = Promise.resolve(undefined), failedAt = -Infinity;
-  return (img: Img, minP = 0): Promise<string | undefined> => (queue = queue.then(async () => {
+  let queue: Promise<Reading | undefined> = Promise.resolve(undefined), failedAt = -Infinity;
+  return (img: Img): Promise<Reading | undefined> => (queue = queue.then(async () => {
     if (Date.now() - failedAt < retryMs) return undefined;
     try {
       const r = await pool.run<Reading>({ img }, [img.data.buffer as ArrayBuffer]); // the worker resizes: not on the background page's thread
-      return r.minP >= minP ? r.text || undefined : undefined; // a reading the model itself doubts is left to the caller's
+      return r.text ? r : undefined;
     } catch (e) {
       failedAt = Date.now();
       log(`manga-ocr skipped: ${e instanceof Error ? e.message : e}`);
@@ -98,18 +99,35 @@ export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) =
  * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/SURE_P/): ja-fix pass 36% over the cut (オオマ 0.545, an art strip) / fail 16% under (ちゃんと 0.336), validation
  * pass 7.9% (んぁッ 0.432, ja-b1 p115) / fail 22% (0.312, ja-b1 p97); on the 32 crops 5 pass (1 ja-fix, 4 validation) and 27 fail (11 ja-fix, 16 validation). */
 export const SURE_P = 0.4;
+/** A `short` crop (PP-OCR read fewer than GARBLED_LETTERS letters, which is no evidence of scribble by itself, see ocr.ts) is scribble when
+ * manga-ocr's weakest token reads under this probability: neither reader finds text. A plain weak crop used to take any reading, so a fluent
+ * phrase for strokes went to the translator as dialogue: ja-fix p22's jagged balloon (PP-OCR "正く", surest letter 0.64, so not `garbled`;
+ * manga-ocr "じゃ、" at 0.072) was lettered "Well then,". The 512-page sweep with manga-ocr run on every weak crop: 72 distinct short ones, 10 read
+ * under 0.1 and 62 over; 7 texts no longer reach the translator, the other refused crops were already dropped as faint and large: ja-fix p10 (strokes
+ * in a balloon, read "釜"), p22, p36 (a hand-drawn くちゅ♥ read "でもそれが、"), p68 (a sliver of its scribble, "l售"); ja-b1 p87 (a ぢゅるる gasp neither
+ * reader reads: "333|2"); ja-b2 p11 (two diagrams read "中" and "-三|二二"). The readings are a continuum (refused 0.040 to 0.087, among them p22 0.072,
+ * p10 0.086, p36 0.087, ja-b1 p87 0.085; kept from 0.105), and real lettering is among both sides: what manga-ocr is unsure of at this level is
+ * stylised lettering it cannot read as often as strokes, and the translator was sent junk for it either way.
+ * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/MANGA_DOUBT/):
+ * MANGA_DOUBT: ja-fix pass 40% (p13 "ッ'" 0.140) / fail 13% (p36 0.087) from the cut, validation pass 8.6% (ja-b1 p97 "SW" 0.1086, a drawn じゅるる♥) / fail 15%
+ * (ja-b1 p87 0.085): THIN on the pass side, a validation page, so the evidence to move it is missing and nothing was tuned on it; -10% / +10% change 0 / 1 texts
+ * sent (the +10% one is p97), off: the 7 texts above are sent. */
+export const MANGA_DOUBT = 0.1;
 /** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, vertical, a glyph under 0.4) with `read`. Horizontal crops,
- * other languages, a failed or doubtful read all keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
+ * other languages and a failed read keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
  * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes any reading, but a garbled or faint one needs
- * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it. */
-export function withMangaOcr(ocr: Env["ocr"], read: (img: Img, minP?: number) => Promise<string | undefined>): Env["ocr"] {
+ * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it. A `short` crop
+ * whose manga-ocr reading is under MANGA_DOUBT is `garbled`: it took a plain weak crop's any reading, and a fluent phrase for
+ * strokes ("じゃ、" for ja-fix p22's balloon) went to the translator as dialogue. */
+export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<Reading | undefined>): Env["ocr"] {
   return async (img, lang) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
     const copy = { data: img.data.slice(), width: img.width, height: img.height }; // `ocr` transfers the pixels away
     const r = await ocr(img, lang);
     if (!r.weak) return r;
-    const text = await read(copy, r.garbled || r.faint ? SURE_P : 0); // a scribble gets a reading from manga-ocr too, a confident-sounding one: only a sure one counts
-    const { weak: _, garbled, faint, ...rest } = r;
-    return text ? { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${text}` : text } : { ...rest, ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) };
+    const m = await read(copy);
+    const { weak: _, short, garbled, faint, ...rest } = r;
+    if (m && m.minP >= (garbled || faint ? SURE_P : short ? MANGA_DOUBT : 0)) return { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${m.text}` : m.text };
+    return { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
   };
 }

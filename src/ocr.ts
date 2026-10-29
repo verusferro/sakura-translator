@@ -12,7 +12,7 @@ export type Lang = "korean" | "latin" | "japanese" | "chinese";
  * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
  * lettering the translation replaces, so its erase must take them too. `mass` (`"auto"` only, when a language was named): the confidence
  * mass of the winning reading, the sum of its characters' probabilities: how much was read, and how surely (the page language vote weighs probes by it). */
-export type OcrResult = { text: string; ruby: Box[]; mass?: number; weak?: true; garbled?: true; faint?: true };
+export type OcrResult = { text: string; ruby: Box[]; mass?: number; weak?: true; short?: true; garbled?: true; faint?: true };
 /** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
  * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
  * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
@@ -49,7 +49,9 @@ export function kanjiTwins(cell: string[], sizes: [number, number][], cw: number
 const WEAK = 0.4;
 /** `garbled`: scribble, not lettering. At least GARBLED_LETTERS letters were recognized and none above GARBLED_PEAK: even poor
  * handwriting has a letter the recognizer is sure of, while a bubble of overlapping hand-drawn strokes (a drawn sound effect read as
- * "像地「ができ。") never does. Fewer letters is no evidence: a one- or two-kana gasp in bold lettering reads as unsurely as a scribble.
+ * "像地「ができ。") never does. Fewer letters is no evidence: a one- or two-kana gasp in bold lettering reads as unsurely as a scribble. A weak
+ * reading of fewer letters is `short`: manga-ocr's own doubt of its reading completes the evidence (manga-ocr.ts MANGA_DOUBT: ja-fix p22's balloon of
+ * strokes read "正く", the surest letter 0.64, and manga-ocr "じゃ、" at 0.07).
  * Sweep (1946 readings with ≥4 letters): 14 within ±10% of 0.6, nearest below 0.579 "MF。ao", above 0.605 "，悉|電：影|菜洋·": all garbage, a continuum.
  * `faint` (Japanese): the same scribble read smaller or recompressed, where the recognizer finds a stray glyph or two instead of five
  * ("之", "c", "VC2Y" at 0.5x): a letter, none above GARBLED_FAINT. That much is also what a bold gasp the recognizer cannot read looks like
@@ -108,14 +110,14 @@ const SIDEWAYS_KANA = 0.6;
  * CLEAN_FLOOR: ja-fix pass 4.5% / fail 2.2% from the cut, validation 0.1% / 0.8%; -10% / +10% change 13 / 10 pages' readings, off 56. */
 const CLEAN_TRIGGER = 0.6, CLEAN_FLOOR = 0.55;
 /** `v`'s flags from its confidence `st`. Both paths: `garbled` (scribble), and `faint` for Japanese. The vertical path (Japanese only; Chinese keeps its
- * reading as it is) also sets `weak`. A sideways Latin run is read by the Latin recognizer, which manga-ocr can't match (it read a kanji for the H of a
+ * reading as it is) also sets `weak`, and `short` when fewer than GARBLED_LETTERS letters were recognized. A sideways Latin run is read by the Latin recognizer, which manga-ocr can't match (it read a kanji for the H of a
  * band name): such a reading stays unflagged and is never re-read. */
 export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): OcrResult {
   const japanese = lang === "japanese";
   if (!v.text || st.sideways || (vertical && !japanese)) return v;
   return {
     ...v,
-    ...(vertical && (st.min ?? 1) < WEAK ? { weak: true as const } : {}),
+    ...(vertical && (st.min ?? 1) < WEAK ? { weak: true as const, ...((st.letters ?? 0) < GARBLED_LETTERS ? { short: true as const } : {}) } : {}),
     ...(scribble(st) ? { garbled: true as const } : japanese && (faint(st) || (vertical && stray(v.text))) ? { faint: true as const } : {}),
   };
 }
@@ -1216,7 +1218,7 @@ export function createOcr(base: string) {
    * so it comes back as its bare id. */
   async function script(source: Rgba, scale = 1): Promise<OcrResult> {
     const { img, rows, boxes, tilted, back } = await upright(source, scale);
-    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; garbled?: true; faint?: true }>;
+    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; short?: true; garbled?: true; faint?: true }>;
     let redo: (() => Promise<{ r: OcrResult; stat: Stat } | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
@@ -1234,8 +1236,8 @@ export function createOcr(base: string) {
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [], ...(lang && { mass: reads.cjk.score }) };
     const r = reads[lang === "japanese" ? "cjk" : lang];
-    const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, garbled, faint: dim } = again?.r ?? r;
-    return back({ text: `${lang}\n${text}`, ruby, mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(garbled && { garbled }), ...(dim && { faint: dim }) });
+    const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, short, garbled, faint: dim } = again?.r ?? r;
+    return back({ text: `${lang}\n${text}`, ruby, mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(short && { short }), ...(garbled && { garbled }), ...(dim && { faint: dim }) });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.

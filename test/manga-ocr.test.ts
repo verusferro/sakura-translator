@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { cachedModel, type ModelFile, type Store } from "../src/models";
-import { escalator, greedy, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr } from "../src/manga-ocr";
+import { escalator, greedy, MANGA_DOUBT, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr } from "../src/manga-ocr";
 import { createPool, type PoolHost } from "../src/pool";
 import { asFetch } from "./fetch-mock";
 
@@ -67,13 +67,13 @@ test("escalator: no worker opens until the first read; one worker is reused, clo
   const { made, read } = rig(says("字"), { idleMs: 40 });
   await Bun.sleep(5);
   expect(made.length).toBe(0);
-  expect(await read(img())).toBe("字");
-  expect(await read(img())).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
   expect(made.length).toBe(1);
   expect(made[0]!.terminated).toBe(false);
   await Bun.sleep(100);
   expect(made[0]!.terminated).toBe(true);
-  expect(await read(img())).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
   expect(made.length).toBe(2);
   await Bun.sleep(100);
   expect(made[1]!.terminated).toBe(true);
@@ -92,7 +92,7 @@ test("escalator: a hung read gives undefined after the deadline, kills the worke
   expect(made.length).toBe(1);
   expect(made[0]!.terminated).toBe(true);
   hang = false;
-  expect(await read(img())).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
   expect(made.length).toBe(2);
   expect(made[1]!.terminated).toBe(false);
   await Bun.sleep(60); // answered inside its deadline: left alone
@@ -105,7 +105,7 @@ test("escalator: a worker that crashes fails its pending read, and the next read
   expect(await read(img())).toBeUndefined();
   expect(msgs[0]).toContain("out of memory");
   crash = false;
-  expect(await read(img())).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
   expect(made.length).toBe(2);
   expect(made[0]!.terminated).toBe(true);
 });
@@ -116,7 +116,7 @@ test("escalator: a worker whose boot failed (every job answers its error) is rep
   expect(await read(img())).toBeUndefined();
   expect(msgs[0]).toContain("bad model");
   broken = false;
-  expect(await read(img())).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
   expect(made.length).toBe(2);
 });
 test("escalator: a failure pauses escalation for retryMs: no worker is opened meanwhile, the first read after it tries again", async () => {
@@ -127,7 +127,7 @@ test("escalator: a failure pauses escalation for retryMs: no worker is opened me
   expect(await read(img())).toBeUndefined(); // inside the pause, though the worker would answer now
   expect(made.length).toBe(1);
   await Bun.sleep(90);
-  expect(await read(img())).toBe("字");
+  expect((await read(img()))?.text).toBe("字");
   expect(made.length).toBe(2);
 });
 test("escalator: a model that will not load, or an empty text, give undefined (PP-OCR's reading stays)", async () => {
@@ -142,7 +142,7 @@ test("escalator: a model that will not load, or an empty text, give undefined (P
 
 test("withMangaOcr re-reads only weak Japanese results (also behind the auto probe's language line) and copies the crop first", async () => {
   const reads: number[] = [];
-  const read = async (i: { data: Uint8ClampedArray | Uint8Array }) => { reads.push(i.data.length); return "新"; };
+  const read = async (i: { data: Uint8ClampedArray | Uint8Array }) => { reads.push(i.data.length); return { text: "新", minP: 1 }; };
   const base = (weak: boolean) => async (i: { data: Uint8ClampedArray | Uint8Array }, lang: string) => {
     i.data.fill(0); // the real ocr transfers the pixels away
     return { text: lang === "auto" ? "japanese\n旧\n旧" : "旧", ruby: [], ...(weak ? { weak: true as const } : {}) };
@@ -162,16 +162,33 @@ test("withMangaOcr re-reads only weak Japanese results (also behind the auto pro
 
 test("withMangaOcr: a text manga-ocr is sure of is no scribble, a read it fails or doubts keeps PP-OCR's garbled flag", async () => {
   const base = async () => ({ text: "旧", ruby: [], weak: true as const, garbled: true as const });
-  expect(await withMangaOcr(base, async () => "新")(img(), "japanese")).toEqual({ text: "新", ruby: [] });
+  const says = (minP: number) => async () => ({ text: "新", minP });
+  expect(await withMangaOcr(base, says(1))(img(), "japanese")).toEqual({ text: "新", ruby: [] });
   expect(await withMangaOcr(base, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true });
   // a scribble (garbled, or faint: see ocr.ts) is re-read only for a reading manga-ocr is sure of (SURE_P); a plain weak crop takes any reading
-  const asked: number[] = [];
-  const ask = async (_: unknown, minP = 0) => { asked.push(minP); return "新"; };
-  await withMangaOcr(base, ask)(img(), "japanese");
-  await withMangaOcr(async () => ({ text: "旧", ruby: [], weak: true as const, faint: true as const }), ask)(img(), "japanese");
-  await withMangaOcr(async () => ({ text: "旧", ruby: [], weak: true as const }), ask)(img(), "japanese");
-  expect(asked).toEqual([SURE_P, SURE_P, 0]);
-  expect(await withMangaOcr(async () => ({ text: "旧", ruby: [], weak: true as const, faint: true as const }), async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
+  const faint = async () => ({ text: "旧", ruby: [], weak: true as const, faint: true as const }), plain = async () => ({ text: "旧", ruby: [], weak: true as const });
+  for (const [name, pp, flag] of [["garbled", base, { garbled: true }], ["faint", faint, { faint: true }]] as const) {
+    expect((await withMangaOcr(pp, says(SURE_P))(img(), "japanese")).text, name).toBe("新");
+    expect(await withMangaOcr(pp, says(SURE_P - 0.01))(img(), "japanese"), name).toEqual({ text: "旧", ruby: [], ...flag });
+  }
+  expect((await withMangaOcr(plain, says(0.01))(img(), "japanese")).text).toBe("新");
+  expect(await withMangaOcr(faint, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
+});
+
+// ja-fix p22's jagged balloon of drawn strokes: PP-OCR read two unsure letters "正く", manga-ocr "じゃ、" at 0.072, which a plain weak crop took and the translator lettered as 'Well then,'
+test("withMangaOcr: a short weak crop whose manga-ocr reading it doubts itself is scribble; a longer one, a failed read, or a doubt above MANGA_DOUBT is not", async () => {
+  const says = (minP: number) => async () => ({ text: "新", minP });
+  const short = async () => ({ text: "旧", ruby: [], weak: true as const, short: true as const }), long = async () => ({ text: "旧旧旧旧", ruby: [], weak: true as const });
+  // the cut-off is pinned as a number, not read from MANGA_DOUBT: moving the constant must show here and in PLAN.md's cut-off table
+  expect(MANGA_DOUBT).toBe(0.1);
+  expect(await withMangaOcr(short, says(0.099))(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true });
+  expect(await withMangaOcr(short, says(0.099))(img(), "auto")).toEqual({ text: "旧", ruby: [], garbled: true });
+  expect(await withMangaOcr(short, says(0.1))(img(), "japanese")).toEqual({ text: "新", ruby: [] });
+  expect(await withMangaOcr(long, says(0.01))(img(), "japanese")).toEqual({ text: "新", ruby: [] }); // PP-OCR's longer reading was no scribble evidence: unchanged
+  expect(await withMangaOcr(short, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [] }); // a failed read is no doubt
+  const faintShort = async () => ({ text: "旧", ruby: [], weak: true as const, short: true as const, faint: true as const });
+  expect(await withMangaOcr(faintShort, says(0.05))(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true }); // one flag: garbled, not both
+  expect(await withMangaOcr(faintShort, says(0.2))(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
 });
 
 // --- the shared download: verified once, then served from the store
