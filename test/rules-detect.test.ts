@@ -4,6 +4,7 @@
 import { expect, test } from "bun:test";
 import { analyzeImage, languageVote, lineStrips, watermarks, type Env, type Img } from "../src/pipeline";
 import { DEFAULTS } from "../src/settings";
+import type { Lang } from "../src/ocr";
 
 const W = 720;
 const page = (height: number, paint: [number, number, number, number, number][] = [], width = W): Img => {
@@ -192,6 +193,16 @@ test("with no language voted a reading whose letters are under 30% Hangul is rea
   };
   expect(await final("한".repeat(7) + "A".repeat(17))).toBe("latin"); // 7 of 24 letters: 29%
   expect(await final("한".repeat(8) + "A".repeat(18))).toBe("korean"); // 8 of 26: 31%
+});
+
+test("a page that reads no letter at all has no language, and keeps the series language when there is one", async () => {
+  const lang = async (boxes: number[], series?: Lang) => {
+    const env: Env = { settings: DEFAULTS, log() {}, lang: series, patch: async () => "AA==", detect: async () => ({ labels: boxes.map(() => 2), boxes, scores: boxes.map(() => 0.9) }), ocr: async () => ({ text: "", ruby: [] }) };
+    return (await analyzeImage(env, page(600))).lang;
+  };
+  expect(await lang([])).toBeUndefined(); // nothing detected
+  expect(await lang([100, 100, 300, 200])).toBeUndefined(); // nothing read
+  expect(await lang([], "chinese")).toBe("chinese");
 });
 
 // A lone small box wholly inside the outer 15% of a strip is a stamp even when nothing repeats (a stamp cut by a chunk edge has no twin); the same box on a book page is lettering.

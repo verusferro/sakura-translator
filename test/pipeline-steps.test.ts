@@ -15,13 +15,13 @@ const page = (width: number, height: number, paint: [number, number, number, num
 };
 const box = (x1: number, y1: number, x2: number, y2: number) => ({ x1, y1, x2, y2 });
 
-test("the page language is the area-weighted vote of its probes; a stray glyph does not overrule the series language", () => {
-  expect(languageVote([["korean", "안녕하세요"], ["japanese", "そもそも"]], [100, 300])).toBe("japanese");
-  expect(languageVote([["korean", "안녕하세요"], ["japanese", "そもそも"]], [300, 100])).toBe("korean");
-  expect(languageVote([["korean", "한"]], [100], "latin")).toBe("latin");
-  expect(languageVote([["korean", "한"]], [100])).toBe("korean");
-  expect(languageVote([[""], ["klingon", "x"]], [100, 100])).toBeUndefined();
-  expect(languageVote([[""]], [100], "chinese")).toBe("chinese");
+test("the page language is the vote of its probes by the mass of their readings; a stray glyph does not overrule the series language", () => {
+  expect(languageVote([["korean", "안녕하세요"], ["japanese", "そもそも"]], [1, 3])).toBe("japanese");
+  expect(languageVote([["korean", "안녕하세요"], ["japanese", "そもそも"]], [3, 1])).toBe("korean");
+  expect(languageVote([["korean", "한"]], [1], "latin")).toBe("latin");
+  expect(languageVote([["korean", "한"]], [1])).toBe("korean");
+  expect(languageVote([[""], ["klingon", "x"]], [1, 1])).toBeUndefined();
+  expect(languageVote([[""]], [1], "chinese")).toBe("chinese");
 });
 
 test("a tall vertical stamp on the page edge is a watermark and its column is ignored, but only on a strip", () => {

@@ -25,7 +25,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   const patchFailures = new Set<number>();
   const analysisFailures = new Set<number>(), fetched: string[] = [];
   const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
-  const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string> = {};
+  const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string | undefined> = {};
   const glossSeen: Record<number, Record<string, string>> = {}, temps: Record<number, (number | undefined)[]> = {}, replyEn: Record<number, string> = {};
   const removals: number[] = [], sleeps: number[] = []; // rows per storage `remove`; every wait under 20 s (image retries), run at once
   const tall: Record<number, { height: number; units: (top: number, height: number) => number[] }> = {}; // tall[id]: a strip of that height; units(): centre row (window coordinates) of each unit a window of it returns
@@ -38,7 +38,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
     (temps[id] ??= []).push(env.temperature);
     if (analysisFailures.delete(id)) throw new Error("ocr worker died");
     await wait("analysis", id);
-    return { lang: langs[id] ?? "spanish", sources: [`source ${id}`],
+    return { lang: id in langs ? langs[id] : "spanish", sources: [`source ${id}`],
       translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }) => {
         count.provider++; previous[id] = ctx.previous;
         await wait("provider", id);
@@ -333,6 +333,15 @@ test("an older provider reply cannot overwrite the language of a later page alre
   await older;
   const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
   expect(ctx.lang).toBe("korean");
+});
+
+test("a page that read nothing and knew no language leaves the series language as it was", async () => {
+  const b = background();
+  await b.translate(1);
+  b.langs[2] = undefined;
+  await b.translate(2);
+  const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  expect(ctx.lang).toBe("spanish");
 });
 
 test("cancelled queued downloads release speculative capacity even while an active unread fetch is stalled", async () => {

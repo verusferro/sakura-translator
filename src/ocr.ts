@@ -10,8 +10,9 @@ import { cjkLine, cut, level, resize, unlevel, type Rgba } from "./resample";
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
 /** `text`: lines joined with \n (with `"auto"`: the language id, then optionally \n and the text). `ruby`: the boxes, in
  * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
- * lettering the translation replaces, so its erase must take them too. */
-export type OcrResult = { text: string; ruby: Box[]; weak?: true; garbled?: true; faint?: true };
+ * lettering the translation replaces, so its erase must take them too. `mass` (`"auto"` only, when a language was named): the confidence
+ * mass of the winning reading, the sum of its characters' probabilities: how much was read, and how surely (the page language vote weighs probes by it). */
+export type OcrResult = { text: string; ruby: Box[]; mass?: number; weak?: true; garbled?: true; faint?: true };
 /** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
  * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
  * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
@@ -1231,10 +1232,10 @@ export function createOcr(base: string) {
       if (cleaned) { reads.cjk = { ...cleaned.r, score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
     }
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
-    if (lang === "" || lang === "chinese") return { text: lang, ruby: [] };
+    if (lang === "" || lang === "chinese") return { text: lang, ruby: [], ...(lang && { mass: reads.cjk.score }) };
     const r = reads[lang === "japanese" ? "cjk" : lang];
     const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, garbled, faint: dim } = again?.r ?? r;
-    return back({ text: `${lang}\n${text}`, ruby, ...(weak && { weak }), ...(garbled && { garbled }), ...(dim && { faint: dim }) });
+    return back({ text: `${lang}\n${text}`, ruby, mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(garbled && { garbled }), ...(dim && { faint: dim }) });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.

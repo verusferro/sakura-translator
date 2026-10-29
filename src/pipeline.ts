@@ -19,7 +19,8 @@ export type Context = { previous: string[]; glossary: Record<string, string>; pi
 /** A detected and read image: its original text, and the step that translates it and builds the overlay units.
  * `regions` are the detector's text boxes (image px) with what OCR read in each, before merging into parts. */
 export type Analysis = {
-  lang: Lang; sources: string[]; regions: { box: Box; src: string }[];
+  /** `lang`: the page language (see `languageVote`); undefined when nothing was read and none was known, which a caller must not keep as the series language */
+  lang: Lang | undefined; sources: string[]; regions: { box: Box; src: string }[];
   /** the units, cleaned except those marked `pending` (text over art, still being inpainted) */
   translate(ctx: Context): Promise<Unit[]>;
   /** after `translate`: the patch of each pending unit by index (data URL), or null where inpainting failed (draw a solid box) */
@@ -45,7 +46,7 @@ export interface Env {
   lang?: Lang;
   /** `text`: the crop's text (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
    * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). `ruby`:
-   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). The image's pixels may be transferred away */
+   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). `mass` (`"auto"`): how confidently that language read it, the vote's weight. The image's pixels may be transferred away */
   ocr(img: Img, lang: Lang | "auto"): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
@@ -551,17 +552,19 @@ const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.mat
  * probes pass, the nearest at exactly 3 letters (ko-strip-116 p2 in the suite's windows, at the cut-off; 4 letters in a whole-page probe), none fails, so the fail side is never in band; no ja-fix page has a series (so no ja-fix evidence). Mutation: 2 and 4 change no page. Kept, not deleted:
  * without it a two-glyph probe overrules the series (synthetic test "with the series language known a probe votes only with three letters of its own"). */
 const VOTE_LETTERS = 3;
-/** The page language: each probe (the language its region's text reads as, then that text) votes with its region's area. With the series
+/** The page language: each probe (the language its region's text reads as, then that text) votes with the confidence mass of its reading (`OcrResult.mass`:
+ * the sum of its characters' probabilities, so how much was read and how surely), not with its region's area: a big region of art that a recognizer reads as
+ * a few unsure letters is no evidence against a small one read confidently in another script. With the series
  * language known, one or two stray glyphs read off art ("한\n안" from a Spanish page's artwork) are too weak a reading to overrule it.
  * Nothing readable: the series language, else undefined. */
-export const languageVote = (probes: string[][], areas: number[], series?: Lang): Lang | undefined => {
+export const languageVote = (probes: string[][], masses: number[], series?: Lang): Lang | undefined => {
   const votes: Partial<Record<Lang, number>> = {};
-  for (const [i, [l, ...text]] of probes.entries()) if (LANGS.includes(l!) && (!series || letters(text.join("")) >= VOTE_LETTERS)) votes[l as Lang] = (votes[l as Lang] ?? 0) + areas[i]!;
+  for (const [i, [l, ...text]] of probes.entries()) if (LANGS.includes(l!) && (!series || letters(text.join("")) >= VOTE_LETTERS)) votes[l as Lang] = (votes[l as Lang] ?? 0) + masses[i]!;
   return (Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? series) as Lang | undefined;
 };
 const key = (b: Box) => `${b.x1},${b.y1},${b.x2},${b.y2}`;
 
-/** How many of the largest regions (by box area) are asked which language their text is; they vote with their area (`languageVote`). A count, not a measurement of a page: no nearest pass or fail. Mutation: 2 changes 210+ of 619 pages (5 neutral
+/** How many of the largest regions (by box area) are asked which language their text is; they vote with the mass of their reading (`languageVote`). A count, not a measurement of a page: no nearest pass or fail. Mutation: 2 changes 210+ of 619 pages (5 neutral
  * examples), 4 changes 201+ (truth 0 of 40 each). Not tuned. Test: "only the three largest regions probe the page language". */
 const PROBES = 3;
 /** On a page that is not Latin, a reading of this many letters or fewer inside a bubble is read again over the bubble (`BUBBLE_INSET`: a lone "아" for a longer "…아니"); the re-read is kept only if it has more letters. Letters are whole numbers, so the margin is a
@@ -571,19 +574,20 @@ const SHORT_READING = 2;
 /**
  * OCR needs no story context, so every region is read now, in parallel (the background runs it in its worker pool); translation stays
  * in order. Language: the three largest regions are each asked which language their text is ("auto": all three recognizers read the crop
- * and the one reading it most confidently wins, see ocr.ts) and vote with their area. Nothing readable in them (a page of sound effects,
- * a one-word page): the language of the previous pages (`env.lang`), else Korean first, switching to Latin when what it read has no
- * Hangul. A text box in a bubble that reads as fragments, or Korean of one or two syllables ("…아니" read as "아"), is read again as the
+ * and the one reading it most confidently wins, see ocr.ts) and vote with the confidence mass of that reading. Nothing readable in them (a page of sound effects,
+ * a one-word page): the language of the previous pages (`env.lang`), else Korean first: Latin when what it read has no Hangul, Korean when it has letters, and none when
+ * it has no letter at all (`lang` undefined, read as Korean). A text box in a bubble that reads as fragments, or Korean of one or two syllables ("…아니" read as "아"), is read again as the
  * whole bubble interior (and `regions` then holds that box), kept if that finds more letters. `ruby`: furigana boxes by region box;
  * `garbled`: the region boxes read as scribble.
  */
 async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
-  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>();
+  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), mass = new Map<string, number>();
   const read1 = async (d: Det, lang: Lang | "auto") => {
     const [crop1, ox, oy] = crop(img, d.box);
     const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
+    if (r.mass !== undefined) mass.set(key(d.box), r.mass);
     return r.text;
   };
   const ocr = async (d: Det, lang: Lang | "auto") => {
@@ -599,11 +603,15 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => (cjk(lang) && lineStrips(img, d).length ? undefined : probed.get(d)) ?? ocr(d, lang)))));
   const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, PROBES);
   const probes = (await Promise.all(big.map((d) => ocr(d, "auto")))).map((v) => v.split("\n"));
-  let lang = languageVote(probes, big.map((d) => area(d.box)), env.lang);
+  let lang = languageVote(probes, big.map((d, i) => mass.get(key(d.box)) ?? letters(probes[i]!.slice(1).join(""))), env.lang); // a reading without a confidence (a test double) counts its letters
   for (const [i, [l, ...text]] of probes.entries()) if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
   let read = await readAll(lang ?? "korean");
-  if (!lang && latinLooking(read.flat().join(""))) { lang = "latin"; read = await readAll("latin"); }
-  const final: Lang = lang ?? "korean";
+  if (!lang) { // read as Korean: Latin when it holds no Hangul, Korean when it holds letters; no letter at all says nothing of the language
+    const text = read.flat().join("");
+    lang = latinLooking(text) ? "latin" : letters(text) ? "korean" : undefined;
+    if (lang === "latin") read = await readAll("latin");
+  }
+  const final: Lang = lang ?? "korean"; // what the page is read as
   await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
     const b = bubbleOf(d.box, dets[k]!.filter((x) => x.cls === 0)), s = read[k]![i]!;
     if (b && (final === "latin" ? fragmented(s) : letters(s) <= SHORT_READING)) {
@@ -617,7 +625,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
       if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) read[k]![i] = text.join("\n");
     }
   })));
-  return { final, read, ruby, garbled };
+  return { lang, final, read, ruby, garbled };
 }
 
 type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; ignore: Box[]; texts: Box[] };
@@ -1049,14 +1057,14 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const dets = await Promise.all(chunks.map((c) => detectChunk(env, img, c.y1, c.y2)));
   const { isWatermark, ignore, texts } = watermarks(dets.flat(), img.width, img.height);
   const regions = dets.map((ds) => regionsOf(ds, isWatermark));
-  const { final, read, ruby, garbled } = await readPage(env, img, dets, regions);
+  const { lang, final, read, ruby, garbled } = await readPage(env, img, dets, regions);
   const pg: Page = { img, dets, regions, read, final, ruby, garbled, ignore, texts };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flatMap((b) => b.parts), bubbles = built.flatMap((b) => b.bubbles);
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
   return {
-    lang: final,
+    lang,
     sources: parts.map((p) => p.src),
     regions: regions.flatMap((rs, k) => rs.map((d, i) => ({ box: round(d.box), src: read[k]![i]! }))),
     patches: () => later,

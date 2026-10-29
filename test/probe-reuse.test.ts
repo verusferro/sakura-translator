@@ -49,6 +49,19 @@ test("an empty minority-language region is recovered without changing the page l
   expect(asked.filter((s) => s === "112:auto")).toHaveLength(1);
 });
 
+// The two biggest regions are probed. Area is no evidence: a big region of art read as a few unsure Latin letters (mass 2.5) loses to a small one read
+// confidently in another script, also to a Chinese one that comes back as a bare id (it has no letters to count, only its mass).
+test("the page language goes to the script read with the most confidence, not to the largest region", async () => {
+  const run = async (small: { text: string; mass: number }) => (await analyzeImage({
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2, 2], boxes: [100, 100, 400, 300, 100, 400, 200, 440], scores: [0.9, 0.9] }),
+    ocr: async (img, lang) => (lang !== "auto" ? { text: "read", ruby: [] } : img.width > 250 ? { text: "latin\na c a EnolOo", mass: 2.5, ruby: [] } : { ...small, ruby: [] }),
+  }, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).lang;
+  expect(await run({ text: "japanese\nやがて", mass: 5 })).toBe("japanese");
+  expect(await run({ text: "chinese", mass: 8 })).toBe("chinese");
+  expect(await run({ text: "japanese\nやがて", mass: 1.6 })).toBe("latin");
+});
+
 test("an OCR failure rejects analysis instead of being cached as an empty reading", async () => {
   const env: Env = {
     settings: DEFAULTS, log() {}, patch: async () => "AA==",

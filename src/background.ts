@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 60; // restructure: one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
+const CACHE_VERSION = 61; // restructure: the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -50,7 +50,7 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, weak, garbled, faint }) => ({ text, ruby, ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, weak, garbled, faint }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}) }));
 // Models that are not in the XPI (models.ts) download once, never in a page's way: one download per model at a time, and a failed one
 // is shown in the options page (`failed`: why) and not retried until the next background start.
 const failed = new Map<string, string>(), fetching = new Set<string>();
@@ -217,9 +217,11 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
         const ctx = await context();
         const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
         warmInpainter();
-        ctx.lang = a.lang;
-        job.story.lang = a.lang;
-        if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
+        if (a.lang) { // a page that read nothing and knew no language says nothing of the series'
+          ctx.lang = a.lang;
+          job.story.lang = a.lang;
+          if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
+        }
         // translated again: this page's own lines are already in the story (they are not history for themselves, and not added twice)
         const previous = (job.again ? ctx.previous.filter((s) => !a.sources.includes(s)) : ctx.previous).slice(-HISTORY);
         if (!job.again) ctx.previous = [...ctx.previous, ...a.sources].slice(-HISTORY);
