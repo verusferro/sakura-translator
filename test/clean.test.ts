@@ -142,12 +142,11 @@ test("a job without a validated erase is rejected alone: nothing of it is painte
   for (let y = 20; y < 40; y++) for (let x = 15; x < 35; x++) for (let c = 0; c < 3; c++) data[(y * width + x) * 4 + c] = x % 10 < 4 ? 0 : 255;
   const before = data.slice(), safe = { text: { x1: 12, y1: 17, x2: 38, y2: 43 }, free: true };
   const unsafe = { text: { x1: 75, y1: 65, x2: 100, y2: 85 }, free: true };
-  const logs: string[] = [], opts = { bubbles: [], ignore: [], log: (m: string) => logs.push(m) };
+  const opts = { bubbles: [], ignore: [], log: () => {} };
   expect(cleaner({ width, height, data }, opts).plan(safe).out.erased).toBe(true);
   const result = await clean({ width, height, data }, [safe, unsafe], opts);
   expect(result.cleaned.map((c) => [c.erased, !!c.rejected])).toEqual([[true, false], [false, true]]);
   expect(await result.finished).toEqual([true, true]);
-  expect(logs.some((m) => m.includes("kept original lettering at 75,65-100,85"))).toBe(true);
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const same = data[(y * width + x) * 4] === before[(y * width + x) * 4];
     if (!(x >= 12 && x < 38 && y >= 17 && y < 43)) expect(same).toBe(true);

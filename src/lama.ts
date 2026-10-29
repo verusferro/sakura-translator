@@ -18,6 +18,7 @@ export function unfix(model: Uint8Array): Uint8Array {
   let patched = 0;
   const sub = (f: Field, k: number) => fields(model, f.start, f.end).filter((x) => x.field === k);
   // ModelProto.graph (7) > GraphProto.input (11) > ValueInfoProto.type (2) > TypeProto.tensor_type (1) > .shape (2) > TensorShapeProto.dim (1)
+  // not tuned: protobuf field numbers of the ONNX schema: ModelProto.graph = 7 (the comment below names each level)
   for (const graph of fields(model, 0, model.length).filter((f) => f.field === 7))
     for (const input of sub(graph, 11))
       for (const type of sub(input, 2))
@@ -25,10 +26,12 @@ export function unfix(model: Uint8Array): Uint8Array {
           for (const shape of sub(tensor, 2))
             sub(shape, 1).forEach((dim, axis) => {
               // a fixed height/width: `08 xx yy` (dim_value, 2-byte varint); anything else is already symbolic
+              // not tuned: the model contract: input dims 2 and 3 are the fixed height and width; `08 xx yy` = dim_value as a 1-byte tag and a 2-byte varint (3 bytes)
               if (axis < 2 || model[dim.start] !== 0x08 || dim.end - dim.start !== 3) return;
-              model.set([0x12, 1, axis === 2 ? 0x68 : 0x77], dim.start); // dim_param "h" / "w"
+              model.set([0x12, 1, axis === 2 ? 0x68 : 0x77], dim.start); // not tuned: dim_param "h" / "w" (0x68, 0x77 are the ASCII letters; 0x12 is the field-2 tag, 1 the length)
               patched++;
             });
+  // not tuned: the model contract: exactly the input's 2 fixed dims are patched
   if (patched !== 2) throw new Error(`LaMa: expected to unfix the input's 2 fixed dims, found ${patched}`);
   return model;
 }
@@ -46,11 +49,13 @@ export async function createLama(model: Uint8Array, wasmPaths?: string, module?:
     const n = w * h, x = new Float32Array(4 * n);
     for (let i = 0; i < n; i++) {
       const keep = mask[i] ? 0 : 1 / 255;
+      // not tuned: RGB channels (the model takes 4: RGB and the mask); 1 / 255 maps bytes to 0-1
       for (let c = 0; c < 3; c++) x[c * n + i] = rgb[i * 3 + c]! * keep;
       x[3 * n + i] = mask[i]!;
     }
     const out = (await exclusive(() => session.run({ [input!]: new ort.Tensor("float32", x, [1, 4, h, w]) })))[output!]!.data as Float32Array;
     const res = new Uint8Array(3 * n);
+    // not tuned: RGB channels; 255 = byte range
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) res[i * 3 + c] = Math.max(0, Math.min(255, Math.round(out[c * n + i]! * 255)));
     return res;
   };

@@ -10,6 +10,7 @@ export type EraseStatus = MangaStatus & { text?: MangaStatus };
 export function throttled(write: (s: MangaStatus) => void, now: () => number = Date.now) {
   let shown = 0;
   return (s: MangaStatus) => {
+    // not tuned: 250 ms = 4 status writes a second at most, a UI refresh rate (no page or data decides it); test: lama.test.ts "the erase status goes downloading, ready ..." / "ensureModel ... the writer throttles progress only"
     if (s.state === "downloading" && now() - shown < 250) return;
     shown = now();
     write(s);

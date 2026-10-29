@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { clean } from "./erase";
-import { inpaint, LAMA_MIN, segMask, seeThrough, wantsLama, type Inpainter, type Route } from "../src/inpaint";
+import { inpaint, segMask, seeThrough, wantsLama, type Inpainter, type Route } from "../src/inpaint";
 import type { SegFn } from "../src/seg";
 import { createPool, type PoolHost } from "../src/pool";
 import { createEraseStatus, ensureModel, throttled } from "../src/erase-status";
@@ -72,7 +72,6 @@ test("routing sends AOT-bad units to LaMa and keeps white-bubble thin lettering 
   const text = box(0, 0, 100, 100);
   for (const [name, n, free, interior] of bad) expect([name, wantsLama({ text, free, interior, flat: false }, n)]).toEqual([name, true]);
   for (const [name, n, free, interior] of thin) expect([name, wantsLama({ text, free, interior, flat: false }, n)]).toEqual([name, false]);
-  expect(LAMA_MIN).toBe(3000);
 });
 
 test("see-through captions: a partial share of the text box in a bubble over art; solid SFX (whole box), free text and lettering on a flat surface are not", () => {

@@ -14,6 +14,7 @@ const valueInfo = (name: string, dims: (number | string)[]) => cat([text(1, name
  * `images` [1,3,h,w] and output `seg` [1,1,oh,ow]. Same nodes and weights, nothing re-encoded: graph pieces are copied byte for byte.
  */
 export function extractSeg(model: Uint8Array): Uint8Array {
+  // not tuned: protobuf field numbers of the ONNX schema: ModelProto.graph = 7, GraphProto.node = 1, .initializer = 5, .input = 11, .output = 12, .value_info = 13, NodeProto.input = 1, .output = 2, TensorProto.name = 8
   const top = fields(model, 0, model.length), graph = top.find((f) => f.field === 7);
   if (!graph) throw new Error("ONNX: no graph");
   const parts = fields(model, graph.start, graph.end);
@@ -30,11 +31,13 @@ export function extractSeg(model: Uint8Array): Uint8Array {
   }
   if (!need.size) throw new Error("ONNX: no node produces seg");
   const bytes = (f: Field) => model.subarray(f.tag, f.end);
-  const inits = parts.filter((f) => f.field === 5 && wanted.has(names(f, 8)[0]!)); // TensorProto.name
+  const inits = parts.filter((f) => f.field === 5 && wanted.has(names(f, 8)[0]!)); // not tuned: field 5 = GraphProto.initializer, 8 = TensorProto.name
   const newGraph = cat([
+    // not tuned: GraphProto field 2 = name, kept as is
     ...nodes.filter((n) => need.has(n)).map(bytes), ...parts.filter((f) => f.field === 2).map(bytes), ...inits.map(bytes),
     ld(11, valueInfo("images", [1, 3, "h", "w"])), ld(12, valueInfo("seg", [1, 1, "oh", "ow"])),
   ]);
+  // not tuned: ModelProto.graph = 7 (every other top-level field is copied)
   return cat([...top.filter((f) => f.field !== 7).map((f) => model.subarray(f.tag, f.end)), ld(7, newGraph)]);
 }
 
@@ -46,8 +49,10 @@ export async function createSeg(model: Uint8Array, wasmPaths?: string, module?: 
   const session = await ort.InferenceSession.create(extractSeg(model), { executionProviders: ["wasm"] });
   return async ({ rgb, width: w, height: h }) => {
     const n = w * h, x = new Float32Array(3 * n);
+    // not tuned: RGB channels; /255 maps bytes to 0-1 (not ImageNet normalisation, measured: that paints the whole crop)
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) x[c * n + i] = rgb[i * 3 + c]! / 255; // /255, not ImageNet normalisation (measured: the latter paints the whole crop)
     const out = (await exclusive(() => session.run({ images: new ort.Tensor("float32", x, [1, 3, h, w]) }))).seg!.data as Float32Array;
+    // not tuned: 255 = byte range of the 0-1 probability map
     return Uint8Array.from(out, (v) => Math.max(0, Math.min(255, Math.round(v * 255))));
   };
 }

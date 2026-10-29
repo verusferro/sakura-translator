@@ -27,7 +27,17 @@ export const SEG_MODEL: ModelFile = {
  * with the window, so it stays small), the side multiple, and whether a group wider than a crop is tiled (else one window,
  * shrunk to fit by `fitted`). */
 type Tune = { context: number; minSide: number; align: number; tile: boolean };
+/** AOT's crops: `context` 32 px of real pixels around the masked ones, `minSide` 128 px (the other inpainting tools use 128; AOT itself runs from `MIN_CROP`), `align` 8 (the net's stride: a net contract) and `tile` (a group wider than a crop is tiled).
+ * Inherited, tuned on no page; both numbers are sizes, not pass/fail, so there is no nearest pass or fail. Mutation (real suite, the 4 pages with an AOT unit; units routed to LaMa do not move): context 29 / 35 / 0 changes 4 / 3 / 4 units on 3 pages
+ * (zh-b1 p9, korean-116 p2 and p3), minSide 115 (rounded up to a multiple of 8) / 141 / 0 changes 2 / 6 / 2 units on 3 pages. Looked at (before/after crops of the changed units, baseline-2b against runs `mut-s1-001..003` and `012..014`): every
+ * difference is a handful of px in the antialiasing of an outline or hatching beside an erased bubble (at most 151 px of the 720 px render differ by more than 16 levels, 27 at +-10%), invisible at 1:1: all neutral, none better or worse.
+ * Test: rules-clean.test.ts "an AOT crop keeps 32 px of real context and is at least 128 px, a multiple of 8". */
 const AOT: Tune = { context: 32, minSide: 128, align: 8, tile: true };
+/** LaMa's crops: `context` 48 px, `minSide` 192 px (LaMa's cost grows with the window, so it stays small; inherited from the bake-off, tuned on no page), `align` `ALIGN` 16 (a net contract), one window per group (`tile` false). Sizes, not pass/fail.
+ * Mutation (real suite, the 13 pages with a LaMa unit): context 43 / 53 / 0 changes 29 / 32 / 39 units on 12-13 pages, minSide 173 (rounded up to 176) / 211 / 0 changes 5 / 14 / 5 units on 4-8 pages. Looked at (the changed units, before/after crops,
+ * baseline-2b against runs `mut-s1-004..006` and `008..010`): at +-10% 27 of 29 and 26 of 32 units differ by under 100 px of the render, mostly under the English; the rest are the same soft smear re-shaped (ja-b1 p120 [22,201] a different dark band: neutral). Two are slightly worse at context +10%
+ * (comic-fuz p1 [1037,463]: a pale ghost across the fence lines, 1230 px; ja-b1 p120 [33,1254]: ghost curls in the white smear), none is better. With no context at all (off) comic-fuz p1 gets a dark blob at the bottom of the unit (1317 px): a margin matters, its exact value does not within 10%.
+ * minSide: neutral at 173 / 211 / 0 (594-909 px on 3 units, the same smudge in another shape). Verdict: neither value is mis-set. Test: lama.test.ts "LaMa windows are multiples of 16, at least 192, inside the page, with 48 px of context". */
 const LAMA: Tune = { context: 48, minSide: 192, align: ALIGN, tile: false };
 export type Net = { run: InpaintFn; /** longest crop side: 512 on desktop, less where memory is tight */ maxSide: number };
 export type Inpainter = Net & { /** LaMa ("Better erase over art"): used for the units `inpaint` is given routes for; `seg`: glyph segmentation for see-through captions */ lama?: Net & { seg?: SegFn } };
@@ -42,10 +52,11 @@ export type Route = { text: Box; free: boolean; interior: boolean; flat: boolean
  * white bubble: p4 1295 px, p17 two units of ~1700-2050, p68 1163, p36 78) is below it.
  * ponytail: a hard line tuned on the 46 bake-off cases (p13-1 at 3680 is the smallest AOT failure, p17's 2050 the largest regrowth:
  * little margin); when more cases show up, fit a rule on mask density and the ring's flatness too, or run LaMa and AOT and keep the cleaner result.
- * Phase 3 measured the 50-page suite: of the 45 masks that reached the router, the 39 without a validated interior are 4500 px or more
- * (smallest 4500, ja-b1 p104, a free unit) and the 6 under 3000 are interior specks of 0-1000 px that never go to LaMa: the nearest
- * routed mask is 1.5x the cut-off, the nearest unrouted one a third of it, and none is a bake-off failure case: the suite neither
- * supports nor challenges the cut-off, only the bake-off cases do. */
+ * Suite (59 pages, exact counts; "pass" = routed, `n >= LAMA_MIN` on a unit with no validated interior): 19 decisions on 10 pages, 18 pass and 1 fail. Nearest pass 4407 px (+46.9%, ja-b1 p104 [653,1311,762,1450], validation), nearest fail 296 px (-90.1%, es-114 p5 [223,5871,716,6244], validation);
+ * ja-fix has one routed unit (p22, bucket at least +200%) and no fail. Not THIN: no decision lies within 10% (2700-3300 px). Mutation: -10% and +10% change no page; off (LaMa disabled, every mask to AOT; real suite, run `mut-s1-007`) changes 39 units on 13 pages. Looked at
+ * (before/after of the units; difference is what the English lettering leaves visible): LaMa is cleaner on 4 units (AOT leaves glyph-shaped ghosts on ja-b1 p120 [22,201], vertical streaks across the fence on comic-fuz p1 [1037,463], bright swirls on p120 [1082,1114] and
+ * [33,1254]), mixed on ja-b1 p120 [1004,129] (both leave a smear, AOT's is paler), equal or too small to see on the rest (13 units differ by no pixel above 16 levels, 20 by under 100 px); AOT is better on none. So the routing is right; the value itself is not decided by any page,
+ * only by the bake-off cases above. Test: lama.test.ts "routing sends AOT-bad units to LaMa and keeps white-bubble thin lettering and bubble fills with AOT (bake-off cases)" (fails at 1500 and 5000). */
 export const LAMA_MIN = 3000;
 /** LaMa is for lettering over art: a unit whose bubble interior was not validated (free text, or a bubble over art) with a
  * large mask. Bubble fills (`interior`) leave only outline specks and stay with AOT, as does every small mask. */
@@ -53,6 +64,12 @@ export const wantsLama = (r: Route, n: number) => !r.interior && n >= LAMA_MIN;
 /** Set pixels of a mask. */
 const size = (m: Mask) => m.m.reduce((a, v) => a + v, 0);
 
+/** The see-through band of the pixel mask's share of its text box (`seeThrough`): `min` 0.4 (a smaller share is lettering alone), `max` 0.9 (a larger one is solid lettering with a halo). Pass = in the band, the glyph net refines the mask. The suite has 4 LaMa-bound units that reach the band test
+ * (not free, not on a flat surround; shares from the real-suite counters, 1% buckets): ja-fix p22 0.628, zh-b1 p13 0.464, korean-116 p2 0.64, ja-b1 p104 0.909. `min`: nearest pass 0.464 (+16%, zh-b1 p13), nearest fail none (no unit of the suite is below 0.4); ja-fix pass 0.628 (+57%).
+ * `max`: nearest pass 0.64 (-29%, korean-116 p2; ja-fix 0.628, -30%), nearest fail 0.909 (+1%, ja-b1 p104, validation): THIN on the fail side, and the only unit above the band. Mutation: min -10% / +10% and max -10% / +10% change no page (runs `mut-s1-012/013` carry the max pair); min off (every unit keeps its pixel mask; run `mut-s1-011`) changes 3 units on 3 pages
+ * (ja-fix p22 [487,654], zh-b1 p13 [827,384], korean-116 p2 [33,13402]). Looked at: the refined mask is cleaner on ja-fix p22 (the off run leaves a hairline of the old lettering at the top right of the bubble and a stroke fragment), equal on the other two (a faint speckle between lines on korean-116 p2 at most):
+ * the rule is kept, and no unit disproves 0.4. Mis-set check: none. Tuned on three units of one page (see below); validation 3 units pass. Tests: lama.test.ts "see-through captions: a partial share ..." (fails at 0.35 / 0.45 and 0.85 / 0.95 shares) and rules-clean.test.ts. */
+const SEE_THROUGH = { min: 0.4, max: 0.9 };
 /**
  * A see-through caption (a box over the art, the art visible through it, as in Choujin X's narration): the pixel mask is the
  * trace of the lettering plus the box between its glyphs, so it covers a clear share of the text box but not all of it, and it
@@ -67,14 +84,18 @@ const size = (m: Mask) => m.m.reduce((a, v) => a + v, 0);
  */
 export const seeThrough = (r: Route, n: number) => {
   const share = n / ((r.text.x2 - r.text.x1) * (r.text.y2 - r.text.y1));
-  return !r.free && !r.flat && share >= 0.4 && share < 0.9;
+  return !r.free && !r.flat && share >= SEE_THROUGH.min && share < SEE_THROUGH.max;
 };
-/** The glyph mask must cover at least this share of the pixel mask, else the segmentation missed lettering and the pixel mask is kept.
- * Three units were segmented in the suite (ja-fix p22, zh-b1 p13, korean-116 p2): the glyph mask covered 0.80, 0.95 and 1.0 of the
- * pixel mask, so the cut-off has a pass 2.7 times above it and no fail on any fixture (nothing fell back); it guards a segmentation that
- * returns almost nothing, which would leave the lettering unerased. Tuned on none (inherited). */
+/** The glyph mask must cover at least this share of the pixel mask, else the segmentation missed lettering and the pixel mask is kept (pass = the glyph mask is used). Three units were segmented in the suite (ja-fix p22, zh-b1 p13, korean-116 p2): the glyph mask covered 0.78, at least 0.9 and at least 0.9
+ * of the pixel mask (buckets: +160% for ja-fix p22, at least +200% for the other two): nearest pass 0.78 (+160%, ja-fix p22), no fail on any page, so this side of the rule never occurs: **never in band**; it guards a segmentation that returns almost nothing (the glyph net missed the lettering), which
+ * would leave the lettering unerased. Kept, with a synthetic test that fails without it (lama.test.ts "a see-through caption's mask becomes the grown glyph mask ...": a 900 px glyph mask against 8000 px of pixel mask keeps the pixel mask and says so; fails when the guard is removed). Mutation: -10%, +10%, off change no page.
+ * Tuned on none (inherited). */
 const SEG_SHARE = 0.3;
 
+/** How far (px) the glyph net's mask grows: it traces the strokes without their outline, and the erase must take the outline too. Measured on the 3 units of the suite that are segmented (ja-fix p22, zh-b1 p13, korean-116 p2): no decision, a size. Mutation (real suite, runs `mut-s1-017..019`): 4 px
+ * changes 3 units on 3 pages, 6 px 2 units on 2 pages, none (off) 3 units on 3 pages (korean-116 p2 [33,13402]: 627 px differ, a dotted residue between the lines). Looked at: at 4 and 6 px the unit ja-fix p22 [487,654] keeps a hairline of the old ink at the top right of the bubble (equal at most, slightly worse than 5); with no growth stroke fragments
+ * of the old lettering stay (clear on ja-fix p22, a dotted trail on korean-116 p2): the rule is needed, and +-1 px is neutral to slightly worse. Inherited, tuned on no documented page; on the suite ja-fix p22 is the tuning unit, validation 2 units. Test: lama.test.ts "a see-through caption's mask becomes the grown glyph mask inside the text box + 12 px ..." (70 x 65 = 60 + 2 x 5; fails at 4 and 6). */
+const SEG_GROW = 5;
 /**
  * The lettering of the unit in `text` as a mask: comic-text-detector's glyph segmentation of a crop (the text box + 12 px and the
  * pixel mask `keep` + 64 px of context, in 64 px steps, 256..512, never rescaled), grown 5 px (it traces the strokes without their
@@ -85,9 +106,12 @@ const SEG_SHARE = 0.3;
 export async function segMask(px: Uint8Array | Uint8ClampedArray, w: number, h: number, text: Box, keep: Mask, seg: SegFn): Promise<Mask | null> {
   const kb = bounds(keep);
   if (!kb) return null;
+  // not tuned: the crop must hold the text box and the mask with 12 px around them (the same reach as the halo region of clean.ts)
   const need: Box = { x1: Math.min(text.x1 - 12, kb.x1), y1: Math.min(text.y1 - 12, kb.y1), x2: Math.max(text.x2 + 12, kb.x2 + 1), y2: Math.max(text.y2 + 12, kb.y2 + 1) };
+  // not tuned: the glyph net's contract: sides are multiples of 64 and at least 256 (smaller or other sizes fail inside the net), 512 is the desktop window cost cap; +128 = 64 px of context each side
   const side = (a: number, b: number, max: number) => Math.min(Math.floor(max / 64) * 64, Math.min(512, Math.max(256, Math.ceil((b - a + 128) / 64) * 64)));
   const cw = side(need.x1, need.x2, w), ch = side(need.y1, need.y2, h);
+  // not tuned: below the net's 256 px minimum side (a page smaller than that) there is no crop to run
   if (cw < 256 || ch < 256) return null;
   const cx = Math.max(0, Math.min(w - cw, Math.round((need.x1 + need.x2) / 2 - cw / 2))), cy = Math.max(0, Math.min(h - ch, Math.round((need.y1 + need.y2) / 2 - ch / 2)));
   if (Math.max(0, need.x1) < cx || Math.max(0, need.y1) < cy || Math.min(w, need.x2) > cx + cw || Math.min(h, need.y2) > cy + ch) return null;
@@ -95,17 +119,23 @@ export async function segMask(px: Uint8Array | Uint8ClampedArray, w: number, h: 
   for (let y = 0; y < ch; y++)
     for (let x = 0; x < cw; x++) { const i = ((cy + y) * w + cx + x) * 4, o = (y * cw + x) * 3; rgb[o] = px[i]!; rgb[o + 1] = px[i + 1]!; rgb[o + 2] = px[i + 2]!; }
   const prob = await seg({ rgb, width: cw, height: ch });
-  const glyphs: Mask = { x: cx, y: cy, w: cw, h: ch, m: prob.map((v) => (v > 127 ? 1 : 0)) }, grown = dilate(glyphs, 5);
+  // not tuned: 127 = the byte midpoint of the net's 0-255 glyph probability (p > 0.5); mutation +-10% (114 / 140) changes the repaint of 2 units on 2 pages by a hairline of ink at most (ja-fix p22 [487,654]: faint at 140, equal at 114): neutral
+  const glyphs: Mask = { x: cx, y: cy, w: cw, h: ch, m: prob.map((v) => (v > 127 ? 1 : 0)) }, grown = dilate(glyphs, SEG_GROW);
   const m = new Uint8Array(keep.m.length);
   for (let p = 0; p < m.length; p++) {
     if (!keep.m[p]) continue;
     const x = keep.x + (p % keep.w), y = keep.y + ((p / keep.w) | 0);
+    // not tuned: the same 12 px reach as `need`
     if (x < text.x1 - 12 || x >= text.x2 + 12 || y < text.y1 - 12 || y >= text.y2 + 12) continue;
     if (grown.m[(y - cy) * cw + x - cx]) m[p] = 1;
   }
   return { ...keep, m };
 }
 
+/** The most a window may be shrunk to fit `maxSide` (`fitted`): a window up to this many times the cap is shrunk and enlarged back, a larger one is refused (the caller repaints that group with AOT and its tiling): at 3x the net sees a third of the resolution and the repaint is a blur, and the shrunken
+ * box average is still one pass over the window. Pass = refused (`k > FIT_MAX`). 4 decisions on 3 pages (every unit whose window exceeds the cap, none above the cap's 1.34x): all fail, nearest fail k = 1.34 (-55%, kuaikan-855123 p4 [528,722,1242,999], validation), the rest 1.36-1.44 (-56% to -64%); nothing near 3: **never in band**, no pass.
+ * ja-fix has none. Mutation: -10% and +10% change no page (not in band), the rule has no off mutant. A guard of the allocation and the net's contract, kept: lama.test.ts "a window past maxSide is shrunk to fit and enlarged back; one past 3x falls back to AOT with its tiling" fails at 2 and at 5. */
+const FIT_MAX = 3;
 /**
  * `run` on a window larger than `maxSide`: shrunk to fit (the hole is every masked pixel of a box, the colours a box
  * average), repainted, enlarged bilinearly, so a big mask costs what a `maxSide` window costs. Windows beyond 3× the cap
@@ -115,7 +145,7 @@ export function fitted(run: InpaintFn, maxSide: number): InpaintFn {
   return async (job) => {
     const { width: w, height: h } = job, k = Math.max(w, h) / maxSide;
     if (k <= 1) return run(job);
-    if (k > 3) throw new Error(`${w}×${h} window is more than 3× the ${maxSide} px cap`);
+    if (k > FIT_MAX) throw new Error(`${w}×${h} window is more than ${FIT_MAX}× the ${maxSide} px cap`);
     const mw = Math.max(ALIGN, Math.floor(w / k / ALIGN) * ALIGN), mh = Math.max(ALIGN, Math.floor(h / k / ALIGN) * ALIGN), kx = w / mw, ky = h / mh;
     const rgb = new Uint8Array(mw * mh * 3), mask = new Uint8Array(mw * mh);
     for (let y = 0; y < mh; y++)
@@ -134,6 +164,7 @@ export function fitted(run: InpaintFn, maxSide: number): InpaintFn {
       for (let x = 0; x < w; x++) {
         if (!job.mask[y * w + x]) continue; // only masked pixels are pasted back
         const fx = Math.max(0, Math.min(mw - 1, (x + 0.5) / kx - 0.5)), x0 = Math.floor(fx), x1 = Math.min(mw - 1, x0 + 1), ax = fx - x0;
+        // not tuned: RGB channels
         for (let c = 0; c < 3; c++)
           out[(y * w + x) * 3 + c] = Math.round((small[(y0 * mw + x0) * 3 + c]! * (1 - ax) + small[(y0 * mw + x1) * 3 + c]! * ax) * (1 - ay) + (small[(y1 * mw + x0) * 3 + c]! * (1 - ax) + small[(y1 * mw + x1) * 3 + c]! * ax) * ay);
       }
@@ -145,6 +176,7 @@ export function fitted(run: InpaintFn, maxSide: number): InpaintFn {
 type Group = Box & { ids: number[] };
 /** Masks within `context` of each other share their crops: merge their boxes until none are near. */
 function merge(groups: Group[], context: number): Group[] {
+  // not tuned: masks whose crops would overlap (each reaches `context` px, so their boxes are `context` apart at most) share one group
   const near = (a: Box, b: Box) => a.x1 - context / 2 < b.x2 + context / 2 && a.x2 + context / 2 > b.x1 - context / 2 && a.y1 - context / 2 < b.y2 + context / 2 && a.y2 + context / 2 > b.y1 - context / 2;
   for (let merged = true; merged; ) {
     merged = false;
@@ -160,6 +192,9 @@ function merge(groups: Group[], context: number): Group[] {
   return groups;
 }
 
+/** The smallest crop side (px) the nets take: AOT's reflection padding fails on a 64 px crop, 72 works (see `Tune`); a page smaller than this in either direction cannot be inpainted and the group fails (`page too small to inpaint`). A net contract and a guard against a degenerate page, not a score: pass = fits.
+ * 42 crops on 13 pages, every side at least 128 (nearest fail 128, +78% above the cut-off, kuaikan-853722 p3 [344,108,504,205]); **never in band**, no real page is that small. Mutation: -10% / +10% change no page, no off mutant. Kept: rules-clean.test.ts "a page narrower than 72 px cannot be inpainted, one 72 px wide can" (fails at 64 and at 80). */
+const MIN_CROP = 72;
 /**
  * Repaint every set pixel of `masks` in `px` (RGBA, w × h, changed in place). Masks within `context` / 2 of each other
  * share their crops; with AOT a group wider than a crop is tiled, each tile repainting only its own core (the next tile
@@ -206,7 +241,7 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
             y1: g.y1 + Math.round(((g.y2 - g.y1) * ty) / ny), y2: g.y1 + Math.round(((g.y2 - g.y1) * (ty + 1)) / ny),
           };
           const [cx, cw] = side(core.x1, core.x2, w), [cy, ch] = side(core.y1, core.y2, h);
-          if (cw < 72 || ch < 72) throw new Error(`page too small to inpaint (${w}×${h})`);
+          if (cw < MIN_CROP || ch < MIN_CROP) throw new Error(`page too small to inpaint (${w}×${h})`);
           // every masked pixel of the crop is a hole for the net (a neighbour's too), but only this core's pixels of this group's own masks get pasted
           const mask = new Uint8Array(cw * ch), pasted = new Uint8Array(cw * ch), paste: number[] = [];
           masks.forEach((m, id) => {

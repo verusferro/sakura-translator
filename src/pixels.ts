@@ -107,19 +107,63 @@ const inAny = (x: number, y: number, boxes: Box[]) => boxes.some((g) => x >= g.x
  * 0.78, nearest pass 0.81, both within 3% of the cut-off. No see-through caption page is in the fixtures, so the art side is only the
  * three bench units above. Phase 3 re-measured the 50 suite pages (62 units without a validated interior, rounded to 0.02): fails
  * 0.08-0.78 (one at 0.78), passes 0.82-1.00 (the nearest at 0.82): the same thin margin, unresolved for lack of fixtures; it is
- * unchanged. The caption test of `pipeline.ts` asks the same question of the same `flat` with 0.85.
+ * unchanged. Phase 7 re-measured it exactly (59 suite pages, the 25 units that reach the retry or the route; `flat < 0.8` 21 of 25 for
+ * the retry, `flat >= 0.8` 3 of 25 for the route): ja-fix nearest fail (below) 0.7878 (p011, 1.5% under the cut-off), nearest pass
+ * 0.8694 (p012, 8.7% over); validation nearest fail 0.7884 (es-strip es-112 p8, 1.5%), nearest pass 0.836 (kuaikan-853722 p3, 4.5%):
+ * THIN on both sides, so no fixture decides the value and it stays as inherited. Mutation (-10% / +10% / off): the retry 0 of 3 erase
+ * pages, 0 of 3, off 1 unit (box, fg, glyphH, style, patch) on ≥1 of 11 pages (comic-fuz ja-44997 p1); the LaMa route 0 of 3, 0 of 4,
+ * off 0 of 9 (the screening's stub inpainter cannot show a route change); suite 0 pages each. No render pair was judged (the erase
+ * screening lists fields, not images). The caption test of `pipeline.ts` asks the same question of the same `flat` with 0.85.
  */
 export const FLAT_SURROUND = 0.8;
-/** How far (px) the faint halo and JPEG ringing of lettering on a flat surface reach: `soak` takes the paper-coloured pixels within it
- * into the erase, and `haloMask` judges a surface flat by the pixels beyond it. It was two separate 8s. */
+/**
+ * How far (px) the faint halo and JPEG ringing of lettering on a flat surface reach: `soak` takes the paper-coloured pixels within it
+ * into the erase, and `haloMask` judges a surface flat by the pixels beyond it. It was two separate 8s. A reach, not a threshold: no
+ * decision is recorded, so there is no nearest pass or fail; inherited, not tuned alone. Reached on 16 of 59 suite pages (ja-fix p011,
+ * p012 and 14 validation pages). Mutation (7 / 9 / off): 1 unit (box, patch) of ja-fix p011 each, on ≥1 of 15 erase pages, suite 0
+ * pages; no render pair judged.
+ */
 export const HALO = 8;
 /**
  * The L1 distance (sum of the channel differences, levels) from the surface colour above which a pixel is ink, not paper: the trace
  * of lettering (`glyphMask`, `haloedGlyphs`, `leavesExtremes`), the ink colour of a box (`inkOf`), furigana (`rubyInk`) and the
- * block growth (`growBlock`) all ask it, and each had its own literal 60. Inherited from the first trace and never tuned alone (the
- * suite never ran with another value, so it has no nearest pass or fail on the fixture pages).
+ * block growth (`growBlock`) all ask it, and each had its own literal 60. Inherited from the first trace and never tuned alone (no
+ * page decided it). Every decision is a per-pixel distance, so pixel values land on every level: the nearest pass or fail is a
+ * continuum, not a gap (0 to 5% on every page; 1.6 of 43 million decisions within 10%). Suite (59 pages, exact; pass = ink, fail =
+ * paper; the 24 ja-fix pages all reach it): INK (first trace and `growBlock`) ja-fix nearest pass 63 (5.0%, p004), fail 60 (0.0%),
+ * validation pass 61 (1.7%, kuaikan-855123 p4), fail 60; INK.pen (second pass: pixels within INK of the pen colour) ja-fix pass 60
+ * (0.0%), fail 63 (5.0%, p004), validation pass 60, fail 61 (kuaikan-855123 p4); INK.halo (the `haloedGlyphs` retrace, 4 validation
+ * pages) pass 61 (1.7%, es-112 p8), fail 60 (ja-b1 p120); INK.luma (`leavesExtremes`: pixel luma that far past the ink) ja-fix
+ * nearest fail 8 (87%, p012), validation pass 60.06 (0.1%, es-112 p8), fail 60; INK.nearBg (`BG_UNLIKE * tol` = 120, 281 decisions,
+ * 11 pass) ja-fix nearest fail 357 (198%, p007), validation pass 92 (23%, stop-smoking es-114 p5), fail 195 (63%, ja-b1 p120),
+ * none within 10%; INK.caption (the `growBlock` caption tests) validation pass 60 (0.0%), fail 61 (kuaikan-855123 p4);
+ * INK.captionDiff (`3 * tol` = 180, 17 decisions, 1 pass) validation pass 480 (167%, es-114 p1), fail 50 (72%, es-112 p8).
+ * Mutation (-10% = 54 / +10% = 66): INK 8 units on ≥1 of 50 erase pages (es-strip es-121 p2: box, patch, glyphH, fg, style) / 2 units
+ * (kuaikan-853722 p3), sweep ≥1 of 189 pages each, no OCR reading changed in the examples; INK.pen 1 unit (ja-fix p003: glyphH,
+ * interior, rooms) / 1 unit (ja-fix p010: glyphH), off 3 units; INK.halo 4 units (ja-b1 p104; suite 1 page, 9 / 8 / 14 changes);
+ * INK.luma 0 / 0 pages, off 1 unit (ja-b1 p120); INK.nearBg 0 / 0, off 2 units (ja-b1 p104); INK.caption 1 sweep page of
+ * 163 / 159 / 188, erase 0; INK.captionDiff 0 sweep pages. No render pair judged (the erase screening lists fields, not images).
+ * Test `rules-pixels-a1 "a pixel is lettering ink"` (57 and 63 off) for the trace; the other sites share the default.
  */
 const INK = 60;
+
+/**
+ * Width (px) of the ring `ringStats` samples just outside a text box as its surface. A detector box sits on the glyphs within a few
+ * px: 4 px reaches past the ink's fringe without reaching the next element of the page. Inherited, not tuned alone; a width, not a
+ * threshold, so no pass or fail is recorded (351 reads on 49 pages, 24 ja-fix). Mutation (3 / 5): 2 units' surface colour (bg, patch)
+ * on ≥1 of 50 erase pages each way (es-strip es-120 p2 at 3, ja-b1 p104 at 5), suite 1 page (9 / 2 changes), sweep ≥1 of 267
+ * pages; no render pair judged. Every caller uses the default. Test `rules-pixels-a1 "the ring just outside the box is 4 px wide"`.
+ */
+const RING = 4;
+/**
+ * Distance (L1 levels) from the ring's median colour within which a ring pixel is flat surface (`flat`, the share the callers
+ * compare with `FLAT_SURROUND` 0.8 and `CAPTION_FLAT` 0.85, and the surface colour's own sample). Per pixel, so a continuum: 1.17
+ * million decisions on 50 pages, 23,193 within 10%; ja-fix nearest pass 39 (2.5%, p004), fail 41 (2.5%, p068), validation pass 40
+ * (0.0%), fail 41 (kuaikan-855123 p4). Inherited, not tuned. Mutation (-10% = 36 / +10% = 44 / off): erase 0 of 49 / 0 of 47
+ * pages, off 1 unit (korean 116 p2: box, fg, glyphH, patch); sweep 1 page of 257 / 255 / 267 (a sent text); no render pair judged.
+ * Test `rules-pixels-a1 "a ring pixel is flat within 40 levels"` (39 and 41 off).
+ */
+const RING_TOL = 40;
 
 /**
  * Median color of a thin ring just outside the text box (the surface the text sits on), and `flat`:
@@ -127,7 +171,7 @@ const INK = 60;
  * pixels crossing the ring don't disqualify an otherwise flat bubble. `ignore` pixels (watermarks) are skipped:
  * full-width narration boxes touch the edge stamps, which otherwise sank `flat` to ~0.8.
  */
-export function ringStats(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = [], ring = 4, tol = 40): { bg: Rgb; flat: number } {
+export function ringStats(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = [], ring = RING, tol = RING_TOL): { bg: Rgb; flat: number } {
   const idx: number[] = [];
   for (let y = Math.max(0, b.y1 - ring); y < Math.min(h, b.y2 + ring); y++)
     for (let x = Math.max(0, b.x1 - ring); x < Math.min(w, b.x2 + ring); x++)
@@ -142,11 +186,22 @@ function surface(px: Pixels, idx: number[], tol: number): { bg: Rgb; flat: numbe
 }
 
 /**
- * The distance from the surface above which an ink pixel is "strong" (the weaker ones are anti-aliasing and glow): 40% of the
- * 90th-percentile distance `ds`, not of the maximum: a few near-black outline or art pixels in the box otherwise set the bar so
- * high that pink lettering counts as "glow" and the English came out black.
+ * The share of the 90th-percentile distance `ds` (`STRONG_PCT`) above which an ink pixel is "strong" (the weaker ones are
+ * anti-aliasing and glow): 40% of it, not of the maximum: a few near-black outline or art pixels in the box otherwise set the bar so
+ * high that pink lettering counts as "glow" and the English came out black. A per-pixel comparison against a bar derived per box, so no
+ * nearest pass or fail is recorded (1264 boxes on 50 pages, 24 ja-fix). Mutation (-10% / +10% / off = 0, every pixel strong): 1 unit
+ * (fg, style) on ≥1 of 50 erase pages (es-strip es-121 p1: a pink (232,102,134) becomes (232,95,132)) / 1 unit (fg, ja-fix p007) /
+ * 16 units on ≥2 pages (unit count, removed, added, fg, glyphH, style); suite 0 pages each; no render pair judged. Behaviour test:
+ * `rules-pixels-a1 "the strong bar"`.
  */
-const strongBar = (ds: number[]) => 0.4 * (ds.slice().sort((a, b) => a - b)[Math.floor((ds.length - 1) * 0.9)] ?? 0);
+const STRONG_SHARE = 0.4;
+/**
+ * The percentile of the ink distances that sets the bar (see `STRONG_SHARE`): the 90th, so up to a tenth of the ink may be a darker
+ * outline or art without raising it. Mutation (0.81 / 0.99 / off = 1, the maximum): 1 unit (fg, style: hyp 116 p2) on ≥1 of 50 erase
+ * pages / 3 units (suite 1 page, 8 changes) / 8 units on ≥2 pages (fg, style, glyphH, interior: hyp 116 p1, p2). No decision list.
+ */
+const STRONG_PCT = 0.9;
+const strongBar = (ds: number[]) => STRONG_SHARE * (ds.slice().sort((a, b) => a - b)[Math.floor((ds.length - 1) * STRONG_PCT)] ?? 0);
 
 /** Most frequent colour (32-level buckets) among the strong ink pixels `idx` (see `strongBar`), as its median. Lettering is a
  * fill plus a thinner stroke or decoration: "most distinct from the surface" picked the dark stroke and black tick marks of pink
@@ -156,7 +211,7 @@ function commonColor(px: Pixels, idx: number[], bg: Rgb): Rgb | null {
   const buckets = new Map<number, number[]>();
   for (const i of idx) {
     if (dist(px, i, bg) < bar) continue;
-    const k = ((px[i]! >> 5) << 6) | ((px[i + 1]! >> 5) << 3) | (px[i + 2]! >> 5);
+    const k = ((px[i]! >> 5) << 6) | ((px[i + 1]! >> 5) << 3) | (px[i + 2]! >> 5); // not tuned: 32-level colour buckets
     (buckets.get(k) ?? buckets.set(k, []).get(k)!).push(i);
   }
   let best: number[] = [];
@@ -178,6 +233,89 @@ export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = I
 }
 
 /**
+ * How much deeper (px, mean depth inside the ink grown by 3 px) than the commonest colour a second colour must lie to be the face.
+ * Separates a halo's strokes (the innermost layer) from the outline or anti-aliasing round plain lettering (shallower). A measured
+ * value against a derived bar (`deepest` = mean depth of the commonest colour + this), so the nearest values are relative to a bar
+ * that differs per box: 738 group comparisons on 48 pages, 727 shallower than the bar (skipped) and 11 deeper (go on to the next
+ * tests), 17 within 10%; ja-fix nearest shallower 8.84 (15% under its bar, p008), none deeper; validation nearest shallower 11.747
+ * (2.9%, hyp 116 p1), nearest deeper 16.49 (0.04%, hyp 116 p1): THIN, but no group that goes further is ever taken on the suite (the
+ * sign test after it rejects the one that reaches it). Mutation (1 / 3 / off = 0 px): 0 of 50 erase pages each; the derived bar
+ * ±10%: 0 of 8 / 0 of 4 pages, off 0 of 48: invisible. Reached on 24 ja-fix pages and 35 validation pages (630 reads). The behaviour
+ * test builds the layered case (`rules-pixels-a1 "a second colour is the face only when it lies 2 px deeper"`), which flips at 1 and 3.
+ */
+const FACE_DEEPER = 2;
+/**
+ * Share of the strong ink pixels a second colour must hold to be the face: a halo's strokes are a "substantial" colour, not the few
+ * pixels of a stray tick. 1627 group sizes on 50 pages against 8% of the box's strong pixels, 889 under (skipped) and 738 over; a
+ * count, so a continuum: ja-fix nearest under 0.09% (419 px, p003), nearest over 0.50% (185 px, p008), validation 0.83% (ja-b1
+ * p104) and 0.70% (p013). Mutation (0.072 / 0.088 / off = 0): 0 of 38 / 0 of 36 / 0 of 50 erase pages: invisible on the suite.
+ * Test `rules-pixels-a1 "a second colour is the face only when it holds 8% of the ink"` (flips at 0.072 and 0.088).
+ */
+const FACE_SHARE = 0.08;
+/**
+ * L1 distance (levels) between two colours above which they are two colours, not one with JPEG noise (a low-contrast colour's own
+ * noise stretches 25% along a short axis): a second colour must be this far from the commonest to be the face (L212), and the pen
+ * must be this far from the commonest to replace it (L242). L212 (11 decisions on 4 validation pages, none on ja-fix): 10 under
+ * (skipped), nearest 87 (42% under, stop-smoking es-114 p5), 1 over, 176 (17% over, same page); L242 (16 decisions: ja-fix p007 and
+ * 4 validation pages, 6 over, 10 under): ja-fix nearest over 408 (172%, p007), no ja-fix under; validation nearest over 161 (7.3%, hyp
+ * 116 p1), nearest under 145 (3.3%, hyp 116 p1): THIN, decided by validation only. Mutation (135 / 165 / off = 0): L212 0 of 4 pages
+ * each (invisible); L242 0 of 2 pages / 2 units on ≥1 of 2 pages (box, fg, style, patch; suite 1 page, 11 changes) / 17 units on ≥4
+ * of 7 pages (fg, style, box, interior, patch, glyphH). Tests `rules-pixels-a1 "the pen replaces"` (the pen's site) and `"two colours 147 apart"` (the face's site).
+ */
+const FACE_APART = 150;
+/**
+ * A second colour is a solid patch of art, not a halo's stroke, when more than FACE_THICK_SHARE of its pixels lie deeper than this
+ * (px, distance to the nearest pixel not of its colour). 0 decisions on 59 pages: no suite page ever gets as far as this test (the
+ * shares and the sign test stop every candidate before it), so it has no nearest pass or fail; mutation (5 / 7 px) invisible (never in
+ * band). Kept for the black block inside a larger white component, which would otherwise become the face: tests `rules-pixels-a1 "a
+ * second colour thicker than 6 px"` (flips at 5 and 7) and `pixels.test.ts "a solid black art patch ..."` (fails without the rule).
+ */
+const FACE_THICK = 6;
+/** The share of a second colour's pixels allowed deeper than `FACE_THICK` before it is a patch; same evidence (0 decisions, never in
+ * band: 0.09 / 0.11 invisible). Test `rules-pixels-a1 "a second colour thicker than 6 px"` has cases at 9.6% and 10.4% of deep pixels. */
+const FACE_THICK_SHARE = 0.1;
+/**
+ * The pen's search starts at this position along the surface→commonest axis (1 is the commonest colour, 0 the surface): pixels
+ * lighter than half way are anti-aliasing that is not the stroke's own ramp. Per pixel, so a continuum: 675,524 reads on 50 pages,
+ * 498,482 over; ja-fix nearest over 0.5 (0.0%, p004), under 0.498 (0.4%, p004), validation over 0.5, under 0.5 (0.0%): no gap.
+ * Mutation (0.45 / 0.55 / off = 0): 1 unit (fg, style) on ≥1 of 50 erase pages each way (suite 1 page, 1 change each) / off 1 unit (fg,
+ * glyphH). Test `rules-pixels-a1 "the pen ramp"`.
+ */
+const PEN_RAMP = 0.5;
+/**
+ * How far (L2, levels) a pixel may lie off the surface→commonest axis and still be on the stroke's own ramp (a coloured fill's
+ * anti-aliasing lies on the axis, an outline of another colour does not). 498,482 reads: 495,740 on the axis, 2,742 off; ja-fix
+ * nearest on 0.82 (98% under, p004), validation on 39.9992 (0.0%) and off 40.001 (0.0%, hyp 116 p1): a continuum. Mutation (36 / 44 /
+ * off): 1 unit (fg, style) on ≥1 of 6 erase pages (es-strip es-121 p1; suite 1 page) / 0 of 6 / 4 units on ≥2 of 6 pages (box, fg,
+ * style, patch). Test `rules-pixels-a1 "the pen ramp"`.
+ */
+const PEN_AXIS = 40;
+/**
+ * Share of the ramp (the deepest, farthest along the axis) that makes up the pen's end, whose median colour is the pen. 318 reads on 50
+ * pages; a share of a count, no decision list. Mutation (0.045 / 0.055): 2 units (fg, style) on ≥2 of 50 erase pages / 1 unit (fg),
+ * suite 0 pages; no render pair judged. Test `rules-pixels-a1 "the pen's end is the deepest 5%"`.
+ */
+const PEN_END = 0.05;
+/**
+ * Fewest pixels the pen's end holds (the cap of `PEN_END`'s count and the guard on it): a median of fewer is not a colour. 318 reads
+ * each on 50 pages, none under (nearest 3 = 0.0%, ja-fix p005 and comic-fuz ja-44997 p1): never in band for -1. Mutation (2 / 4): 0 of
+ * 50 pages each at the cap, 0 of 4 / 0 of 8 at the guard: invisible. With 2 the result is the same unless the ramp holds only two
+ * pixels and both lie past `PEN_REACH` (the commonest colour's own deep pixel is t = 1 and is in the ramp); with 4 a glyph of 3-7 pixels
+ * changes (random scan of 3000 specks: 191 differ). Test `rules-pixels-a1 "the pen needs 3 pixels"` (flips at 4 and at 1, not at 2:
+ * documented, a 2-pixel end cannot beat the commonest colour's own pixel).
+ */
+const PEN_MIN = 3;
+/**
+ * How far past the commonest colour (1 = on it) the pen's median must lie: the pen is the extreme end of the ramp, flat lettering has no
+ * pixels well beyond its own colour. 318 decisions on 50 pages, 302 under (the commonest colour is kept) and 16 over, 11 within 10%;
+ * ja-fix nearest under 1.0672 (15% under, p023), over 2.1429 (71%, p007); validation under 1.1974 (4.2%, kuaikan-855123 p4), over
+ * 1.2605 (0.84%, hyp 116 p1): THIN, validation only. A pen that passes `FACE_APART` but not this lies at t in [1, 1.25) with the
+ * axis longer than 600 levels (a random search of 3 million pens on a white surface found at most 151.6 at t = 1.2498): a sliver, kept
+ * because it is exact. Mutation (1.125 / 1.375 / off = 0): 0 of 5 / 0 of 6 / 0 of 50 erase pages: invisible. Test `rules-pixels-a1 "the
+ * pen must lie 1.25 beyond"` (common 52, pen 2 = t 1.246 against pen 0 = t 1.255).
+ */
+const PEN_REACH = 1.25;
+/**
  * Colour of the lettering's face among the strong ink pixels `ps` (indices into a w × h grid, `at(p)` the RGBA offset of
  * grid pixel p). Normally the commonest strong colour (`commonColor`). Lettering that is thin strokes inside a halo
  * wider than they are (black lettering in a 5 px white halo) has the halo as its commonest colour, and the English came
@@ -186,16 +324,22 @@ export function inkOf(px: Pixels, w: number, h: number, b: Box, bg: Rgb, tol = I
  * outside the ink grown by 3 px (blur leaves surface-coloured pixels between a stroke and its halo). Never the face: a
  * colour shallower than the commonest (the antialiasing round plain lettering, the outline of lettering whose face is
  * the commonest colour) or a solid patch of art (not thin).
+ * The pen's pixels must lie at least as deep as the commonest colour's mean depth (`core`, mutation id L233, measured against
+ * measured, so a per-pixel continuum: 1.84 million reads on 50 pages, 335,096 within 10%; ja-fix nearest over 6.4142 (p003), under
+ * 7.4142 (p006), both 0.01% from the bar; validation 14.4853 (hyp 116 p1) over, 6.2426 (hyp 116 p5) under). Mutation (bar -10% / +10% /
+ * off): 2 units (fg, style) on ≥1 of 50 erase pages (suite 1 page, 12 changes) / 1 unit (fg) / 2 units (suite 1 page, 6 changes).
+ * Tests `rules-pixels-a1 "the pen ramp"` and `"the pen's end"` fail with the bar off or raised 10% (an edge column one px shallower
+ * would join the ramp); no depth lies between 0.9 and 1 times the bar in them, so -10% is not pinned.
  */
 function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: number) => number, bg: Rgb, thin = true): Rgb | null {
   const offsets = ps.map(at), common = commonColor(px, offsets, bg);
   if (!common) return null;
   const set = new Uint8Array(w * h);
   for (const p of ps) set[p] = 1;
-  const inside = distance(dilate({ x: 0, y: 0, w, h, m: set }, 3).m, w, h, 0);
+  const inside = distance(dilate({ x: 0, y: 0, w, h, m: set }, 3).m, w, h, 0); // not tuned: blur leaves up to 3 px between a stroke and its halo (geometry)
   const bar = strongBar(offsets.map((i) => dist(px, i, bg)));
   // 64-level buckets: blurred strokes spread over several 32-level ones
-  const bucket = (i: number) => ((px[i]! >> 6) << 4) | ((px[i + 1]! >> 6) << 2) | (px[i + 2]! >> 6);
+  const bucket = (i: number) => ((px[i]! >> 6) << 4) | ((px[i + 1]! >> 6) << 2) | (px[i + 2]! >> 6); // not tuned: 64-level colour buckets
   const groups = new Map<number, number[]>();
   for (const [k, i] of offsets.entries()) {
     if (dist(px, i, bg) < bar) continue;
@@ -205,19 +349,19 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
   const mean = (g: number[]) => g.reduce((s, p) => s + inside[p]!, 0) / g.length;
   const main = groups.get(mainKey);
   if (!main) return common;
-  let face = common, deepest = mean(main) + 2;
+  let face = common, deepest = mean(main) + FACE_DEEPER;
   for (const [key, group] of groups) {
-    if (key === mainKey || group.length < offsets.length * 0.08 || mean(group) < deepest) continue;
+    if (key === mainKey || group.length < offsets.length * FACE_SHARE || mean(group) < deepest) continue;
     const c = medianRgb(px, group.map(at));
-    if (Math.abs(c[0] - common[0]) + Math.abs(c[1] - common[1]) + Math.abs(c[2] - common[2]) <= 150) continue;
+    if (Math.abs(c[0] - common[0]) + Math.abs(c[1] - common[1]) + Math.abs(c[2] - common[2]) <= FACE_APART) continue;
     // a halo is lighter than the surface when the strokes are darker than it, or the reverse: the surface lies between
     if ((c[0] + c[1] + c[2] - (bg[0] + bg[1] + bg[2])) * (common[0] + common[1] + common[2] - (bg[0] + bg[1] + bg[2])) >= 0) continue;
-    // a solid patch of art (a black block inside a larger white component, say) is no halo: a halo's group is thin. Never fired on
-    // the 50-page suite; kept for that patch, which would otherwise become the face.
+    // a solid patch of art (a black block inside a larger white component, say) is no halo: a halo's group is thin. Never reached on
+    // the 59-page suite; kept for that patch, which would otherwise become the face.
     const own = new Uint8Array(w * h);
     for (const p of group) own[p] = 1;
     const thick = distance(own, w, h, 0);
-    if (group.filter((p) => thick[p]! > 6).length > group.length * 0.1) continue;
+    if (group.filter((p) => thick[p]! > FACE_THICK).length > group.length * FACE_THICK_SHARE) continue;
     face = c; deepest = mean(group);
   }
   if (face !== common || !thin) return face;
@@ -232,16 +376,89 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
   for (const [k, i] of offsets.entries()) {
     if (inside[ps[k]!]! < core) continue;
     const d = [px[i]! - bg[0], px[i + 1]! - bg[1], px[i + 2]! - bg[2]], t = (d[0]! * axis[0] + d[1]! * axis[1] + d[2]! * axis[2]) / n2;
-    if (t >= 0.5 && Math.hypot(d[0]! - t * axis[0], d[1]! - t * axis[1], d[2]! - t * axis[2]) <= 40) ramp.push([t, i]);
+    if (t >= PEN_RAMP && Math.hypot(d[0]! - t * axis[0], d[1]! - t * axis[1], d[2]! - t * axis[2]) <= PEN_AXIS) ramp.push([t, i]);
   }
   ramp.sort((a, b) => b[0] - a[0]);
-  const end = ramp.slice(0, Math.max(3, Math.ceil(ramp.length * 0.05)));
-  if (end.length < 3 || end[end.length >> 1]![0] < 1.25) return common;
+  const end = ramp.slice(0, Math.max(PEN_MIN, Math.ceil(ramp.length * PEN_END)));
+  if (end.length < PEN_MIN || end[end.length >> 1]![0] < PEN_REACH) return common;
   const pen = medianRgb(px, end.map(([, i]) => i));
   // a low-contrast colour's own jpeg noise stretches 25% along a short axis: the pen must also be clearly another colour
-  return Math.abs(pen[0] - common[0]) + Math.abs(pen[1] - common[1]) + Math.abs(pen[2] - common[2]) >= 150 ? pen : common;
+  return Math.abs(pen[0] - common[0]) + Math.abs(pen[1] - common[1]) + Math.abs(pen[2] - common[2]) >= FACE_APART ? pen : common;
 }
 
+/**
+ * Width (px) of the margin `glyphMask` traces beyond the box: the outline and art that reach the margin's outer edge are not
+ * lettering, and lettering that pokes out of a box that sits off its glyphs (detector boxes sat ~20 px off the glyphs of a 26k px page)
+ * is still found. A width, not a threshold: 319 reads on 50 pages, no decision list. Mutation (22 / 26 / off = 0): 6 units (glyphH)
+ * on ≥1 of 50 erase pages each way / 3 units (box, glyphH, stroke, pending, patch); suite 0 pages each. An integer pixel count BY
+ * CONTRACT: `bw` and `bh` are array lengths, and the mutants at 21.6 and 26.4 threw `RangeError: Array length must be a positive
+ * integer` (zh-soshiki-2 p006) from `lineHeight`'s `new Array(h)`. At the shipped 24 with the integer boxes every caller passes
+ * (`pipeline.ts` rounds every box, `clean.ts` pads it by whole pixels, `ix2 > ix1` is checked first) `bw` and `bh` are positive
+ * integers, so no non-positive or fractional length is reachable; a fractional box or margin would be a caller's bug, not an input.
+ */
+const GLYPH_MARGIN = 24;
+/**
+ * How far (px) a component of the second pass may lie outside the text box and still be lettering: the ink-colour pass matches the black
+ * bubble outline too, whose anti-aliased stroke breaks into fragments that never reach the outer edge, and they lie right at the box.
+ * 301 reads on 50 pages, no decision list. Mutation (3 / 5 / off = 0): 0 of 50 erase pages / 1 unit (glyphH) / 4 units (glyphH, box,
+ * stroke, pending, patch, interior; suite 1 page, 6 changes). Test `rules-pixels-a1 "a fragment of the second pass"`.
+ */
+const GLYPH_WITHIN = 4;
+/**
+ * A leftover component is a dot or accent (kept with the glyphs) when it is at most this many px wide and tall (width and height use one
+ * number: 8650 decisions on 49 pages, 8367 within, 283 over, 143 within 10%; ja-fix nearest within 10 (0.0%, p004 [770,88,824,214]),
+ * over 11 (10%, p007 [969,417,1085,608]); validation within 10 (ja-b1 p013), over 11 (10%, ja-b1 p120): THIN, a continuum of
+ * whole pixels. Mutation (9 / 11 / off): 2 units (box, glyphH, patch) on ≥1 of 34 erase pages / 0 of 36 / 1 unit (box, patch; suite 1
+ * page, 9 changes); no render pair judged. Test `rules-pixels-a1 "a dot or accent"`.
+ */
+const DOT_SIZE = 10;
+/**
+ * A dot is compact: its longer side at most this many times its shorter (hatching strokes and outline fragments are thin and elongated
+ * and stay). 4106 decisions on 49 pages, 3636 compact, 470 not; 60 within 10%; ja-fix nearest compact 0.0% (10 against 10, p004
+ * [284,1510,343,1611]), not 6.7% (p004 [1166,46,1214,129]); validation compact 0.0% (ja-b1 p013), not 6.7% (ja-b1 p104): THIN.
+ * Mutation (2.25 / 2.75 / off): 2 units (patch) on ≥2 of 29 erase pages / 1 unit / 3 units (suite 0 / 1 / 1 pages); no render pair judged.
+ */
+const DOT_ASPECT = 2.5;
+/**
+ * A dot fills its bounding box: at least this share of it is ink (a thin diagonal stroke does not). 3636 decisions on 49 pages, 3132
+ * fill it, 504 do not; 87 within 10%; ja-fix nearest fill 0.0% (4 against 4, p010 [923,137,1019,290]), not 2.8% (p004
+ * [284,1510,343,1611]); validation fill 0.0% (ja-b1 p013), not 4.8% (zh-b1 p119): THIN. Mutation (0.36 / 0.44 / off): 1 unit
+ * (box, patch) on ≥1 of 34 erase pages / 2 units (patch) on ≥2 of 28 / 1 unit (glyphH); suite 0 pages each; no render pair judged.
+ */
+const DOT_FILL = 0.4;
+/**
+ * How far (px) from the kept glyphs' extent a dot may lie and still go with them ("¡¿" above the box): a floating mark belongs to its
+ * letters only when it sits near them. 615 reads on 50 pages, no decision list. Mutation (11 / 13 / off): 3 units (box, patch) on ≥1 of 50
+ * erase pages (suite 1 page, 7 changes) / 2 units (box, patch; suite 1 page, 12 changes) / 1 unit (fg, glyphH). Test
+ * `rules-pixels-a1 "a dot or accent"`.
+ */
+const DOT_NEAR = 12;
+/**
+ * The bar for "strong ink" in `glyphMask`'s mostly-ink gate, as a share of the STRONGEST ink (not `strongBar`'s 90th percentile: for
+ * black lettering in a white halo over speed lines the percentile bar fell so low that the halo counted as strong and the box read
+ * 0.5 to 0.85 mostly ink on ja-b1 p104/p120, which lost their erase). 319 reads, no decision list. Mutation (0.36 / 0.44 / off
+ * = 0): 0 of 50 erase pages each at ±10% (invisible) / 2 units (fg, glyphH, style, patch, box; suite 1 page, 10 changes). Test
+ * `rules-pixels-a1 "a box that is mostly strong ink"`.
+ */
+const GLYPH_BAR = 0.4;
+/**
+ * Share of the padded box that strong ink may fill before `bg` is taken to come from outside a differently coloured panel (a dark
+ * game-UI box on a pink gradient: nothing was erased and the English was drawn over the original); the pale glow of pink lettering
+ * filled 55% of its bubble, so only strong ink counts. 319 decisions on 50 pages, 5 over (no lettering is traced) and 314 under: ja-fix
+ * nearest under 11.4% below the cut-off (p030 [1077,512,1227,754]), no ja-fix over; validation nearest over 31.7% (zh-b1 p022
+ * [1051,53,1150,279]), under 14.2% (zh-b1 p009 [570,1027,829,1637]): not THIN, but only 5 units are ever over. Mutation (0.45 / 0.55
+ * / off = 1): no page in band at ±10%; off 1 unit on ≥1 of 4 erase pages (box, fg, glyphH, interior, stroke, pending, patch; suite 1
+ * page, 25 changes). Test `rules-pixels-a1 "a box that is mostly strong ink"`.
+ */
+const MOSTLY_INK = 0.5;
+/**
+ * The factor of `tol` (INK) by which the traced face colour must differ from the surface: ink barely unlike the surface means the
+ * real glyphs joined an outline or panel through their glow and were kept, only the glow would be erased (pink streaks under near-white
+ * English). The numbers are INK.nearBg of the `INK` doc: 281 decisions, 11 under (null), ja-fix nearest over 357 (198% over the 120),
+ * validation under 92 (23%), over 195 (63%): none within 10%. Mutation (108 / 132): no page in band; off: 2 units (box, fg, glyphH,
+ * patch). Test `rules-pixels-a1 "ink barely unlike the surface"` (faces at 117 and 123 from the surface, flips at 108 and 132).
+ */
+const BG_UNLIKE = 2;
 /**
  * Trace the lettering inside `b` on the surface `bg` without painting anything. Returns the ink colour, `lineH`
  * (median height of the text's ink rows ≈ glyph height) and the glyph `mask`, or null if there's no ink or most of
@@ -253,7 +470,7 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
  * Two candidate masks: pixels far from `bg`, then pixels close to the found ink colour, for the part of a bubble drawn
  * over a panel edge (grey behind "TE?" of "¿LO VISTE?": the grey reached the panel border, so its glyphs stayed).
  */
-export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = INK, margin = 24): Traced | null {
+export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = INK, margin = GLYPH_MARGIN): Traced | null {
   const ix1 = Math.max(0, b.x1), iy1 = Math.max(0, b.y1), ix2 = Math.min(w, b.x2), iy2 = Math.min(h, b.y2);
   if (ix2 <= ix1 || iy2 <= iy1) return null;
   const x1 = Math.max(0, ix1 - margin), y1 = Math.max(0, iy1 - margin), x2 = Math.min(w, ix2 + margin), y2 = Math.min(h, iy2 + margin);
@@ -272,11 +489,11 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
   const glyphs = (m: Uint8Array, within = false) => {
     const kept: number[][] = [], rest: number[][] = [];
     let gx1 = bw, gy1 = bh, gx2 = -1, gy2 = -1;
-    for (const comp of components(m, bw, bh, 2).comps) {
+    for (const comp of components(m, bw, bh, 2).comps) { // not tuned: reach 2 is the 5×5 neighbourhood that bridges 1 px JPEG gaps (geometry)
       const c = extent(comp, bw);
       if (c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1) continue; // reaches the outer edge: an outline or art
       if (!comp.some((p) => { const x = p % bw, y = (p / bw) | 0; return x >= lx && x < rx && y >= ly && y < ry; })) { rest.push(comp); continue; }
-      if ((c.x1 < lx && c.x2 >= rx) || (c.y1 < ly && c.y2 >= ry) || (within && (c.x1 < lx - 4 || c.x2 >= rx + 4 || c.y1 < ly - 4 || c.y2 >= ry + 4))) continue;
+      if ((c.x1 < lx && c.x2 >= rx) || (c.y1 < ly && c.y2 >= ry) || (within && (c.x1 < lx - GLYPH_WITHIN || c.x2 >= rx + GLYPH_WITHIN || c.y1 < ly - GLYPH_WITHIN || c.y2 >= ry + GLYPH_WITHIN))) continue;
       kept.push(comp);
       gx1 = Math.min(gx1, c.x1); gx2 = Math.max(gx2, c.x2); gy1 = Math.min(gy1, c.y1); gy2 = Math.max(gy2, c.y2);
     }
@@ -284,8 +501,8 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
     // too; hatching strokes and outline fragments are thin and elongated, and stay
     for (const comp of rest) {
       const c = extent(comp, bw), cw = c.x2 - c.x1 + 1, ch = c.y2 - c.y1 + 1;
-      const dot = cw <= 10 && ch <= 10 && Math.max(cw, ch) <= 2.5 * Math.min(cw, ch) && comp.length >= cw * ch * 0.4;
-      if (gx2 >= 0 && dot && c.x2 >= gx1 - 12 && c.x1 <= gx2 + 12 && c.y2 >= gy1 - 12 && c.y1 <= gy2 + 12) kept.push(comp);
+      const dot = cw <= DOT_SIZE && ch <= DOT_SIZE && Math.max(cw, ch) <= DOT_ASPECT * Math.min(cw, ch) && comp.length >= cw * ch * DOT_FILL;
+      if (gx2 >= 0 && dot && c.x2 >= gx1 - DOT_NEAR && c.x1 <= gx2 + DOT_NEAR && c.y2 >= gy1 - DOT_NEAR && c.y1 <= gy2 + DOT_NEAR) kept.push(comp);
     }
     const out = new Uint8Array(m.length);
     for (const comp of kept) for (const p of comp) out[p] = 1;
@@ -297,18 +514,18 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
   // The bar here is 40% of the strongest ink, not `strongBar`'s 90th percentile: for black lettering in a white halo over speed
   // lines the percentile bar fell so low that the halo counted as strong and the box read 0.5 to 0.85 mostly ink on ja-b1
   // p104/p120 (measured), which lost their erase; with the maximum both pass the gate as they did before phase 3.
-  const bar = 0.4 * ds.reduce((m, d) => Math.max(m, d), 0), inner = ds.filter((d) => d >= bar).length;
+  const bar = GLYPH_BAR * ds.reduce((m, d) => Math.max(m, d), 0), inner = ds.filter((d) => d >= bar).length;
   // glyphs are a minority of their padded box; mostly strong "ink" means `bg` came from outside a differently coloured
   // panel (a dark game-UI box on a pink gradient: nothing was erased and the English was drawn over the original).
   // Strong only: the pale glow around pink lettering filled 55% of its bubble.
-  if (inner > (rx - lx) * (ry - ly) * 0.5) return null;
+  if (inner > (rx - lx) * (ry - ly) * MOSTLY_INK) return null;
   const ink = glyphs(cand);
   const strong: number[] = [];
   for (let p = 0; p < ink.length; p++) if (ink[p]) strong.push(p);
   const inkC = faceColor(px, bw, bh, strong, at, bg, false);
   // ink barely unlike the surface: the real glyphs joined an outline or panel through their glow and were kept, only
   // the glow would be erased (pink streaks under near-white English)
-  if (!inkC || Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < 2 * tol) return null;
+  if (!inkC || Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < BG_UNLIKE * tol) return null;
   // second pass: the pen colour itself, wherever the surface behind it changes. The pen, not the commonest colour: thin
   // lettering's commonest colour is mid-gray antialiasing, and pixels near it include a faint gray bubble outline, whose
   // fragments inside the box were then erased as "lettering" and grown into the outline and the art beyond it.
@@ -319,13 +536,27 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
 }
 
 /**
+ * Fewest pixels of `b` beyond the traced ink (and beyond its 2 px growth) that are `INK` more extreme than the ink for the trace to
+ * count as having latched onto the wrong structure: a stray speck or a JPEG-ringing pixel is not black strokes left over. 30
+ * decisions on 13 pages (2 ja-fix: p011, p012), none recorded with a pass or fail count. Mutation (21.6 / 26.4 / off = 0, with the
+ * share): 0 of 19 erase pages in every cell: invisible on the suite, whose retraces are decided by the first test of `haloedGlyphs`
+ * (the trace missing). Test `rules-pixels-a1 "a trace leaves extremes"` (23 and 24 pixels, flips at 22 and 26).
+ */
+const EXTREMES_MIN = 24;
+/**
+ * The share of the box's area that the leftover extreme pixels must reach when that is more than `EXTREMES_MIN` (a big box is allowed
+ * proportionally more specks); `0.02 * w * h` keeps its operand order. Same 30 decisions; mutation (0.018 / 0.022 / off): 0 of 19 pages.
+ * Test `rules-pixels-a1 "a trace leaves extremes"` (a 100 x 100 box: 199 and 200 pixels).
+ */
+const EXTREMES_SHARE = 0.02;
+/**
  * Whether pixels of `b` outside `g.mask` (grown 2 px) are clearly more extreme than the traced ink, on its side of `ref`:
  * black strokes left over by a "grey" ink mean the trace latched onto the wrong structure. Art darker than real black
  * ink cannot exist, so correct traces of black or white lettering are never flagged. Judged by the commonest ink colour
  * (`base`), not the pen: the decision to retrace must not depend on how the English will be coloured.
  */
-function leavesExtremes(px: Pixels, w: number, h: number, b: Box, g: Traced, ref: Rgb, ignore: Box[], tol = INK): boolean {
-  const base = g.base ?? g.ink, covered = dilate(g.mask, 2), dark = luma(...base) < luma(...ref), ink = luma(...base);
+export function leavesExtremes(px: Pixels, w: number, h: number, b: Box, g: Traced, ref: Rgb, ignore: Box[], tol = INK): boolean {
+  const base = g.base ?? g.ink, covered = dilate(g.mask, 2), dark = luma(...base) < luma(...ref), ink = luma(...base); // not tuned: 2 px growth of the traced mask (geometry)
   let n = 0;
   for (let y = Math.max(0, b.y1); y < Math.min(h, b.y2); y++)
     for (let x = Math.max(0, b.x1); x < Math.min(w, b.x2); x++) {
@@ -334,9 +565,36 @@ function leavesExtremes(px: Pixels, w: number, h: number, b: Box, g: Traced, ref
       const i = (y * w + x) * 4, l = luma(px[i]!, px[i + 1]!, px[i + 2]!);
       if ((dark ? l < ink - tol : l > ink + tol) && !inAny(x, y, ignore)) n++;
     }
-  return n >= Math.max(24, 0.02 * (b.x2 - b.x1) * (b.y2 - b.y1));
+  return n >= Math.max(EXTREMES_MIN, EXTREMES_SHARE * (b.x2 - b.x1) * (b.y2 - b.y1));
 }
 
+/**
+ * The share of the box's pixels, lightest first (then darkest), whose median colour is the halo's tone (a lone bright spot is no halo,
+ * a quarter of the box is more than a halo). 13 reads on 6 pages, all validation (0 on ja-fix: the retrace is reached only by
+ * 7 validation pages). Mutation (0.135 / 0.165 / off): 0 of 5 erase pages / 1 unit (box, patch; suite 1 page, 18 changes) / 4 units (fg,
+ * glyphH, style, patch, box; suite 1 page, 18 changes). Test `rules-pixels-a1 "the halo's tone"`.
+ */
+const TONE_SHARE = 0.15;
+/**
+ * L1 distance (levels) of the box's lightest or darkest tone from the ring colour below which the ring already is that tone and the
+ * retrace would repeat the first trace. 17 decisions on 6 pages (none ja-fix): 2 under (skipped), 15 over; nearest under 20 (0.0%,
+ * stop-smoking es-114 p5 [549,2922,684,3006]), nearest over 21 (5.0%, ja-b1 p104 [1094,1173,1166,1276]): THIN. Mutation (18 / 22 /
+ * off): 0 of 1 / 0 of 2 / 0 of 2 erase pages: invisible. Test `rules-pixels-a1 "the ring already is that tone"` (20 skipped, 21 retraced).
+ */
+const TONE_NEW = 20;
+/**
+ * The halo is grown `round(GROW_K * area / edge)` px (about two stroke widths: stroke width = 2 × area / perimeter of the traced face),
+ * at most `GROW_MAX`: a halo is a ring about a stroke wide, scale-free and unaffected by the column layout. `area / edge` is at least 1
+ * (every edge pixel is a mask pixel), so the growth is at least 4 px and the old floor `Math.max(3, ...)` (mutation id L369.min, 2 / 4:
+ * 0 of 3 erase pages) never decided: deleted, (b) unreachable: a traced face has area ≥ 1 (glyphMask returns null without ink), a
+ * non-empty mask has an edge pixel (its first pixel has no neighbour above), so `4 * area / edge ≥ 4 > 3`. 9 reads on 4 validation
+ * pages (0 ja-fix), no decision list. Mutation of the 4 (3.6 / 4.4): 3 units / 2 units (box, patch) on ≥1 of 3 erase pages (suite 1
+ * page, 18 / 11 changes). Test `rules-pixels-a1 "the halo grows"`.
+ */
+const GROW_K = 4;
+/** Most px the halo grows (a wide stroke's halo is not the page). Mutation (7 / 9): 1 unit (box, patch / box, style, patch) on ≥1 of 3
+ * erase pages each (suite 1 page, 6 / 4 changes). Test `rules-pixels-a1 "the halo grows"`. */
+const GROW_MAX = 8;
 /**
  * Lettering with a halo over textured art: the ring around the box is a mix of tones, not a surface, and tracing against
  * its median ties the dark face, its light halo and any dark art touching the halo into one blob that is dropped as art
@@ -351,10 +609,10 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
   for (let y = Math.max(0, b.y1); y < Math.min(h, b.y2); y++)
     for (let x = Math.max(0, b.x1); x < Math.min(w, b.x2); x++) if (!inAny(x, y, ignore)) idx.push((y * w + x) * 4);
   idx.sort((p, q) => luma(px[p]!, px[p + 1]!, px[p + 2]!) - luma(px[q]!, px[q + 1]!, px[q + 2]!));
-  const part = (a: number[]) => medianRgb(px, a), k = Math.floor(idx.length * 0.15);
+  const part = (a: number[]) => medianRgb(px, a), k = Math.floor(idx.length * TONE_SHARE);
   if (!k) return first;
   for (const tone of [part(idx.slice(-k)), part(idx.slice(0, k))]) {
-    if (Math.abs(tone[0] - ring[0]) + Math.abs(tone[1] - ring[1]) + Math.abs(tone[2] - ring[2]) <= 20) continue; // the ring already is that tone
+    if (Math.abs(tone[0] - ring[0]) + Math.abs(tone[1] - ring[1]) + Math.abs(tone[2] - ring[2]) <= TONE_NEW) continue; // the ring already is that tone
     const g = glyphMask(px, w, h, b, tone, ignore, tol);
     if (!g || leavesExtremes(px, w, h, b, g, tone, ignore, tol)) continue;
     // the halo: pixels of the tone that touch the face, up to about two stroke widths deep (a halo is a ring about a
@@ -366,10 +624,10 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
       const x = p % m.w;
       if (!m.m[p - 1] || !m.m[p + 1] || x === 0 || x === m.w - 1 || !m.m[p - m.w] || !m.m[p + m.w]) edge++;
     }
-    const steps = Math.min(8, Math.max(3, Math.round((4 * area) / (edge || 1))));
+    const steps = Math.min(GROW_MAX, Math.round((GROW_K * area) / (edge || 1))); // not tuned: `edge || 1` guards an empty mask, which a traced face never is
     for (let step = 0; step < steps; step++) {
       const grown = dilate(m, 1), next = grown.m.slice();
-      for (let p = 0; p < next.length; p++) if (next[p] && !m.m[p] && dist(px, ((m.y + ((p / m.w) | 0)) * w + m.x + (p % m.w)) * 4, tone) > tol) next[p] = 0;
+      for (let p = 0; p < next.length; p++) if (next[p] && !m.m[p] && dist(px, ((m.y + ((p / m.w) | 0)) * w + m.x + (p % m.w)) * 4, tone) > tol) next[p] = 0; // not tuned: 4 is the RGBA stride
       m = { ...m, m: next };
     }
     return { ...g, mask: m };
@@ -377,6 +635,82 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
   return first;
 }
 
+/**
+ * Margin of `outlinedLetters`' window: the box (the OCR's) grown by this many px on each side, because the outline of a letter reaches past the tight box. A face cut by the window's edge touches the
+ * border and is dropped, so the pad also decides which faces count: one ending 5 px past the box is traced, one ending 6 px past is not. There is no decision value (a size). Mutation: 5 px changes no
+ * reading on 252 pages and no unit of the 33 suite pages that run it, 7 px changes 1 unit (box, fg, glyphH, style, patch), off 1 unit (box, patch); no reading changes in any of them, nothing judged.
+ * Test: rules-pixels-a2.test.ts "a face is found up to 5 px past the box, the window being the box grown by 6".
+ */
+const OUTLINE_PAD = 6;
+/**
+ * Luma cut-offs (0-255, the byte of `luma`) of outlined lettering. `faceDark`: a pixel under it is dark face; `faceLight`: over it is light face; `ringOfDark`: the outline round a dark face is over it;
+ * `ringOfLight`: the outline round a light face is under it. One scale, the outer thirds at 85 and 170 on both polarities, four ids because a face must lie clear of the middle and an outline beyond it.
+ * The decisions are pixels, so there is no gap: every page has pixels one level either side (nearest on ja-fix: faceDark 83 under / 85 not, faceLight 171 over / 170 not, ringOfDark 171 / 170, ringOfLight
+ * 83 / 85: 0.6-2.4% of the cut-off; validation 0.6-1.2%), THIN per pixel, and what a move changes is how many pixels of a letter's edge qualify, so it is judged on the readings. OCR path, 104 pages
+ * (42 ja-fix): faceDark 12.96M pixels on ja-fix (26% dark, 1.2% within 10%) and 26.07M on validation (23%, 2.6%); faceLight 67% / 66% light (4.4% / 4.6% within 10%); ringOfDark 0.98M / 1.32M pixels
+ * (95% / 89% outline, 1.6% / 2.8%); ringOfLight 0.56M / 1.20M (53% / 68%, 2.7% / 4.0%). Mutation -10% / +10% (pages of ~250 where it ran): faceDark 40+ / 41+ pages change a reading (r53 s58 c23, r53 s63
+ * c20; hand-read crops 1 / 4 of 6 change; 1 / 2 erase units), faceLight 16+ / 15+ (r22 s33 c35, r22 s26 c1; truth 1 / 0 of 40), ringOfDark 9+ / 9+ of ~190, ringOfLight 10+ / 11+ of ~185 (truth 1 / 0
+ * of 40). Looked-at pairs (all validation): faceDark -10% 2 better 3 neutral, faceLight -10% 3 better 2 neutral, ringOfDark -10% 2 better 3 worse, ringOfLight -10% 1 better 2 neutral 2 worse.
+ * Mis-set candidates faceDark -10% (76.5) and faceLight -10% (153), whose better pairs are validation-only, looked at on ja-fix (42 pages): faceDark -10% changes 11 pages, 2 worse (p3 loses the real
+ * 'でも明かに / イベント用 / だろうしな', p66 loses 'なんて / 粗野な / …ッ♥♥'), 1 better (p85 drops the junk 'NK' from a squiggle), 8 neutral (junk read as other junk on p38, p39, p41, a stray 'y' sent on p69, the
+ * same texts on a moved crop on p21, p43, p53, p80); faceLight -10% changes 1 page (p41: the real '何が / 起きた!?' now comes from a wider crop and the tight one reads '1'; the texts sent are the same):
+ * neither is supported, not moved. Test: rules-pixels-a2.test.ts "a light face is over luma 170 and a dark one under 85" and "its outline is under 85 round a light face and over 170 round a dark one".
+ */
+const TONE = { faceDark: 85, faceLight: 170, ringOfDark: 170, ringOfLight: 85 };
+/**
+ * A piece of face tone is lettering when its stroke (twice its area over its perimeter px) is at least `min` px (a hairline of art is thinner) and at most `maxShare` of the box's short side (a block
+ * of art is thicker), and it has `minArea` px (a speck of tone is none). `min`: ja-fix kept 2.5 (p23), dropped 2.4957 (p11, 0.17%); validation dropped 2.4906, kept 2.5: THIN, strokes of small pieces take
+ * few values (a plus of 5 px is 2.5 exactly); ja-fix 19295 pieces (354 / 244 of the 598 within 10% dropped / kept), validation 16933 (332 / 291 of 623); mutation -10% / +10% / off: 28+ / 32+ / 53+ of
+ * ~200-243 pages change a reading (r35 s41 c6, r44 s42 c23, r77 s112 c28; truth 0 / 0 / 1 of 40; off 5 erase units), examples (validation): 埃……！？ better, 唔啊馬 worse, ふむ equally wrong.
+ * `maxShare`: ja-fix 1573 pieces in the suite all kept (nearest 9.9% below, p23: stroke 18.9 against 21.0), 2 dropped in the OCR path (nearest 22% over, p48), validation 1 dropped (1.4% over, ja-b1 p92) and the
+ * nearest kept 6.1% below (p125): THIN on validation; invisible (0 of 3-5 pages change at -10%, +10%, off), so it stays on a synthetic test. `minArea`: whole numbers, ja-fix dropped 11 (OCR, 8.3%), kept 12;
+ * validation dropped 11 (p104), kept 12; ja-fix 1573 pieces (36 dropped, 8 within 10%), validation 1834 (38, 40); mutation 11: 0 of 38 pages, 13: 1+ of 54 pages (r1 s2), off 3+ of 74 (r4 s6; truth 0 of
+ * 40). Mis-set candidate minArea off, whose better pairs are validation-only (025 loses a stray ，, 030 gets ？ and ラ): on ja-fix 1 page changes (p53: 'な……可' weak becomes 'な…', the crop reads
+ * 'な……っ'; neither is right and the after loses two dots: neutral), so not moved. Tests: rules-pixels-a2.test.ts "a face needs a stroke of 2.5 px", "... no wider than 0.3 of the box's short side",
+ * "... 12 px".
+ */
+const FACE_STROKE = { min: 2.5, maxShare: 0.3 }, FACE_MIN_AREA = 12;
+/**
+ * Where the outline is looked for: the Chebyshev distance of a pixel from the piece, `near` to `far` px (the antialiasing next to a face is at 1, the outline of a letter at 2-4; thinner or wider
+ * outlines are art, and the same `far` bounds the search window round the piece). Integer distances, so no gap: 1 px is the fringe, 2 the first outline px. Mutation near 1 / 3 / 0: 23+ / 29+ / 23+ of
+ * 236 pages change a reading (r32 s45 c51, r42 s57 c51; truth 1 of 40 each; 1 hand-read crop each, error 0), examples: newly reads 嗯咕 but 烟店 and 唔一 are worse, the spine neutral; far 3 / 5: 23+ / 26+
+ * of 252 pages (r33 s42 c3, r40 s50 c36; truth 0 / 1 of 40): adds 猫 and 嗯咕, 烟店 worse, spine junk. Test: rules-pixels-a2.test.ts "the outline is read 2 to 4 px out from the face".
+ */
+const OUTLINE_RING = { near: 2, far: 4 };
+/**
+ * A piece is lettering when at least this share of the pixels `OUTLINE_RING` away from it is outline tone (an art line or a pane has half its surround in the face's own tone). The share is a continuous
+ * ratio: ja-fix 1537 pieces (927 qualify, 610 not, 219 within 10%), validation 1796 (1098, 698, 186), OCR path ja-fix 2844 (320 within 10%), validation 5230 (689); nearest on ja-fix qualify 0.00% /
+ * not 0.41% (p22 / p68), validation 0.12% / 0.25%: THIN, 13% of the decisions are within 10%. Mutation -10% / +10% / off: 24+ of 121 / 34+ of 132 / 60+ of 211 pages change a reading (r32 s44 c7, r49 s64
+ * c51, r85 s96 c18; truth 0 / 1 / 0 of 40; off: 2 of 6 hand-read crops, error -7). Mis-set candidate -10% (0.675), whose better pairs are validation-only (spines gain 猫, 嗯, 聖女となり): on ja-fix 1 page
+ * changes (p38: the jagged SFX read 'ルツ', near its ル and ッ, becomes '塔店': worse), so not moved; the cut-off sits in the densest part of the data and is a lockbox check. Test: rules-pixels-a2.test.ts "three
+ * quarters of the band must be outline".
+ */
+const RING_SHARE = 0.75;
+/**
+ * Face pixels of both polarities' lettering in one box: below this the box has none (a few faces by chance in art). ja-fix 124 boxes (87 qualify, nearest 37; the other 37 hold 0), validation 204 (121; nearest qualify 25, ja-b1 p105, 4.2%; nearest not 21, p104, 12.5%): THIN on validation, none within 10% on ja-fix. Mutation: off 60+ of 211 pages change a reading (r85
+ * s96 c18; hand-read 2 of 6, error -7; truth 0 of 40): the readings of 唔阿, 哈, the kana title are lost or corrupted, はあ gains nothing: worse; ±10% (21.6, 26.4): no page in band (0 of 3 pages). Test:
+ * rules-pixels-a2.test.ts "a box needs 24 face pixels".
+ */
+const FACE_TOTAL = 24;
+/**
+ * Luma cut-offs of the outline's extent, looser than `TONE` because the outline fades: round a light face it grows through pixels under `light`, round a dark one through pixels over `dark`. Per pixel,
+ * no gap: nearest kept / not on ja-fix 138 / 140 (light, 1.4%) and 116 / 115 (dark, 0.9%), validation 139 / 140 and 116 / 115; OCR path dark: ja-fix 3.57M pixels (4.4% within 10%), validation 3.40M
+ * (4.9%); light: ja-fix 1 page (324k, 6.6%), validation 17 pages (1.94M, 7.7%). Mutation -10% / +10%: no reading changes (0 of 184 / 185 pages dark, 0 of 46 light), the erase mask moves on 1 unit of 26 (dark)
+ * and 4 (light) suite pages (patch, style). Test: rules-pixels-a2.test.ts "the outline grows through luma under 140 round a light face and over 115 round a dark one".
+ */
+const GROW_TONE = { light: 140, dark: 115 };
+/**
+ * Outline thickness is measured by walks from a face's edge through outline tone: a walk that has not ended within `RUN_CAP` px runs into a band of art and is no outline (not counted). No decision
+ * value is recorded (a loop bound); mutation 11 / 13 / off: no reading changes on 211 pages, the erase patch moves on 1 unit of 27 (2 / 1 / 1 units). Test:
+ * rules-pixels-a2.test.ts "a band of art 12 px or thicker is no outline".
+ */
+const RUN_CAP = 12;
+/**
+ * The outline grows at least this many px even when the faces' own edges have no outline run (an antialiasing fringe over the outline tone makes the walk end at 0): invisible on the corpus (0 of 211
+ * pages, 0 of 27 suite pages for 0, 1, 3), reached only by a face whose edges mostly carry a fringe while a few sides carry the outline. Test: rules-pixels-a2.test.ts "an outline grows at least
+ * 2 px", which fails without it.
+ */
+const THICK_MIN = 2;
 /**
  * Lettering drawn as a plain face inside a thick contrasting outline (white letters in a black outline, or the reverse) over
  * busy art, where there is no surface to compare with: the faces are the connected pieces of the light (or dark) tone, not
@@ -386,13 +720,14 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
  * the larger wins.
  */
 export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = []): Traced | null {
-  const x1 = Math.max(0, b.x1 - 6), y1 = Math.max(0, b.y1 - 6), x2 = Math.min(w, b.x2 + 6), y2 = Math.min(h, b.y2 + 6), bw = x2 - x1, bh = y2 - y1;
+  const x1 = Math.max(0, b.x1 - OUTLINE_PAD), y1 = Math.max(0, b.y1 - OUTLINE_PAD), x2 = Math.min(w, b.x2 + OUTLINE_PAD), y2 = Math.min(h, b.y2 + OUTLINE_PAD), bw = x2 - x1, bh = y2 - y1;
   const lum = new Uint8Array(bw * bh);
   for (let p = 0; p < lum.length; p++) { const i = ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4; lum[p] = luma(px[i]!, px[i + 1]!, px[i + 2]!); }
   const shortSide = Math.min(b.x2 - b.x1, b.y2 - b.y1);
+  const { near, far } = OUTLINE_RING, none = far + 1;
   let best: { faces: Uint8Array; halo: Uint8Array; n: number; light: boolean } | null = null;
   for (const light of [true, false]) {
-    const face = (v: number) => (light ? v > 170 : v < 85), ring = (v: number) => (light ? v < 85 : v > 170);
+    const face = (v: number) => (light ? v > TONE.faceLight : v < TONE.faceDark), ring = (v: number) => (light ? v < TONE.ringOfLight : v > TONE.ringOfDark);
     const on = lum.map((v) => +face(v)), { label, comps } = components(on, bw, bh, 1, true), faces = new Uint8Array(bw * bh);
     let total = 0;
     for (const [k, comp] of comps.entries()) {
@@ -401,30 +736,30 @@ export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore
       for (const p of comp) { const x = p % bw; if (!x || x === bw - 1 || p < bw || p >= on.length - bw || !on[p - 1] || !on[p + 1] || !on[p - bw] || !on[p + bw]) edge++; }
       // stroke width of the piece: twice area over perimeter
       const stroke = (2 * comp.length) / Math.max(1, edge);
-      if (c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1 || stroke < 2.5 || stroke > 0.3 * shortSide || comp.length < 12) continue;
+      if (c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1 || stroke < FACE_STROKE.min || stroke > FACE_STROKE.maxShare * shortSide || comp.length < FACE_MIN_AREA) continue;
       let dark = 0, seen = 0;
-      for (let y = Math.max(0, c.y1 - 4); y <= Math.min(bh - 1, c.y2 + 4); y++)
-        for (let x = Math.max(0, c.x1 - 4); x <= Math.min(bw - 1, c.x2 + 4); x++) {
+      for (let y = Math.max(0, c.y1 - far); y <= Math.min(bh - 1, c.y2 + far); y++)
+        for (let x = Math.max(0, c.x1 - far); x <= Math.min(bw - 1, c.x2 + far); x++) {
           const p = y * bw + x;
           if (label[p] === k + 1) continue;
-          // Chebyshev distance 2..4 from the piece: its own outline, not the antialiasing next to it
-          let d = 5;
-          for (let r = 1; r <= 4 && d === 5; r++) for (let dy = -r; dy <= r && d === 5; dy++) for (let dx = -r; dx <= r; dx++) {
+          // Chebyshev distance `near`..`far` (OUTLINE_RING) from the piece: its own outline, not the antialiasing next to it
+          let d = none;
+          for (let r = 1; r <= far && d === none; r++) for (let dy = -r; dy <= r && d === none; dy++) for (let dx = -r; dx <= r; dx++) {
             if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
             const nx = x + dx, ny = y + dy;
             if (nx >= 0 && ny >= 0 && nx < bw && ny < bh && label[ny * bw + nx] === k + 1) { d = r; break; }
           }
-          if (d < 2 || d > 4) continue;
+          if (d < near || d > far) continue;
           seen++;
           if (ring(lum[p]!)) dark++;
         }
-      if (seen && dark >= 0.75 * seen) { for (const p of comp) faces[p] = 1; total += comp.length; }
+      if (seen && dark >= RING_SHARE * seen) { for (const p of comp) faces[p] = 1; total += comp.length; }
     }
-    if (total >= 24 && (!best || total > best.n)) best = { faces, halo: new Uint8Array(0), n: total, light };
+    if (total >= FACE_TOTAL && (!best || total > best.n)) best = { faces, halo: new Uint8Array(0), n: total, light }; // not tuned: `total > best.n` compares two measured sums, the polarity with more face pixels wins
   }
   if (!best) return null;
-  const { faces, light } = best, ring = (v: number) => (light ? v < 140 : v > 115);
-  // the outline's thickness: how far the opposite tone runs out from the faces' edge (runs that end within 12 px; a run into a
+  const { faces, light } = best, ring = (v: number) => (light ? v < GROW_TONE.light : v > GROW_TONE.dark);
+  // the outline's thickness: how far the opposite tone runs out from the faces' edge (runs that end within `RUN_CAP` px; a run into a
   // black band of the art never ends)
   const runs: number[] = [];
   for (let p = 0; p < faces.length; p++) {
@@ -434,11 +769,11 @@ export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore
       const nx = x + dx, ny = y + dy;
       if (nx < 0 || ny < 0 || nx >= bw || ny >= bh || faces[ny * bw + nx]) continue;
       let r = 0;
-      while (r < 12) { const qx = x + dx * (r + 1), qy = y + dy * (r + 1); if (qx < 0 || qy < 0 || qx >= bw || qy >= bh || !ring(lum[qy * bw + qx]!)) break; r++; }
-      if (r < 12) runs.push(r);
+      while (r < RUN_CAP) { const qx = x + dx * (r + 1), qy = y + dy * (r + 1); if (qx < 0 || qy < 0 || qx >= bw || qy >= bh || !ring(lum[qy * bw + qx]!)) break; r++; }
+      if (r < RUN_CAP) runs.push(r);
     }
   }
-  const thick = Math.max(2, median(runs));
+  const thick = Math.max(THICK_MIN, median(runs));
   const mask = new Uint8Array(bw * bh);
   let s: Mask = { x: x1, y: y1, w: bw, h: bh, m: faces };
   mask.set(faces);
@@ -454,6 +789,11 @@ export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore
   return { ink, lineH: lineHeight(faces, bw, bh, b.y2 - b.y1), mask: { x: x1, y: y1, w: bw, h: bh, m: mask }, faces: { x: x1, y: y1, w: bw, h: bh, m: faces } };
 }
 
+/** The fewest rows of a run that make a text line (`lineHeightOf`): a shorter run of rows holding ink is a speck, a serif or an underline. Whole numbers: kept 3 (ja-fix p4, 38 of 28513 row runs of the suite
+ * pass at exactly 3), dropped 2 (33% below); validation the same (82 of 60403 at 3). Shared by `lineHeight` (glyphMask, outlinedLetters, artMask) and growBlock. Mutation 2 / 4 / off: 1 / 0 / 0 of ~100-290 pages
+ * change a reading (s1), the suite's glyphH field changes on 1 / 1 / 3+ of 35-50 pages (off: 15 units, glyphH, box, patch fields); no looked-at pairs. Test: rules-pixels-a2.test.ts "a run of 3 rows is a
+ * text line, a run of 2 rows a speck". */
+const LINE_RUN_MIN = 3;
 /** Line height from per-row ink counts: each run of rows holding at least `floor` ink is one text line (runs under 3 rows are
  * specks). 0 if none. */
 function lineHeightOf(rowInk: number[], floor: number): number {
@@ -461,13 +801,18 @@ function lineHeightOf(rowInk: number[], floor: number): number {
   let run = 0;
   for (const n of [...rowInk, 0]) {
     if (n >= floor) run++;
-    else { if (run >= 3) runs.push(run); run = 0; }
+    else { if (run >= LINE_RUN_MIN) runs.push(run); run = 0; }
   }
   return median(runs);
 }
+/** A row counts as a gap when its ink is under 15% of the busiest row's (and under 2 px), not a fixed share of the width: dense chat lines touch (ascenders, descenders, JPEG noise), and with a fixed
+ * threshold the whole block read as one giant line. No decision value is recorded (the floor is derived); mutation share -10% / +10% / off: 1+ of 324 pages change a reading (s1; off 3: s3), the suite's
+ * glyphH changes on 3+ of 50 pages (6 / 6 / 13 units); `min` 1 / 3 / off: no reading, 0 / 1 / 0 of 50 pages (glyphH); no looked-at pairs. Shared with growBlock (`rowInk >= minInk`). Tests:
+ * rules-pixels-a2.test.ts "two lines joined by a connector under 15% of the widest row are two lines", "a floor of 2 px of ink keeps a 1 px tail out of a line and a 2 px one in". */
+const INK_FLOOR = { min: 2, share: 0.15 };
 /** A row counts as a gap when its ink is under 15% of the busiest row's, not a fixed share of the width: dense chat lines touch
  * (ascenders, descenders, JPEG noise), and with a fixed threshold the whole block read as one giant line. */
-const inkFloor = (rowInk: number[]) => Math.max(2, Math.max(0, ...rowInk) * 0.15);
+const inkFloor = (rowInk: number[]) => Math.max(INK_FLOOR.min, Math.max(0, ...rowInk) * INK_FLOOR.share);
 
 /** Line height from the row projection of a w × h mask (see `lineHeightOf`); `fallback` when no run of rows is a line. */
 function lineHeight(m: Uint8Array, w: number, h: number, fallback: number): number {
@@ -477,21 +822,60 @@ function lineHeight(m: Uint8Array, w: number, h: number, fallback: number): numb
 }
 
 /**
- * Lettering over art, where there's no surface colour to compare with: pixels of `b` (grown 8 px) that differ by more than
- * ΔE 6 from the per-channel median of the window around them. Strokes are thinner than the window, so the
+ * Margin of `artMask`'s window: the box grown by this many px each side, so lettering a little outside the OCR's box is traced; a mark 7 px past the box is in the mask, one 8 px past is not. A size, no
+ * decision value; erase path only (16 of the 59 suite pages run it, 2 ja-fix). Mutation 7 / 9 / off: 2+ / 2+ / 1+ of 15 pages change the erase patch (2 / 2 / 1 units); no reading changes (not run by the OCR);
+ * nothing judged. Test: rules-pixels-a2.test.ts "a mark 7 px past the box is traced, one 8 px past is not".
+ */
+const ART_PAD = 8;
+/**
+ * The window of the running median that stands for the art behind lettering in `artMask`: radius `share` of the window's short side, within `min`..`max` px. Strokes thinner than the window's half are
+ * lettering; a stroke over `r` px thick takes over the median and is left as art. `max`: a bar 19 px wide in a 100 px box is traced, one 22 px wide is not; `share`: in a 50 px window a bar 15 px wide is
+ * traced, one 16 px wide is not; `min` reaches only a box cut by the page's edge (any other window is at least 16 px, 0.3 of it rounds to 5): a 5 px bar at the left edge of a page is traced
+ * with 5, lost with the 3 of the plain share. All three are sizes, no decision value; erase path only. Mutation (15 pages): `max` 18 / 22: 1+ / 2+ pages change the patch (1 / 2 units; style), `share`
+ * -10% / +10%: 1+ / 0, `min` 4 / 6: 0 / 0 (invisible: no suite box is clipped that way); nothing judged. Tests: rules-pixels-a2.test.ts "a bar 19 px wide in a box of 100 is traced, one 22 px wide is not",
+ * "in a window of 50 ...", "a narrow box at the page's edge ...".
+ */
+const ART_RADIUS = { min: 5, max: 20, share: 0.3 };
+/**
+ * The ΔE76 (Lab) that a pixel must differ from the median of the window round it to count as lettering (`delta`), and the larger difference of the pixels whose colour is the lettering's own (`strong`:
+ * inside the box, they pick the ink colour; none means no lettering). `delta`: per pixel, no gap: ja-fix 147k pixels (2 pages; 0.9% within 10%), validation 2.70M (14 pages; 2.4%), nearest ja-fix
+ * 5.9973 (0.05%) / 6.0082 (0.14%); mutation -10% / +10%: 1+ / 2+ of 15 pages change the patch (1 / 2 units), no off (the whole crop would be a candidate). `strong`: ja-fix 26k candidates (8.3% within
+ * 10%), validation 823k (6.1%); mutation -10% / +10%: 0 of 15 pages, off: 1+ pages, 5 units (unit count, removed, added, pending); a piece with no pixel of 15 is a faint smudge, not lettering. Nothing
+ * judged. Tests: rules-pixels-a2.test.ts "a mark 5.9 ΔE from the page is not lettering, one 6.25 is", "a mark 14.4 ΔE from the page gives no ink colour, one 15.4 does".
+ */
+const ART_DELTA = 6, ART_STRONG = 15;
+/**
+ * Enclosed gaps of the mask (the counter of a letter, the middle of a thick stroke) join it when they hold at most `max(min, share * the window)` px, so an outline that closes a whole balloon is not
+ * turned into lettering. `min`: holes of 143 px are filled, of 156 not, in a window of 2576 px; `share`: in a 216 px window 900 px are filled, 960 not. Sizes with no decision value; mutation (15 pages):
+ * `min` 135 / 165 / off: 0 / 0 / 0 pages change (invisible), `share` -10% / +10% / off: 0 / 0 / 4+ pages (6 units; patch, style); nothing judged. Tests: rules-pixels-a2.test.ts "a hole of 143 px in a
+ * ring of lettering is filled, one of 156 is not", "a hole of 900 px in a window of 46656 px is filled, one of 960 is not".
+ */
+const ART_HOLE = { min: 150, share: 0.02 };
+/**
+ * The mask is lettering when it holds at least `min` px (one speck dilates to 9 px, two marks to 12) and at most `maxShare` of the window (hatching or a dark patch dilates to nearly all of it).
+ * `min`: no page in the suite is in band (smallest mask 4151 px, 34000% over); a single speck is erased and repainted without it. `maxShare`: 3 of the 46 validation masks pass (are dropped), at 0.84%
+ * over (ja-b1 p104) and 5.0% under (ko-strip-116 p1), ja-fix has 3 masks all kept (nearest 54% under, p11): THIN on validation, the 2 ja-fix pages do not decide it; mutation -10% / +10% / off: 3+ of 4 /
+ * 1+ of 3 / 1+ of 3 pages change (5 / 1 / 1 units; pending, patch, fg, interior, style), nothing judged. Tests: rules-pixels-a2.test.ts "one speck is no lettering, two marks are", "hatching that fills
+ * 75% of the window is art, hatching that fills 66% is lettering".
+ */
+const ART_N = { min: 12, maxShare: 0.7 };
+
+/**
+ * Lettering over art, where there's no surface colour to compare with: pixels of `b` (grown by `ART_PAD`) that differ by more than
+ * ΔE `ART_DELTA` from the per-channel median of the window around them. Strokes are thinner than the window, so the
  * median is the art behind them; art edges and lines inside the box come along (the inpainter rebuilds them). Enclosed
  * gaps (counters, the middle of thick strokes) are filled. Null if nothing, or most of the box, differs.
  * `bg`: the surface colour around the box, to pick the lettering's own colour out of the mask.
  */
 export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = []): Traced | null {
-  const x1 = Math.max(0, b.x1 - 8), y1 = Math.max(0, b.y1 - 8), x2 = Math.min(w, b.x2 + 8), y2 = Math.min(h, b.y2 + 8), bw = x2 - x1, bh = y2 - y1;
+  const x1 = Math.max(0, b.x1 - ART_PAD), y1 = Math.max(0, b.y1 - ART_PAD), x2 = Math.min(w, b.x2 + ART_PAD), y2 = Math.min(h, b.y2 + ART_PAD), bw = x2 - x1, bh = y2 - y1;
   // Guards the size: a box under 4 px a side is a strip of the page, not a place for lettering, yet three 1 px bars across a 3 px
   // strip dilate into a 27 px mask that passes `n >= 12`, and the strip would be erased. Never fired on the 50-page suite; kept for it.
-  if (bw < 4 || bh < 4) return null;
-  const r = Math.max(5, Math.min(20, Math.round(Math.min(bw, bh) * 0.3)));
+  if (bw < 4 || bh < 4) return null; // not tuned: guard against degenerate input, a window under 4 px is a strip of the page
+  const r = Math.max(ART_RADIUS.min, Math.min(ART_RADIUS.max, Math.round(Math.min(bw, bh) * ART_RADIUS.share)));
   const rgb = [0, 1, 2].map(() => new Uint8Array(bw * bh));
   // Huang's running median: one 256-bin histogram per row start, slid one column at a time
-  for (let c = 0; c < 3; c++) {
+  for (let c = 0; c < 3; c++) { // not tuned: the RGB channels
     const at = (x: number, y: number) => px[(Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))) * 4 + c]!;
     const half = ((2 * r + 1) ** 2) >> 1;
     for (let y = 0; y < bh; y++) {
@@ -516,18 +900,18 @@ export function artMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignor
     if (inAny(x1 + x, y1 + y, ignore)) continue;
     const here = lab([px[i]!, px[i + 1]!, px[i + 2]!]), around = lab([rgb[0]![p]!, rgb[1]![p]!, rgb[2]![p]!]);
     const d = Math.hypot(here[0] - around[0], here[1] - around[1], here[2] - around[2]);
-    if (d <= 6) continue;
+    if (d <= ART_DELTA) continue;
     cand[p] = 1;
     // the lettering's colour comes from inside its own box: the rectangle's margin holds bubble outline and neighbouring art
-    if (d >= 15 && x1 + x >= b.x1 && x1 + x < b.x2 && y1 + y >= b.y1 && y1 + y < b.y2) strong.push(p);
+    if (d >= ART_STRONG && x1 + x >= b.x1 && x1 + x < b.x2 && y1 + y >= b.y1 && y1 + y < b.y2) strong.push(p);
   }
   // Enclosed gaps (letter counters, the middle of thick strokes) join the mask only when small: an outline or hatching
   // that closes a whole balloon must not turn its interior, and the outline with it, into "lettering".
-  const m = dilate({ x: x1, y: y1, w: bw, h: bh, m: cand }, 1).m, maxHole = Math.max(150, bw * bh * 0.02), outer = exterior(m, bw, bh);
+  const m = dilate({ x: x1, y: y1, w: bw, h: bh, m: cand }, 1).m, maxHole = Math.max(ART_HOLE.min, bw * bh * ART_HOLE.share), outer = exterior(m, bw, bh);
   for (const hole of components(m.map((v, p) => +(!v && !outer[p])), bw, bh, 1, true).comps) if (hole.length <= maxHole) for (const q of hole) m[q] = 1;
   const n = m.reduce((a, v) => a + v, 0);
   const ink = faceColor(px, bw, bh, strong, (p) => ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4, bg);
-  if (!ink || n < 12 || n > bw * bh * 0.7) return null;
+  if (!ink || n < ART_N.min || n > bw * bh * ART_N.maxShare) return null;
   return { ink, lineH: lineHeight(m, bw, bh, b.y2 - b.y1), mask: { x: x1, y: y1, w: bw, h: bh, m } };
 }
 
@@ -565,14 +949,25 @@ export function unite(a: Mask, b: Mask): Mask {
 }
 
 /**
+ * How many px of ringing `rubyInk` takes beside a furigana column's own ink: the mask is padded by this much, grown in this many 1 px
+ * steps, and a grown pixel must lie within this many px of a ruby box (one number for three sites, they were three literal 2s). It
+ * separates the glow and antialiasing of the ruby column, which is erased with it, from the art beyond, which is left. Inherited and
+ * never tuned: it is a size, so there is no pass/fail decision value, and only two suite pages reach a ruby box (ja-fix p012 and
+ * validation ja-b1 p104), so there is no nearest pass or fail. Mutation (zero-LLM renders of this tree, `rules/RUBY_HALO`): 1, 3 and
+ * 0 (off) each change the erase patch of the one ruby unit of ja-b1 p104 (4644 / 15239 px of the 720 px render at 1 / 3, 0.6% / 2.1%
+ * of the page) and nothing on ja-fix p012; no visible change under the English lettering, verdict neutral. Test: `rules-pixels-b "ruby
+ * ink takes two pixels..."` (ringing 1 to 5 px beside the pen: 2 taken, the third not; fails for 0, 1 and 3).
+ */
+const RUBY_HALO = 2;
+/**
  * Furigana in `boxes` (OCR's ruby columns beside the lettering): the pixels inside a box on the pen's side of the
- * surface `bg` (`pen` darker or lighter than it), plus up to 2 px of their own halo (pixels as far off the surface on the
+ * surface `bg` (`pen` darker or lighter than it), plus up to `RUBY_HALO` px of their own halo (pixels as far off the surface on the
  * other side). Only the box's ink is taken, never art beyond it. Null if none.
  */
 export function rubyInk(px: Pixels, w: number, h: number, boxes: Box[], bg: Rgb, pen: Rgb, ignore: Box[] = [], tol = INK): Mask | null {
   if (!boxes.length) return null;
-  const x = Math.max(0, Math.min(...boxes.map((b) => b.x1)) - 2), y = Math.max(0, Math.min(...boxes.map((b) => b.y1)) - 2);
-  const mw = Math.min(w, Math.max(...boxes.map((b) => b.x2)) + 2) - x, mh = Math.min(h, Math.max(...boxes.map((b) => b.y2)) + 2) - y;
+  const x = Math.max(0, Math.min(...boxes.map((b) => b.x1)) - RUBY_HALO), y = Math.max(0, Math.min(...boxes.map((b) => b.y1)) - RUBY_HALO);
+  const mw = Math.min(w, Math.max(...boxes.map((b) => b.x2)) + RUBY_HALO) - x, mh = Math.min(h, Math.max(...boxes.map((b) => b.y2)) + RUBY_HALO) - y;
   if (mw <= 0 || mh <= 0) return null;
   const lbg = luma(...bg), dark = luma(...pen) < lbg, m = new Uint8Array(mw * mh), at = (p: number) => ((y + ((p / mw) | 0)) * w + x + (p % mw)) * 4;
   const side = (p: number) => { const i = at(p); return dist(px, i, bg) > tol ? (luma(px[i]!, px[i + 1]!, px[i + 2]!) < lbg) === dark ? 1 : -1 : 0; };
@@ -580,9 +975,9 @@ export function rubyInk(px: Pixels, w: number, h: number, boxes: Box[], bg: Rgb,
   for (let p = 0; p < m.length; p++) if (inBox(p, 0) && side(p) === 1) m[p] = 1;
   if (!m.includes(1)) return null;
   let s: Mask = { x, y, w: mw, h: mh, m };
-  for (let step = 0; step < 2; step++) {
+  for (let step = 0; step < RUBY_HALO; step++) {
     const grown = dilate(s, 1).m;
-    for (let p = 0; p < grown.length; p++) if (grown[p] && !s.m[p] && !(inBox(p, 2) && side(p) === -1)) grown[p] = 0;
+    for (let p = 0; p < grown.length; p++) if (grown[p] && !s.m[p] && !(inBox(p, RUBY_HALO) && side(p) === -1)) grown[p] = 0;
     s = { ...s, m: grown };
   }
   return s;
@@ -597,10 +992,11 @@ export function paint(px: Pixels, w: number, s: Mask, c: Rgb) {
   }
 }
 
+// not tuned: sRGB → CIELAB (D65) conversion, the standard constants (IEC 61966-2-1, CIE 1976)
 const linear = Float64Array.from({ length: 256 }, (_, i) => i / 255 <= 0.04045 ? i / 3294.6 : ((i / 255 + 0.055) / 1.055) ** 2.4);
 function lab(c: Rgb): Rgb {
   const r = linear[c[0]]!, g = linear[c[1]]!, b = linear[c[2]]!;
-  const f = (v: number) => v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116;
+  const f = (v: number) => v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116; // not tuned: CIE 1976 constants
   const x = f((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
   const y = f(0.2126729 * r + 0.7151522 * g + 0.072175 * b);
   const z = f((0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883);
@@ -609,40 +1005,73 @@ function lab(c: Rgb): Rgb {
 
 /**
  * How far a surface model (a constant colour, or the quadratic plane of `smoothSurface`) may be from the pixels it stands in for:
- * ΔE76 p95 ≤ `SURFACE_P95` and p99 ≤ `SURFACE_P99`; a line, texture, gradient the model does not follow or an art edge shows as a
- * tail. It was 2/4 for the constant and 2.5/5 for the plane, two answers to one question.
- * Measured on the 50 suite pages (errors rounded to 0.25): of 529 constant-colour tests 431 passed 2/4 and 439 pass 2.5/5, so the
- * merge changed about 8 (1.5%), in bubbles of es-strip es-120/121 and korean-116 (a whole-interior fill instead of a ring fill;
- * korean-116 p3 got more room, 33 to 39.5 px), all judged equal or better from the crops. There is no gap in the data to put a
- * cut-off in: passes reach p95 2.5 and p99 5.0 (one test each) and the nearest fails are p95 2.75 and p99 5.25, within 10% of a
- * test on each side. It is a convention, not a separator: ΔE76 2.3 is the usual just-noticeable difference, and 2.5/5 is the budget
- * the plane already shipped with. Held out: every page but ja-fix.
+ * ΔE76 p95 ≤ `SURFACE_P95` and p99 ≤ `SURFACE_P99` over its samples; a line, texture, gradient the model does not follow or an art edge
+ * shows as a tail. `flatSurface` also holds each tile's median to `SURFACE_P95` of the global one. It was 2/4 for the constant and
+ * 2.5/5 for the plane, two answers to one question; the merge changed about 8 of 529 constant-colour tests (1.5%) in bubbles of
+ * es-strip es-120/121 and korean-116 (a whole-interior fill instead of a ring fill; korean-116 p3 got more room, 33 to 39.5 px), all
+ * judged equal or better from the crops.
+ * Measured on the 59 suite pages (exact decision values of this tree). p95: 640 tests, ja-fix (24 pages) 165 pass / 4 fail, the other 35
+ * pages 352 / 119, 9 within 10%. Nearest pass 2.4247 (-3.0%, es-121 p002 [500,2324,1035,2625]), nearest fail 2.5399 (+1.6%, korean-116
+ * p001 [58,8896,364,9002]); on ja-fix the nearest pass is 0.69 and the nearest fail 2.7679 (+10.7%, p011 [83,261,261,518], hatching
+ * behind a bubble). p99: 517 tests, ja-fix 165 / 0, the others 332 / 20; nearest pass 4.9344 (-1.3%, es-121 p001 [573,10236,998,10497]),
+ * nearest fail 5.2118 (+4.2%, es-121 p002 [328,13480,748,13662]). Tile medians (`SURFACE_P95.tile`): 3468, never over, nearest 2.3559
+ * (-5.8%, korean-116 p003 [44,4493,291,4659]; ja-fix at most 0.3451). THIN on both sides of both: there is no gap in the data to put a
+ * cut-off in, it is a convention (ΔE76 2.3 is the usual just-noticeable difference, 2.5/5 the budget the plane shipped with), kept
+ * and not moved. Held out: every page but ja-fix.
+ * Mutation (zero-LLM renders of this tree, `rules/SURFACE_P95`, `SURFACE_P95_TILE`, `SURFACE_P99`): p95 2.25 changes two erase patches of
+ * kuaikan-853722 p003 by a few specks (neutral); 2.75 and off change four on korean-116 p001, no visible change (neutral); the tile
+ * median at 2.25 changes korean-116 p003: its "DID YOU SEE THAT?" bubble is no longer constant-filled and its lettering shrinks from 3
+ * lines to 2 (worse); the tile median at 2.75 and off: no page in band. p99 4.5 changes 19 patches on es-121 p001/p002 (bubble
+ * interiors filled another way, a faint grey band at the top of one bubble: neutral); 5.5 and off change 6 on kuaikan p003 (two
+ * bubbles re-wrapped, both readable: neutral). Tests: `rules-pixels-b "a constant surface tolerates a 6% tail..."` (2.4 / 2.6 and 4.7 / 5.3,
+ * fails for p95 2.25 / 2.75 / off and p99 4.5 / 5.5 / off) and `"a tile whose median is 2.4 off..."` (fails for the tile cut-off at 2.25 / 2.75).
  */
 const SURFACE_P95 = 2.5, SURFACE_P99 = 5;
-/** Do the errors `es` (ΔE76) of a surface model stay within the surface budget? False when there are none. */
+/** Do the errors `es` (ΔE76) of a surface model stay within the surface budget? p95 and p99 are the elements at ⌊0.95 n⌋ and ⌊0.99 n⌋ of the
+ * sorted errors (the meaning of the two names, not cut-offs). False when there are none. */
 function withinBudget(es: number[]): boolean {
   es.sort((a, b) => a - b);
   return es[Math.floor(es.length * 0.95)]! <= SURFACE_P95 && es[Math.floor(es.length * 0.99)]! <= SURFACE_P99;
 }
 
+/**
+ * The evidence a constant fill needs before `flatSurface` trusts its samples: `samples`, at least this many (one white ring pixel
+ * that survived `ignore` over texture is not a surface); `tile`, a tile of the 3×3 grid of the box votes only with this many (fewer
+ * say nothing of their tile); `tiles`, at least this many voting tiles (64 white samples in one tile say nothing of the rest of the
+ * mask, which may cross shading). Each separates a surface seen from several places from one seen from a few: the rest goes to the
+ * plane or the inpainter. Inherited literals, never tuned alone; all three are whole numbers, so a margin is a count. Exact values
+ * on the 59 suite pages, ja-fix (24 pages) and the other 35:
+ * `samples` 32 (guard, pass = fewer): 543 fills, none fewer (ja-fix 167, others 376); nearest fail 94 samples (+194%, ja-fix p023
+ * [1050,247,1132,359]; validation kuaikan-853722 p003 [346,110,502,203]). Never in band, kept (without it 8 to 31 samples in two tiles
+ * pass; mutation.md lists a 1% bucket 19% from its bef6a2a run, this tree's exact values reach 94); no pass crop: synthetic test.
+ * `tile` 4: 4887 tiles, 1247 / 256 on ja-fix (nearest pass 4, 0%, p010 [415,449,580,707]; nearest fail 3, -25%, p004 [1021,1408,1095,1540]),
+ * 3013 / 371 on the others (4: zh-b1 p125 [817,1125,928,1260]; 3: zh-b1 p013 [1082,214,1257,504]); THIN on the pass side
+ * (many tiles hold exactly 4). Mutation: 3 and 5 change no page (0 of 11 and 12); off (an empty tile votes too, so no bubble with an empty
+ * tile is constant-filled) changes 3 of 3 pages (41 differences on kuaikan p003 and zh-soshiki-2 p006/p039; one bubble keeps a leftover
+ * mark, worse, the rest near identical).
+ * `tiles` 2: 543 fills, all with 2 or more voting tiles (nearest 2, 0%: ja-fix p010 [1165,1115,1251,1260]; validation korean-116 p003
+ * [207,3260,509,3382]); the fail side never occurs on the suite, so it is never in band on that side and carries a synthetic test.
+ * Mutation: 1 changes no page (0 of 4 in band), 3 changes ja-fix p003 by one patch box (3 differences, a few pixels: neutral).
+ * Tests (`rules-pixels-b`): "a constant surface needs 32 samples in two tiles..." (32 / 31, one tile of 32; fails for 0, 29, 31, 33, 35
+ * and tiles 1, 3, 0), "a tile of three samples says nothing, a tile of four vetoes" (fails for tile 3, 5, 0). Crops: `FLAT_EVIDENCE_SAMPLES`,
+ * `FLAT_EVIDENCE_TILE`, `FLAT_EVIDENCE_TILES`.
+ */
+const FLAT_EVIDENCE = { samples: 32, tile: 4, tiles: 2 } as const;
 /** Constant fill needs distributed evidence, not just a majority colour: the samples (`idx`, RGBA offsets in a `w`-wide image, taken
  * round or inside the box `b`) must agree with their median, and so must the median of each 3×3 tile of `b` holding samples; gradients
- * and translucent art go to inpainting. Three guards on the evidence, none of which fired on the 50-page suite (kept for the cases
- * below): at least 32 samples (one surviving white ring pixel over texture is not a surface), in at least two tiles of 4 or more
- * (64 white samples in one tile say nothing of the rest of the mask, which may cross shading), and every such tile's median within
- * `SURFACE_P95` of the global one (996 white samples and 4 black ones that are another tile's whole evidence pass the global
- * percentiles). */
+ * and translucent art go to inpainting. The evidence guards are `FLAT_EVIDENCE`; the tile medians are held to `SURFACE_P95` of the
+ * global one (996 white samples and 4 black ones that are another tile's whole evidence pass the global percentiles). */
 function flatSurface(px: Pixels, w: number, idx: number[], b: Box): Rgb | null {
-  if (idx.length < 32) return null;
+  if (idx.length < FLAT_EVIDENCE.samples) return null;
   const color = medianRgb(px, idx), base = lab(color), off = (c: Rgb) => delta(lab(c), base);
   const errors: number[] = [], tiles = Array.from({ length: 9 }, () => [] as number[]);
   for (const i of idx) {
     errors.push(off([px[i]!, px[i + 1]!, px[i + 2]!]));
-    const p = i / 4, tx = Math.min(2, Math.max(0, Math.floor(((p % w) - b.x1) * 3 / Math.max(1, b.x2 - b.x1)))), ty = Math.min(2, Math.max(0, Math.floor((Math.floor(p / w) - b.y1) * 3 / Math.max(1, b.y2 - b.y1))));
+    const p = i / 4, tx = Math.min(2, Math.max(0, Math.floor(((p % w) - b.x1) * 3 / Math.max(1, b.x2 - b.x1)))), ty = Math.min(2, Math.max(0, Math.floor((Math.floor(p / w) - b.y1) * 3 / Math.max(1, b.y2 - b.y1)))); // not tuned: the 3×3 tile grid
     tiles[ty * 3 + tx]!.push(i);
   }
-  const occupied = tiles.filter((t) => t.length >= 4);
-  return occupied.length >= 2 && withinBudget(errors) && !occupied.some((t) => off(medianRgb(px, t)) > SURFACE_P95) ? color : null;
+  const occupied = tiles.filter((t) => t.length >= FLAT_EVIDENCE.tile);
+  return occupied.length >= FLAT_EVIDENCE.tiles && withinBudget(errors) && !occupied.some((t) => off(medianRgb(px, t)) > SURFACE_P95) ? color : null;
 }
 
 /** Smooth RGB surface in mask-local normalised (u, v): coefficients of 1, u, v, uv, u², v² per channel. */
@@ -650,22 +1079,46 @@ export type Plane = Rgb[];
 const basis = (u: number, v: number) => [1, u, v, u * v, u * u, v * v];
 const evalSurface = (plane: Plane, u: number, v: number): Rgb => {
   const f = basis(u, v), out: Rgb = [0, 0, 0];
-  for (let c = 0; c < 3; c++) out[c] = Math.max(0, Math.min(255, Math.round(f.reduce((a, x, k) => a + x * plane[k]![c]!, 0))));
+  for (let c = 0; c < 3; c++) out[c] = Math.max(0, Math.min(255, Math.round(f.reduce((a, x, k) => a + x * plane[k]![c]!, 0)))); // not tuned: RGB channels, byte range
   return out;
 };
 
 /**
+ * What `smoothSurface` needs before it trusts a quadratic plane: `wall`, a pixel with R+G+B under this (mean level under 50) is an
+ * outline or panel line and, with the 2 px round it, ends the surface (what lies beyond is other art); `samples`, at least this many
+ * training and as many held-out pixels (a ring left by `ignore` boxes or a page edge can pass the tile test on a few patches while the
+ * parts it never sampled cover different art); `tile`, a 3×3 tile is judged only with this many held-out pixels; `tiles`, at least this
+ * many judged tiles. Inherited literals, never tuned alone. 22 suite pages reach it (ja-fix p011 and p012, 20 others); exact values:
+ * `wall` 150: 4,970,984 pixels, 493,857 dark; per-pixel values form a continuum, so THIN by nature: nearest pass 147 (-2.0%, ja-fix
+ * p012 [178,1349,472,1706]), nearest fail 150 (0.0%, same box); validation 149 (-0.7%, kuaikan-855123 p004 [528,722,1242,999]) and 150.
+ * Mutation: 135 and 165 change no page (0 of 19); off (no wall) changes kuaikan-853722 p003 by two erase patches of a few specks (neutral).
+ * `samples` 64 (guard, pass = fewer): 118 fits, none fewer (fewest 109, +70%, es-114 p005 [136,5412,694,5522]; ja-fix 4320): never in
+ * band, kept; synthetic test; no mutation page.
+ * `tile` 8: 531 tiles; ja-fix 18 judged / 0 not (nearest pass 152, p011 [62,249,302,565]); validation nearest pass 13 (+62.5%, es-120 p002
+ * [3,6441,328,6625]), nearest fail 6 (-25%, korean-116 p001 [273,703,590,849]). Mutation: 7 changes no page (0 of 1 in band), 9 none in
+ * band, off (every tile judged, an empty one fails) changes kuaikan p003 by two erase patches, a few specks (neutral).
+ * `tiles` 4: 59 fits, 8 with fewer; ja-fix 0 fewer / 2 enough (nearest 9, +125%, p012 [178,1349,472,1706]); validation nearest fewer 2
+ * (-50%, kuaikan-853722 p003 [235,2,418,128]), nearest enough 4 (0%, p003 [290,0,507,66]): THIN, the cut-off is the nearest pass.
+ * Mutation: 3 changes no page (0 of 2), 5 changes two patches of kuaikan p003 (specks, neutral), off 0 differences in these renders
+ * (mutation.md saw a pending/patch change on that page in its bef6a2a run with a stub inpainter; not reproduced).
+ * Tests (`rules-pixels-b`): "a smooth surface stops at near-black lines..." (RGB sum 138 walled, 162 sampled; fails for 135, 165, 0),
+ * "...needs 64 training and 64 held-out pixels" (64/64 pass, 63 either side not; fails for 0, 58, 63, 65, 70), "a held-out tile counts from
+ * 8 pixels and the plane needs four tiles" (7 vs 8 held-out pixels of art in a fifth tile, three vs four tiles; fails for tile 0, 7, 9 and
+ * tiles 0, 3, 5). Crops: `SMOOTH_PLANE_WALL`, `_SAMPLES`, `_TILE`, `_TILES`.
+ */
+const SMOOTH_PLANE = { wall: 150, samples: 64, tile: 8, tiles: 4 } as const;
+/**
  * Smooth background behind a glyph mask: a quadratic RGB surface fitted to the unmasked pixels within 9 px (the 3 px
  * next to the mask, where lettering glow sits, and near-black outline pixels are not samples). Alternate pixels are held
- * out, and the fit may trim at most a fifth of its training samples but never a held-out one: in every occupied 3×3
- * tile of the mask the held-out ΔE76 must stay p95 ≤ 2.5 and p99 ≤ 5, so lines, texture and art edges fail and go to the
- * inpainter. `ignore` pixels (watermarks) are skipped.
+ * out, and the fit may trim at most a fifth of its training samples but never a held-out one: in every judged 3×3
+ * tile of the mask the held-out ΔE76 must stay within the surface budget (`SURFACE_P95`, `SURFACE_P99`), so lines, texture and art
+ * edges fail and go to the inpainter. The evidence it needs is `SMOOTH_PLANE`. `ignore` pixels (watermarks) are skipped.
  */
 export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Plane | null {
   const inner = dilate(s, 3).m, around = dilate(s, 9).m, K = 6, n = s.w * s.h;
   // outlines and panel lines (near-black, plus their antialiasing) bound the surface: pixels beyond them belong to other art
   const dark = new Uint8Array(n);
-  for (let p = 0; p < n; p++) { const i = ((s.y + Math.floor(p / s.w)) * w + s.x + (p % s.w)) * 4; dark[p] = +(px[i]! + px[i + 1]! + px[i + 2]! < 150); }
+  for (let p = 0; p < n; p++) { const i = ((s.y + Math.floor(p / s.w)) * w + s.x + (p % s.w)) * 4; dark[p] = +(px[i]! + px[i + 1]! + px[i + 2]! < SMOOTH_PLANE.wall); }
   const wall = dilate({ ...s, m: dark }, 2).m;
   // the connected part of the ring that touches the mask's neighbourhood
   const ok = new Uint8Array(n), seed = dilate(s, 4).m;
@@ -675,21 +1128,20 @@ export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Pl
   for (let y = 0; y < s.h; y++) for (let x = 0; x < s.w; x++) {
     if (!reach[y * s.w + x]) continue;
     const i = ((s.y + y) * w + s.x + x) * 4;
-    const tile = Math.min(2, Math.floor(y * 3 / s.h)) * 3 + Math.min(2, Math.floor(x * 3 / s.w));
+    const tile = Math.min(2, Math.floor(y * 3 / s.h)) * 3 + Math.min(2, Math.floor(x * 3 / s.w)); // not tuned: the 3×3 tile grid
     ((x + y) % 2 ? train : held).push(samples.length);
     samples.push({ u: x / s.w, v: y / s.h, color: [px[i]!, px[i + 1]!, px[i + 2]!], tile });
   }
-  // Guards the evidence: a surface fitted to fewer than 64 training and 64 held-out pixels (a ring left by `ignore` boxes, a
-  // mask at the page edge) can pass the tile test on a few patches while the parts it never sampled cover different art. Never
-  // fired on the 50-page suite; kept for those patches.
-  if (train.length < 64 || held.length < 64) return null;
+  // Guards the evidence: a surface fitted to fewer than `SMOOTH_PLANE.samples` training and held-out pixels (a ring left by `ignore`
+  // boxes, a mask at the page edge) can pass the tile test on a few patches while the parts it never sampled cover different art.
+  if (train.length < SMOOTH_PLANE.samples || held.length < SMOOTH_PLANE.samples) return null;
   const fit = (indices: number[]): Plane | null => {
     const a = Array.from({ length: K }, () => new Float64Array(K + 3));
     for (const i of indices) {
       const q = samples[i]!, f = basis(q.u, q.v);
       for (let r = 0; r < K; r++) {
         for (let c = 0; c < K; c++) a[r]![c]! += f[r]! * f[c]!;
-        for (let c = 0; c < 3; c++) a[r]![K + c]! += f[r]! * q.color[c]!;
+        for (let c = 0; c < 3; c++) a[r]![K + c]! += f[r]! * q.color[c]!; // not tuned: RGB channels (here and in the next lines)
       }
     }
     for (let col = 0; col < K; col++) {
@@ -697,12 +1149,12 @@ export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Pl
       for (let r = col + 1; r < K; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[pivot]![col]!)) pivot = r;
       [a[col], a[pivot]] = [a[pivot]!, a[col]!];
       const d = a[col]![col]!;
-      if (Math.abs(d) < 1e-9) return null;
+      if (Math.abs(d) < 1e-9) return null; // not tuned: singular-pivot guard of the least-squares solve
       for (let k = col; k < K + 3; k++) a[col]![k]! /= d;
       for (let r = 0; r < K; r++) {
         if (r === col) continue;
         const f = a[r]![col]!;
-        for (let k = col; k < K + 3; k++) a[r]![k]! -= f * a[col]![k]!;
+        for (let k = col; k < K + 3; k++) a[r]![k]! -= f * a[col]![k]!; // not tuned: K + 3 columns = the 6 coefficients' system plus 3 RGB right-hand sides
       }
     }
     return a.map((row) => [row[K]!, row[K + 1]!, row[K + 2]!] as Rgb);
@@ -715,8 +1167,8 @@ export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Pl
   if (!plane) return null;
   const tiles = Array.from({ length: 9 }, () => [] as number[]);
   for (const i of held) tiles[samples[i]!.tile]!.push(error(plane, i));
-  const occupied = tiles.filter((t) => t.length >= 8);
-  if (occupied.length < 4) return null;
+  const occupied = tiles.filter((t) => t.length >= SMOOTH_PLANE.tile);
+  if (occupied.length < SMOOTH_PLANE.tiles) return null;
   for (const es of occupied) if (!withinBudget(es)) return null;
   return plane;
 }
@@ -729,9 +1181,19 @@ export function paintPlane(px: Pixels, w: number, s: Mask, plane: Plane) {
   }
 }
 
-/** Flat surface colour in the 4 px ring around `s` (minus `ignore`), or null when spatial samples show structure. */
-export function maskRing(px: Pixels, w: number, s: Mask, ignore: Box[] = [], ring = 4): Rgb | null {
-  const around = dilate(s, ring).m, idx: number[] = [];
+/**
+ * How wide (px) the ring of pixels round the glyph mask is whose colours `maskRing` takes as the surface. Separates the surface the
+ * lettering sits on (the ring: past the glyph's own antialiasing, inside the 8 px of faint halo `soak` then takes) from the art
+ * beyond. It was a default parameter nobody passed (clean.ts calls `maskRing(px, w, grown, ignore)`), so a parameter was dropped for
+ * this constant. It is a width: no pass/fail decision value, and moving it by 1 changes nothing: mutation 3 and 5 change 0 of 20 pages
+ * (no off mutant, a ring of 0 has no samples), so it is invisible on the suite; the test builds the case (a streak 4 px from the mask is
+ * sampled, one 5 px away is not) and fails for 3 and 5. Inherited, never tuned. `maskRing` (73 calls on 24 suite pages; the ring carries
+ * `flatSurface`'s evidence guards, `FLAT_EVIDENCE`). Test: `rules-pixels-b "the ring is four pixels wide..."`. Crops: none (synthetic).
+ */
+const MASK_RING = 4;
+/** Flat surface colour in the `MASK_RING` px ring around `s` (minus `ignore`), or null when spatial samples show structure. */
+export function maskRing(px: Pixels, w: number, s: Mask, ignore: Box[] = []): Rgb | null {
+  const around = dilate(s, MASK_RING).m, idx: number[] = [];
   for (let p = 0; p < around.length; p++) {
     if (!around[p] || s.m[p] || inAny(s.x + (p % s.w), s.y + ((p / s.w) | 0), ignore)) continue;
     idx.push(((s.y + ((p / s.w) | 0)) * w + s.x + (p % s.w)) * 4);
@@ -740,8 +1202,9 @@ export function maskRing(px: Pixels, w: number, s: Mask, ignore: Box[] = [], rin
   return b ? flatSurface(px, w, idx, b) : null;
 }
 
-/** `s` plus the pixels within `HALO` px of it that are within `tol` per channel of the surface colour `c`: the noise and faint
- * halo around lettering on a flat surface, which a plain fill of just the glyphs leaves as ghosts. */
+/** `s` plus the pixels within `HALO` px of it that are within `tol` (default `PAPER`) per channel of the surface colour `c`: the noise and
+ * faint halo around lettering on a flat surface, which a plain fill of just the glyphs leaves as ghosts. Both numbers are documented where
+ * they are defined; `soak` has no cut-off of its own. */
 export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = PAPER): Mask {
   const m = dilate(s, HALO).m;
   for (let p = 0; p < m.length; p++) {
@@ -753,31 +1216,55 @@ export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = PAPER): Mask 
   return { ...s, m };
 }
 
+/**
+ * The search window of `flatCaption` round a free text: this many px (`min`) or this share of the text's own size (`share`, per
+ * side), whichever is larger. A caption that ends inside the window, with a closed flat rectangle round the text, gets its box as the
+ * lettering room; one that ends beyond it keeps the normal art layout ("search one text-sized margin"). The flood then works in the
+ * window grown by 24 px (`flatInterior`'s crop), so a caption is found up to `min` + 24 px (or `share` + 24) from the text. This is a
+ * lettering-room function of the erase file: `layout-mutation.md` has no row for it (`layout-numbers.md` lists L100 and L101 as
+ * UNTESTED). `flatCaption` ran on 10 suite pages, 38 calls, no pass/fail decision value; mutation (-10%, +10%, off for each): 0 of 6 pages
+ * change, so the window is invisible on the suite; the tests build the cases (a caption 84 px from a 40 px text is found, 92 is not; one
+ * 170 px from a 300 px text is found, 180 is not) and fail for min 57.6, 70.4, 0 and share 0.45, 0.55, 0. Inherited ("ponytail"), never
+ * tuned. Tests: `rules-pixels-b "a caption box is found when it ends within 64 px..."` and `"...within half the text's own width..."`.
+ */
+const CAPTION_SEARCH = { min: 64, share: 0.5 } as const;
 /** A bounded flat rectangular caption's layout area, never an erase mask. Unbounded paper/art stays unconstrained. */
 export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | null {
   // ponytail: search one text-sized margin; captions with more empty space keep the normal art layout.
-  const mx = Math.max(64, (text.x2 - text.x1) / 2), my = Math.max(64, (text.y2 - text.y1) / 2);
+  const mx = Math.max(CAPTION_SEARCH.min, (text.x2 - text.x1) * CAPTION_SEARCH.share), my = Math.max(CAPTION_SEARCH.min, (text.y2 - text.y1) * CAPTION_SEARCH.share);
   const search = { x1: Math.max(0, Math.floor(text.x1 - mx)), y1: Math.max(0, Math.floor(text.y1 - my)), x2: Math.min(w, Math.ceil(text.x2 + mx)), y2: Math.min(h, Math.ceil(text.y2 + my)) };
   const interior = flatInterior(px, w, h, search, [text], [], PAPER, true);
   return interior ? bounds(interior.mask) : null;
 }
 
 /**
- * What separates faint ink from crisp ink on a bubble's paper: the largest channel difference from the paper colour that a
- * gradient, screentone, soft edge or ghost line stays within, and an outline, lettering or line art exceeds. The 70 is the loose
- * flood's tolerance in `flatInterior`, inherited and not tuned; `layoutRoom` reuses it to tell a faint line from a wall.
- * Measured: the ghost line of a panel edge under the balloon (es-strip es-120 p2, the "AH, BUENO" bubble) is 29 off the paper, so
- * 41 under the cut-off. Nearest fail: not measured on the fixtures (no fixture break between 30 and 70 was found, and the lettering
- * and outlines the repair must not cross are far over it); the only value over it that was tried is the synthetic 150 of
- * test/clean.test.ts. No tuning or held-out split of its own: it was set for the flood before this use.
+ * The largest channel difference (levels) from the paper colour that a gradient, screentone, soft edge or ghost line stays within and
+ * an outline, lettering or line art exceeds. Two sites, one question ("is this still faint paper?"): `layoutRoom` calls a pixel
+ * crisp (a wall for the column repair) when it is over SOFT from `bg` (mutation id `SOFT.crisp`), and `flatInterior` floods the loose
+ * flood within SOFT of the paper colour, whose extra over the strict `PAPER` flood is what `LOOSE_GROW` reads as shading (`SOFT.flood`;
+ * a caption uses `PAPER + CAPTION_LOOSE` instead). Inherited from the flood and not tuned on its own: both sites take every
+ * pixel of the balloon crop, so the decisions form a continuum of whole levels with no gap. Crisp site (46 pages, 10.6M pixels):
+ * 4.9M over, 5.7M at or under; nearest over 71 and at-or-under 70 (1.4%, ja-fix p004 and raw-review p2), 299,048 pixels within 10%.
+ * Flood site (54.9M pixels): 48.7M within, 6.2M outside; nearest 70 within and 71 outside, the same pages. The one measured faint line
+ * is the ghost of a panel edge under the "AH, BUENO" balloon (es-strip es-120 p2), 29 levels off the paper, 41 under the cut-off;
+ * the synthetic 150 of test/clean.test.ts is the crisp side. Tuning pages (ja-fix): none decides it. Validation: no page has a
+ * gap. THIN only in the sense that every level is a decision. Mutation (49 pages, units whose planned fields change): crisp -10%
+ * (63) 1 unit of es-121 p3 [interior], +10% (77) 2 units on es-121 p2-3, off 1 unit (zh-soshiki-2 p6: one row across the balloon's
+ * neck widens, neutral); flood -10% 6 units of ja-fix p011 [unit count, removed, added], +10% 2 units of ja-fix p010 and p012
+ * [interior, patch] (the room is identical, only the erase mask moves), off 11 units on ja-fix p010-p012 (p011: the touching
+ * balloons regroup, the left unit's box grows over the lower balloon; neutral). Tests: test/clean.test.ts "the repair leaves out a
+ * crisp break..." fails with the crisp site off; "a bubble with a soft outline..." fails with the flood at the strict tolerance.
  */
 export const SOFT = 70;
 
 /**
  * Unset pixels in a column of the flooded interior that are the flood's own staircase, not a break: `layoutRoom` leaves a run this
- * long or shorter alone. Not measured: the suite was never run with another value, so it has no nearest pass or fail on the
- * fixture pages and no tuning or held-out result. It is the 1 px erosion (`erode(shut, 1)`) the flood leaves round every speck and
- * glyph, which a run of one pixel can only be; test/clean.test.ts pins it (a run of one stays, of two is filled).
+ * long or shorter alone (the 1 px erosion, `erode(shut, 1)`, the flood leaves round every speck and glyph can only make a run of
+ * one). Whole-pixel run lengths: of 9.87M runs seen (46 pages) 1,665 are longer than 1 and a candidate for the repair; nearest
+ * over: 2 (zh-b1 p13) and 3 on the tuning set (ja-fix p007); nearest at or under: 1 (zh-b1 p13), 0 on ja-fix p004. The
+ * margin is one pixel by construction (no 10% below 10). Mutation: 0 changes 1 unit of zh-b1 p13 [interior], 2 changes 1 unit of
+ * ko-strip-116 p3 [interior], off (always repair) the same unit of p13; none on ja-fix. Test: test/clean.test.ts "a single unset
+ * pixel across the interior is the flood's staircase..." fails at 0 and at 2.
  */
 const STAIRCASE = 1;
 
@@ -785,23 +1272,39 @@ const STAIRCASE = 1;
  * The widest run of unset pixels, in px, that still counts as paper when English is laid out in a balloon: `layoutRoom` fills a
  * run of up to this many between interior pixels of a column, `interiorSpans` joins runs of a row split by a gap of up to this
  * many (a speck of ringing, a glyph's antialiasing the flood left out), and `REPAIR_GAIN` counts the repair in multiples of it.
- * It was two separate defaults of 8 (`reach`, `bridge`); there is no evidence for either alone, so they are one number.
+ * It was two separate defaults of 8 (`reach`, `bridge`); there is no evidence for either alone, so they are one number. Whole
+ * pixels: 345,243 gaps seen (46 pages), 284,094 within and 61,149 over; nearest within 8 and over 9 (12.5%, ja-fix p004 and
+ * raw-review p2); 31,025 gaps at exactly 8 sit on the cut-off. Mutation: 7 changes 1 unit [interior] of zh-soshiki-2 p39, 9 changes
+ * 2 units [interior, parts] of zh-soshiki-2 p6, off (never bridge) 9 units on zh-soshiki-2 p6/p39 and kuaikan-853722 p3; none on
+ * ja-fix. Looked-at example (off, soshiki p6 unit 1): a row cut at a glyph gap, the lettering room loses a pixel run: worse; -1 and +1
+ * move one row of one unit by a few px. Tests: test/clean.test.ts "a row of a bubble's interior is one run across a speck gap..." and
+ * the ghost-line tests fail at 0; the ghost-line tests also fail at 9 (their 9 px break would be bridged); 7 changes no test.
  */
 const BRIDGE = 8;
 
 /**
- * The largest per-channel difference (levels) from a flat colour that is still the same paper: JPEG noise and a gradient's slope,
- * not an outline or lettering. `bubbleInterior` floods within it and `soak` takes the faint halo within it; they were 25 and 24, two
- * values for one question; the suite never ran with another value, so it has no nearest pass or fail on the fixture pages.
+ * The largest per-channel difference (levels) from a flat colour that is still the same paper: JPEG noise and a gradient's slope, not an
+ * outline or lettering. Sites (mutation id `PAPER`, one id with four ops): the strict flood of `flatInterior` (`<=`) and the caption
+ * flood of `flatCaption`, the `dark` ink of `detach` and the `inkPixels` of `INK_SHARE` (`>`), and `soak`'s faint halo (`>`, slice B).
+ * `soak` and the flood were 24 and 25, two values for one question; they are one number now. Per-pixel decisions in whole levels over
+ * 49 pages (93.9M, 59.0M over / 35.0M within; 1.09M within 10%): nearest 24 and 26 on the tuning set (4.0%, ja-fix p004), 25 on both
+ * sides on validation (0.0%, kuaikan-855123 p4, a caption). A continuum, no gap; no page decides it by itself. Mutation -10% (22) and
+ * +10% (28): 15 units on 3 validation pages (zh-soshiki-2 p6: 8 units [box, interior, patch, parts], zh-soshiki-2 p39, kuaikan-853722
+ * p3); none on ja-fix at the screened pages. Looked-at example (-10%, soshiki p6): every row of the room moves by a few px, no row
+ * opens or closes: neutral. No test pins the number; the flat/shape tests of test/clean.test.ts hold for 22 to 28.
  */
 const PAPER = 25;
 
 /**
- * The share of the detector box (its area) that the flooded interior may hold inside the box (±2 px) of a bubble: `[min, max]`. A flood
- * of under a quarter of the box is a sliver (a closed pocket of the lettering, a counter) and the rest of the box is not paper; over
- * 1.1 times the box the interior is another region than the detection (a 40×40 box in a closed 44×44 paper region, ratio 1.21, would
- * repaint the strip round it). Inherited from the first version (the literals 0.25 and 1.1), never fired on the 50-page suite, so it
- * has no nearest pass or fail on the fixture pages; kept for those two off-suite cases.
+ * The share of the detector box (its area) that the flooded interior may hold inside the box (±`BOX_SLACK` px) of a bubble: `[min, max]`.
+ * A flood of under a quarter of the box is a sliver (a closed pocket of the lettering, a counter) and the rest of the box is not paper;
+ * over 1.1 times the box the interior is another region than the detection (a 40×40 box in a closed 44×44 paper region, ratio 1.21,
+ * would repaint the strip round it). Inherited from the first version (the literals 0.25 and 1.1). Never in band: of 255 flat-fill
+ * decisions (46 pages) none rejects. Nearest accepted ratio to the minimum: 0.38 on the tuning set (ja-fix p012, 52% over), 0.30 on
+ * validation (ja-b1 p104, 21% over); to the maximum: 0.91 (ja-fix p081, 17% under) and 0.87 (ko-strip-116 p5, 21% under). No
+ * mutant changes any page (invisible, never in band). Kept for the two off-suite cases above, each pinned by a synthetic test:
+ * test/pixels.test.ts "a detection holding only a closed 20×30 pocket of paper is no bubble" (fails with min 0) and "a 40×40 box in
+ * a closed 44×44 paper region is no bubble" (fails with max off).
  */
 const BOX_FILL = [0.25, 1.1] as const;
 
@@ -809,16 +1312,27 @@ const BOX_FILL = [0.25, 1.1] as const;
 export type Interior = { mask: Mask; color: Rgb; shape?: true };
 
 /**
+ * How many tries `bubbleInterior` makes when the flood leaks: try `gap` 1..LEAK_CLOSE, each time with the outline thickened by `gap - 1`
+ * more px (closing a gap up to 2×gap px wide), so at most 3 extra px. A parameter of a loop, not a comparison: no pass/fail values
+ * exist; the evidence is the mutation (49 pages): 3 tries change 4 units of ja-fix p011 [unit count, removed, added], 5 tries 4 units
+ * each on ja-fix p011 and p012 (so ±1 is THIN, 25%), no retry (1) 1 unit of raw-review p1 [box, interior, stroke, pending, patch]:
+ * looked-at example (off, raw-review p1): the elliptical balloon is not flat-filled any more and falls back to inpainting its
+ * glyphs: worse. The ja-fix regroupings (crops `mut-L830.gaps*`) were not judged. Test: test/clean.test.ts "a balloon whose outline
+ * is a dotted ring is filled inside it..." fails with 1 or 3 tries (the 6 px gaps of its ring need the fourth); 5 changes no test.
+ */
+const LEAK_CLOSE = 4;
+
+/**
  * The flat interior of a speech bubble, to be painted over in one colour: the bubble's colour is the commonest in
  * its lettering boxes `texts` (glyphs are the minority), flooded 4-connected from them within `tol` per channel and
- * bounded by the outline (a crop 24 px wider than the detector box; the page edge is a wall too, so a bubble cut by
+ * bounded by the outline (a crop `CROP` px wider than the detector box; the page edge is a wall too, so a bubble cut by
  * it still closes). Whatever the flood can't reach but the outside can't either (glyphs, counters) is interior
  * too; glyphs touching the outline stay (they're joined to the outside), and so does the outline. Null, and the
  * caller inpaints the glyphs instead, unless the interior is plainly one flat colour in a closed outline:
  * - the flood leaks far past the box (outline gap) or fills a sliver of it, or more than the box (`BOX_FILL`);
- * - a much looser flood (±70) finds a lot more: a gradient, screentone or soft edge, not a crisp outline (unless that flood got
+ * - a much looser flood (`SOFT`) finds a lot more (`LOOSE_GROW`): a gradient, screentone or soft edge, not a crisp outline (unless that flood got
  *   out past the box: a hatched or dotted outline, which leaves only the `shape`, see below);
- * - glyph pixels are over 35% of it, or a lettering box barely lies inside it.
+ * - glyph pixels are over `INK_SHARE` of it, or a lettering box barely lies inside it (`COVER`).
  * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
  * Where only the flat-colour test fails (everything about the shape held), the interior comes back as `shape`: lettering may
  * be laid out in it, nothing may be painted over it.
@@ -827,18 +1341,39 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
   // An outline with gaps (dotted, sketchy, a broken corner) lets the flood out into the panel. When the flood leaked, try
   // again with the outline thickened by 1-3 more px (closing gaps up to 2×gap px wide); every check still has to pass.
   const leak = { leaked: false };
-  for (let gap = 1; gap <= 4; gap++) {
+  for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
     leak.leaked = false;
     const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak);
     if (found || !leak.leaked) return found;
   }
   // Still no interior, only because the loose flood found much more: see `soft` in `flatInterior`.
-  for (let gap = 1; gap <= 4; gap++) {
+  for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
     const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, true);
     if (found) return found;
   }
   return null;
 }
+
+/**
+ * The largest radius (px) of the disc `detach` fits to tell art from lettering: the radius grows from 1 while the disc still leaves
+ * more than `ART_INK` of the glyph ink, so strokes thinner than 2×radius are lettering and thicker ink is art; 8 caps the growth.
+ * A loop bound, no pass/fail values; mutation: 7 and 9 change 1 unit of
+ * zh-b1 p9 [interior, patch], off (radius 1) 4 units of zh-soshiki-2 p6 and 1 of p39 [interior, patch]. Looked-at example (off,
+ * soshiki p6): the bottom row of the room changes by a few px: neutral. Test: test/clean.test.ts "lettering overlapping a thick art
+ * stroke that leaves its box is erased..." fails at radius 1; 7 changes no test.
+ */
+const ART_DISC = 8;
+
+/**
+ * The share of the glyph ink the opening disc may still leave (`detach`): while the eroded glyphs keep more than this share of
+ * their pixels the disc grows, so the radius ends at the thickest stroke of the lettering. Per radius step (665 calls, 43 pages): 454
+ * keep more (grow), 211 keep ≤10%; nearest grow 0.25% over (ja-fix p068), nearest stop 0.52% under (ja-fix
+ * p023); validation 7.5% over (zh-soshiki-2 p39) and 0.0% under (comic-fuz ja-44997 p1): THIN on both sides, a continuum of pixel counts.
+ * Mutation: -10% 1 unit of es-121 p2 [interior, patch], +10% 1 unit of es-114 p5, off 4 units of soshiki p6 and 1 of p39; none on
+ * ja-fix. Looked-at examples: not judged (patch-only changes). Test: test/clean.test.ts "lettering overlapping a thick art stroke..."
+ * fails at 20%; 5% changes no test. Not moved (no ja-fix evidence).
+ */
+const ART_INK = 0.1;
 
 /**
  * Lettering that overlaps a thick stroke of art is joined to the outside, so the flood-and-holes interior `shut` (cw × ch, paper
@@ -866,7 +1401,7 @@ function detach(rgb: Uint8Array, bg: Rgb, tol: number, ts: Box[], cw: number, ch
     return out;
   };
   let r = 1;
-  while (r < 8 && count(morph(glyph, r, true)) > total * 0.1) r++;
+  while (r < ART_DISC && count(morph(glyph, r, true)) > total * ART_INK) r++;
   const opened = morph(morph(dark, r, true), r, false), core = new Uint8Array(n);
   for (const comp of components(opened, cw, ch, 1).comps) if (comp.some((p) => !inBox(p % cw, (p / cw) | 0))) for (const p of comp) core[p] = 1;
   const art = morph(core, 1, false).map((v, p) => v & dark[p]!);
@@ -885,12 +1420,149 @@ function detach(rgb: Uint8Array, bg: Rgb, tol: number, ts: Box[], cw: number, ch
   return shut.map((v, p) => v | (taken[p]! & (1 - art[p]!)));
 }
 
+/**
+ * How far past the detector box the flood's crop reaches, in px per side (`flatInterior`): the outline of a bubble that the detector
+ * box cut short must still lie inside it, and what lies beyond is not the bubble's. A crop size, no pass/fail values; mutation (49
+ * pages): 21.6 and 26.4 each change 15 units on three validation pages (zh-soshiki-2 p6 8 units, p39 4, kuaikan-853722 p3 3: [box,
+ * interior, stroke, patch, pending, parts, spread, glyphH]), off (0) 18 units; none on ja-fix. THIN (±10% changes pages).
+ * Looked-at example (-10%, soshiki p6): the balloon no longer closes inside the smaller crop, loses its room and its flat fill and
+ * its glyphs are inpainted: worse. Tests: test/clean.test.ts (dotted ring, soft outline, 44×44 pocket) fails at 0; the seed test of
+ * test/rules-room.test.ts also at 12.
+ */
+const CROP = 24;
+
+/**
+ * The least side (px) of the flood's crop: under it the page edge, which counts as a wall, closes the whole crop, so an isolated mark on
+ * a thin page would be "a bubble" and erased. A degenerate-input guard, never in band: the crop side is bubble side + 48 unless the page
+ * is narrower; 674 decisions on 50 pages all fail (nearest 62 px on validation, kuaikan-853722 p3, 287% over; 106 on ja-fix p4, 563%).
+ * No mutant exists (no off mutant, invisible never in band). Test: test/pixels.test.ts "a 10×80 page with a whole-page detection is
+ * no bubble" fails at 0.
+ */
+const MIN_CROP = 16;
+
+/**
+ * Where the flood is seeded, as a share of a lettering box's side from each edge: a box poking past a curved outline must not seed
+ * the panel outside it, so seeds lie on a grid of 3 px within the middle (1 - 2×SEED_INSET) of the box. A parameter, no pass/fail
+ * values; mutation (49 pages): ±10% changes ja-b1 p13 [interior, patch] and zh-b1 p9 [patch], off (0) 4 units of zh-soshiki-2
+ * p6 and 1 of raw-review p2 [box, interior, patch, stroke]; none on ja-fix. A box whose corner pokes 10 px outside a round outline
+ * seeds the panel with 0 and not with 0.15: synthetic test test/rules-room.test.ts "flood seeds sit in the middle of a lettering
+ * box" (fails at 0; at 0.3 test/clean.test.ts "a bubble with a soft outline..." fails). Looked-at examples: not judged.
+ */
+const SEED_INSET = 0.15;
+
+/**
+ * The slack (px) round the detector box inside which a flooded pixel counts as the balloon's own (`bx`, and the boxes of joined balloons
+ * `os`): what the flood holds beyond it is a tail or a neck at best (`BEYOND`), and the gain of the loose flood is measured inside it
+ * (`LOOSE_GROW`). A parameter; mutation (49 pages): 1 and 3 change 2 units of ja-fix p011 [box, interior, patch] (3 also p010 1 unit),
+ * off (0) 2 units of p011. THIN on a tuning page (±1 = 50%). Looked-at example (1, ja-fix p011, two touching balloons): the left
+ * balloon's room is cut away in a dozen rows by the neighbour's box: worse. Test: test/pixels.test.ts "a 40×40 box in a closed 44×44
+ * paper region is no bubble" fails at 0; 4 changes no test. Not moved (no better example).
+ */
+const BOX_SLACK = 2;
+
+/**
+ * How much looser than the paper tolerance the caption flood is: `flatCaption` floods a caption's rectangle within `PAPER + 10`,
+ * and what that finds beyond the strict flood (`LOOSE_GROW`) is shading, where a bubble uses `SOFT` (a caption's edge can have less
+ * than SOFT of contrast, so only a modestly looser flood rejects a tone step inside the rectangle). Per-pixel whole levels over the 8
+ * pages with a caption flood (6.6M pixels, 5.0M within / 1.6M outside): nearest within 35 and outside 36 (2.9%) on validation
+ * (kuaikan-855123 p4); no ja-fix page. Mutation (±10%): no page in band (0 of 6 pages), off: no change: invisible on the suite.
+ * Synthetic test: test/rules-room.test.ts "a caption whose tone steps by 30 levels is not one bounded rectangle" (a step of 30 is
+ * rejected, one of 45 is a real edge; fails at 0 and at 45). Not moved.
+ */
+const CAPTION_LOOSE = 10;
+
+/**
+ * How much more the loose flood may hold than the strict one, inside the box: over this multiple of the strict area (`area`, in the
+ * detector box and the joined balloons' boxes) the extra is shading, a gradient, a screentone or a soft edge, not a crisp outline,
+ * and the balloon is not flat (null; or the `shape` when the extra is a soft outline, `BEYOND`). Separates a crisp-outlined balloon
+ * (loose ≈ strict) from a shaded or airbrushed one. 337 decisions, 50 pages: 43 over, 294 not; nearest over 0.55% (ja-fix p011,
+ * loose 30,788 px), nearest not over 0.42% (ja-fix p010, 17,204 px), validation 0.68% (ja-b1 p104) and 1.22% (ja-b1 p13);
+ * 30 decisions within 10% (15 each side): THIN on both sides, on the tuning pages. Mutation: ±10% changes ja-fix p010, p011 and
+ * p012 (box, interior, patch, rooms; 1.08 changes 6 units, 1.32 changes 6), off 11 units over the same pages [unit count, removed,
+ * added, box, interior, patch]. Looked-at examples (ja-fix p011, two touching balloons; -10%, +10% and off): the unit grouping
+ * of the two balloons changes (one unit becomes two or the box of one is cut); the base gives each balloon its own room: no
+ * better example. Test: test/clean.test.ts "a bubble with a soft outline is kept as a layout-only shape" fails with the rule off;
+ * no test pins 1.2. Not moved: no better ja-fix example.
+ */
+const LOOSE_GROW = 1.2;
+
+/**
+ * The share of the detector box (its area) that a flood may hold outside the box and the joined balloons' boxes. Two sites, one idea
+ * (a flood past the box is the panel, unless it is a tail): (1) strict flood beyond the box, over this share = an outline gap: the
+ * attempt leaks and `bubbleInterior` retries with a thicker outline (`LEAK_CLOSE`), `L977.beyond`; 572 decisions on 47 pages, 2
+ * over, 570 not; nearest over 47% (raw-review p1), nearest not over 57% (zh-b1 p9) on validation, 97.5% on ja-fix p9; none
+ * within 10%. Mutation: off 1 unit of raw-review p1 [box, interior, patch], ±10% no page in band. (2) the loose flood beyond the
+ * box over this share = a soft or hatched outline, which leaves only the layout `shape` (`L961`, `allowSoft`): 11 decisions on 3
+ * pages, 3 over and 8 not; nearest over 87.5% (ja-fix p012), nearest not over 99.3% (ko-strip-116 p1). Mutation: off (shape never
+ * allowed) 2 units of ja-fix p011 [interior]; looked-at (ja-fix p011): the right balloon's room loses its lower part over the neck
+ * and the left balloon loses its room: worse. Tests: test/clean.test.ts "a balloon whose outline is a dotted ring..." (site 1 off
+ * fails), "a bubble with a soft outline is kept as a layout-only shape" (site 2 never allowed fails) and test/rules-room.test.ts
+ * "a balloon on a dark panel with a broad airbrushed edge is no layout shape" (site 2 always allowed fails).
+ */
+const BEYOND = 0.12;
+
+/**
+ * The share of the flooded interior (`area`) that may be ink (glyph pixels over `PAPER` from the paper, inside the eroded interior):
+ * over it the balloon holds a drawing or heavy lettering, not paper with some glyphs, and painting it flat would erase them. 296
+ * decisions, 48 pages: 3 over, 293 not; nearest over 7.2% (ko-strip-116 p1, the pink glowing lettering), nearest not over 1.1%
+ * (ja-b1 p120) on validation; ja-fix: 13.8% under at p030, none over. THIN on validation (1.1%, 7.2%). Mutation: -10% 1 unit of
+ * zh-b1 p9 [bg, box, glyphH, interior, patch], +10% and off 2 units of ko-strip-116 p1 [box, interior, patch, stroke];
+ * looked-at example (+10%, ko-strip-116 p1): a plain white balloon with pink glowing lettering gets its room and flat fill instead of
+ * inpainting: better, but validation only, so not moved. Synthetic test: test/rules-room.test.ts "a balloon whose interior is over a
+ * third drawing is no flat balloon" (fails with the rule off).
+ */
+const INK_SHARE = 0.35;
+
+/**
+ * The margin (px) at the search or page edge that a caption rectangle's bounds must clear (`flatCaption`): a component that reaches the
+ * edge of the search box is closed by the edge, not by a caption boundary, so it says nothing about layout. A parameter; on the
+ * suite 10 decisions on 6 pages, none changes (mutation ±1 and off: 0 of 5 pages, invisible). Test: test/clean.test.ts "caption layout
+ * bounds require a closed flat rectangle..." (the page-edge caption) fails with the rule off, not at 0 or 4.
+ */
+const RECT_EDGE = 2;
+
+/**
+ * The share of its bounds that a caption component must fill (`flatCaption`): ellipses, jagged balloons and art fill less and must not
+ * constrain layout. 3 decisions on 2 pages, all under it (rejected); nearest 57% under (es-114 p5, validation); nothing fills 98% yet
+ * is rejected on the suite. Mutation: no page in band, off 0 of 2 pages. Test: test/clean.test.ts "caption layout bounds require a
+ * closed flat rectangle..." (the jagged caption) fails at 0 and at 0.9.
+ */
+const RECT_FILL = 0.98;
+
+/**
+ * The share of a lettering box that the flooded interior must cover: ink joined to an outline or panel line, or a half-covered box,
+ * leaves source characters behind and gives typesetting no room (the centre must also lie inside). 635 decisions, 47 pages: 1 under
+ * (rejected), 634 not; nearest rejected 40% under (ja-b1 p104, validation), nearest not rejected 9.9% over (zh-b1 p9,
+ * validation: THIN) and 20.9% over on ja-fix (p030). Mutation: +10% 1 unit of zh-b1 p9 [bg, box, glyphH, interior, patch],
+ * -10% and off no page. Synthetic test: test/rules-room.test.ts "a lettering box that art covers by more than 40% leaves source
+ * characters behind" (fails at 0). Not moved.
+ */
+const COVER = 0.6;
+
+/**
+ * How far (px) from a lettering box the paper may not be sampled for its colour (`flatInterior`): lettering and its glow (pink or
+ * black halos pass the flood tolerance) are not the background. A parameter; mutation (49 pages): 5 and 7 change 5 and 2 units of
+ * kuaikan-853722 p3 ([unit count, removed, added, pending] and [box, interior, patch, stroke]), off (0) 5 units there; none on ja-fix.
+ * Looked-at example (off, kuaikan p3): the units of the three-line balloon regroup: not better. Test: test/rules-room.test.ts "the colour
+ * of the paper comes from pixels away from the lettering" (a 5 px halo; fails at 0).
+ */
+const NEAR_TEXT = 6;
+
+/**
+ * The fewest text-free samples (px) a paper colour is taken from: lettering that fills its balloon leaves none beyond `NEAR_TEXT`, so the
+ * flood 3 px clear of any ink is sampled instead (the same flatness test still has to pass). 282 decisions, 47 pages: 4 under, 278 not;
+ * nearest under 15 (ja-fix p069, 53% under), nearest not under 94 (194% over, ja-fix p023 and kuaikan-853722 p3); no page near the cut-off.
+ * Mutation: off 1 unit of ja-fix p004 [box, interior, stroke, pending, patch]; looked-at (ja-fix p004, the tiny "ah…♥" balloon): without
+ * the fallback the balloon is no flat fill and its glyphs are inpainted: worse. Synthetic test: test/rules-room.test.ts "lettering that
+ * fills its balloon leaves no sample beyond its own margin" (fails at 0). Not tuned beyond that.
+ */
+const SAMPLE_MIN = 32;
+
 function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false): Interior | null {
-  const x1 = Math.max(0, bubble.x1 - 24), y1 = Math.max(0, bubble.y1 - 24), x2 = Math.min(w, bubble.x2 + 24), y2 = Math.min(h, bubble.y2 + 24);
+  const x1 = Math.max(0, bubble.x1 - CROP), y1 = Math.max(0, bubble.y1 - CROP), x2 = Math.min(w, bubble.x2 + CROP), y2 = Math.min(h, bubble.y2 + CROP);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
-  // Guards the crop: under 16 px a side the page edge, which counts as a wall, closes the whole crop, so an isolated mark on a thin
-  // page would be "a bubble" and erased. Never fired on the 50-page suite; kept for a 10×80 page with a whole-page detection.
-  if (cw < 16 || ch < 16) return null;
+  // the crop side must reach `MIN_CROP` (an isolated mark on a thin page is no bubble)
+  if (cw < MIN_CROP || ch < MIN_CROP) return null;
   const rgb = new Uint8Array(n * 3);
   for (let y = 0; y < ch; y++)
     for (let x = 0; x < cw; x++) { const i = ((y1 + y) * w + x1 + x) * 4, o = (y * cw + x) * 3; rgb[o] = px[i]!; rgb[o + 1] = px[i + 1]!; rgb[o + 2] = px[i + 2]!; }
@@ -922,7 +1594,7 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     for (let p = 0; p < n; p++) near[p] = +(Math.abs(rgb[p * 3]! - bg[0]) <= t && Math.abs(rgb[p * 3 + 1]! - bg[1]) <= t && Math.abs(rgb[p * 3 + 2]! - bg[2]) <= t);
     // seeds from the middle of each box: a box poking past a curved outline must not seed the panel outside
     for (const b of ts) {
-      const mx = (b.x2 - b.x1) * 0.15, my = (b.y2 - b.y1) * 0.15;
+      const mx = (b.x2 - b.x1) * SEED_INSET, my = (b.y2 - b.y1) * SEED_INSET;
       for (let y = Math.ceil(b.y1 + my); y < b.y2 - my; y += 3) for (let x = Math.ceil(b.x1 + mx); x < b.x2 - mx; x += 3) start[y * cw + x] = 1;
     }
     const m = connected(erode(near, gap, 1), cw, ch, start);
@@ -938,14 +1610,14 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     return m;
   };
   const reach = flood(tol), shut = detach(rgb, bg, tol, ts, cw, ch, filled(reach, cw, ch));
-  const bx = inCrop({ x1: bubble.x1 - 2, y1: bubble.y1 - 2, x2: bubble.x2 + 2, y2: bubble.y2 + 2 }), os = others.map((o) => inCrop({ x1: o.x1 - 2, y1: o.y1 - 2, x2: o.x2 + 2, y2: o.y2 + 2 }));
+  const bx = inCrop({ x1: bubble.x1 - BOX_SLACK, y1: bubble.y1 - BOX_SLACK, x2: bubble.x2 + BOX_SLACK, y2: bubble.y2 + BOX_SLACK }), os = others.map((o) => inCrop({ x1: o.x1 - BOX_SLACK, y1: o.y1 - BOX_SLACK, x2: o.x2 + BOX_SLACK, y2: o.y2 + BOX_SLACK }));
   const hit = (b: Box, x: number, y: number) => x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2;
   // Caption boundaries can have less than 70 levels of contrast; their strict rectangular/flatness checks below
   // provide the shape evidence, while a modestly looser flood still rejects shading within that shape.
   // A balloon's own box (and its joined neighbours') is where a gradient or soft edge shows as more interior; a soft or
   // dotted outline lets the loose flood out into the panel beyond it while the strict one stays shut, and that extra is
   // not shading (what the strict flood paints beyond the box is bounded below).
-  const looseShut = filled(flood(rectangle ? tol + 10 : SOFT), cw, ch);
+  const looseShut = filled(flood(rectangle ? tol + CAPTION_LOOSE : SOFT), cw, ch);
   let loose = 0, area = 0;
   for (let p = 0; p < n; p++) {
     const x = p % cw, y = (p - x) / cw;
@@ -955,10 +1627,10 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // over the panel through the corners of the detector box, while the strict one stays shut. Every other check still has to
   // pass, but such an outline says nothing about the paper, so the interior is `shape` only (never painted).
   let soft = false;
-  if (loose > area * 1.2) {
+  if (loose > area * LOOSE_GROW) {
     let out = 0;
     for (let p = 0; p < n; p++) { const x = p % cw, y = (p - x) / cw; if (looseShut[p] && !hit(bx, x, y) && !os.some((o) => hit(o, x, y))) out++; }
-    if (!allowSoft || rectangle || out <= (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1)) * 0.12) { if (leak) leak.leaked = true; return null; }
+    if (!allowSoft || rectangle || out <= (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1)) * BEYOND) { if (leak) leak.leaked = true; return null; }
     soft = true;
   }
   // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
@@ -973,13 +1645,13 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
   let inkPixels = 0;
   for (let p = 0; p < n; p++) if (inner[p] && Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol) inkPixels++;
-  if (!rectangle && beyond > box * 0.12 && leak) leak.leaked = true;
-  if ((!rectangle && (beyond > box * 0.12 || left < box * BOX_FILL[0] || left > box * BOX_FILL[1])) || inkPixels > area * 0.35) return null;
+  if (!rectangle && beyond > box * BEYOND && leak) leak.leaked = true;
+  if ((!rectangle && (beyond > box * BEYOND || left < box * BOX_FILL[0] || left > box * BOX_FILL[1])) || inkPixels > area * INK_SHARE) return null;
   if (rectangle) {
     const b = bounds({ x: x1, y: y1, w: cw, h: ch, m: inner });
     // Closure at the search/page edge is not evidence of a caption boundary. A rectangular component must fill its
     // bounds, not merely have a rectangular detector box (ellipses, jagged balloons and art must not constrain layout).
-    if (!b || b.x1 <= x1 + 2 || b.y1 <= y1 + 2 || b.x2 >= x2 - 2 || b.y2 >= y2 - 2 || count(inner) < (b.x2 - b.x1) * (b.y2 - b.y1) * 0.98) return null;
+    if (!b || b.x1 <= x1 + RECT_EDGE || b.y1 <= y1 + RECT_EDGE || b.x2 >= x2 - RECT_EDGE || b.y2 >= y2 - RECT_EDGE || count(inner) < (b.x2 - b.x1) * (b.y2 - b.y1) * RECT_FILL) return null;
   }
   // Every lettering box must lie inside the flooded interior, including its centre: ink joined to an outline/panel line
   // or a half-covered box leaves source characters behind and gives typesetting no room.
@@ -987,16 +1659,16 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     let covered = 0, lettering = 0;
     for (let y = t.y1; y < t.y2; y++) for (let x = t.x1; x < t.x2; x++) { lettering++; covered += inner[y * cw + x]!; }
     const cx = Math.floor((t.x1 + t.x2) / 2), cy = Math.floor((t.y1 + t.y2) / 2);
-    if (covered < lettering * 0.6 || !inner[cy * cw + cx]) return null;
+    if (covered < lettering * COVER || !inner[cy * cw + cx]) return null;
   }
   // text-free evidence only: lettering and its glow (pink/black halos pass the flood tolerance) are not the background
   const sample = erode(reach, 2), idx: number[] = [];
-  const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - 6 && x < t.x2 + 6 && y >= t.y1 - 6 && y < t.y2 + 6);
+  const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - NEAR_TEXT && x < t.x2 + NEAR_TEXT && y >= t.y1 - NEAR_TEXT && y < t.y2 + NEAR_TEXT);
   const at = (p: number) => ((y1 + Math.floor(p / cw)) * w + x1 + p % cw) * 4;
   for (let p = 0; p < n; p++) if (sample[p] && !nearText(p % cw, Math.floor(p / cw))) idx.push(at(p));
   // lettering that fills its bubble leaves no text-free margin: take the flood 3 px clear of any ink instead (the same
   // flatness test still has to pass, so a glow around the lettering fails it)
-  if (idx.length < 32) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
+  if (idx.length < SAMPLE_MIN) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
   const color = flatSurface(px, w, idx, bubble);
   // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise):
   // nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
@@ -1051,6 +1723,73 @@ type SpanRows = { y0: number; step: number; spans: [number, number][] };
 /** The room for lettering row by row (`interiorSpans`); `lobes`: the room of each lobe of a peanut balloon. */
 export type Spans = SpanRows & { lobes?: SpanRows[] };
 /**
+ * The least width (px) of a run that is a lobe of a peanut balloon (`interiorSpans`). Two sites, one idea: a run narrower than this is
+ * a tail, a sliver or a speck, not a lobe: (1) a row's notch lies between its two widest runs only if both reach it (`L1092`; 34,831
+ * runs on 47 pages: 33,234 reach it, 1,597 do not; nearest reaching 12 and nearest not 11 (8.3%) on ja-fix p4/p16 and raw-review
+ * p2; 331 runs within 10%, whole pixels: THIN, a continuum); mutation: off 1 unit of es-121 p1 [interior], ±10% none; (2) a lobe's
+ * piece of a row beyond the cut counts only from this width (`L1105`; 952 pieces on 4 pages: 740 reach it, 212 do not; nearest 12 /
+ * 11 on ja-fix p067, 14 (16.7%) / 0 on zh-soshiki-2 p6); mutation: off 1 unit of soshiki p6 [interior, parts, spread], ±10% no page in
+ * band. Looked-at example (site 2 off, soshiki p6): the two lobes of the peanut balloon are lost and the room is one hull:
+ * worse. Synthetic tests: test/rules-room.test.ts "a notch counts only between runs of 12 px or more" and "a sliver beside a run
+ * is no notch" (site 1), "a row too thin on one side of the cut gives that lobe no room" (site 2): each fails when its site is off.
+ */
+const LOBE_RUN = 12;
+
+/**
+ * The most rows (step 4 px) apart that two notch rows may lie and still be one notch: a waist is a stretch of joined rows between
+ * notch rows, more than this many rows from the one before (so two joined rows or more; one joined row is a dropout of the notch).
+ * 372 decisions on 30 pages: 62 are a waist, 310 are not; nearest waist 5 rows (ja-fix p016) and 3 (stop-smoking es-114 p5), nearest
+ * not 1 (ja-fix p004) and 2 (es-115 p2); whole rows, so 0% by construction at 2 (THIN). Mutation: no off mutant, ±1 no page in band
+ * (invisible). Synthetic test: test/rules-room.test.ts "a waist is two or more joined rows between notch rows" (fails at 1 and at 3).
+ */
+const WAIST_GAP = 2;
+
+/**
+ * The notch rows needed on each side of the waist (`interiorSpans`): art biting into one side of a balloon leaves notch rows on one side
+ * only, and a single row is no lobe. 16 decisions on 4 pages, none rejects: nearest 6 rows (200% over, ja-fix p067 and zh-soshiki-2
+ * p6). Never in band: no mutant changes a page. Synthetic test: test/rules-room.test.ts "a peanut balloon needs two notch rows on each
+ * side of its waist" (fails at 1 and at 3).
+ */
+const WAIST_SIDE = 2;
+
+/**
+ * The share of the room's rows (first to last) that must be notch rows for two lobes: a notch that spans a short stretch of a tall room is
+ * a dent. (The old `Math.max(4, ...)` floor is gone: fewer than 4 notch rows cannot have 2 on each side of a waist, so `WAIST_SIDE`
+ * already refuses them.) 60 decisions on 23 pages: 50 under (refused), 10 not; nearest refused 12.7% under (ja-fix p068, 12 notch
+ * rows) and 3.2% under (es-112 p8, 15 rows), nearest not refused 9.6% over (ja-fix p067, 20 rows) and 60% over (soshiki p6): THIN on both
+ * sides. Mutation: off 1 unit of ja-fix p006 [interior, parts, rooms]; ±10% no page in band. Looked-at example (off, ja-fix p006):
+ * a single balloon with a step in its outline splits into two lobes and its text is lettered in two rooms: worse. Synthetic test:
+ * test/rules-room.test.ts "the notch has to cover a quarter of the room's rows" (fails at 0). Not moved.
+ */
+const NOTCH_SHARE = 0.25;
+
+/**
+ * How far (share of the room's widest row) a row's notch may lie from the median notch x and still agree with it (`interiorSpans`).
+ * 360 decisions on 5 pages: 224 agree, 136 do not; nearest agreeing 0.0% (27.5 px, ja-fix p067) and 0.75% (soshiki p6), nearest not
+ * 0.52% (ja-fix p008) and 2.5% (zh-b1 p9): THIN on whole-pixel distances. Mutation: ±10% no page in band, off 1 unit of zh-soshiki-2
+ * p6 [interior, parts, spread]. Synthetic test: test/rules-room.test.ts "the notch rows agree on one x" (fails with the rule off).
+ */
+const NOTCH_SPREAD = 0.1;
+
+/**
+ * The share of notch rows that must agree on one x (`NOTCH_SPREAD`) for the notch to be a waist's and not art's: a notch that wanders is
+ * a tail or art over the balloon. 10 decisions on 5 pages: 2 refused, 8 not; nearest not refused 0.0% (ja-fix p067, 16 of 20 rows at
+ * exactly 0.8: THIN on the tuning set), 25% over (soshiki p6); nearest refused 61% under (zh-b1 p9). Mutation: off 1 unit of
+ * zh-b1 p9 [interior, parts, spread]; looked-at example (off, zh-b1 p9): the burst balloon over the girl's face is split into
+ * two lobes through the art, and the left lobe's room covers her face: worse. Synthetic test: test/rules-room.test.ts "the notch rows
+ * agree on one x" (fails with the rule off). Not moved.
+ */
+const NOTCH_AGREE = 0.8;
+
+/**
+ * The least share of a lobe in the two lobes' area (`interiorSpans`): a lobe under a fifth of the pair is a sliver of the balloon.
+ * 8 decisions on 4 pages, none refused: nearest 41% over (ja-fix p067, share 0.28) and 87% over (zh-soshiki-2 p6). Never in band: no
+ * mutant changes a page. Synthetic test: test/rules-room.test.ts "a lobe that holds a fifth of the room or less is a sliver" (fails
+ * at 0).
+ */
+const LOBE_SHARE = 0.2;
+
+/**
  * Where lettering may go in a flat bubble: every `step` px from the interior's first row, the horizontal run
  * [x1, x2) of `s` that holds column `cx` (else the nearest run), clipped to `clip` (a joined bubble's other lobe lies
  * outside it); [0, 0) for rows with none. Null if the interior is empty. Runs split by a gap of up to `BRIDGE` px (a speck
@@ -1089,43 +1828,43 @@ export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4): (SpanRo
   // the notch: the gap between the two widest runs of a row, when both are lobe-sized (a tail's or a sliver's run is not)
   const rowsWith: number[] = [], notch: number[] = [];
   runs.forEach((r, i) => {
-    const big = r.filter(([a, b]) => b - a >= 12).sort((p, q) => q[1] - q[0] - (p[1] - p[0])).slice(0, 2).sort((p, q) => p[0] - q[0]);
-    if (big.length === 2) { rowsWith.push(i); notch.push((big[0]![1] + big[1]![0]) / 2); }
+    const big = r.filter(([a, b]) => b - a >= LOBE_RUN).sort((p, q) => q[1] - q[0] - (p[1] - p[0])).slice(0, 2).sort((p, q) => p[0] - q[0]);
+    if (big.length === 2) { rowsWith.push(i); notch.push((big[0]![1] + big[1]![0]) / 2); } // not tuned: the notch lies between the two widest runs
   });
   const widest = Math.max(...runs.map((r) => (r.length ? r.at(-1)![1] - r[0]![0] : 0)));
   const cut = [...notch].sort((a, b) => a - b)[notch.length >> 1]!;
   // a waist: a stretch of joined rows between notch rows, with at least two notch rows on either side of it (art biting into
   // one side of a bubble leaves notch rows on one side only)
-  const waist = rowsWith.findIndex((r, k) => k > 0 && r - rowsWith[k - 1]! > 2);
-  if (rowsWith.length < Math.max(4, 0.25 * (last - first + 1)) || notch.filter((c) => Math.abs(c - cut) <= 0.1 * widest).length < 0.8 * notch.length || waist < 2 || rowsWith.length - waist < 2) return out;
+  const waist = rowsWith.findIndex((r, k) => k > 0 && r - rowsWith[k - 1]! > WAIST_GAP);
+  if (rowsWith.length < NOTCH_SHARE * (last - first + 1) || notch.filter((c) => Math.abs(c - cut) <= NOTCH_SPREAD * widest).length < NOTCH_AGREE * notch.length || waist < WAIST_SIDE || rowsWith.length - waist < WAIST_SIDE) return out;
   const part = (side: 0 | 1): SpanRows | null => {
     const spans = runs.map((r): [number, number] => {
       const mine = r.flatMap(([a, b]): [number, number][] => (side ? b > cut ? [[Math.max(a, cut), b]] : [] : a < cut ? [[a, Math.min(b, cut)]] : []));
       const l = mine.length ? [mine[0]![0], mine.at(-1)![1]] as [number, number] : [0, 0] as [number, number];
-      return l[1] - l[0] >= 12 ? l : [0, 0];
+      return l[1] - l[0] >= LOBE_RUN ? l : [0, 0];
     });
     const a = spans.findIndex((r) => r[1] > r[0]), z = spans.findLastIndex((r) => r[1] > r[0]);
     return a < 0 ? null : { y0: Math.max(s.y, clip.y1) + a * step, step, spans: spans.slice(a, z + 1) };
   };
   const left = part(0), right = part(1), area = (p: SpanRows | null) => p?.spans.reduce((n, [a, b]) => n + (b - a), 0) ?? 0;
-  if (!left || !right || Math.min(area(left), area(right)) < 0.2 * (area(left) + area(right))) return out;
+  if (!left || !right || Math.min(area(left), area(right)) < LOBE_SHARE * (area(left) + area(right))) return out;
   out.spans = runs.slice(first, last + 1).map((r) => (r.length ? [r[0]![0], r.at(-1)![1]] : [0, 0]) as [number, number]);
   out.lobes = [left, right];
   return out;
 }
 
 /**
- * How much wider than the flooded interior some row of the repaired room (`layoutRoom`) must be, in `interiorSpans` bridges (8 px,
- * so 16), for `roomSpans` to take the repair. Separates a row cut by lettering or by a line across the paper, which gains the width
- * of what it was cut off from, from a speck of the flood's own. Measured on the 12 fixture pages that have a changed unit (112
- * repair calls, repair confined to the lettering's box): 94 gain 7 px or less, 18 gain 29 to 365. Nearest fail 7 (kuaikan-853722
- * p3, the bubble at 259,26), nearest pass 29 (es-strip es-120 p2 "Ah", 429,25186): the cut-off is 56% above the one and 45% under
- * the other. Tuned on those pages, es-120 p2 first (the reported defect). The only ja-fix units it changes are p16 "Damn…!!" 19.5
- * to 21 (gain 75) and p39 "Ah—" 10 to 9.5 (gain 72); ja-fix p8, which an earlier, wider repair made visibly worse, is untouched.
- * Held out (not looked at while choosing it): none of its own. Every changed unit on es-121 p1-3, korean-116 p2-3, zh-b1 p9/p13
- * and ja-b1 p13 gained 36 or more; the exception, kuaikan p3 (256,1) at 7, moves with its neighbour through the page median.
- * Phase 3 re-measured all 50 pages (460 calls, the whole repaired room, gains rounded to 4 px): 438 gain 12 px or less (410 gain none)
- * and 22 gain 28 or more: nearest fail 12 (25% under the cut-off), nearest pass 28 (75% over), the same gap as before.
+ * How much wider than the flooded interior some row of the repaired room (`layoutRoom`) must be, in `interiorSpans` bridges (`BRIDGE`
+ * 8 px, so 16), for `roomSpans` to take the repair. Separates a row cut by lettering or by a line across the paper, which gains the
+ * width of what it was cut off from, from a speck of the flood's own. Exact gains per row over 46 pages (14,512 rows): 10 gain more
+ * than 16 px, 14,502 do not; tuning set (ja-fix): nearest gain 45 px (181% over, p010), nearest non-gain 10 (37.5% under, p012);
+ * validation: nearest gain 17 (6.25% over, ja-b1 p13), nearest non-gain exactly 16 (0.0%, ja-b1 p4): THIN, and the
+ * validation side is the only thin one. This replaces the 112-call measurement of phase 2 (nearest 7 and 29) that tuned it on
+ * es-strip es-120 p2 "Ah" (the reported defect); the ja-fix units it changes are p16 "Damn…!!" (gain 75) and p39 "Ah—" (gain 72).
+ * Mutation: 1 and 3 bridges change no unit on the 2 pages in band; off (any gain takes the repair) 1 unit of ja-fix p010 [interior,
+ * rooms]; looked-at example (off, ja-fix p010): the top row of the balloon opens a few px to the left over the lettering's edge:
+ * neutral. Tests: test/clean.test.ts "a repair that gives no row more than REPAIR_GAIN bridges keeps the flooded rows" fails at 0,
+ * the ghost-line tests and "the repair leaves out a crisp break..." fail at 1e9; 3 changes no test. Not moved (the thin side has no ja-fix page).
  */
 const REPAIR_GAIN = 2;
 
@@ -1138,6 +1877,49 @@ export function roomSpans(px: Pixels, w: number, s: Mask, ink: Mask | undefined,
   return gain ? repaired : plain;
 }
 
+/**
+ * The cut-offs of `growBlock`, which grows a free-text box over the other lines of its block. Inherited literals, never tuned alone;
+ * the tuning set has no page that reaches it (16 suite pages do: the strips of es-strip es-112/120/121, stop-smoking es-114/115,
+ * korean-116, kuaikan-855123, and ja-b1 p104, ja-b2 p018, zh-soshiki-2 p006), so every value below is validation only.
+ * Exact values on those pages, shares as a fraction of the sampled width/height. Mutation = sweep (OCR crops, 189 pages) and the
+ * erase run; its looked-at examples (`mutation.md`) change only the order of the credit lines in the sent texts, never a reading.
+ * `band` 6 (px): the band inside the box edge in which the caption test counts samples of the box's own colour. A size, no decision
+ * value; mutation 5, 7 and off change 1 of 189 sweep pages (es-112/012, the sent texts identical), 0 of 13 erase: invisible. The
+ * test builds the case (paper share of the band 47.3% at 6 px, so no caption, and 54.0% on another box, so a caption; 5 and 7 px
+ * judge them the other way) and fails for 5, 7, 0. Crops: none (synthetic).
+ * `caption` 0.5: the share of the band that must be the box's own colour for the box to be a whole caption, whose glyphs are returned
+ * on it instead of grown (a large bold glyph fills the middle of a free text and leaves the edge another colour). 44 tests, 30 caption
+ * / 14 not; nearest caption 0.522 (+4.4%, korean-116 p002 [131,2044,579,2551], a white box with "VAYA…"), nearest not 0.481 (-3.9%,
+ * es-112 p008 [518,1698,720,1886]): THIN on both sides, no tuning page. Mutation 0.45, 0.55, off: 0 of 19 / 13 / 125 sweep pages
+ * (0 of 3, 2, 12 erase): invisible; the test above fails for 0.45, 0.55, 0. `INK.captionDiff` (3 × `INK` between the box and its
+ * ring) is the other half of that test and is documented with `INK`.
+ * `border` 0.9: a row or column inked over this share of its length is a panel border or the page beyond a caption, never lettering:
+ * three sites. (1) the caption's glyph columns and rows: 199 tests on es-114 p001, none a border (nearest 0.71, -21%, [498,1174,677,1236]);
+ * mutation 0 of 2 pages: invisible. (2) a band under or over the box, `solid` (whole scan width): 219 bands, 2 solid (nearest 0.918,
+ * +2.0%, es-114 p005 [0,2185,189,2457]: THIN), 217 not (nearest 0.563, -37%, kuaikan-855123 p004 [614,754,1156,913]); mutation 0 of 19 /
+ * 43 / 43 pages: invisible. (3) widening to the glyphs: 17,062 columns, 14,952 lettering / 2110 border, a per-column continuum
+ * (nearest lettering 0.8989, -0.12%, es-114 p001 [53,59,653,201]; nearest border 0.9005, +0.05%, [1,5070,402,5301]): THIN by nature;
+ * mutation -10% 1 of 126 sweep pages (es-112/012, identical), +10% 0 of 119, off ≥ 1 of 115 (es-116/001: two credit lines in swapped
+ * order): neutral. Tests: a column of 179 rows of 200 (a glyph) is taken, 180 (a border) is not; a band of 215 of 240 px is a line,
+ * 216 a border; a column of 22 rows of 25 widens the box, 23 does not; they fail for 0.81, 0.99, off.
+ * `margin` 0.1 (share of the box width, each side): how far beyond the box the scan looks for the block's glyphs and border rows
+ * (two sites). Mutation 0.09: 1 of 186 sweep pages (es-112/012, identical sent texts), 0.11 ≥ 1 of 186 (es-115/001, two credit lines
+ * swapped), off ≥ 1 of 186 (es-116/001, the same swap); erase ja-b1 p104, one unit; re-rendered at 0.09, 0.11 and 0 (2, 2 and 3
+ * differences on that page, all the erase patch under the lettering): no visible change, neutral. The test lays dashed lettering 40 to 360 px
+ * beside a box 100 to 300 and expects the scan to end at 81 and 319 (80 and 320 are the 10%); fails for 0.09, 0.11, 0.
+ * `gap` 1.2 (× the glyph line height, two sites): the largest blank gap between the box and the next line of its block. Per-row
+ * values in whole pixels: 4753 tests, 4455 under, 298 over; nearest under exactly 1.2 (0.00%, es-112 p008 [207,950,366,1014], gap 66
+ * of line 55), nearest over 1.2013 (0.11%, es-114 p001 [27,5902,397,6226]): THIN. Mutation -10% 1 of 96 sweep pages (es-112/012,
+ * identical), +10% 1 of 92, off ≥ 3 of 186 (es-113/001 and es-115/001: two credit lines swapped): neutral. Test: gap 12 rows of a 10
+ * row line grows the block, 13 does not; fails for 1.08, 1.32, off.
+ * `line` 1.6 (× the glyph line height): the tallest band that still is one more line of the block (taller is art). 277 tests, 58 over
+ * (art), 219 under; nearest over 1.63 (+1.85%, es-120 p001 [47,541,690,773]), nearest under 1.579 (-1.3%, es-114 p005 [567,2930,666,2954]):
+ * THIN. Mutation -10% 0 of 15, +10% 0 of 18 sweep pages, off ≥ 1 of 156 (es-120/004: the same 31 sent texts, one moved): neutral. Test:
+ * a band of 16 rows of a 10 row line is a line, 17 is art; fails for 1.44, 1.76, off.
+ * Tests in `rules-pixels-b`; crops `GROW_CAPTION`, `GROW_BORDER`, `GROW_GAP`, `GROW_LINE` (validation only; `band`, `margin` and the
+ * synthetic cases have none).
+ */
+const GROW = { band: 6, caption: 0.5, border: 0.9, margin: 0.1, gap: 1.2, line: 1.6 } as const;
 /**
  * Extend a free-text box over adjacent ink lines of the same block. Detector boxes sometimes cover one line of
  * a two-line narration: the other line stayed unerased and its glyphs in the sampling ring sank `flat` to ~0.8.
@@ -1159,25 +1941,25 @@ export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[
   let edge = 0, edgeN = 0;
   for (let y = b.y1; y < b.y2; y += 2)
     for (let x = b.x1; x < b.x2; x += 2)
-      if (x - b.x1 < 6 || b.x2 - x <= 6 || y - b.y1 < 6 || b.y2 - y <= 6) { edgeN++; if (dist(px, (y * w + x) * 4, inner) <= tol) edge++; }
-  if (r.length && edge >= edgeN * 0.5 && Math.abs(inner[0] - bg[0]) + Math.abs(inner[1] - bg[1]) + Math.abs(inner[2] - bg[2]) > 3 * tol) {
+      if (x - b.x1 < GROW.band || b.x2 - x <= GROW.band || y - b.y1 < GROW.band || b.y2 - y <= GROW.band) { edgeN++; if (dist(px, (y * w + x) * 4, inner) <= tol) edge++; } // not tuned: ×4 is the RGBA stride (here and below)
+  if (r.length && edge >= edgeN * GROW.caption && Math.abs(inner[0] - bg[0]) + Math.abs(inner[1] - bg[1]) + Math.abs(inner[2] - bg[2]) > 3 * tol) { // not tuned: 3 × tol is `INK.captionDiff`, documented with INK
     const bw = b.x2 - b.x1, bh = b.y2 - b.y1, col = new Array<number>(bw).fill(0), row = new Array<number>(bh).fill(0);
     for (let y = 0; y < bh; y++)
-      for (let x = 0; x < bw; x++) if (dist(px, ((b.y1 + y) * w + b.x1 + x) * 4, inner) > tol) { col[x]!++; row[y]!++; }
-    const xs = col.flatMap((n, x) => (n > 0 && n < bh * 0.9 ? [x] : [])), ys = row.flatMap((n, y) => (n > 0 && n < bw * 0.9 ? [y] : []));
+      for (let x = 0; x < bw; x++) if (dist(px, ((b.y1 + y) * w + b.x1 + x) * 4, inner) > tol) { col[x]!++; row[y]!++; } // not tuned: RGBA stride
+    const xs = col.flatMap((n, x) => (n > 0 && n < bh * GROW.border ? [x] : [])), ys = row.flatMap((n, y) => (n > 0 && n < bw * GROW.border ? [y] : []));
     return xs.length && ys.length ? { x1: b.x1 + xs[0]!, y1: b.y1 + ys[0]!, x2: b.x1 + xs.at(-1)! + 1, y2: b.y1 + ys.at(-1)! + 1 } : b;
   }
-  const sx1 = Math.max(0, Math.round(b.x1 - (b.x2 - b.x1) * 0.1));
-  const sx2 = Math.min(w, Math.round(b.x2 + (b.x2 - b.x1) * 0.1));
+  const sx1 = Math.max(0, Math.round(b.x1 - (b.x2 - b.x1) * GROW.margin));
+  const sx2 = Math.min(w, Math.round(b.x2 + (b.x2 - b.x1) * GROW.margin));
   const rowInk = (y: number) => {
     let n = 0;
-    for (let x = sx1; x < sx2; x++) if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, bg) > tol) n++;
+    for (let x = sx1; x < sx2; x++) if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, bg) > tol) n++; // not tuned: RGBA stride
     return n;
   };
   const solid = (y: number) => {
     let n = 0, all = 0;
-    for (let x = sx1; x < sx2; x++) if (!inAny(x, y, ignore)) { all++; if (dist(px, (y * w + x) * 4, bg) > tol) n++; }
-    return all > 0 && n >= all * 0.9;
+    for (let x = sx1; x < sx2; x++) if (!inAny(x, y, ignore)) { all++; if (dist(px, (y * w + x) * 4, bg) > tol) n++; } // not tuned: RGBA stride
+    return all > 0 && n >= all * GROW.border;
   };
   // glyph line height: median run of inked rows inside the box (gaps as in `lineHeight`)
   const inside = Array.from({ length: Math.max(0, b.y2 - b.y1) }, (_, i) => rowInk(b.y1 + i));
@@ -1187,12 +1969,12 @@ export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[
   for (const dir of [-1, 1]) {
     for (;;) {
       let y = dir < 0 ? y1 - 1 : y2, gap = 0;
-      while (y >= 0 && y < h && gap <= lh * 1.2 && !inked(y)) { y += dir; gap++; }
-      if (y < 0 || y >= h || gap > lh * 1.2) break;
+      while (y >= 0 && y < h && gap <= lh * GROW.gap && !inked(y)) { y += dir; gap++; }
+      if (y < 0 || y >= h || gap > lh * GROW.gap) break;
       let edge = y;
       while (edge + dir >= 0 && edge + dir < h && inked(edge + dir)) edge += dir;
       // a band inked edge to edge is a panel border or the page outside a caption box, never a text line
-      if (Math.abs(edge - y) + 1 > lh * 1.6 || solid(y)) break;
+      if (Math.abs(edge - y) + 1 > lh * GROW.line || solid(y)) break;
       if (dir < 0) y1 = edge; else y2 = edge + 1;
     }
   }
@@ -1202,8 +1984,8 @@ export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[
   let x1 = b.x1, x2 = b.x2;
   for (let x = sx1; x < sx2; x++) {
     let n = 0;
-    for (let y = y1; y < y2; y++) if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, bg) > tol) n++;
-    if (n > 0 && n < (y2 - y1) * 0.9) { if (x < x1) x1 = x; if (x + 1 > x2) x2 = x + 1; }
+    for (let y = y1; y < y2; y++) if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, bg) > tol) n++; // not tuned: RGBA stride
+    if (n > 0 && n < (y2 - y1) * GROW.border) { if (x < x1) x1 = x; if (x + 1 > x2) x2 = x + 1; }
   }
   return { x1, y1, x2, y2 };
 }
