@@ -3,6 +3,32 @@
 // share it. All lengths are image pixels; text widths are per 1 px of font size (layout scales linearly).
 import { hyphenateSync } from "hyphen/en-us";
 
+// Every number here that decides something is a named constant with a doc comment, or carries `// not tuned: <reason>`. Reading the docs. "Mutation": fixtures/regress/layout-mutation.md (the phase-4 code, 50 suite pages: 21 ja-fix,
+// the tuning set, and 29 others, the validation set, never tuned on; each number x0.9 and x1.1, a count -1 and +1, `off` where the rule can be switched off); "A+B/C+D pages": A ja-fix and B validation pages changed, of the C ja-fix
+// and D validation pages that evaluate the number. "User -10% / +10%": his blind verdicts (fixtures/regress/judge/lm-<id>-minus / -plus, 3 pairs each, the three that changed most, phase-4 code) as "after better+preferred, before
+// better+preferred": 'before' is the value in the code, so a before verdict is the value winning. His summary: no layout number loses on its own; ja-fix p8, p68 and p11 were broken under any value of these numbers (lettering crossing the outline, the parts of one
+// balloon set much smaller than a block) and are fixed since phase 9 by `OUTLINE` and `BLOCK_OVER`, so their pairs judge those units, not the number; he weighs manhwa balloons (the Spanish and Korean validation pages) low. "Test": a test of test/typeset.test.ts or layer-join.test.ts that
+// fails when the number moves by that mutation (none named: no test fails). Sizes, weights and counts have no pass or fail: for them there is no nearest pass / fail, only these results.
+
+/**
+ * Letters a discretionary English break keeps on each side of it (`englishBreaks`): a dictionary break with fewer than this at either end is dropped, so "expected" is ex-pect-ed, never "expe-cted". A count with no pass or fail: no
+ * unit sits on either side of it (inherited, 0.3.1 01adb4b: 'at least three letters at either end'). Mutation, lead side: 2 letters changes 4+0/19+28 pages (6 parts), 4 letters 4+1 (6 parts); tail side: 2 letters 2+0 (3 parts),
+ * 4 letters 5+0 (7 parts); every change is a hyphenation, none was shown to the user. Tests: "a long word with an accent breaks like any other, and keeps three letters on each side" (fails at 2), "short tall dialogue can form a
+ * readable stack with discretionary English breaks" (fails at 2 and at 4) and "a long word joined to the next by a dash is hyphenated before the block shrinks to fit it whole" (fails at 2, and at 4 on the tail side).
+ */
+const BREAK_EDGE = 3;
+/**
+ * Letters a word needs before a discretionary break may cut it, as a letter plus this many lowercase ones less one (`BREAK_WORDS`: 7 letters and up). A shorter word is never split, however narrow the box. A count: the suite holds no
+ * pair of words either side of it that decides anything. Mutation: 6 letters changes 1+0/21+29 pages (1 part), 8 letters 3+1 (4 parts), no break at all (off) 10+3 (20 parts); the changes are single hyphens, none shown to the user.
+ * Tests: "short tall dialogue can form a readable stack with discretionary English breaks" (fails at 6 and 8 letters), "a long word joined to the next by a dash is hyphenated before the block shrinks to fit it whole" (fails at 6).
+ */
+const BREAK_WORD = 7;
+/**
+ * Letters from which a word the dictionary cannot break at all (a romanized name) gets the balanced cut at its middle (`englishBreaks`). A count with no pass or fail. Mutation: 7 letters changes 1+0/6+9 pages (1 part); 9 letters and off
+ * (no emergency cut) change none of 15. No test pins it, no user pair.
+ */
+const EMERGENCY_WORD = 8;
+const BREAK_WORDS = new RegExp(`^(\\p{L}\\p{Ll}{${BREAK_WORD - 1},})([^\\p{L}\\s]*)$`, "u");
 /** Discretionary English breaks, never names, stutters or existing compounds. Keep at least three letters at either end.
  * Seven-letter words break only where the dictionary allows; the balanced emergency cut is for words of eight or more.
  * A capital marks a name unless the word opens a sentence ("Masturbation" is a word, "Katsuragi" mid-sentence a name).
@@ -14,19 +40,19 @@ export function englishBreaks(text: string): string {
     const open = opens;
     if (token.trim()) opens = /[.!?…♥]["'”’)]*$/.test(token);
     return token.split(/([—–-])/).map((part, k) => {
-      const match = /^(\p{L}\p{Ll}{6,})([^\p{L}\s]*)$/u.exec(part);
+      const match = BREAK_WORDS.exec(part);
       if (!match || (!(open && k === 0 && token === part) && /^\p{Lu}/u.test(part))) return part; // "Setatoki-sensei" is a name even at a sentence's start
       const word = match[1]!, chars = [...word]; // code points: a letter outside the BMP is two UTF-16 units, never cut between them
       let result = "", letters = 0;
       const dictionary = hyphenateSync(word);
       for (const ch of dictionary) {
         if (ch !== "\u00ad") { result += ch; letters++; }
-        else if (letters >= 3 && chars.length - letters >= 3) result += ch;
+        else if (letters >= BREAK_EDGE && chars.length - letters >= BREAK_EDGE) result += ch;
       }
       // Only a word the dictionary cannot break at all (a romanized name) gets the balanced cut: where it breaks the word and every break
       // was too close to an end, the word stays whole ("expected" is ex-pect-ed, not "expe-cted").
       // ponytail: a balanced emergency cut is not always syllabic; use a compound-aware dictionary if that matters.
-      if (!dictionary.includes("\u00ad") && chars.length >= 8) { const cut = chars.length >> 1; result = chars.slice(0, cut).join("") + "\u00ad" + chars.slice(cut).join(""); }
+      if (!dictionary.includes("\u00ad") && chars.length >= EMERGENCY_WORD) { const cut = chars.length >> 1; result = chars.slice(0, cut).join("") + "\u00ad" + chars.slice(cut).join(""); }
       return result + match[2];
     }).join("");
   }).join("");
@@ -35,9 +61,9 @@ export function englishBreaks(text: string): string {
 /** The room a block of text has, centred on (cx, cy). `half(y0, y1)` = the largest half-width available to a line whose
  * ink covers image rows y0..y1 (0 when the shape has no room there). A measured interior (`spanRegion`) can also say
  * where its midline runs over some rows (`mid`) and give the same shape with the lines' common axis moved (`axis`). */
-export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region; air?: number };
-/** `ws`: the width of each line. `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is hyphenated (a run of hearts dropped to the next line is not a cut: it splits no word). */
-export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean; ws?: number[] };
+export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region; air?: number; body?: number };
+/** `ws`: the width of each line. `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is hyphenated (a run of hearts dropped to the next line is not a cut: it splits no word). `edge`: a left-aligned rows layout's room, half its width: the block starts at the region's `cx - edge`. */
+export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean; ws?: number[]; edge?: number };
 export type Measure = (word: string) => number;
 export type Metrics = { measure: Measure; space: number; lh: number };
 
@@ -55,6 +81,23 @@ export function ellipseRegion(cx: number, cy: number, a: number, b: number, air:
   };
 }
 
+/**
+ * The share of the roomiest row's half-width that the air kept off a measured interior's outline may take at most, so a narrow partition keeps at least half of its room for lettering (`spanRegion`). A guard of a degenerate case: in the band on
+ * no page (±10% and off change none of the 21+28 pages that evaluate it), so no pair exists. Test: "the air margin cannot consume a narrow lobe" (fails with the cap off; ±10% fail no test).
+ */
+const SPAN_AIR_SHARE = 0.5;
+/**
+ * A notched room's body (`spanRegion`'s `body`): the rows around the widest whose width is at least `BODY` of it, when the outline steps in by at least `NOTCH` of the widest width between the body's edge row and the row outside it, on both sides
+ * (a roof that steps up to the body and a leg that steps in under it: two lobes joined by a neck, or a body with a head and a tail). A room that narrows gradually (an egg, an oval, a tail's tip) has no notch and no body: the middle of its height is its centre.
+ * Measured on the 414 measured rooms of the 59 suite pages (p9fix2): 13 have a step of 0.2 or more on both sides (`BODY` 0.75); of them only ja-fix p16 (the user's 'too much gap at top': steps 0.50 and 0.28) and zh-b1 p9 u0 (0.42, 0.50) have a body middle 5% or more
+ * off the middle of their height (10.4% and 7.5%). Nearest pass 0.28 (+12%, p16's lower notch), nearest fail 0.22 (-12%, ja-fix p24 u5 and p23 u9: bodies 4.3% and 0% off): THIN, but no room between 0.22 and 0.28 moves anyway. `BODY` 0.85 finds the same two
+ * candidates; `BODY_SHARE` then rules out zh-b1 p9's one-row body, so only p16 moves.
+ * Tuned on ja-fix (p16); zh-b1 p9 is a validation page. The six eggs of ja-b1 p13/p37, zh-b1 p13/p125, ja-fix p11/p17 (the user's regressions of an earlier attempt that centred on where the first and last line fit) have steps of 0.22 or less on one side and under 0.05 on the other.
+ * A one-case rule (on the suite only p16 moves): kept on the user's call after seeing p16 before and after (2026-10-30).
+ */
+const BODY = 0.75, NOTCH = 0.25;
+/** The share of a room's rows (first to last row with room) its body must take: a lone wide row (a spike of the flood, a gap in the art) is no body. Of the 10 rooms with both notches (BODY 0.75, NOTCH 0.25), 9 take 0.57 or more (ja-fix p16 0.57, the rest 0.76 to 0.96), zh-b1 p9 u0, a ragged room, one row (0.005): the cut-off sits between, 56% under the nearest pass. */
+const BODY_SHARE = 0.25;
 /** A bubble's real interior: one [x1, x2) span per sampled row (`step` px apart from y0). Lines share one centre
  * (Koharu): per row the room is the nearer side of that centre. */
 export function spanRegion(y0: number, step: number, spans: [number, number][], cx: number, cy: number, air: number): Region {
@@ -66,10 +109,16 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
   // half-width, retaining at least half of the roomiest row for lettering. Ordinary interiors keep their padding.
   let room = 0;
   for (const [l, r] of spans) if (r > l) room = Math.max(room, Math.min(cx - l, r - cx));
-  air = Math.min(air, room / 2);
+  air = Math.min(air, room * SPAN_AIR_SHARE);
+  const w = spans.map(([l, r]) => Math.max(0, r - l)), widest = Math.max(0, ...w);
+  let from = w.indexOf(widest), to = from;
+  while (from > 0 && w[from - 1]! >= BODY * widest) from--;
+  while (to < rows - 1 && w[to + 1]! >= BODY * widest) to++;
+  const notched = from > first && to < last && to - from + 1 >= BODY_SHARE * (last - first + 1) && w[from]! - w[from - 1]! >= NOTCH * widest && w[to]! - w[to + 1]! >= NOTCH * widest;
   return {
     air,
     cx, cy, top: y0 + first * step, bottom: y0 + (last + 1) * step,
+    ...(notched && { body: y0 + ((from + to + 1) / 2) * step }),
     half(a, b) {
       const i0 = Math.floor((a - y0) / step), i1 = Math.floor((b - y0) / step);
       if (i0 < 0 || i1 >= rows) return 0;
@@ -91,28 +140,68 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
 export const widen = (r: Region, extra: number): Region =>
   ({ ...r, half: (a, b) => { const h = r.half(a, b); return h > 0 ? h + extra : 0; }, ...(r.axis && { axis: (x: number) => widen(r.axis!(x), extra) }) });
 
-/** How far (px, each side) a narrow bubble's English may run past its interior: up to a quarter of the interior's width
- * (`width`, plus the `air` kept off the outline on both sides) in all, as far as the outline's outer edge (the air plus 1% of
- * the `page` width), and never into the room (`left`, `right`) a neighbouring unit leaves. */
-export const overflowBy = (width: number, air: number, page: number, left: number, right: number): number =>
-  Math.max(0, Math.min(0.125 * (width + 2 * air), air + 0.01 * page, left, right));
+/**
+ * An outline's thickness as a share of the page width: how far lettering may run past a bubble's interior (`overflowBy`) before it
+ * crosses the outline instead of touching it. Measured on the suite's own bubbles (the dark run beyond the measured interior's edge,
+ * median per page, 56 pages of 15 works): 0.0023 over ja-fix (24 pages: 0.0016 to 0.0070; 3 px on a page 1280 wide), 0.0028 over the
+ * works' medians (0.0009 to 0.0075). The user's verdicts (ja-fix): lettering that ran 6.5 px past the interior (0.0051: 'A better' p8, 'big
+ * just to' p11, 'top-ranked' p8, a line is 2.2 times the outline) "crosses the balloon outline"; lines that ran 2.5 to 3 px past
+ * (0.0020 to 0.0023: p8 'Yes—', 'Oh!?') were not mentioned. 0.002 is 13% under that pass (the median outline: the text stops inside
+ * the outline's thickness) and 60% under the fail. Tuned on ja-fix; the other works' outlines are as thick or thicker, so they are never
+ * crossed. (The earlier estimate was 1% of the page, four times the outline; a quarter of the interior's width bound first in every
+ * bubble of the suite, so the 1% never acted and the text ran 5 to 7 px past the interior.)
+ * Mutation: the phase-4 code had the 1% guess everywhere (`ts.overflow.page` 0.01: -10% 1+3/21+8 pages, +10% 0+1, off 19+8 (101 parts)); `OUTLINE` is new in phase 9, so no mutation of it was run on the suite. ±10% (0.0018, 0.0022) fails no test.
+ * Test: "a narrow bubble overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour" pins the cap, not this value. The user has not seen a pair of this number alone: his verdicts above are the
+ * evidence.
+ */
+export const OUTLINE = 0.002;
 
+/**
+ * The share of a narrow bubble's width (plus the air on both sides) that its English may run past the interior on each side, so a quarter of the width in all (`overflowBy`). Size of a compromise, no pass or fail: ja-fix p23 and p7 (11.9 to
+ * 15.3 px, 'condensed and hyphenated variants were rendered and rejected', 0.3.14 d3719f6) are the tuning pages; `OUTLINE` bounds it first on most bubbles since phase 9. Mutation: -10% changes 17+4/21+8 pages (51 parts), +10% 18+4 (47 parts), off
+ * (a narrow room never widened) 20+8 (104 parts). User -10% (0.113): after 1+0, before 2+0; +10% (0.138): after 0+1, before 1+1 (ja-fix p17 and p24 went the current value's way at both, p8 'From what I see now' the lower value's at -10%, p10 the higher one's at +10%). Tests: "a narrow bubble
+ * overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour" (fails at ±10%).
+ */
+const OVERFLOW_SHARE = 0.125;
+/** How far (px, each side) a narrow bubble's English may run past its interior: up to a quarter of the interior's width
+ * (`width`, plus the `air` kept off the outline on both sides) in all, as far as the outline's outer edge (the air plus `reach`: the
+ * outline's thickness, `OUTLINE` of the page's width), and never into the room (`left`, `right`) a neighbouring unit leaves. */
+export const overflowBy = (width: number, air: number, reach: number, left: number, right: number): number =>
+  Math.max(0, Math.min(OVERFLOW_SHARE * (width + 2 * air), air + reach, left, right));
+
+/**
+ * How far a block may sit off the middle of its usable height, as a share of it, when the room is not shared (a tall narrow bubble: still reads as centred) and the default of `centred`. Size, no pass or fail (0.3.2 9b9e505: '±5% of the usable
+ * height', tuned on ja-b1 p13 and zh-b1 p13: the left block was 51 px above the middle before). Mutation: `ct.reach.single` -10% (0.045) changes 12+6/21+13 pages (26 parts), +10% 12+7 (31 parts), off 17+6 (53 parts). Tests: `centred() maximises
+ * size inside a 5% window, prefers the middle on near ties, and gives up when nothing fits` fails at ±10% (the default); `layOut` always passes its own value, so the call in content.ts is pinned by no test.
+ */
+export const REACH = 0.05;
+/**
+ * `centred`'s own numbers. `steps` candidate positions on each side of the middle (11 in all: steps of `reach` / 5, 1% of the height at 5%): mutation -1 changes 19+7/21+14 pages (60 parts), +1 18+7 (53 parts), off (one step) 19+7 (74 parts); user
+ * -1: after 0+1, before 1+1; +1: after 1+1, before 0+1 (ja-fix p3 'why is the left text not centered vertically': before better). `tie` 0.03 (0.3.2: 'within 3% of the best size'): candidates within it of the largest size count as ties, the one
+ * nearest the middle wins; mutation -10% changes 6+5/21+14 pages (16 parts), +10% 8+1 (11 parts), off (only the very largest) 20+12 (153 parts); test "a tall bubble's block is centred on its midline at the block's rows, near the middle of its height"
+ * fails at -10%. `h0` 0.4: first guess of the block's height (share of the room) before the axis is settled: -10% 1+1/16+3 pages (2 parts), +10% 0+1 (1 part). `passes` 3 ('three passes settle it'): -1 3+3/21+13 pages (7 parts), +1 5+2 (9 parts), off
+ * 21+12 (149 parts). `shrink` 0.8: a failed axis pass retries with a block 20% shorter: -10% 2+1/15+3 pages (3 parts), +10% 0+1 (1 part). No pass or fail exists for any of them; no ja-fix page decides `h0`, `shrink` or `passes` alone (at most 5 pages
+ * of 21 move). No test fails at ±10% / ±1 for steps, h0, passes or shrink.
+ */
+const CENTRED = { steps: 5, tie: 0.03, h0: 0.4, passes: 3, shrink: 0.8 };
 /** Where a tall narrow bubble's block goes. Candidates sit at fixed steps within `reach` of the middle of the usable
  * height (5% of it either way: the block still reads as centred) and, on a measured interior, are centred horizontally
  * on its midline over the rows each one covers (a tail or occluding art skews the centroid axis). Art over a bubble's
  * lower right pinches the rows there, so the size climbs steeply as the block rises: the largest candidate wins, and
  * of those within `tie` of its size the one nearest the middle. `fit` is the largest layout for a region (null: none
  * fits). Candidates whose layout cuts no word (`Layout.cut`) are all that count while there is one. */
-export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.05, tie = 0.03): { region: Region; fit: Layout } | null {
-  const middle = (r.top + r.bottom) / 2, room = r.bottom - r.top, steps = 5;
+export function centred(r: Region, fit: (r: Region) => Layout | null, reach = REACH, tie = CENTRED.tie): { region: Region; fit: Layout } | null {
+  const room = r.bottom - r.top, steps = CENTRED.steps;
+  // the middle of the room's whole height, unless a notched room's body (`spanRegion`) lies further off than a block may sit
+  const middle = r.body !== undefined && Math.abs(r.body - (r.top + r.bottom) / 2) > reach * room ? r.body : (r.top + r.bottom) / 2;
   // 0, -1, +1, -2, +2 ... steps: nearest the middle first
   const tries = Array.from({ length: 2 * steps + 1 }, (_, i) => (((i + 1) >> 1) * (i % 2 ? -1 : 1) * reach) / steps).flatMap((shift) => {
     const cy = middle + shift * room;
     let region: Region = { ...r, cy }, lay = fit(region);
     // the axis follows the block: three passes settle it (its height depends on the axis; a skewed first axis may not fit at all)
-    for (let pass = 0, h = lay?.h ?? room * 0.4; r.mid && r.axis && pass < 3; pass++) {
+    for (let pass = 0, h = lay?.h ?? room * CENTRED.h0; r.mid && r.axis && pass < CENTRED.passes; pass++) {
       const next: Region = { ...r.axis(r.mid(cy - h / 2, cy + h / 2)), cy }, l = fit(next);
-      if (l) { region = next; lay = l; h = l.h; } else h *= 0.8;
+      if (l) { region = next; lay = l; h = l.h; } else h *= CENTRED.shrink;
     }
     return lay ? [{ region, fit: lay }] : [];
   });
@@ -124,16 +213,28 @@ export function centred(r: Region, fit: (r: Region) => Layout | null, reach = 0.
 
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;
 const WEAK = /^(?:a|an|the|of|to|in|on|at|for|with|by|from|my|your|his|her|our|their|is|are|was|i|i'm|it|it's|and|or)$/i;
+/**
+ * Costs of a line break (`breakCost`, Koharu's penalties): after a comma, semicolon, colon or dash `comma` (cheap), before a conjunction `conj`, after an article, preposition or other weak word `weak` (dear), anywhere else `plain` (middling);
+ * after a sentence end 0 is the reference. Weights against the other costs of `breakLines`, no pass or fail: the nearest cases are the lines that change with them. Mutation (phase-4 code): `comma` ±10% 0 of 43 pages (off: 0+2, 2 parts), `conj` ±10% 0 of 31
+ * (off 1+4, 7 parts), `weak` -10% 1+2/21+29 pages (3 parts), +10% 1+3 (4 parts), off 8+10 (35 parts), `plain` -10% 2+3 (5 parts), +10% 0+1 (1 part). No user pair for them, no test fails at ±10%.
+ */
+const BREAK_COST = { comma: 20, conj: 40, weak: 300, plain: 100 };
 /** Koharu's break penalties: free after a sentence, cheap after a comma/dash or before a conjunction, dear after an
  * article or preposition, middling elsewhere. */
 function breakCost(words: string[], i: number): number {
   const w = words[i]!;
   if (/[.!?…]["'”’)»]*$/.test(w)) return 0;
-  if (/[,;:—–]$/.test(w)) return 20;
-  if (i + 1 < words.length && CONJ.test(words[i + 1]!)) return 40;
-  return WEAK.test(w.replace(/[^\p{L}']+$/u, "")) ? 300 : 100;
+  if (/[,;:—–]$/.test(w)) return BREAK_COST.comma;
+  if (i + 1 < words.length && CONJ.test(words[i + 1]!)) return BREAK_COST.conj;
+  return WEAK.test(w.replace(/[^\p{L}']+$/u, "")) ? BREAK_COST.weak : BREAK_COST.plain;
 }
 
+/**
+ * Weight of the squared length-share error when a sentence is cut across lobes or parts (`splitWords`), against `BREAK_COST`: a sentence end beats a conjunction break (0.3.17 47045af: ja-fix p47 22.2 / 18.5 px). One page decides it (tuning); not in
+ * the 50-page replay (the pipeline cuts across lobes, the mutation pass did not replay it). Test: "a sentence that runs over two lobes is cut where a break is cheap, each part about its lobe's share of the letters" pins the cut, not this value:
+ * ±10% fail no test.
+ */
+const SPLIT_LENGTH = 800;
 /** `text` cut into one run of words per weight, each about its share of the letters, at the breaks that cost least (after a
  * sentence or a comma, before a conjunction: `breakCost`). Fewer words than parts: the whole text, one part. */
 export function splitWords(text: string, weights: number[]): string[] {
@@ -147,7 +248,7 @@ export function splitWords(text: string, weights: number[]): string[] {
     let best = 1, cheapest = Infinity, len = -1;
     for (let c = 1; c <= rest.length - later; c++) {
       len += rest[c - 1]!.length + 1;
-      const cost = 800 * ((len - target) / total) ** 2 + (c < rest.length ? breakCost(rest, c - 1) : 0);
+      const cost = SPLIT_LENGTH * ((len - target) / total) ** 2 + (c < rest.length ? breakCost(rest, c - 1) : 0);
       if (cost < cheapest) { cheapest = cost; best = c; }
     }
     parts.push(rest.slice(0, best).join(" "));
@@ -157,6 +258,19 @@ export function splitWords(text: string, weights: number[]): string[] {
   return parts;
 }
 
+/**
+ * The line costs of `breakLines`: `slack` weight of a line's unused width (squared share of its limit: how hard the dynamic programme prefers lines near the room's width), `joined` extra cost of ending a line at a discretionary break or a
+ * heart-run cut ('prefer whole words whenever they fit at the same size'). Weights, no pass or fail. Mutation: `slack` -10% 2+1/21+29 pages (4 parts), +10% 2+3 (6 parts), off 10+19 (59 parts); `joined` -10% 1+0/19+27 pages (1 part), +10% 0 of 46,
+ * off 5+1 (7 parts). No user pair, no test fails at ±10%.
+ */
+const LINE = { slack: 1000, joined: 900 };
+/**
+ * Lone words (`breakLines`): a one-word line under `len` letters ('time', 'to') is an orphan costing `cost`, unless the whole text is that short; a lone longer word on the last line of a text of more than `words` words costs `last`, one in the
+ * middle (the text has more words than lines) `mid`. Weights and counts, no pass or fail. User `len` 5 -> 4 (lm-ts_line_orphan_len-minus): after 0+1, before 0+2; 5 -> 6: after 1+0, before 1+1 (the one 'after better' is ja-fix p68, a balloon `BLOCK_OVER`
+ * decides). Mutation `len`: -1 changes 8+8/21+29 pages (22 parts), +1 3+4 (9 parts); `cost` -10% 2+1 (4 parts), +10% 1+2 (4 parts), off 8+19 (44 parts); `last` -10% 0+1 (1 part), +10% 0, off 0+4 (5 parts); `mid` -10% 3+0 (4 parts), +10% 4+1 (8 parts),
+ * off 12+16 (46 parts); `words` -1 changes 0+1/21+29 pages (1 part), +1 none. No test fails at ±10% / ±1 for any of them.
+ */
+const ORPHAN = { len: 5, words: 2, cost: 400, last: 150, mid: 600 };
 /** Exact DP: break `n` words into exactly `limits.length` lines, line k at most limits[k] wide, minimising squared
  * slack (relative to its limit) plus break penalties and a charge for one-short-word lines. null: doesn't fit. */
 function breakLines(w: number[], sp: number, limits: number[], words: string[], joined: number[], hyphen: number): { ends: number[]; cost: number } | null {
@@ -174,13 +288,13 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
         if (width > lim) continue; // ending a discretionary fragment adds a hyphen; the next fragment can be narrower
         if (prev[i] === INF) continue;
         const slack = (lim - width) / lim;
-        let c = prev[i]! + 1000 * slack * slack + (j < n ? breakCost(words, j - 1) : 0);
-        if (joined[j]) c += 900; // prefer whole words whenever they fit at the same size
-        if (j - i === 1 && joined[i] === 3 && words[i]!.length === 1) continue; // a heart never stands alone
+        let c = prev[i]! + LINE.slack * slack * slack + (j < n ? breakCost(words, j - 1) : 0);
+        if (joined[j]) c += LINE.joined; // prefer whole words whenever they fit at the same size
+        if (j - i === 1 && joined[i] === 3 && words[i]!.length === 1) continue; // a heart never stands alone (not tuned: 3 is the `joined` code of a heart run)
         // a lone short word on a line ("time", "to") reads as an orphan unless the whole text is that short; so does one in the middle
-        if (j - i === 1 && n > 1 && words[i]!.replace(/\W/g, "").length < 5) c += 400;
-        else if (j - i === 1 && n > 2 && k === L - 1) c += 150;
-        if (j - i === 1 && k > 0 && k < L - 1 && n > L) c += 600;
+        if (j - i === 1 && n > 1 && words[i]!.replace(/\W/g, "").length < ORPHAN.len) c += ORPHAN.cost;
+        else if (j - i === 1 && n > ORPHAN.words && k === L - 1) c += ORPHAN.last;
+        if (j - i === 1 && k > 0 && k < L - 1 && n > L) c += ORPHAN.mid;
         if (c < cur[j]!) { cur[j] = c; back[j] = i; }
       }
     }
@@ -194,14 +308,14 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
 }
 
 /** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. Whole words first: a
- * discretionary dash (see `englishBreaks`) or a cut inside a heart run (`heartParts`) is used only where no stack of
- * whole words fits this size (`Layout.cut`). */
+ * discretionary dash (see `englishBreaks`), a cut inside a heart run (`heartParts`) or a run of marks dropped below its word (`markParts`) is used only where
+ * no stack of whole words fits this size (`Layout.cut`, except for hearts). */
 export function layoutAt(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  return stack(text.replace(/\u00ad/g, ""), m, r, size, false) ?? (/\u00ad|[♥♡❤❣♪☆★~～]{2}/u.test(text) ? stack(text, m, r, size, true) : null);
+  return stack(text.replace(/\u00ad/g, ""), m, r, size, false) ?? (SOFT_BREAK.test(text) ? stack(text, m, r, size, true) : null);
 }
 
 const SYMBOLS = "♥♡❤❣♪☆★~～";
-const TRAILING_RUN = new RegExp(`^(.*?)([${SYMBOLS}]{2,})$`, "su");
+const TRAILING_RUN = new RegExp(`^(.*?)([${SYMBOLS}]{2,})$`, "su"); // not tuned: a run is two or more symbols, one heart is no run (mutation -1 / +1: 2 and 6 ja-fix pages)
 /** A word with a trailing run of 2+ hearts or similar symbols, as the word and the run's pieces: the run may break after
  * the word and between hearts, but never so that one heart stands alone (the last two stay together). */
 function heartParts(word: string): string[] {
@@ -210,14 +324,30 @@ function heartParts(word: string): string[] {
   const run = [...m[2]!], last = run.splice(-2).join("");
   return [...(m[1] ? [m[1]] : []), ...run, last];
 }
+/** A run of 2+ marks (….!? and the symbols) with at least one mark among them; a pure run of hearts is `heartParts`' (it may break between the hearts). */
+const MARK_RUN = `(?=[….!?${SYMBOLS}]*[….!?])[….!?${SYMBOLS}]{2,}`;
+/** The texts that have a break only the second pass of `layoutAt` offers: a soft hyphen, a run of 2+ symbols or a run of marks after a letter or digit. */
+const SOFT_BREAK = new RegExp(`\u00ad|[${SYMBOLS}]{2}|[\\p{L}\\p{N}]${MARK_RUN}`, "u"); // not tuned: a run is two or more symbols or marks, one heart is no run
+const MARKS = new RegExp(`^(.*[\\p{L}\\p{N}])(${MARK_RUN})$`, "su"); // not tuned: a run is two or more marks, one mark ("Ngh…") stays with its word
+/** A word closed by a run of 2+ marks ("Gulp…!!", "Really?!", "Fuu…♥"), as the word and the run: the run may drop to the next line (no mark is added: it splits no word), so the word sets as big as it alone allows
+ * where the whole token would have to shrink to the room's width. A break the layout takes only where no whole-word stack reaches `WHOLE_FROM` times the readable minimum, as a hyphen (`largest`). */
+const markParts = (word: string): string[] => { const m = MARKS.exec(word); return m ? [m[1]!, m[2]!] : [word]; };
 
+/**
+ * The block costs of `stack` and the line band it measures. `band`: a line's width limit is the room's width over this share of the line height either side of its centre (0.47, so 94% of the pitch, not the whole of it): -10% changes 17+20/21+29 pages
+ * (144 parts), +10% 17+21 (150 parts): the number that moves most pages. User -10% (0.423): after 0+1, before 1+0, both bad 1; +10% (0.517): after 0+1, either 1, before 0+1 (lm-ts_stack_band; no pair lost on its own; ja-b2 p18 'both bad' at
+ * -10%). `lines`: cost per line, a one-word-per-line stack is not free: -10% 0+1/21+29 pages (1 part), +10% 0, off 2+4 (8 parts). `shape`: weight of ln(block aspect / room aspect)^2, a block shaped like its room beats a wide two-liner: -10% 0+2 (2 parts), +10% 0,
+ * off 0+6 (7 parts). Weights, no pass or fail. Test: "a tall bubble's block is centred on its midline at the block's rows, near the middle of its height" fails at `band` -10%; none at ±10% of `lines` or `shape`.
+ */
+const STACK = { band: 0.47, lines: 100, shape: 300 };
 function stack(text: string, m: Metrics, r: Region, size: number, soft: boolean): Layout | null {
-  const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash, 3: heart run (no mark)
+  const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash, 3: heart run (no mark), 4: run of marks dropped below its word (no mark)
   for (const word of text.trim().split(/\s+/).filter(Boolean)) {
     // Existing compound/name hyphens and dashes are safe breaks, but a stutter's one-letter prefix stays attached.
-    const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").replace(/([—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/);
+    const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").replace(/([—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/); // not tuned: a stutter's one-letter prefix stays attached, a compound has two letters each side (0 pages move at ±1; off 2+5)
     for (let i = 0; i < parts.length; i += 2) {
-      (soft ? heartParts(parts[i]!) : [parts[i]!]).forEach((piece, k) => { words.push(piece); joined.push(k ? 3 : i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); });
+      const hearts = soft ? heartParts(parts[i]!) : [parts[i]!], pieces = hearts.length === 1 && soft ? markParts(parts[i]!) : hearts; // a run of hearts breaks as it always did; only a word without one drops its marks
+      pieces.forEach((piece, k) => { words.push(piece); joined.push(k ? (hearts.length > 1 ? 3 : 4) : i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); });
     }
   }
   if (!words.length) return null;
@@ -229,7 +359,7 @@ function stack(text: string, m: Metrics, r: Region, size: number, soft: boolean)
     if (top < r.top || top + L * line > r.bottom) continue;
     for (let k = 0; k < L; k++) {
       const yc = top + (k + 0.5) * line;
-      limits.push(2 * r.half(yc - line * 0.47, yc + line * 0.47));
+      limits.push(2 * r.half(yc - line * STACK.band, yc + line * STACK.band));
     }
     const res = breakLines(w, sp, limits, words, joined, hyphen);
     if (!res) continue;
@@ -247,35 +377,52 @@ function stack(text: string, m: Metrics, r: Region, size: number, soft: boolean)
     }
     // a line costs a little (a one-word-per-line stack isn't free); a block shaped like the room (a wide oval takes a
     // squat stack, a tall box a tall one) beats a wide two-liner on a big bubble
-    const cost = res.cost + 100 * L + 300 * Math.log(width / (L * line) / roomAspect) ** 2;
-    if (!best || cost < best.cost) best = { size, lines, ws, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1) };
+    const cost = res.cost + STACK.lines * L + STACK.shape * Math.log(width / (L * line) / roomAspect) ** 2;
+    if (!best || cost < best.cost) best = { size, lines, ws, w: width, h: L * line, cost, cut: res.ends.slice(0, -1).some((e) => joined[e] === 1 || joined[e] === 4) };
   }
   return best;
 }
 
-/** Left-aligned message layout (chat panels): every "\n" starts a message, long ones wrap greedily. */
+/** Left-aligned rows (chat panels, lists): every "\n" starts a message or an item, long ones wrap greedily. The block is centred on the region's middle like a stack
+ * (`stack`), and its rows are as wide as the narrowest row of the band of rows it takes (`Layout.edge`: the half-width, where the left edge goes): not the narrowest of the whole
+ * region, which a tip, a tail or a notch of a measured balloon makes 0. The band depends on the wrapping and the wrapping on the width, so the width starts at the middle row's
+ * and narrows to the band's until the two agree; null where the band leaves the region or no row has room. */
 export function layoutChat(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  const limit = 2 * r.half(r.top, r.bottom), lines: string[] = [];
-  let width = 0;
-  for (const para of text.split("\n")) {
-    let cur = "", curW = 0;
-    for (const word of para.split(/\s+/).filter(Boolean)) {
-      const ww = m.measure(word) * size, next = cur ? curW + m.space * size + ww : ww;
-      if (cur && next > limit) { lines.push(cur); width = Math.max(width, curW); cur = word; curW = ww; }
-      else { cur = cur ? `${cur} ${word}` : word; curW = next; }
+  const line = m.lh * size, band = (h: number) => r.half(r.cy - h / 2, r.cy + h / 2 - 1e-6); // a measured interior has no row at its bottom edge itself: step back from it
+  for (let limit = 2 * band(line), pass = 0; limit > 0 && pass < 16; pass++) { // not tuned: a bound on a loop that ends as soon as the room fits its width (the width only narrows)
+    const lines: string[] = [];
+    let width = 0;
+    for (const para of text.split("\n")) {
+      let cur = "", curW = 0;
+      const words = para.split(/\s+/).filter(Boolean);
+      if (words[0] === "•" && words.length > 1) words.splice(0, 2, `• ${words[1]}`); // a list's bullet never stands alone at the end of a row
+      for (const word of words) {
+        const ww = m.measure(word) * size, next = cur ? curW + m.space * size + ww : ww;
+        if (cur && next > limit) { lines.push(cur); width = Math.max(width, curW); cur = word; curW = ww; }
+        else { cur = cur ? `${cur} ${word}` : word; curW = next; }
+      }
+      if (cur) { lines.push(cur); width = Math.max(width, curW); }
     }
-    if (cur) { lines.push(cur); width = Math.max(width, curW); }
+    const h = lines.length * line; // not tuned: halves of the block's height
+    if (!lines.length || width > limit || r.cy - h / 2 < r.top || r.cy + h / 2 > r.bottom) return null;
+    const room = 2 * band(h);
+    if (room >= limit) return { size, lines, w: width, h, cost: 0, edge: limit / 2 };
+    limit = room;
   }
-  const h = lines.length * m.lh * size;
-  return lines.length && h <= r.bottom - r.top && width <= limit ? { size, lines, w: width, h, cost: 0 } : null;
+  return null;
 }
 
+/**
+ * Size resolution (px) of the bisection for the largest size that fits: it stops when the bracket is under this, so a size is up to 0.25 px under the true largest fit (1.5% at 17 px). Resolution, no pass or fail: ±10% change no page of 50 (12 parts
+ * move 0.13 px at most). No test, no user pair.
+ */
+const SEARCH_TOL = 0.25;
 const search = (at: (size: number) => Layout | null, min: number, max: number): Layout | null => {
   const top = at(max);
   if (top) return top;
   let ok = at(min);
   if (!ok) return null;
-  for (let lo = min, hi = max; hi - lo > 0.25; ) {
+  for (let lo = min, hi = max; hi - lo > SEARCH_TOL; ) {
     const mid = (lo + hi) / 2, l = at(mid);
     if (l) { ok = l; lo = mid; } else hi = mid;
   }
@@ -295,6 +442,8 @@ const search = (at: (size: number) => Layout | null, min: number, max: number): 
  * validation page; the user's reason was size, not the hyphen: that unit now gets room, see `NARROW_W`, and stays whole). No feature of the cut layout
  * separates them (hyphens in it, the line of the first hyphen, its gain over the whole layout: ranges overlap, see REPORT.md), so no second rule.
  * Tuned on ja-fix; zh-soshiki p6 and ja-b1 p104 are validation pages.
+ * Mutation (phase-4 code): -10% (1.044) changes 6+2/19+24 pages (10 parts), +10% (1.276) 6+2 (9 parts), no whole-word preference (off) 16+24 (69 parts). User sets w10 (whole words at any size, 9 pairs: after better 1, before 3+2, either 3) and w14
+ * (hyphenate a bit more often, 18 pairs: after 0+1, before 11+3, either 3). Test: "a word is hyphenated where whole words reach under WHOLE_FROM times the readable minimum, and left whole from there" fails at ±10%.
  */
 export const WHOLE_FROM = 1.16;
 
@@ -308,13 +457,25 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
 }
 
 /**
+ * The most a roomy lobe may letter above its tightest sibling when the parts of a balloon share a size (`sharedSizes`): size, no pass or fail (0.3.11 c36564c; the book's peanut lobes fit at 1.2 to 1.4 times each other; the user's o0 / oinf verdicts
+ * chose always-shared). Mutation: -10% (1.08) changes 12+2/21+29 pages (23 parts), +10% (1.32) 8+1 (12 parts), off (unbounded) 8+1 (13 parts). Test: "the lobes of a balloon share a size, but a roomy lobe is not cut below 1.2x the tight one" fails at ±10%.
+ */
+const SHARED_RATIO = 1.2;
+/**
  * One size for the lobes of a balloon so they read as one lettering, given what each lobe takes on its own. The shared size
  * is the smallest one's, but a lobe with room is never cut below `ratio` times it: a tight lobe (a long word, a narrow neck)
  * must not shrink its roomy sibling to a fraction of its own height. 1.2: the lobes of the book's peanut balloons fit at
  * 1.2 to 1.4 times each other, and at 1.2 they still read as one lettering, while the roomy lobe regains most of its size.
  */
-export const sharedSizes = (own: number[], ratio = 1.2): number[] => own.map((s) => Math.min(s, ratio * Math.min(...own)));
+export const sharedSizes = (own: number[], ratio = SHARED_RATIO): number[] => own.map((s) => Math.min(s, ratio * Math.min(...own)));
 
+/**
+ * The two numbers of `fillSize`: `FILL` the share of the largest size that fits that a filling unit takes, `FILL_SMALL` the share of it under which the source lettering keeps its whitespace instead. Their evidence is the doc of `fillSize`; the results:
+ * FILL 0.95: 21+29 of 21+29 pages change at 0.855 (475 parts) and at 0.9975 (454 parts), at 1.0 (448 parts); user (older sets, current vs smaller): fill75 (0.75-ish, 25 pairs): after 1+5, before 1+2, either 16; fill80air (smaller with more air in tall bubbles,
+ * 25 pairs): after 0+1, before 7+2, either 15. FILL_SMALL 0.59: -10% (0.531) changes 0 of 50 pages, +10% (0.649) 1+2 (5 parts), off 2+2 (5 parts); no page within 6% of it. Test: "size rule: fill at 0.95 of the largest fit, unless the source lettering is under 0.59
+ * of it" fails at ±10% of both.
+ */
+const FILL = 0.95, FILL_SMALL = 0.59;
 /**
  * The size rule: a unit fills its bubble, at `fill` of the largest size that fits (`full`), unless the source lettering
  * (`orig`, in the English size it maps to) is clearly small for the bubble, under `small` of `full`: then undefined, and the caller
@@ -328,15 +489,22 @@ export const sharedSizes = (own: number[], ratio = 1.2): number[] => own.map((s)
  * fail (ja-fix p4 "Geez♥ Making such…") and the nearest pass (korean-116 p2 "And all you can…") is 12% wide and holds no unit, so the
  * cut-off sits in its middle, 6% from either side (measured with whole words first, as `layOut` sizes).
  */
-export const fillSize = (full: number, orig: number, fill = 0.95, small = 0.59): number | undefined => (orig >= small * full ? fill * full : undefined);
+export const fillSize = (full: number, orig: number, fill = FILL, small = FILL_SMALL): number | undefined => (orig >= small * full ? fill * full : undefined);
 
+/**
+ * The numbers of `airFor`: `max` most air (px) between lettering and the outline, `min` the least, `narrow` the share of the widest row a short text in a narrow bubble keeps where that is under `min`. Sizes, no pass or fail. `max` 36 decides only above
+ * 360 px on the smaller side (0.1; 600 px at 0.06, 900 px at 0.04): mutation -10% 0+7/21+28 pages (16 parts), +10% 0+5 (8 parts), off 0+5 (8 parts), validation pages only. `min` 6: user -10% (5.4): after 2+0, before 1+0; +10% (6.6): after 1+0, before 2+0
+ * (lm-ts_air_floor: ja-fix p68 and p8 went the lower value's way at -10%, p3 the current one's; p8's note: 'the T of "from what" touches the border'; at +10% p8 went the higher value's way, p3 and p7 the current one's); mutation -10% 6+1/21+28 pages (13 parts), +10% 10+2 (19 parts), off 14+3 (31 parts). `narrow` 0.045 (0.3.12 75eaa5e: 'Catch your breath.'
+ * ja-fix p23, 11.7 to 12.6 px): ±10% and off change no page of the 31 that evaluate it. Test: "a short text in a narrow bubble may sit closer to the outline than the 6 px floor, other text may not" fails at ±10% of all three.
+ */
+const AIR = { max: 36, min: 6, narrow: 0.045 };
 /**
  * Breathing room (px) between lettering and a bubble's outline: `share` of the bubble's smaller side, at least 6 px and at
  * most 36. A short text in a narrow bubble (its few short lines) gets 4.5% of the widest row where that is less than 6 px:
  * a column's whole width is what such a bubble has, and 6 px each side was a fifth of a 60 px one.
  */
 export const airFor = (share: number, smaller: number, widest: number, short = false): number =>
-  Math.min(36, Math.max(short ? Math.min(6, 0.045 * widest) : 6, share * smaller));
+  Math.min(AIR.max, Math.max(short ? Math.min(AIR.min, AIR.narrow * widest) : AIR.min, share * smaller));
 
 /**
  * The size of the source's glyphs (px) from the OCR text box and its lines (one per column when the lettering is vertical):
@@ -350,13 +518,20 @@ export function letteringEm(box: { x1: number; y1: number; x2: number; y2: numbe
   return h > w ? Math.min(w / n, h / along) : Math.min(h / n, w / along);
 }
 
+/**
+ * `settle`'s numbers: `cost` the price of a smaller size per 100% of size given up (9000: a 6% step costs 540 against the stack cost), `steps` the sizes tried near the asked one (6%, 12%, 18% smaller). Why: without it the Spanish and Korean pages (37 units) get
+ * taller, narrower stacks that touch the outline of a wide oval. Weights and steps, no pass or fail; every change is on validation pages (ja-fix has no unit it moves: 0 of the 15 ja-fix pages that evaluate it), so none may move on them. Mutation: `cost`
+ * -10% changes 0+5/15+23 pages (7 parts), +10% 0+3 (3 parts), off 0+14 (37 parts), 0 (none charged) 4+18 (110 parts); step 0.94: -10% 0+12 (29 parts), +5% 0+11 (35 parts); 0.88: -10% 0+7 (8 parts), +10% 0+13 (30 parts); 0.82: -10% 0+2 (2 parts), +10% 0+7
+ * (9 parts). User, step 0.94 -10% (0.846): before 0+3 (all three); +5% (0.987): before 0+3: the current value won all 6 pairs. Step 0.88 -10% (0.792): after 0+1, before 0+2; +10% (0.968): after 0+1, before 0+2. No test fails at ±10%.
+ */
+const SETTLE = { cost: 9000, steps: [1, 0.94, 0.88, 0.82] as const };
 /** The layout near `size`: a slightly smaller size can break into much better lines (a one-word middle line at the
  * larger one), so every step down is charged (9000 per 100% of size) and the cheapest total wins. Without it the Spanish and
  * Korean pages (37 units) get taller, narrower stacks that touch the outline of a wide oval (crops in REPORT.md). */
 export function settle(at: (size: number) => Layout | null, size: number): Layout | null {
-  const stepCost = 9000;
+  const stepCost = SETTLE.cost;
   let best: Layout | null = null, score = Infinity;
-  for (const r of [1, 0.94, 0.88, 0.82]) {
+  for (const r of SETTLE.steps) {
     const l = at(size * r);
     if (l && l.cost + stepCost * (1 - r) < score) { best = l; score = l.cost + stepCost * (1 - r); }
   }

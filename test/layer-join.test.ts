@@ -84,6 +84,33 @@ test("two utterances of one balloon are one block in its room, shown with the ba
   expect(patches(layer)).toEqual([...OTHERS, BALLOON]);
 });
 
+// A list (`Unit.chat`: rows, left-aligned) in a balloon with a narrow tip and tail: its rows are lettered in the width the band of rows they take has, not the narrowest row of the whole balloon
+// (zero there, so no row layout fitted at any size and `plan` read the size of nothing: the whole page's overlay failed).
+test("a list in a balloon with a narrow tip and tail is lettered one item per row", async () => {
+  const widths = [...Array(8).fill(6), ...Array(40).fill(260), ...Array(8).fill(6)] as number[];
+  const interior: Unit["interior"] = { y0: 900, step: 4, spans: widths.map((w): [number, number] => [340 - w / 2, 340 + w / 2]) };
+  const items = ["• Pads ×4", "• Clip (small)", "• Electrode"];
+  const list = { ...unit(340, 996, items.join("\n"), interior), chat: true };
+  const layer = hook.newLayer(img, [list]);
+  await hook.show(layer, ok(0));
+  const blocks = layer.querySelectorAll(".tl-text");
+  expect(blocks).toHaveLength(1);
+  const rows = blocks[0]!.textContent.split("\n"); // an item wraps only inside itself
+  expect(rows.filter((r) => r.startsWith("•"))).toHaveLength(items.length);
+  expect(rows.filter((r) => r.includes("•", 1))).toHaveLength(0);
+  expect(rows.join(" ")).toBe(items.join(" "));
+  expect(blocks[0]!.className).toContain("tl-chat");
+});
+
+// A list in a balloon as thin everywhere as its tips still gets lettering (a size of nothing is never read), and the page's other units stay.
+test("a list in a very thin balloon does not fail the page", async () => {
+  const interior: Unit["interior"] = { y0: 900, step: 4, spans: Array.from({ length: 48 }, (): [number, number] => [339, 341]) };
+  const list = { ...unit(340, 996, "• Pads ×4\n• Clip", interior), chat: true };
+  const layer = hook.newLayer(img, [list, unit(200, 200, "Hello there friend")]);
+  await hook.show(layer, ok(0, 1));
+  expect(texts(layer)).toContain("Hello there friend");
+});
+
 test("a balloon without a usable erase keeps its original: no patch, no lettering, also after lettering the page afresh", async () => {
   for (const step of [[[BALLOON, undefined]], [[BALLOON, "bad:3"]]] as [number, string | undefined][][]) {
     const layer = hook.newLayer(img, page());
@@ -124,7 +151,7 @@ test("a font change letters the page afresh with each erase and the block once",
 // Two utterances without lobes: one part each in the room its source had, unless the parts cannot clear each other at the readable minimum.
 const box = (x1: number, y1: number, x2: number, y2: number) => ({ x1, y1, x2, y2 });
 const strip = (x1: number, x2: number, y1: number, y2: number): Unit["interior"] => ({ y0: y1, step: 4, spans: Array.from({ length: (y2 - y1) / 4 }, (): [number, number] => [x1, x2]) });
-const A = "Why would you ever say a thing like that to me", B = "I really thought that you were on my side again";
+const A = "Why would you ever say a thing like that to me after all the years we spent together", B = "I really thought that you were on my side again and that nothing would ever change that";
 const half = (r: NonNullable<Unit["interior"]>, from: number, to: number) => ({ ...r, spans: r.spans.map(([l, x], i): [number, number] => { const y = r.y0 + i * r.step; return y >= from && y < to ? [l, x] : [0, 0]; }) });
 const columns = (x2: number, boxes = [box((100 + x2) / 2 + 30, 300, x2 - 40, 700), box(110, 300, (100 + x2) / 2 - 30, 700)]): Unit => ({ ...unit(250, 500, `${A} ${B}`, strip(100, x2, 200, 800)), text: box(150, 300, x2 - 50, 700), rooms: [{ en: A, src: "あ", box: boxes[0]!, room: strip((100 + x2) / 2, x2, 200, 800)! }, { en: B, src: "あ", box: boxes[1]!, room: strip(100, (100 + x2) / 2, 200, 800)! }] });
 /** The lettering of each text element: size, its horizontal extent (the canvas of this test gives every glyph half an em) and the row it stands on. */
@@ -155,7 +182,7 @@ test("the parts of a balloon stand in their own rooms: one room high on the righ
 });
 
 test("a balloon is one block only where its parts cannot both reach the readable minimum", async () => {
-  const roomy = hook.newLayer(img, [columns(340)]);
+  const roomy = hook.newLayer(img, [columns(400)]);
   await hook.show(roomy, ok(0));
   expect(extents(roomy)).toHaveLength(2);
   expect(Math.min(...extents(roomy).map((e) => e.size))).toBeGreaterThanOrEqual(Math.max(6, W * 0.011) - 0.01);
@@ -164,14 +191,24 @@ test("a balloon is one block only where its parts cannot both reach the readable
   expect(texts(narrow)).toHaveLength(1);
 });
 
+test("a balloon whose parts would letter far smaller than one block is one block", async () => {
+  // the right utterance has a column 50 wide for a long text, so both parts are held to its size; the balloon as a whole is 300 wide
+  const u = columns(400);
+  u.rooms![0]!.room = strip(350, 400, 200, 800)!;
+  u.rooms![1]!.room = strip(100, 350, 200, 800)!;
+  const layer = hook.newLayer(img, [u]);
+  await hook.show(layer, ok(0));
+  expect(texts(layer)).toHaveLength(1);
+});
+
 // The same two utterances ("No!" and a long one) in an open oval, side by side, and in two lobes joined by a neck: each in the room of its own half.
 const sphere = (cy: number, r: number) => (y: number) => Math.sqrt(Math.max(0, r * r - (y - cy) ** 2));
 const lobes = (half: (y: number) => number, neck?: [number, number]): NonNullable<Unit["interior"]> => ({ y0: 300, step: 4, spans: Array.from({ length: 125 }, (_, i): [number, number] => { const y = 300 + (i + 0.5) * 4, h = half(y); return neck && y > neck[0] && y < neck[1] ? [280, 320] : h > 0 ? [Math.round(300 - h), Math.round(300 + h)] : [0, 0]; }) });
-const pair = (interior: NonNullable<Unit["interior"]>, first: Unit["box"], second: Unit["box"], cut: number): Unit => ({ ...unit(300, 550, `No! ${LONG}`, interior), text: box(250, 350, 350, 750), rooms: [{ en: "No!", src: "あ", box: first, room: half(interior, 0, cut) }, { en: LONG, src: "あ", box: second, room: half(interior, cut, 9999) }] });
+const pair = (interior: NonNullable<Unit["interior"]>, first: Unit["box"], second: Unit["box"], cut: number, said = "No!"): Unit => ({ ...unit(300, 550, `${said} ${LONG}`, interior), text: box(250, 350, 350, 750), rooms: [{ en: said, src: "あ", box: first, room: half(interior, 0, cut) }, { en: LONG, src: "あ", box: second, room: half(interior, cut, 9999) }] });
 const ratio = (layer: El) => { const s = extents(layer).map((e) => e.size); return Math.max(...s) / Math.min(...s); };
 
 test("the parts of a balloon share a size, also those of two lobes joined by a neck", async () => {
-  const open = hook.newLayer(img, [pair(lobes(sphere(550, 200)), box(220, 400, 380, 480), box(220, 620, 380, 700), 550)]);
+  const open = hook.newLayer(img, [pair(lobes(sphere(550, 200)), box(220, 400, 380, 480), box(220, 620, 380, 700), 550, "No way, you can not mean that")]);
   await hook.show(open, ok(0));
   expect(extents(open)).toHaveLength(2);
   expect(ratio(open)).toBeLessThanOrEqual(1.2 + 0.01);
@@ -183,7 +220,7 @@ test("the parts of a balloon share a size, also those of two lobes joined by a n
 
 test("each utterance is lettered in the room it measured on its own, not in a cut of the balloon between the box centres", async () => {
   // boxes centred at x 160 and 370: the bisector is at 265, but the left utterance's own room reaches 340
-  const u: Unit = { ...unit(250, 500, `${A} ${B}`, strip(100, 400, 200, 800)), text: box(120, 300, 380, 700), rooms: [{ en: B, src: "あ", box: box(120, 300, 200, 700), room: strip(100, 340, 200, 800)! }, { en: A, src: "あ", box: box(340, 300, 400, 700), room: strip(340, 400, 200, 800)! }] };
+  const u: Unit = { ...unit(250, 500, `${A} ${B}`, strip(100, 400, 200, 800)), text: box(120, 300, 380, 700), rooms: [{ en: B, src: "あ", box: box(120, 300, 200, 700), room: strip(100, 340, 200, 800)! }, { en: "Wait", src: "あ", box: box(340, 300, 400, 700), room: strip(340, 400, 200, 800)! }] };
   const layer = hook.newLayer(img, [u]);
   await hook.show(layer, ok(0));
   expect(extents(layer)).toHaveLength(2);
@@ -196,7 +233,7 @@ test("parts that must shrink to clear each other stop on the readable minimum in
   const u: Unit = { ...unit(200, 400, "Hello there my friend how are you today Not much and you my dear old friend today", room), text: box(120, 364, 280, 436), rooms: [{ en: "Hello there my friend how are you today", src: "あ", box: box(120, 364, 280, 400), room: half(room, 0, 420) }, { en: "Not much and you my dear old friend today", src: "あ", box: box(120, 400, 280, 436), room: half(room, 380, 9999) }] };
   const layer = hook.newLayer(img, [u]);
   await hook.show(layer, ok(0));
-  expect(extents(layer)).toHaveLength(2);
+  // the balloon is a block where that letters 1.23 times bigger than the smallest part (this one does); either way nothing falls under the minimum
   expect(Math.min(...extents(layer).map((e) => e.size))).toBeGreaterThanOrEqual(Math.max(6, W * 0.011) - 0.01);
 });
 
@@ -245,12 +282,12 @@ test("a word is cut only where whole words reach under 1.16 times the readable m
   const narrow = hook.newLayer(img, [meal(124)]);
   await hook.show(narrow, ok(0));
   expect(sizeOf(narrow)[0]!.text).toContain("Pre-");
-  // "Masturbation now": whole words fit a room 56 wide at 10.5 px (1.19 times the minimum), 50 wide at 9.3 (1.06), where the cut reaches 27 px
+  // "Masturbation now": whole words fit a room 62 wide (plus the overflow past its outline) at about 1.19 times the minimum, 54 wide at about 1.06, where the cut reaches 27 px
   const masturbation = (x2: number) => ({ ...unit(135, 320, "Masturbation now", bar(100, x2, 200, 520)), text: { x1: 120, y1: 280, x2: 150, y2: 360 } }) as Unit;
-  const whole = hook.newLayer(img, [masturbation(156)]);
+  const whole = hook.newLayer(img, [masturbation(162)]);
   await hook.show(whole, ok(0));
   expect(sizeOf(whole)[0]!.text).toBe("Masturbation|now");
-  const cut = hook.newLayer(img, [masturbation(150)]);
+  const cut = hook.newLayer(img, [masturbation(154)]);
   await hook.show(cut, ok(0));
   expect(sizeOf(cut)[0]!.text).toContain("-");
   expect(sizeOf(cut)[0]!.size).toBeGreaterThan(20);
@@ -289,6 +326,30 @@ test("parts clear each other by 0.3 em beyond their outlines, not just their gly
   else expect(e).toHaveLength(1); // or one block
 });
 
+test("a glow is drawn as a grown copy of the lettering under the blur, and a glow has no surface ring over it", async () => {
+  const shadows = async (extra: Partial<Unit>) => {
+    const layer = hook.newLayer(img, [{ ...unit(200, 200, "Hello there friend"), ...extra }]);
+    await hook.show(layer, ok(0));
+    return String(layer.querySelector(".tl-text")!.style["text-shadow"]).split(/,(?![^(]*\))/).map((s) => s.trim());
+  };
+  const glow = { color: [252, 183, 131] as [number, number, number], radius: 15, strength: 0.8 };
+  const lit = await shadows({ stroke: true, style: { fill: [255, 250, 234], glow } });
+  // 12 copies shifted outward, half the strength each, and the plain blur at the full strength; nothing else (no ring in the surface colour)
+  expect(lit).toHaveLength(13);
+  expect(lit.slice(0, 12).every((s) => !s.startsWith("0.0000em 0.0000em") && s.endsWith("rgba(252,183,131,0.4)"))).toBe(true);
+  expect(lit[12]).toContain("rgba(252,183,131,0.8)");
+  // a unit with no glow and a rebuilt surface keeps its ring
+  expect((await shadows({ stroke: true })).length).toBeGreaterThan(13);
+});
+
+test("free lettering with a glow is centred on the rows of its face, not on the erased box that holds the glow", async () => {
+  // the box (and area) is 100 px tall round y 500, the face only its upper 30 px (a glow reaching far below the glyphs)
+  const glowing = (ink?: Unit["box"]) => ({ ...unit(300, 500, "Hello"), glyphH: 30, area: { x1: 200, y1: 450, x2: 400, y2: 550 }, ...(ink && { style: { fill: [255, 250, 234] as [number, number, number], glow: { color: [252, 183, 131] as [number, number, number], radius: 10, strength: 0.8 }, ink } }) });
+  const mid = async (u: Unit) => { const layer = hook.newLayer(img, [u]); await hook.show(layer, ok(0)); const [e] = extents(layer); return (e!.y1 + e!.y2) / 2; };
+  expect(Math.abs((await mid(glowing())) - 500)).toBeLessThan(3);
+  expect(Math.abs((await mid(glowing({ x1: 250, y1: 455, x2: 350, y2: 485 }))) - 470)).toBeLessThan(3);
+});
+
 test("a word is cut when no whole-word layout reaches the readable minimum, and the larger layout wins even below it", async () => {
   // a room 14 wide: the hyphenated word fits at 7.5 px (under the 8.8 minimum), whole 'Masturbation' only at 2 px
   const u = { ...unit(135, 320, "Masturbation", bar(100, 114, 200, 520)), text: { x1: 120, y1: 280, x2: 150, y2: 360 } } as Unit;
@@ -307,10 +368,40 @@ test("an overprint that clears at exactly the readable minimum is resolved there
 });
 
 test("a unit whose whole words fit at the readable minimum is not filled below it", async () => {
-  // 'Katsuragi' is a name (no break): whole words fit a room 36 wide at 8.84 px (minimum 8.8), and 95% of that would be 8.4
-  const u = { ...unit(135, 320, "Stop Katsuragi", bar(100, 136, 200, 520)), text: { x1: 120, y1: 280, x2: 150, y2: 360 } } as Unit;
+  // 'Katsuragi' is a name (no break): whole words fit a room 39 wide (plus the overflow past its outline) at about the minimum (8.8 px), and 95% of that would be under it
+  const u = { ...unit(135, 320, "Stop Katsuragi", bar(100, 139, 200, 520)), text: { x1: 120, y1: 280, x2: 150, y2: 360 } } as Unit;
   const layer = hook.newLayer(img, [u]);
   await hook.show(layer, ok(0));
   expect(sizeOf(layer)[0]!.text).toBe("Stop|Katsuragi");
   expect(sizeOf(layer)[0]!.size).toBeGreaterThanOrEqual(Math.max(6, W * 0.011) - 0.01);
+});
+
+// A unit lettered much larger than the page's usual (a title in 400 px type among 30 px dialogue) is sized from its own glyphs: its size ceiling grows with them,
+// up to 1.5 times the page's (W * 0.08), instead of holding a title that spans the page to the size of a quiet bubble.
+test("lettering far larger than the page's usual may pass the page's size ceiling, but not 1.5 times it", async () => {
+  const title = (glyphH: number): Unit => ({ ...unit(400, 600, "Night Shift Security guard"), kind: "sign", glyphH, src: "야간경비원", interior: undefined, contained: true, box: { x1: 50, y1: 300, x2: 750, y2: 900 }, area: { x1: 50, y1: 300, x2: 750, y2: 900 }, text: { x1: 100, y1: 350, x2: 700, y2: 850 } });
+  const sizeAt = async (glyphH: number) => {
+    const layer = hook.newLayer(img, [unit(200, 100, "Hello there friend"), unit(600, 100, "Come over here now"), title(glyphH)]);
+    await hook.show(layer, ok(0, 1, 2));
+    return Number(layer.querySelectorAll(".tl-text")[2]!.style["--s"]);
+  };
+  expect(await sizeAt(30)).toBeLessThanOrEqual(W * 0.08); // as big as the quiet bubbles: the page ceiling holds
+  const loud = await sizeAt(300);
+  expect(loud).toBeGreaterThan(W * 0.08); // 64 px ceiling
+  expect(loud).toBeLessThanOrEqual(W * 0.08 * 1.5);
+});
+
+// A loud unit's ceiling grows from the page's size ceiling (W * 0.08), not from its own glyphs, so a unit only 2 times the page's usual could reach 3 times its own
+// size. English is held to the source's lettering: caps as tall as the source's (the Wild Words capital is 0.79 em). Japanese and Chinese lettering (book pages) keeps the old ceiling.
+test("a loud Latin-source unit is lettered no larger than its source, a Japanese one keeps the page ceiling's growth", async () => {
+  const title = (src: string): Unit => ({ ...unit(400, 600, "Night Shift Security guard"), kind: "sign", glyphH: 60, src, interior: undefined, contained: true, box: { x1: 50, y1: 300, x2: 750, y2: 900 }, area: { x1: 50, y1: 300, x2: 750, y2: 900 }, text: { x1: 100, y1: 350, x2: 700, y2: 850 } });
+  const sizeOf2 = async (src: string) => {
+    const layer = hook.newLayer(img, [unit(200, 100, "Hello there friend"), unit(600, 100, "Come over here now"), title(src)]);
+    await hook.show(layer, ok(0, 1, 2));
+    return Number(layer.querySelectorAll(".tl-text")[2]!.style["--s"]);
+  };
+  expect(await sizeOf2("GUARDIA DE SEGURIDAD")).toBeLessThanOrEqual(60 * 1.27); // the source's caps: 76 px
+  expect(await sizeOf2("警備員")).toBeGreaterThan(60 * 1.27 * 1.05);
+  expect(await sizeOf2("警備員A")).toBeGreaterThan(60 * 1.27 * 1.05); // a Latin letter in a Japanese line (an acronym, a name, 'w') does not make it a Latin source
+  expect(await sizeOf2("マジかよw")).toBeGreaterThan(60 * 1.27 * 1.05);
 });

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { gutterRows, planCuts, quietRow } from "../src/strip";
+import { luma } from "../src/pixels";
 
 // One behaviour test per rule of strip.ts. Each builds the smallest strip where the rule decides the result; deleting or
 // neutralising the rule makes its test fail (checked by mutating the constant in a copy, see REPORT.md).
@@ -65,4 +66,11 @@ test("chunks: the gutter nearest the target within the slack wins, one outside i
   expect(planCuts([], 3101)).toHaveLength(3);
   const cuts = planCuts([], 20000);
   for (let i = 1; i < cuts.length; i++) expect(cuts[i]! - cuts[i - 1]!).toBeLessThanOrEqual(3100);
+});
+
+test("one luma: the integer (77r + 150g + 29b) >> 8 that strip.ts cuts by, shared with pixels.ts", () => {
+  expect(luma(0, 0, 45)).toBe(5); // the float 0.3/0.59/0.11 form gives 4.95
+  expect(luma(0, 0, 80)).toBe(9);
+  expect(luma(255, 255, 255)).toBe(255);
+  expect(luma(0, 0, 0)).toBe(0);
 });

@@ -89,7 +89,7 @@ export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) =
   }));
 }
 
-/** Weakest-token probability a manga-ocr reading of a `garbled` (scribble) or `faint` crop must reach to replace PP-OCR's result.
+/** Weakest-token probability a manga-ocr reading of a `garbled` (scribble), `faint` or `rows` (a tall crop's rows reading, ocr.ts `flagged`) crop must reach to replace PP-OCR's result.
  * The value is the bake-off's earlier "Best" floor (hybrid B on 57 hand-read bubbles), not tuned for scribble. Tuning: ja-fix p69 top,
  * whose drawn strokes manga-ocr read as それでも below it; with it, ja-fix p22/p23/p24/p68's drawn effects (read いや、オレは、今日は、
  * それで…) also stay as drawn (regression suite: the floor refused 6 re-reads there and accepted none). Not deletable by skipping the re-read of
@@ -97,7 +97,11 @@ export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) =
  * five of those it reads at 0.43-0.67, real lines PP-OCR read as junk (誰だテメー "襲文", やめっ!! "とン", あ…!!やめっ!! "-|V", んぁッ "1") and one art strip.
  * No gap: the nearest accepted is 0.432 (んぁッ), the nearest refused 0.336 (ちゃんと), then えくっ!!! 0.31, やっぱり 0.26, ゴホソ 0.23; 2 of the 32 within ±10% of 0.4.
  * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/SURE_P/): ja-fix pass 36% over the cut (オオマ 0.545, an art strip) / fail 16% under (ちゃんと 0.336), validation
- * pass 7.9% (んぁッ 0.432, ja-b1 p115) / fail 22% (0.312, ja-b1 p97); on the 32 crops 5 pass (1 ja-fix, 4 validation) and 27 fail (11 ja-fix, 16 validation). */
+ * pass 7.9% (んぁッ 0.432, ja-b1 p115) / fail 22% (0.312, ja-b1 p97); on the 32 crops 5 pass (1 ja-fix, 4 validation) and 27 fail (11 ja-fix, 16 validation).
+ * `rows` (512-page sweep, 59 re-reads of the rows readings of tall crops, 26 ja-fix and 33 validation): 27 pass (16 ja-fix, 11 validation) at 0.449 to 1.0, and every one is the real text or better than PP-OCR's
+ * (ja-fix: p10 頭の中それだけにするの…, p5 私しか見えない時に, p69 行け行け!! for "行行|けけ|行行|けけ|1"; ja-b1 'P' → あ!!, 2 → マジで!?); 32 fail, among them junk (0.04-0.30) and PP-OCR's right sign (ja-fix p90 DOJIN R18, manga 0.094).
+ * Nearest pass 0.449 (+12%, ja-fix p16 "...", an ellipsis), nearest fail 0.398 (-0.5%, ja-fix p16 "っ...", ja-b1 p96 "んむ!?"), then 0.397 (あぁ、) and 0.357 (ぐっ......!!): THIN on the fail side, where three
+ * readings within 1% look real. Not moved: no evidence on the scribble side to go lower (ja-fix p22's balloon of strokes reads いいよ at 0.074, p62 0.081), and the cut stays one number for every flag. */
 export const SURE_P = 0.4;
 /** A `short` crop (PP-OCR read fewer than GARBLED_LETTERS letters, which is no evidence of scribble by itself, see ocr.ts) is scribble when
  * manga-ocr's weakest token reads under this probability: neither reader finds text. A plain weak crop used to take any reading, so a fluent
@@ -113,10 +117,10 @@ export const SURE_P = 0.4;
  * (ja-b1 p87 0.085): THIN on the pass side, a validation page, so the evidence to move it is missing and nothing was tuned on it; -10% / +10% change 0 / 1 texts
  * sent (the +10% one is p97), off: the 7 texts above are sent. */
 export const MANGA_DOUBT = 0.1;
-/** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, vertical, a glyph under 0.4) with `read`. Horizontal crops,
- * other languages and a failed read keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
- * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes any reading, but a garbled or faint one needs
- * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it. A `short` crop
+/** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, a vertical glyph under 0.4, or any rows reading of a crop at least as tall as wide, see `flagged` in ocr.ts) with `read`. Wide
+ * crops, other languages and a failed read keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
+ * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes any reading, but a garbled, faint or `rows` one needs
+ * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it, and a rows reading is often right (a horizontal sign in a tall crop). A `short` crop
  * whose manga-ocr reading is under MANGA_DOUBT is `garbled`: it took a plain weak crop's any reading, and a fluent phrase for
  * strokes ("じゃ、" for ja-fix p22's balloon) went to the translator as dialogue. */
 export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<Reading | undefined>): Env["ocr"] {
@@ -126,8 +130,8 @@ export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     const r = await ocr(img, lang);
     if (!r.weak) return r;
     const m = await read(copy);
-    const { weak: _, short, garbled, faint, ...rest } = r;
-    if (m && m.minP >= (garbled || faint ? SURE_P : short ? MANGA_DOUBT : 0)) return { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${m.text}` : m.text };
+    const { weak: _, short, garbled, faint, rows, ...rest } = r;
+    if (m && m.minP >= (garbled || faint || rows ? SURE_P : short ? MANGA_DOUBT : 0)) return { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${m.text}` : m.text };
     return { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
   };
 }

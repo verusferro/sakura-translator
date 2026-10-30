@@ -58,3 +58,21 @@ test.skipIf(!have)("a three-letter word set sideways in a column two glyphs long
   const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
   expect((await ocr(img, "japanese")).text).toBe("FTE");
 }, 60_000);
+
+// A horizontal line of block letters is read by the rows path. On a crop as tall as wide that reading is `weak` and `rows` (manga-ocr re-reads it, and replaces it only when sure:
+// tight columns the detector joined into rows read as the right glyphs in the wrong order, at any confidence); on a wide crop (a caption line) it is left as read.
+const strip = (word: string, W: number, H: number) => {
+  const ink = new Uint8Array(W * H), y0 = (H - S) >> 1;
+  for (const [k, c] of [...word].entries()) upright[c]!(20 + k * PITCH, y0, (x, y, w, h) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) ink[j * W + i] = 1; });
+  const img = { d: new Uint8ClampedArray(W * H * 4), w: W, h: H };
+  for (let p = 0; p < W * H; p++) img.d.set(ink[p] ? [10, 10, 10, 255] : [255, 255, 255, 255], p * 4);
+  return img;
+};
+test.skipIf(!have)("a rows-path Japanese reading of a crop at least as tall as wide is weak and rows; of a wide crop it is neither", async () => {
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  const tall = await ocr(strip("HELLHE", 6 * PITCH + 40, 6 * PITCH + 40), "japanese"), wide = await ocr(strip("HELLHE", 6 * PITCH + 40, S + 40), "japanese");
+  expect(tall.text).not.toBe("");
+  expect(wide.text).not.toBe("");
+  expect([tall.weak, tall.rows]).toEqual([true, true]);
+  expect([wide.weak, wide.rows]).toEqual([undefined, undefined]);
+}, 60_000);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
+import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -54,6 +54,43 @@ test("chat messages stay on their own lines", () => {
   expect(lay.lines.length).toBeGreaterThan(2);
 });
 
+test("a list keeps one item per row and wraps only inside an item", () => {
+  const items = ["·Electrode pads ×4", "·Local electrode clip (lead wire, small)", "·Urethral middle electrode", "·Electrode clips ×2"];
+  const lay = layoutChat(items.join("\n"), m, rectRegion(0, 0, 240, 300), 20)!;
+  expect(lay.lines.filter((l) => l.startsWith("·"))).toHaveLength(items.length); // a bullet at every item's first row, none mid-row
+  expect(lay.lines.filter((l) => l.includes("·", 1))).toHaveLength(0);
+  expect(lay.lines.length).toBeGreaterThan(items.length); // the long item is the only one wrapped
+  expect(lay.lines[0]).toBe(items[0]!);
+});
+
+test("a list's bullet stays with its item's first word: no row ends on the bullet", () => {
+  for (let size = 10; size <= 40; size += 2) {
+    const lay = layoutChat("• Electrode pads ×4 and the rest of the long item\n• Clip", m, rectRegion(0, 0, 150, 400), size);
+    if (lay) for (const l of lay.lines) expect(l).not.toBe("•");
+  }
+  expect(layoutChat("• Pads ×4", m, rectRegion(0, 0, 150, 400), 20)!.lines).toEqual(["• Pads ×4"]);
+});
+
+test("rows are laid out in a measured interior too, left-aligned at its edge", () => {
+  const room = spanRegion(0, 10, Array.from({ length: 30 }, () => [0, 200] as [number, number]), 100, 150, 0); // a white box 200 wide, 300 tall
+  const lay = layoutChat("·Electrode pads ×4\n·Electrode clips ×2", m, room, 20)!;
+  expect(lay.lines).toEqual(["·Electrode pads ×4", "·Electrode clips ×2"]);
+  expect(lay.edge).toBe(100); // a measured interior has no row at its bottom edge itself: the rows still see the whole width
+});
+
+test("rows take the width of the band of rows they stand in, not of the narrowest row of the region (a tip, a tail)", () => {
+  // 8 rows 6 wide, 40 rows 260 wide, 8 rows 6 wide: the whole region's narrowest row is 6
+  const widths = [...Array(8).fill(6), ...Array(40).fill(260), ...Array(8).fill(6)] as number[];
+  const room = spanRegion(0, 4, widths.map((w): [number, number] => [150 - w / 2, 150 + w / 2]), 150, 112, 0);
+  const lay = layoutChat("·Pads ×4\n·Clip (small)\n·Electrode", m, room, 20)!;
+  expect(lay.lines).toEqual(["·Pads ×4", "·Clip (small)", "·Electrode"]);
+  expect(lay.edge).toBe(130); // the band is 3 rows of 22 px in the middle: as wide as the 260 px rows
+  expect(layoutChat("·Pads ×4\n·Clip (small)\n·Electrode", m, room, 400)).toBeNull(); // too tall for the room: null, never a size of nothing
+  const thin = spanRegion(0, 4, widths.map((): [number, number] => [149, 151]), 150, 112, 0);
+  expect(layoutChat("·Pads", m, thin, 20)).toBeNull(); // a word wider than the room
+});
+
+
 test("a tall bubble's block is centred on its midline at the block's rows, near the middle of its height", () => {
   // 100 px wide rows from y 0 to 300, leaning right at the top (x 60..160) and left at the bottom (x 0..100). A tail has
   // pulled the starting axis to x 50, 30 px off the midline (80) at the middle.
@@ -69,6 +106,24 @@ test("a tall bubble's block is centred on its midline at the block's rows, near 
   // every line stays inside the interior at its own rows
   const top = c.region.cy - c.fit.h / 2, line = c.fit.h / c.fit.lines.length;
   c.fit.lines.forEach((l, k) => expect(width(l, c.fit.size) / 2).toBeLessThanOrEqual(c.region.half(top + k * line, top + (k + 1) * line)));
+});
+
+test("centred() centres a block in the body of a room with a roof step and a leg step, but an egg-shaped room at the middle of its height", () => {
+  const text = "Please stop pushing me around like this every single day", fit = (reg: Region) => largest((s) => layoutAt(text, m, reg, s), 6, 60);
+  // y 0-32 the peak of the roof (40 px wide), y 32-224 the body (260 wide), y 224-400 a leg under a notch (100 wide): the middle of the outline is 200, the body's 128
+  const notched: [number, number][] = Array.from({ length: 100 }, (_, i) => (i < 8 ? [110, 150] : i < 56 ? [0, 260] : [0, 100]));
+  const c = centred(spanRegion(0, 4, notched, 130, 200, 10), fit)!;
+  expect(c.region.cy).toBeGreaterThan(128 - 0.05 * 400);
+  expect(c.region.cy).toBeLessThan(128 + 0.05 * 400);
+  // an egg (the width grows by 6 px a row to the 5th of the room, then shrinks gradually): its widest rows are off the middle, but nothing steps: the middle of its height
+  const egg: [number, number][] = Array.from({ length: 100 }, (_, i) => { const half = Math.max(2, i < 30 ? 20 + 3 * i : 110 - 1.1 * (i - 30)); return [130 - half, 130 + half]; });
+  expect(Math.abs(centred(spanRegion(0, 4, egg, 130, 200, 10), fit)!.region.cy - 200)).toBeLessThanOrEqual(0.05 * 400);
+  // a lone wide row (a spike of the flood) between two steps is no body
+  const spike: [number, number][] = Array.from({ length: 100 }, (_, i) => (i === 70 ? [0, 260] : [90, 170]));
+  expect(Math.abs(centred(spanRegion(0, 4, spike, 130, 200, 10), fit)!.region.cy - 200)).toBeLessThanOrEqual(0.05 * 400);
+  // a body only 5% off the middle of its height is left where it was (the room's own tolerance)
+  const stub: [number, number][] = Array.from({ length: 100 }, (_, i) => (i < 4 ? [110, 150] : i < 95 ? [0, 260] : [0, 100]));
+  expect(Math.abs(centred(spanRegion(0, 4, stub, 130, 200, 10), fit)!.region.cy - 200)).toBeLessThan(0.05 * 400 + 0.01);
 });
 
 test("centred() maximises size inside a 5% window, prefers the middle on near ties, and gives up when nothing fits", () => {
@@ -260,6 +315,35 @@ test("a long word joined to the next by a dash is hyphenated before the block sh
   expect(englishBreaks("Setatoki-sensei")).toBe("Setatoki-sensei");
 });
 
+test("a word's closing run of 2+ marks drops below it only where the whole token would be under the readable size", () => {
+  // "Gulp…!!" is 3.5 em: 35 px at size 10, 17.1 at most in a 60 px room; "Gulp" over "…!!" is 2 em wide, 30 at most
+  const room = rectRegion(0, 0, 60, 400), at = (s: number) => layoutAt("Gulp…!!", m, room, s);
+  expect(at(10)?.lines).toEqual(["Gulp…!!"]);
+  const dropped = at(25)!;
+  expect(dropped.lines).toEqual(["Gulp", "…!!"]);
+  expect(dropped.lines.join("")).toBe("Gulp…!!"); // no hyphen: it splits no word
+  expect(dropped.cut).toBe(true);
+  // a readable minimum of 12: the whole token reaches 17.1, over 1.16 times it, so it stays whole; at 16 it does not reach 18.6, so the run drops and the size doubles
+  expect(largest(at, 12, 40, true)!.lines).toEqual(["Gulp…!!"]);
+  const big = largest(at, 16, 40, true)!;
+  expect(big.lines).toEqual(["Gulp", "…!!"]);
+  expect(big.size).toBeGreaterThan(29);
+  // one mark stays with its word, and a run of marks alone is no word's run
+  expect(layoutAt("Ngh…", m, rectRegion(0, 0, 15, 400), 10)).toBeNull();
+  expect(layoutAt("…!!", m, rectRegion(0, 0, 10, 400), 10)).toBeNull();
+});
+
+// the same rule for a breath closed by an ellipsis and a heart (ja-fix p17 "Fuu…♥" in a 50 px wide bubble was lettered at 9 to 13 px)
+test("a run of an ellipsis and a heart drops below its word like marks do, a run of hearts alone keeps its own breaks", () => {
+  const tall = rectRegion(0, 0, 50, 130), at = (text: string, min: number) => largest((s) => layoutAt(text, m, tall, s), min, 60, true)!;
+  expect(at("Fuu…♥", 12).lines).toEqual(["Fuu…♥"]); // 20 px whole, over 1.16 times 12
+  expect(at("Fuu…♥", 18).lines).toEqual(["Fuu", "…♥"]); // 20 px is under 1.16 times 18: the run drops, 33 px
+  expect(at("Fuu…♥", 18).size).toBeGreaterThan(30);
+  expect(at("…eh…!?", 18).lines).toEqual(["…eh", "…!?"]); // a leading ellipsis stays with its word
+  expect(at("Fuu♥♥", 18).lines).toEqual(["Fuu", "♥♥"]); // hearts alone: heartParts, never a lone heart
+  expect(at("Fuu…♥♥", 18).lines).toEqual(["Fuu…", "♥♥"]); // a run of hearts at the end breaks as it always did: the ellipsis stays with the word
+});
+
 test("a short text in a narrow bubble may sit closer to the outline than the 6 px floor, other text may not", () => {
   expect(airFor(0.06, 44, 44)).toBe(6); // the usual floor
   expect(airFor(0.06, 44, 44, true)).toBeCloseTo(2.64, 6); // the share (6% of 44) is all it keeps
@@ -304,12 +388,14 @@ test("a widened narrow region gives the same text a bigger size, with the same a
   expect(size(w)).toBeGreaterThan(size(r) * 1.2);
 });
 
-test("a narrow bubble overflows by at most a quarter of its width, its outline's outer edge, and never into a neighbour", () => {
-  expect(overflowBy(60, 6, 1280, Infinity, Infinity)).toBeCloseTo(9, 6); // 0.125 * (60 + 12) = 9: a quarter of the width in all
-  expect(overflowBy(200, 6, 1280, Infinity, Infinity)).toBeCloseTo(6 + 12.8, 6); // the outline's outer edge
-  expect(overflowBy(60, 6, 1280, 2, Infinity)).toBe(2);
-  expect(overflowBy(60, 6, 1280, Infinity, 0)).toBe(0);
-  expect(overflowBy(60, 6, 1280, -3, Infinity)).toBe(0); // a neighbour already inside the interior's edge
+test("a narrow bubble overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour", () => {
+  const reach = OUTLINE * 1280; // 2.6 px on a page 1280 wide: lettering touches the outline, it does not cross it (the outline is about 3 px)
+  expect(overflowBy(20, 6, reach, Infinity, Infinity)).toBeCloseTo(4, 6); // 0.125 * (20 + 12) = 4: a quarter of the width in all
+  expect(overflowBy(60, 6, reach, Infinity, Infinity)).toBeCloseTo(6 + reach, 6); // the outline's outer edge
+  expect(overflowBy(200, 6, reach, Infinity, Infinity)).toBeCloseTo(6 + reach, 6);
+  expect(overflowBy(60, 6, reach, 2, Infinity)).toBe(2);
+  expect(overflowBy(60, 6, reach, Infinity, 0)).toBe(0);
+  expect(overflowBy(60, 6, reach, -3, Infinity)).toBe(0); // a neighbour already inside the interior's edge
 });
 
 // rows of a balloon: `width(row)` wide around x = 100, one row per 4 px

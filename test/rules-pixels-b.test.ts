@@ -198,6 +198,19 @@ test("widening skips a column inked on 23 of 25 rows (92%, a border) and takes o
   expect([g.x1, g.x2]).toEqual([85, 300]);
 });
 
+test("a box on a gradient is not grown: its ring is no paper to measure ink against; the same box on paper still grows", () => {
+  const w = 500, h = 400, box: Box = { x1: 100, y1: 100, x2: 300, y2: 200 };
+  const lettered = (ramp: number) => {
+    const px = page(w, h);
+    for (let y = 0; y < h; y++) rect(px, w, 0, y, w, y + 1, [40 + ramp * y, 30 + ramp * y, 20 + ramp * y].map((v) => Math.min(255, v)) as [number, number, number]);
+    for (let y = 100; y < 110; y++) for (let x = 100; x < 300; x += 3) set(px, w, x, y, 0); // a line of lettering at the top of the box
+    for (let y = 205; y < 215; y++) for (let x = 100; x < 300; x += 3) set(px, w, x, y, 0); // a second line of its block below
+    return growBlock(px, w, h, box);
+  };
+  expect(lettered(2)).toEqual(box); // a blurred ramp: 2 levels a row, the ring is 13% flat
+  expect(lettered(0).y2).toBe(215); // flat paper: the second line is taken
+});
+
 /** A 300×200 white caption box on a black page whose 20 px black frame sits (top, bottom, left, right) px inside the box edge. */
 const framed = (top: number, bottom: number, left: number, right: number) => {
   const w = 600, h = 400, px = page(w, h, 0), box: Box = { x1: 100, y1: 100, x2: 400, y2: 300 };

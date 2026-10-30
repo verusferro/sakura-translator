@@ -39,3 +39,23 @@ test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-cjk.on
   const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
   for (const a of [0.2, -0.2]) expect((await ocr(turned(a), "japanese")).text, `${a} rad`).toBe("工王田日\n日田王工");
 }, 60_000);
+
+// One column of 咕 drawn from rectangles: 口 on the left, 古 (十 over 口) on the right, one blank pixel between the halves, so the x-projection dips to nothing there. The halves are
+// narrower than the pitch of the glyphs down the column (49 px over 28), which is how they are told from two columns.
+const gu = () => {
+  const w = 120, h = 260, t = 8, mark = new Uint8Array(w * h);
+  const rect = (x: number, y: number, rw: number, rh: number) => { for (let j = y; j < y + rh; j++) for (let i = x; i < x + rw; i++) mark[j * w + i] = 1; };
+  const frame = (x: number, y: number, fw: number, fh: number) => { rect(x, y, fw, t); rect(x, y + fh - t, fw, t); rect(x, y, t, fh); rect(x + fw - t, y, t, fh); };
+  for (let i = 0; i < 4; i++) {
+    const x = 36, y = 12 + i * 52;
+    frame(x, y + 4, 17, 38);
+    rect(x + 18, y + 14, 28, t); rect(x + 28, y, t, 26); frame(x + 18, y + 24, 28, 22);
+  }
+  const s = { d: new Uint8ClampedArray(w * h * 4), w, h };
+  for (let p = 0; p < w * h; p++) s.d.set(mark[p] ? [0, 0, 0, 255] : [255, 255, 255, 255], p * 4);
+  return s;
+};
+test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-cjk.onnx`))("the halves of a left-right glyph a blank pixel apart are one column, not two", async () => {
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  expect((await ocr(gu(), "japanese")).text).toBe("咕咕咕咕");
+}, 60_000);

@@ -191,6 +191,17 @@ test("withMangaOcr: a short weak crop whose manga-ocr reading it doubts itself i
   expect(await withMangaOcr(faintShort, says(0.2))(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
 });
 
+// ja-fix p10's bubble: three tight columns read as rows by PP-OCR ("すち頭|a"), manga-ocr reads 頭の中それだけにするの...♥. A rows reading is re-read, but replaced only by a reading manga-ocr is sure of
+test("withMangaOcr: a rows reading takes manga-ocr's reading only at SURE_P, a failed read keeps it, the flags are not passed on", async () => {
+  const rows = async () => ({ text: "すち頭\na", ruby: [], weak: true as const, rows: true as const });
+  const says = (minP: number) => async () => ({ text: "頭の中それだけにする", minP });
+  expect(await withMangaOcr(rows, says(SURE_P))(img(), "japanese")).toEqual({ text: "頭の中それだけにする", ruby: [] });
+  const auto = async () => ({ text: "japanese\nすち頭\na", ruby: [], weak: true as const, rows: true as const });
+  expect(await withMangaOcr(auto, says(SURE_P))(img(), "auto")).toEqual({ text: "japanese\n頭の中それだけにする", ruby: [] });
+  expect(await withMangaOcr(rows, says(SURE_P - 0.01))(img(), "japanese")).toEqual({ text: "すち頭\na", ruby: [] }); // unsure: PP-OCR's reading stands, as read
+  expect(await withMangaOcr(rows, async () => undefined)(img(), "japanese")).toEqual({ text: "すち頭\na", ruby: [] });
+});
+
 // --- the shared download: verified once, then served from the store
 const sha = (b: Uint8Array) => new Bun.CryptoHasher("sha256").update(b).digest("hex");
 const mapStore = (): Store & { map: Map<string, Uint8Array> } => {

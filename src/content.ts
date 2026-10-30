@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, overflowBy, rectRegion, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
@@ -41,6 +41,9 @@ let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key 
 // Line-height ratios live in FONTS, settings.ts (an imported font's in its `userFonts` entry): typeset.ts breaks lines for exactly the CSS pitch. The style and the bar are
 // built detached and joined to the page by paint() once its site is enabled: on other pages nothing shows the extension is there.
 // TEXT_STROKE: the lettering's CSS stroke, and the share of the size layout reserves around free text (`effectShare`). BG_RING: the ring in the page's background colour over rebuilt art.
+// Rendering weights, sizes of a drawing with no pass or fail: no test or pair isolates them, and none is a cut-off. TEXT_STROKE 0.035 em (0.3.0 cf26ace: 'light foreground-coloured thickening keeps the default black and crisp'): mutation (phase-4 code, 50 suite
+// pages, 21 ja-fix) of the layout pad `ct.effect.caption`: ±10% change none of 4 pages, half (0.0175) 0+1 page (2 parts, size ≤1%), double (0.07) 0+1 (3 parts, ≤2%), off (no pad) 1+1 (4 parts, ≤2%). BG_RING 0.09 em (0.3.8 406b4ec: the ring in the page's background
+// colour over rebuilt art, also its layout pad `ct.effect.stroke`): -10% changes 0+5/1+15 pages (5 parts, size ≤14%), +10% 0+2 (2 parts, ≤7%), off 1+15 (43 parts, ≤27%).
 const TEXT_STROKE = 0.035, BG_RING = 0.09;
 const style = document.createElement("style");
 style.textContent = `
@@ -194,11 +197,40 @@ async function fontReady() {
 // Centre and half-extent of where the English may go. The detected bubble box can include a tail or a neighbouring
 // bubble, so the block is centred on the original lettering and only extends as far as the area allows on each side.
 function extent(u: Unit, W: number, H: number) {
-  const b = u.box, a = u.area, cx = (b.x1 + b.x2) / 2, cy = (b.y1 + b.y2) / 2;
+  // lettering with a glow is centred on the rows of its face (`LetterStyle.ink`): the unit's box is the erased glow, which reaches further below or above the glyphs than the other way
+  const b = u.box, a = u.area, f = u.style?.ink ?? b, cx = (b.x1 + b.x2) / 2, cy = (f.y1 + f.y2) / 2;
   const hw = Math.max((b.x2 - b.x1) / 2, Math.min(cx - a.x1, a.x2 - cx)), hh = Math.max((b.y2 - b.y1) / 2, Math.min(cy - a.y1, a.y2 - cy));
   return { cx, cy, hw: Math.min(hw, cx, W - cx), hh: Math.min(hh, cy, H - cy) };
 }
-function regionOf(u: Unit, W: number, H: number, airShare = 0.1, shortText = false): Region {
+// The docs of the constants below read as the legend at the top of typeset.ts does ("A+B/C+D pages", "user -10% / +10%": after / before better+preferred, 'before' = the value in the code).
+/**
+ * Air off a measured bubble's outline (`regionOf`): the share of its smaller side, then clamped to 6..36 px by `airFor` (decides for bubbles 60 to 360 px across). Size, no pass or fail (0.3.0 cf26ace, no page recorded). Mutation (phase-4 code): -10% (0.09) changes
+ * 1+14/21+29 pages (69 parts), +10% (0.11) 2+15 (64 parts): mostly validation pages. User -10%: after 0+2, before 0+1 (es-120 p2 and es-121 p1 went the lower value's way, korean-116 p3 the current one's); +10%: before 0+1, both bad 2 (ja-fix p26, p39: bad for reasons
+ * outside the number: the list that should be rows, an unclear sfx; korean-116 p3 the current value). No test fails at ±10%. Not moved: the user's summary, no layout number loses on its own.
+ */
+const AIR_DEFAULT = 0.1;
+/**
+ * The room of a bubble with no measured interior (`regionOf`): the ellipse inscribed in its area at `share` of the half-extents, `air` of the half-width kept off its edge (bigger would leave rectangular captions, which are labelled speech too). 11 pages use it (2 ja-fix, 9
+ * validation). Sizes, no pass or fail. Mutation: share -10% (0.855) changes 2+8/2+9 pages (19 parts, size ≤16%), +5% (0.9975) 2+8 (20 parts, ≤29%), off (the whole area) 2+8 (20 parts); air -10% 0+1 (1 part), +10% 0+1 (1 part), off 1+8 (19 parts). User share -10%:
+ * either 2, both bad 1 (korean-116 p1 'why is it small and not centered'); +5%: before 1+0 (ja-b1 p104: 20 px 4 lines against 14 px 2 lines), either 2 (the notes on those pairs are about the inpainting of ja-b1 p120). No test fails at ±10%.
+ */
+const ELLIPSE = { share: 0.95, air: 0.03 };
+/**
+ * Inset of a caption's lettering rectangle from its container, each side, as a share of the container's width (`x`) and height (`y`), so a snug fit does not look cramped or touch the border (0.3.8 406b4ec: 'container, not OCR rectangle'). Sizes. Only 2 validation
+ * pages evaluate it (no ja-fix): `x` ±10% change none, off 0+2 (2 parts, size ≤8%); `y` ±10% and off change none. No pair, no test.
+ */
+const CAPTION_INSET = { x: 0.04, y: 0.025 };
+/**
+ * Inset of the rectangle of the last case of `regionOf` (a chat unit without a measured interior), as a share of the half-width (`x`) and half-height (`y`). Never reached: no page of the 50 evaluates it (±10% and off change none), no pair, no test. Kept as inherited
+ * (0.3.0 cf26ace): the rectangle must exist for a chat unit whose balloon was not measured.
+ */
+const FREE_INSET = { x: 0.08, y: 0.05 };
+/**
+ * When a measured interior's centroid lies outside its spans (a C), rows wider than this share of the widest row are the roomy band the block is re-centred in. Never in band: no page of the 50 evaluates it. Kept: without it such a unit is left unplaced (test "an interior
+ * whose centroid lies outside it (a C) is lettered on its widest row, not left unplaced" fails with the rule off; ±10% fail no test). No nearest pass or fail exists.
+ */
+const ROOMY_ROW = 0.6;
+function regionOf(u: Unit, W: number, H: number, airShare = AIR_DEFAULT, shortText = false): Region {
   if (u.interior) {
     const { y0, step, spans } = u.interior;
     let sw = 0, sx = 0, sy = 0, widest = 0, rows = 0;
@@ -215,7 +247,7 @@ function regionOf(u: Unit, W: number, H: number, airShare = 0.1, shortText = fal
       // A concave/joined interior's centroid can lie outside its spans. Centre in the middle of its longest run of roomy rows instead.
       let from = 0, len = 0;
       for (let i = 0, start = 0; i <= spans.length; i++) {
-        if (i < spans.length && spans[i]![1] - spans[i]![0] > widest * 0.6) continue;
+        if (i < spans.length && spans[i]![1] - spans[i]![0] > widest * ROOMY_ROW) continue;
         if (i - start > len) { len = i - start; from = start; }
         start = i + 1;
       }
@@ -227,33 +259,156 @@ function regionOf(u: Unit, W: number, H: number, airShare = 0.1, shortText = fal
   // A caption's layout area is the container, not the (possibly larger) OCR/erase rectangle.
   // Keep its full height and centre even when vertical source lettering sits off to one side.
   if (!isBubble(u.kind) && !u.chat) {
-    const a = u.area, ax = (a.x2 - a.x1) * 0.04, ay = (a.y2 - a.y1) * 0.025;
+    const a = u.area, ax = (a.x2 - a.x1) * CAPTION_INSET.x, ay = (a.y2 - a.y1) * CAPTION_INSET.y;
     return rectRegion(Math.max(0, a.x1 + ax), Math.max(0, a.y1 + ay), Math.min(W, a.x2 - ax), Math.min(H, a.y2 - ay));
   }
   const { cx, cy, hw, hh } = extent(u, W, H);
   // a speech bubble is an oval whose outline we can't see: letter inside the ellipse inscribed in its area (bigger would
   // leave rectangular captions, which are labelled speech too). Free text fills a rectangle, inset like the lettering
   // in a caption box (a snug fit looks cramped and touches the border).
-  if (isBubble(u.kind) && !u.chat) return ellipseRegion(cx, cy, hw * 0.95, hh * 0.95, hw * 0.03);
-  const ax = hw * 0.08, ay = hh * 0.05;
+  if (isBubble(u.kind) && !u.chat) return ellipseRegion(cx, cy, hw * ELLIPSE.share, hh * ELLIPSE.share, hw * ELLIPSE.air);
+  const ax = hw * FREE_INSET.x, ay = hh * FREE_INSET.y;
   return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
 }
 
 type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
+/**
+ * The glyph sizes `sourceEm` assumes: `default` px for a unit with no measured glyph height (never reached on the 50 pages), `em` the factor from the glyph's ink height to its em where no halo measurement gives it. Only the pad of outline and glow follows from them (a
+ * size, no pass or fail): `em` -10% changes 0+2/21+29 pages (2 parts, size ≤6%), +10% 0+1 (2 parts, ≤1%); `default` none. No pair, no test.
+ */
+const GLYPH = { default: 24, em: 1.4 };
+/**
+ * Thinnest (`min`) and thickest (`max`) outline, in em, kept when the halo's em is known (the pale rim keeps dark lettering readable over art; 0.3.5 ae52439: 'clamp outline width to 0.15 to 0.25 em, preserving a solid white rim over art'). Weights, no pass or fail. 4 pages evaluate it
+ * (1 ja-fix): `min` ±10% and off change none; `max` ±10% and off change 1+0 pages (1 part, size ≤3%). No pair, no test.
+ */
+const OUTLINE_EM = { min: 0.15, max: 0.25 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
 // mask itself (`style.em`) carries the source glyph size, because the unit's line height is no guide where the halo joins
 // a column's glyphs into one run; it is never thinner than 0.15 em, as the pale rim is what keeps dark lettering readable
 // over art, nor thicker than 0.25 em.
-const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? 24) * 1.4);
-const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, 0.15, 0.25) : o.width / sourceEm(u); };
+const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? GLYPH.default) * GLYPH.em);
+const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, OUTLINE_EM.min, OUTLINE_EM.max) : o.width / sourceEm(u); };
 const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? BG_RING : !isBubble(u.kind) && !u.chat ? TEXT_STROKE : 0);
-// A unit this narrow (median interior row, share of the page's width) is set wider than its interior: see `layOut`. Measured to two
-// decimals only: of the 234 tall units, the nearest narrow have 0.07 (ja-fix p68, p69), the nearest wider 0.08 (ja-b1 p13,
-// zh-b1 p13, ja-fix p3, p5): within 10% of the cut-off, thin evidence (tuned on ja-fix).
+/**
+ * A tall unit whose median interior row (share of the page's width) is under this is narrow: it is set wider than its interior (see `layOut`). The doc of 0.3.14 measured to two decimals: the nearest narrow have 0.07 (ja-fix p68, p69), the nearest wider 0.08
+ * (ja-b1 p13, zh-b1 p13, ja-fix p3, p5). Re-measured to four decimals on the phase-4 capture (197 tall CJK units with an interior, of 209 with one; `fixtures/scratch/LayoutMut/data/units11`): nearest narrow 0.0797 (ja-b1 p13 'Lucky me!', zh-b1 p13, ja-fix p7 unit 6, ja-fix p9 unit 3), -0.4%; nearest wider 0.0805 (ja-fix p3 unit 8, ja-fix p11 units 2 and 7), +0.6%:
+ * THIN on both sides, on the data itself (tuned on ja-fix; ja-b1 and zh-b1 are validation pages). Mutation (phase-4 code): -10% (0.072) changes 8+3/21+12 pages (19 parts), +10% (0.088)
+ * 9+3 (18 parts), off (no unit narrow) 19+5 (93 parts). Tests: "each utterance is lettered in the room it measured on its own, not in a cut of the balloon between the box centres" and "a word is cut only where whole words reach under 1.16 times the readable minimum, however much a
+ * cut would gain" fail at -10%; none at +10%. No user pair of this number alone.
+ */
 const NARROW_W = 0.08;
-// The parts of a two-utterance balloon (see `layOut`). PART_GAP: the least gap between two lines of different parts, in em of the larger size (the user's
-// "about 0.3 em").
+/**
+ * The least gap between two lines of different parts of one balloon, in em of the larger size (the user's "about 0.3 em"): closer, the parts shrink together by `SHRINK` or merge into one block (see `layOut`). A specification, no pass or fail. Mutation (phase-4 code, 15 pages that
+ * evaluate it, 14 ja-fix): ±10% change 1+0 pages (2 parts, size ≤15%), off (parts never shrink for clearance) 5+0 (12 parts, size ≤40%). No test fails at ±10% (test "parts clear each other by 0.3 em beyond their outlines, not just their glyphs" pins the clearance at 0.3, not its edges).
+ */
 const PART_GAP = 0.3;
+/**
+ * A balloon of several utterances is one block, not parts, where the block would letter this many times bigger than its smallest part
+ * (the size each part ends at, shared and cleared: a part has only its own room, narrow for a long text). Measured on the suite's
+ * about 25 two-utterance balloons (block size over the smallest part, after the overflow of `OUTLINE`): 0.35 to 1.18 for all but the one
+ * below, parts in every one (ja-fix p24 'If you die', 1.18, the user preferred its parts to v0.4.2's); ja-fix p68 'Even normally it reaches deep…' 1.28 and
+ * the same balloon in the earlier reply, 'And in a position…' 1.43, are the two the user judged: "parts set much smaller than one block, old
+ * (one block) better". 1.23 is the geometric middle of 1.18 and 1.28, 4% from each: THIN, and the two failures are one balloon (the user's
+ * pending sets moved it between parts and block at ±10% of ceil, air_floor and line_orphan_len: it sat on the minimum, 14.1 against 14.08).
+ * Tuned on ja-fix; no other work has a ratio above 1.0.
+ * THIN, and on one balloon only: the failure side is ja-fix p68 'Even normally it reaches deep…', which no other work or page repeats (the suite has about 25 two-utterance balloons; none other has a ratio above 1.18), so the number rests on one tuning balloon and no validation
+ * page decides it. Mutation: not run for this number (it is new in phase 9). Tests: ±10% (1.107, 1.353): at 1.107 four tests fail ("a balloon of two utterances is lettered as parts, each in the column of its source", "a balloon whose text boxes overlap in both axes is lettered as
+ * parts too, where they fit", "a balloon is one block only where its parts cannot both reach the readable minimum", "each utterance is lettered in the room it measured on its own, not in a cut of the balloon between the box centres"), none at 1.353. The ±10% blind sets of `ceil`, `air_floor`
+ * and `line_orphan_len` each moved ja-fix p68 between parts and block, the same unit.
+ */
+const BLOCK_OVER = 1.23;
+/**
+ * The readable minimum (`layOut`: below it a layout is impossible at readable size; `WHOLE_FROM` and every shrink loop are multiples of it) is at least `px` and `share` of the page's width (14 px at 1280): the suite's pages are all wide enough that `share` decides. Size, no pass or fail
+ * (0.3.0 cf26ace). `share`: mutation (phase-4 code) -10% (0.0099) changes 17+9/21+29 pages (37 parts, size ≤39%), +10% (0.0121) 16+3 (41 parts, ≤59%); user -10%: after 1+0, before 2+0 (ja-fix p39 'after better', p7 and ja-b1 p104 the current value), +10%: after 1+0, before 2+0 (zh-soshiki-2 p6 'after
+ * better': 'I think I always preferred B in this one. Now I like A more'; ja-fix p3 and p12 the current value). Tests: "a word is cut only where whole words reach under 1.16 times the readable minimum, however much a cut would gain" and "an overprint that clears at exactly the readable minimum
+ * is resolved there, not left because the next 8% step would cross it" fail at ±10%, two more at -10%. `px`: ±10% change no page of 50, no test.
+ */
+const MIN_SIZE = { px: 6, share: 0.011 };
+/**
+ * The largest English size on a page, a share of its width (102 px at 1280): caps the fill size and the size of tall and shared units (0.3.0 cf26ace). Size, no pass or fail. Mutation (phase-4 code): -10% (0.072) changes 12+14/21+29 pages (112 parts, size ≤38%), +10% (0.088) 14+15 (79 parts, ≤38%). User -10%: after 1+0,
+ * before 1+1; +10%: after 1+0, before 0+2 (ja-fix p68, the parts-or-block balloon, was 'after better' at both; ja-b1 p37, ja-fix p3, es-121 p1 and ja-fix p6 went the current value's way). Test: "lettering far larger than the page's usual may pass the page's size ceiling, but not 1.5 times it" fails at +10%.
+ */
+const CEIL = 0.08;
+/**
+ * The floor that lifts tiny glyph readings (furigana, one-glyph lines) so they do not shrink the text to a speck: the page's median glyph height times `glyph`, kept between `min` and `max` of the page's width (0.3.0 cf26ace). Sizes, no pass or fail. Mutation (phase-4 code): `max` -10% changes 0+2/21+29
+ * pages (2 parts, size ≤2%), +10% 0+1 (1 part); `min` ±10% 0 (2 parts move ≤0.10 px); `glyph` -10% 0+3 (4 parts, ≤10%), +10% 0+2 (4 parts). Validation pages only: no ja-fix page moves. No pair, no test.
+ */
+const FLOOR = { max: 0.055, min: 0.022, glyph: 1.1 };
+/**
+ * A vertical-CJK room is tall (sized from its interior alone, centred, with the narrow-dialogue rules) when its height is over this times its half-width at the middle (1.3 times its width). The 0.3.0 doc: nearest not tall 2.46 (ja-fix p12 'Wai—!!', a part in its own room, -5.4% from the cut-off); nearest tall 2.69 (ja-fix p11,
+ * +3.5%): THIN on the pass side, both tuning pages; 299 CJK units on 50 pages. Re-measured on the phase-4 capture (209 CJK units with a whole interior, parts in their own rooms not replayed): nearest tall 2.676 (ja-fix p8 'Hya!! Yes— yes!!', +2.9%), nearest not tall 2.35 (zh-b1 p125 unit 5, -9.6%). Mutation (phase-4 code): -10% (2.34) changes 0+1/21+14 pages (1 part, size ≤9%), +10% (2.86) 0+2 (3 parts, one moves 63 px), off (no room tall) 21+13 (217 parts, ≤46%). Test: "the parts of a balloon share a size, also those
+ * of two lobes joined by a neck" fails at -10%. The width is probed 1 px either side of the centre row (+1 px changes 2 ja-fix pages by ≤4%: not tuned).
+ */
+const TALL = 2.6;
+/**
+ * A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: `from` the glyph height over the page's median at which its ceiling starts to grow (times `loud`, up to `max` times the page's), `air` the `loud` value above which it gets `airShare` of air instead
+ * of the usual (loud 1.3 = the glyph 1.56 times the page's median). One cut-off, written as two numbers. Nearest: pass 1.301 (es-121 p2 unit 11, glyph 64 against a median of 41: 0.1% over `air`); nearest fail 1.290 (ja-b2 p18 unit 2, 65 against 42: -0.8%): THIN both sides, over all captured units of the
+ * phase-4 capture (tall units are never loud and are included, so a listed value may not count). No ja-fix page has a loud unit (0 of 3 ja-fix pages that evaluate it change). Mutation: `from` -10% changes 0+7/3+19 pages (12 parts, size ≤8%), +10% 0+4 (4 parts, ≤37%), off (no unit loud) 0+6 (13 parts); `max` ±10% 0 of 22; `airShare` -10% none, +10% 0+1
+ * (1 part). No pair. Test: "lettering far larger than the page's usual may pass the page's size ceiling, but not 1.5 times it" fails at `max` +10%.
+ * `latin`: a loud unit of a Latin source never grows past this times its glyph height, but keeps the page's ceiling where that is larger. 1.27 = 1 / 0.79, the Wild Words capital height in em: English capitals as tall as the source's (the fill takes 95% of it: lettering ends at 0.95). Root cause: `ceil * loud` scales the PAGE's
+ * ceiling by the unit's glyph over the page's median, so a unit 1.8 times the page's usual was allowed 1.9 times its own size (korean-116 p3 'AAH!': glyph 44, 80.5 px, English capitals 1.45 times the source's; HEAD 54.5 px, 0.98). A user-approved rule (blind pairs of 2026-10-30, set p9layout: English near the source's size on manhwa), tuned on validation pages:
+ * ja-fix has no loud Latin unit, a Japanese, Chinese or Korean source is untouched (no book unit changes). English capitals over the source's height: nearest pass 1.03 ('YOU BITCH!' korean-116 p2, either fine; 'I'M SO HAPPY!' 1.08, the larger preferred for its glow, size neutral), nearest fail 1.07 ('UGH' es-121 p2: HEAD's 0.83 better) and then 1.33-1.45 ('WH— WHAT?', 'FINE.', 'AAH!':
+ * HEAD's better): THIN, pass and fail overlap, so the value is the principled one (capitals as tall as the source's), not a fitted one. Test: "a loud Latin-source unit is lettered no larger than its source, a Japanese one keeps the page ceiling's growth".
+ */
+const LOUD = { from: 1.2, max: 1.5, air: 1.3, airShare: 0.04, latin: 1.27 };
+/**
+ * English size caps from the source lettering: `latin` times the glyph's ink height for a Latin source (the ink is only the capital height, about 0.7 em, set in capitals), `cjk` times it for a CJK source (the ink height is the em), `other` the share of the page's width for a unit with no usable glyph height (0.3.0 cf26ace).
+ * Sizes, no pass or fail. Mutation (phase-4 code): `latin` -10% (1.35) changes 0+8/1+13 pages (33 parts, size ≤31%), +10% (1.65) 0+7 (14 parts, ≤10%); `cjk` -10% 0+2/3+7 (2 parts), +10% 0+1 (1 part); `other` -10% 0+6/0+6 (8 parts), +10% 0+6 (8 parts): validation pages only. User `latin` -10%: after 0+3 (korean-116 p3 and p2,
+ * es-121 p3: the lower value was preferred in all three, a tie-breaker; Spanish validation pages, not tuned on, so not moved); +10%: before 0+1, either 2. No test fails at ±10%.
+ */
+const CAP = { latin: 1.5, cjk: 1.4, other: 0.055 };
+/**
+ * A bubble text of this many words or more is long dialogue (the block takes `TALL_HEIGHT` of the room and, in a tall or shared bubble, the least air). A count: nearest pass 6 words (28 units of the suite; ja-fix p3 unit 1, ja-fix p5 unit 4), nearest fail 5 words (48 units; ja-fix p4 unit 4 'Geez♥ Making such adorable reactions♥', ja-b1 p37 unit 1): 17% from the
+ * cut-off, a whole number. Mutation (phase-4 code): -1 changes 8+5/21+28 pages (16 parts, size ≤8%), +1 4+4 (10 parts, ≤6%), off (no dialogue long) 21+11 (89 parts, ≤20%). No pair, no test fails at ±1.
+ */
+const LONG_WORDS = 6;
+/**
+ * Air off the outline of tall or shared bubbles, a share of the smaller side: `long` for long dialogue (4%: the 6 px floor decides under 150 px), `short` for the rest (6%), and `shortText` the length in characters up to which a text in a narrow bubble keeps `AIR.narrow` of the widest row instead of the floor. The 4% has a
+ * before/after on ja-b1 p13 and zh-b1 p13 (left cap height 15.1 to 16.0 and 12.4 to 13.3 against the official 16.9, 0.3.2 9b9e505; both validation pages); the 6% is the old value. Mutation (phase-4 code): `long` -10% changes 7+1/21+12 pages (9 parts), +10% 6+3 (12 parts); `short` -10% 8+6/21+13 (24 parts), +10% 10+5 (27 parts);
+ * `shortText` -1 none, +1 1+0 (1 part, ≤3 px), off (no text short) 14+1 (34 parts, ≤43%). Nearest `shortText`: 24 characters pass (5 units: ja-fix p26 unit 2, ja-fix p47 unit 0, es-120 p1 unit 8), 25 fail (5 units: ja-fix p10 unit 11, ja-fix p39 unit 5, es-120 p2 unit 25). User, set `air` (short text in tall boxes, 0.06 current against 0.04,
+ * 16 pairs): after 2+2, before 2+1, either 9 (ja-fix p7 unit 9 and p68 unit 2 went the lower value's way, ja-b2 p18 unit 0 and ja-fix p24 unit 0 the current one's). No test fails at ±10% / ±1.
+ */
+const TALL_AIR = { long: 0.04, short: 0.06, shortText: 24 };
+/**
+ * The share of the room's height a long-dialogue or tall unit may take: `limit` at every size but the fill size (20% breathing room), `fill` at the fill size. Mutation (phase-4 code): `limit` -10% (0.72) changes 13+3/21+29 pages (27 parts, size ≤21%), +10% (0.88) 10+1 (15 parts), off 12+3 (24 parts); `fill` -10% (0.846) 8+13 (38 parts, ≤21%),
+ * +5% (0.987) 3+3 (9 parts). User, sets fill75 and fill80air ('a bit smaller with more margin in tall bubbles', 25 pairs: after 0+1, before 7+2, either 15): the current values won. Test: "each utterance is lettered in the room it measured on its own, not in a cut of the balloon between the box centres" fails at `fill` +5%; none for `limit`.
+ */
+const TALL_HEIGHT = { limit: 0.8, fill: 0.94 };
+/**
+ * How far a part of a balloon (a lobe, or one utterance of several) may sit off the middle of its usable height, a share of it, to find where its size fits (a pinched corner); a single tall unit uses `REACH`. A size, no pass or fail (0.3.8 406b4ec; 'Again…' ja-fix p12 slides 13 px below its source). Mutation (phase-4 code, 17 pages: 15 ja-fix, 2 validation): -10% (0.135) changes
+ * 12+0 pages (21 parts, size ≤31%), +10% (0.165) 11+1 (15 parts), off 12+1 (29 parts). User -10%: after 1+1, before 0+1; +10%: after 2+1, before 0 (ja-fix p8 unit 2 was 'after better' at both: a unit that flips at either step; p11 'after better' and p10 'after preferred' at +10%): the higher value won all three pairs (a candidate, all on ja-fix, not moved).
+ * No test fails at ±10%.
+ */
+const REACH_SHARED = 0.15;
+/**
+ * The factor from the source's glyph size read off the OCR text box (`letteringEm`) to the English size it maps to, for a tall or shared CJK unit (`orig`: decides fill against whitespace with `FILL_SMALL`). Mutation (phase-4 code): -10% changes 1+1/21+13 pages (3 parts), +10% 1+0 (1 part). Test: "a lone word whose source lettering is small stays near
+ * that size, however much room its bubble has" fails at +10%. No pair.
+ */
+const BOX_EM = 1.4;
+/**
+ * A short text in a roomy bubble stops at this times its source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px; ja-b2 p18 168.5 px is a poster-size line). Used for the fill size and for the size of a unit that is not filling. Mutation (phase-4 code): fill -10% (1.17) changes 0+13/21+29 pages (53 parts, size ≤21%), +10% (1.43)
+ * 0+9 (25 parts), off 0+9 (25 parts): validation pages only (Spanish, Korean, ja-b2); not filling: ±10% and off change the one ja-fix page that evaluates it. User fill -10%: after 0+3 (korean-116 p2, es-120 p2 and p1: the lower value preferred in all three, a tie-breaker on validation pages, so not moved);
+ * +10%: before 0+1, either 2. Test: "a lone word whose source lettering is small stays near that size, however much room its bubble has" fails at +10% of the not-filling use; none for the fill use.
+ */
+const POSTER = 1.3;
+/**
+ * A unit that is not filling is raised toward its source's size only where the source is this much over what fits (`up`). Never in band: ±10% and off change no page of the 5 that evaluate it, and no test fails with it off (a never-fired rule kept as inherited, 0.3.12 75eaa5e, not deleted on this evidence).
+ */
+const UP_OVER = 1.02;
+/**
+ * The step of the shrink loops, 8% at a time: parts of one balloon that come nearer than `PART_GAP` shrink together (the last step lands on the readable minimum), and a block that overprints an earlier one shrinks (never under the readable minimum). Mutation (phase-4 code): parts -10% (0.828) changes 4+0/6+0 pages (10 parts, size ≤25%),
+ * +5% (0.966) 1+0 (4 parts); overprint -10% 1+1/1+1 pages (2 parts), +5% 1+1 (2 parts). Test: "an overprint is resolved by shrinking the later block; one that cannot clear stops at the readable minimum" fails at overprint +5%. No pair.
+ */
+const SHRINK = 0.92;
+/**
+ * Most moves or shrinks tried on one block that overprints an earlier one (the 16 tries of 0.3.9 8772888). A count: ±1 change no page of 50, off (none tried) 1+1 (2 parts, size ≤9%). No test, no pair.
+ */
+const CLASH_TRIES = 16;
+/**
+ * Where a bubble has no measured interior the outline is only a guess: the overflow of a narrow tall unit stops at the air plus this share of the page's width (with an interior it is `OUTLINE`). Mutation of the shared 1% of the phase-4 pass (`ts.overflow.page`): -10% 1+3/21+8 pages (4 parts), +10% 0+1 (1 part), off 19+8 (101 parts). No test, no pair.
+ */
+const OUTLINE_GUESS = 0.01;
+const SIZE_EPS = 0.01; // not tuned: float tolerance of a size comparison (±10% change no page of 50)
 /**
  * The lettering of every unit of a page. A unit is one balloon (see `Unit`): its English is one block in its whole room, or, where
  * the pipeline cut the balloon (a peanut, a pinched or stepped one), one part per lobe, each laid out in its own room (a unit's lines
@@ -263,16 +418,17 @@ const PART_GAP = 0.3;
  * (`sharedSizes`). The parts come after the units in `own`; `home` is the unit they belong to.
  */
 function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
-  const m = metrics(id), min = Math.max(6, W * 0.011), ceil = W * 0.08;
+  const m = metrics(id), min = Math.max(MIN_SIZE.px, W * MIN_SIZE.share), ceil = W * CEIL;
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
   const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
-  const floor = Math.min(W * 0.055, Math.max(W * 0.022, medianGlyph * 1.1));
+  const floor = Math.min(W * FLOOR.max, Math.max(W * FLOOR.min, medianGlyph * FLOOR.glyph));
   // Scanlation convention (Blambot's lettering guide: no hyphens in balloons) and the user's judgement (blind pairs, 2026-10-27/28): a word is cut only
   // where no stack of whole words reaches `WHOLE_FROM` times the readable minimum (typeset.ts `largest`).
   const biggest = (at: (size: number) => Layout | null, min: number, max: number) => largest(at, min, max, true);
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
-  const plan = (u: Unit, shared: boolean, others: Unit[]) => {
+  type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; up: number; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean };
+  const plan = (u: Unit, shared: boolean, others: Unit[]): Plan => {
     let text = u.en;
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
@@ -281,32 +437,34 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // measured on one page), no basis for a size, and the horizontal English takes the whole interior (the official
     // releases fill ~70% of its width). Size it from the interior alone. 2.6: the middle of the gap between the nearest room not
     // tall (2.46, ja-fix p12 "Wai—!!") and the nearest tall one (2.69, ja-fix p11), 5% from either; 299 CJK units on 50 pages.
-    const tall = cjk && !u.chat && region.bottom - region.top > 2.6 * region.half(region.cy - 1, region.cy + 1);
+    const tall = cjk && !u.chat && region.bottom - region.top > TALL * region.half(region.cy - 1, region.cy + 1);
+    // A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: its ceiling
+    // grows with them (`top`, up to 1.5 times the page's) and it gets less breathing room, instead of being held to the quiet bubbles' size
+    // (a 457 px title of es-121 p1 was held to the page ceiling, 82 px, in a room 950 px wide).
+    const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / LOUD.from, 1, LOUD.max) : 1;
+    const top = shared ? ceil : u.glyphH && !cjk && /\p{Script=Latin}/u.test(u.src) ? Math.min(ceil * loud, Math.max(ceil, u.glyphH * LOUD.latin)) : ceil * loud; // a Latin source: a Japanese or Chinese line with an acronym, a name or a trailing 'w' keeps the page ceiling's growth
     // scanlators set English about as tall as the source: a line's ink height (glyphH) is the em for CJK but only the
     // capital height (~0.7 em, set in capitals) for Spanish, so the Latin source gets the larger factor. Tiny readings
     // (furigana, one-glyph lines) get a floor so they don't shrink the text to a speck.
-    const cap = tall || shared ? ceil : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? 1.5 : 1.4), floor, ceil) : W * 0.055;
-    // A unit lettered much larger than the page's usual (a shout in big type) is sized from its own glyphs: its ceiling
-    // grows with them and it gets less breathing room, instead of being held to the quiet bubbles' size.
-    const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / 1.2, 1, 1.5) : 1;
-    const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= 6;
+    const cap = tall || shared ? ceil : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? CAP.latin : CAP.cjk), floor, top) : W * CAP.other;
+    const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= LONG_WORDS;
     // Short phrases and existing name/honorific compounds need the same readable stack as long dialogue.
     // A lone exclamation still follows the page size, rather than filling a tall balloon.
-    const narrowDialogue = (tall || shared) && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text));
-    if (loud > 1.3) region = regionOf(u, W, H, 0.04);
+    const narrowDialogue = (tall || shared) && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text)); // not tuned: one word is not a stack, a compound has two letters each side of its hyphen (±1: 1 ja-fix page / none)
+    if (loud > LOUD.air) region = regionOf(u, W, H, LOUD.airShare);
     // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%; a short
     // text in a narrow bubble (under ~85 px: its few short lines never get near the outline) keeps 4.5% of the width instead
     // of the floor, as a column's whole width is what it has
-    else if (tall || shared) region = regionOf(u, W, H, longDialogue ? 0.04 : 0.06, text.length <= 24);
+    else if (tall || shared) region = regionOf(u, W, H, longDialogue ? TALL_AIR.long : TALL_AIR.short, text.length <= TALL_AIR.shortText);
     // A tall bubble under NARROW_W of the page's width (median interior row) is too narrow for English at the size the page
     // is lettered in: its longest word sets the size and the height goes unused. The block may run wider than the interior,
-    // centred, by up to a quarter of the interior's width, as far as the outline's outer edge (the air plus 1% of the page)
-    // and never past a neighbouring unit's box. So is a tall unit with neither a measured interior nor a validated container (free text over art, an
+    // centred, by up to a quarter of the interior's width, as far as the outline's outer edge (the air plus `OUTLINE` of the page; 1% where no
+    // interior was measured and the outline is only a guess) and never past a neighbouring unit's box. So is a tall unit with neither a measured interior nor a validated container (free text over art, an
     // oval whose outline was not found): its area is only the source's column, and no outline stands in the way of a wider block.
     const rows = u.interior?.spans.map(([l, r]) => r - l).filter((w) => w > 0).sort((a, b) => a - b);
-    if (tall && !u.chat && ((!u.interior && !u.contained) || (rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1)) < NARROW_W * W)) {
+    if (tall && !u.chat && ((!u.interior && !u.contained) || (rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1)) < NARROW_W * W)) { // not tuned: 2 x half is the room's width
       const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => others.reduce((g, o) => !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
-      region = widen(region, overflowBy(w0, region.air ?? 0, W, gap(-1), gap(1)));
+      region = widen(region, overflowBy(w0, region.air ?? 0, (u.interior ? OUTLINE : OUTLINE_GUESS) * W, gap(-1), gap(1)));
     }
     if (!u.chat) text = englishBreaks(text); // a last resort: `layoutAt` breaks a word only where no stack of whole words fits
     // `fill`: the block may take 94% of the region's height instead of the usual whitespace (see "Size rule" below)
@@ -314,7 +472,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       const pad = effectShare(u) * s, room = r.bottom - r.top;
       // Limit the available height before breaking lines: rejecting the preferred stack afterward can discard a
       // perfectly fitting, shorter stack at the same size. Tall captions keep the same 20% breathing room as dialogue.
-      const limit = longDialogue || tall ? room * (fill ? 0.94 : 0.8) : room;
+      const limit = longDialogue || tall ? room * (fill ? TALL_HEIGHT.fill : TALL_HEIGHT.limit) : room;
       const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
       return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
     };
@@ -325,7 +483,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       // interior, on its midline at the block's rows (typeset.ts `centred`).
       // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
       // lobe's visual centre; allow the block to find the roomy part without crossing its disjoint row boundary.
-      reach = shared ? 0.15 : 0.05;
+      reach = shared ? REACH_SHARED : REACH;
       const c = centred(region, (q) => biggest(at(q), min, Math.max(min, cap)), reach);
       if (c) { if (shared) base = region; region = c.region; fit = c.fit; } // `base`: the block is centred again at its final size, see `place` below
     }
@@ -333,41 +491,45 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
       const b = u.box;
       if (!others.some((o) => o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
-        const q = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = biggest(at(q), min, Math.max(min, cap));
+        const q = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = biggest(at(q), min, Math.max(min, cap)); // not tuned: the erased box less 2 px (never reached on the suite)
         if (f) { region = q; fit = f; }
       }
     }
-    fit ??= largest(at(region), 0.1, min)!; // impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
+    if (!fit) {
+      const tiny = largest(at(region), 0.1, min); // not tuned: any positive size under the minimum will do. Impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
+      if (!tiny && u.chat) return plan({ ...u, chat: false }, shared, others); // rows that no band of the balloon holds (rows are only a list's or a chat's look): lettered as prose
+      fit = tiny!;
+    }
     // Size rule (typeset.ts `fillSize`): a unit fills its bubble by default, at 95% of the largest size that fits the whole region (edge
     // margins as laid out). Only lettering that is clearly small for its bubble keeps the whitespace it had: the unit's own size above,
     // raised toward the source's size where that fits (`up`). The source's size: the lettering's own glyph height, or for vertical lettering
     // (no usable glyph height) the OCR text box (typeset.ts `letteringEm`).
-    const orig = tall || shared ? (u.text && cjk ? clamp(letteringEm(u.text, sourceLines) * 1.4, min, ceil) : 0) : cap;
+    const orig = tall || shared ? (u.text && cjk ? clamp(letteringEm(u.text, sourceLines) * BOX_EM, min, ceil) : 0) : cap;
     // A short text in a roomy bubble stops at 1.3 times the source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px)
-    const full = u.chat ? fit.size : Math.max(biggest(at(region, true), min, Math.max(min, ceil))?.size ?? 0, fit.size);
+    const full = u.chat ? fit.size : Math.max(biggest(at(region, true), min, Math.max(min, top))?.size ?? 0, fit.size);
     const filled = u.chat ? undefined : fillSize(full, orig);
     // the 5% under the layout's limit never takes a unit that reads at the minimum below it (whole words win down to the minimum, so a
     // unit just above it must not end just under it)
-    const fill = filled && Math.min(Math.max(filled, Math.min(min, full)), Math.max(1.3 * orig, fit.size));
-    const up = !u.chat && !filled && orig > fit.size * 1.02 ? biggest(at(region, true), min, Math.max(min, orig))?.size ?? 0 : 0;
+    const fill = filled && Math.min(Math.max(filled, Math.min(min, full)), Math.max(POSTER * orig, fit.size));
+    const up = !u.chat && !filled && orig > fit.size * UP_OVER ? biggest(at(region, true), min, Math.max(min, orig))?.size ?? 0 : 0;
     return { u, region, fit, base, reach, at, fill, up, orig, stroke: !!u.stroke, narrowDialogue, shared };
   };
-  type Item = ReturnType<typeof plan> & { scale?: number };
+  type Item = Plan & { scale?: number };
   const known = new Map<Unit, Item>(), planned = new Map<object, Item>(), group = new Map<number, number[]>();
   const place = (its: Item[], i: number, together?: number[]): Placed => {
     const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue } = its[i]!;
     // The parts of a balloon share a size (typeset.ts `sharedSizes`). A unit that is not filling is kept to 1.3 times its source's size.
     const members = together ?? (u.spread ? group.get(i) ?? [i] : [i]); // the parts of one balloon (`together`: those `chosen` is still lettering) and one utterance spread over lobes share a size
-    const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, 1.3 * (o.orig || Infinity))); }))[members.indexOf(i)]!;
+    const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!;
     // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
     // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
     // block again for that size where it does.
     const whole = (q: Region) => { const l = atIn(q)(size); return l && !l.cut ? l : null; };
-    const middle = base && size < fit.size - 0.01 ? centred(base, whole, reach) : null, region = middle?.region ?? found;
-    const at = atIn(region, size > fit.size + 0.01);
+    const middle = base && size < fit.size - SIZE_EPS ? centred(base, whole, reach) : null, region = middle?.region ?? found;
+    const at = atIn(region, size > fit.size + SIZE_EPS);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < 0.01 ? fit : at(size) ?? fit) : settle(at, size) ?? fit;
-    return { u, lay, cx: u.chat ? region.cx - region.half(region.top, region.bottom) : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
+    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < SIZE_EPS ? fit : at(size) ?? fit) : settle(at, size) ?? fit;
+    return { u, lay, cx: u.chat ? region.cx - lay.edge! : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
   };
   // each line of a block as a rectangle, outline and glow included (lines are centred; a layout without line widths, a chat's, is one rectangle)
   const lines = (p: Placed) => p.lay.lines.map((_, k) => {
@@ -393,15 +555,17 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     while (!ok) {
       const floor = min / (Math.min(...best.laid.map((q) => q.lay.size)) / scale); // the scale at which the smallest part is at the readable minimum
       if (scale <= floor) break;
-      best = letter((scale = Math.max(scale * 0.92, floor)));
+      best = letter((scale = Math.max(scale * SHRINK, floor)));
       ok = clear(best);
     }
-    if (ok) {
+    // The balloon is one block where its parts cannot clear each other at the readable minimum, or where the block would be `BLOCK_OVER` times bigger than its smallest part.
+    const one = plan(block, false, rest);
+    if (ok && place([one], 0).lay.size < BLOCK_OVER * Math.min(...best.laid.map((q) => q.lay.size))) {
       const list = rooms.map((p) => ({ en: p.en, room: p.room }));
       list.forEach((p, k) => planned.set(p, best.its[k]!));
       return { ...block, parts: list, spread: true };
     }
-    known.set(block, plan(block, false, rest));
+    known.set(block, one);
     return block;
   });
   const own = chosen.slice(), count = chosen.length, home: number[] = [];
@@ -423,11 +587,11 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
   for (let i = 0; i < placed.length; i++) {
     const p = placed[i]!;
-    for (let n = 0, other: Placed | undefined; n < 16 && !p.u.chat && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint
+    for (let n = 0, other: Placed | undefined; n < CLASH_TRIES && !p.u.chat && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint
       const dy = rect(other!)[3] - rect(p)[1];
-      if (!isBubble(p.u.kind) && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy;
+      if (!isBubble(p.u.kind) && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy; // not tuned: half the block's height
       else { // 8% smaller, never under the readable minimum (which itself is tried before stopping)
-        const to = Math.max(min, p.lay.size * 0.92), smaller = to < p.lay.size ? p.at(to) : null;
+        const to = Math.max(min, p.lay.size * SHRINK), smaller = to < p.lay.size ? p.at(to) : null;
         if (!smaller) break;
         p.lay = smaller;
       }
@@ -442,7 +606,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
 // directions plus a second ring at half the radius: the offset copies of thin strokes would otherwise leave scallops.
 const ring = (color: string, width: number) => {
   const round = (r: number, n: number) => Array.from({ length: n }, (_, i) => `${(r * Math.cos((2 * Math.PI * i) / n)).toFixed(4)}em ${(r * Math.sin((2 * Math.PI * i) / n)).toFixed(4)}em ${color}`);
-  return (width < 0.08 ? round(width, 16) : [...round(width, 24), ...round(width / 2, 12)]).join(",");
+  return (width < 0.08 ? round(width, 16) : [...round(width, 24), ...round(width / 2, 12)]).join(","); // not tuned: sizes of a rendering (a ring thicker than 0.08 em has 24 directions plus a half-radius ring: thin ones would scallop)
 };
 // per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
 // first view matches a cache replay); `erase`: each unit's decoded erase patch once known (null: it has none, the original stays);
@@ -464,10 +628,14 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
   const shadows: string[] = [];
   if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, outlineEm(u)));
-  else if (stroke) shadows.push(ring(`rgb(${u.bg})`, BG_RING));
+  else if (stroke && !u.style?.glow) shadows.push(ring(`rgb(${u.bg})`, BG_RING));
   if (u.style?.glow) {
     const g = u.style.glow, radius = g.radius / sourceEm(u);
-    shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`, `0 0 ${radius * 0.5}em rgba(${g.color},${g.strength})`);
+    // The measured glow is a profile from the lettering's edge (a plateau of `strength`, then a gaussian tail of radius 2σ). A blur of the lettering itself keeps only about a third of the strength at the edge of thin strokes, so the glow is drawn
+    // as the lettering shifted outward by half the radius in 12 directions (a grown copy), each blurred by half the radius at half the strength, under the plain blur: edge opacity near `strength`, the tail unchanged. Sizes of a rendering, no pass/fail.
+    const grown = radius * 0.5; // not tuned: sizes of a rendering, the grown copy is half the glow's radius, 12 directions
+    for (let i = 0; i < 12; i++) shadows.push(`${(grown * Math.cos((2 * Math.PI * i) / 12)).toFixed(4)}em ${(grown * Math.sin((2 * Math.PI * i) / 12)).toFixed(4)}em ${grown}em rgba(${g.color},${g.strength / 2})`);
+    shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`);
   }
   if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
   return el;
@@ -593,7 +761,7 @@ function sigOf(el: PageEl): string {
  */
 function pixelSrc(el: PageEl): string {
   const known = seen.get(el), now = performance.now();
-  if (known && now - known.at < 400) return known.id;
+  if (known && now - known.at < 400) return known.id; // not tuned: the interval of the pixel-source recheck, reader plumbing with no pass or fail
   const sig = sigOf(el);
   if (known?.sig === sig) { known.at = now; return known.id; }
   const entry: Pixel = { sig, id: "", at: now };
@@ -651,7 +819,7 @@ async function sendUpcoming() {
 }
 // A comic page is at least PAGE_W (reader.ts `PAGE_MIN_WIDTH`) px wide as the file, and shown at least that wide or 60% of a narrow viewport.
 const PAGE_W = PAGE_MIN_WIDTH;
-const wide = (el: PageEl) => el.clientWidth >= Math.min(PAGE_W, document.documentElement.clientWidth * 0.6);
+const wide = (el: PageEl) => el.clientWidth >= Math.min(PAGE_W, document.documentElement.clientWidth * 0.6); // not tuned: a page is shown at least 60% of a narrow viewport wide (reader plumbing, same rule as `PAGE_MIN_WIDTH`)
 /** The reader's image on screen: the first rendered, reader-sized, loaded image in view. */
 function shownReader() {
   return [...document.images].find((img) => wide(img) && img.naturalWidth >= PAGE_W && onScreen(img.getBoundingClientRect()));

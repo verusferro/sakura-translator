@@ -34,10 +34,15 @@ export type Analysis = {
  * so English needs an outline in `bg`.
  */
 export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+/** `area` moved down or up (not resized, not sideways: a glow reaches about as far to either side, but further below or above the glyphs than the other way when art or a gradient shapes it) so that its middle row is the middle row of `face`, as far as the page height `H` allows. */
+export const centreOn = (area: Box, face: Box, H: number): Box => {
+  const dy = Math.max(-area.y1, Math.min(H - area.y2, (face.y1 + face.y2 - area.y1 - area.y2) / 2));
+  return { x1: area.x1, y1: Math.round(area.y1 + dy), x2: area.x2, y2: Math.round(area.y2 + dy) };
+};
 /** `u` moved `dy` px down: a window of a taller image is analysed in its own coordinates. */
 export const shifted = (u: Unit, dy: number): Unit => {
   const down = (b: Box): Box => ({ ...b, y1: b.y1 + dy, y2: b.y2 + dy }), rows = (r: Rows): Rows => ({ ...r, y0: r.y0 + dy }), each = (l: { en: string; room: Rows }[]) => l.map((p) => ({ ...p, room: rows(p.room) }));
-  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: u.rooms.map((p) => ({ ...p, box: down(p.box), room: rows(p.room) })) }) };
+  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.style?.ink && { style: { ...u.style, ink: down(u.style.ink) } }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: u.rooms.map((p) => ({ ...p, box: down(p.box), room: rows(p.room) })) }) };
 };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
@@ -46,7 +51,7 @@ export interface Env {
   lang?: Lang;
   /** `text`: the crop's text (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
    * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). `ruby`:
-   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). `mass` (`"auto"`): how confidently that language read it, the vote's weight. The image's pixels may be transferred away */
+   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). `mass` (`"auto"`): how confidently that language read it, the vote's weight; `letters` (`"auto"`, Chinese): the letters of the reading that comes back without its text. The image's pixels may be transferred away */
   ocr(img: Img, lang: Lang | "auto"): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
@@ -73,7 +78,9 @@ type Balloon = { members: Map<number, { box: Box; owned: Box[] }> };
  * measured on the crop as OCR gets it (box plus margin) the nearest dropped is 0.0348 (ja-fix p56, 16% above the cut-off) and the nearest kept 0.0220 (ja-fix p72, 27% below), 6 dropped and 10 kept on ja-fix.
  * Validation: nearest kept 0.0286 (ja-b1 p89, 4.8% below: THIN, a validation page, the evidence to move it is missing), nearest dropped 0.0359 (ja-b1 p94, 20%); held-out
  * (ja-b1, ja-b2, zh, kuaikan, 0.4.2 sweep of 512 pages): 8 texts no longer sent, all drawn effects; the notice board is not among them in the final sweep. Mutation: 0.027 changes 2 of the 3
- * pages in band (SW and 本器 dropped, 酒 added: unclear), no size test (every faint reading is scribble) 6+ of 9. */
+ * pages in band (SW and 本器 dropped, 酒 added: unclear), no size test (every faint reading is scribble) 6+ of 9.
+ * Where nothing voted a language and the Korean guess made none either (`readPage`), no size test applies: ja-fix p30's drawn おほぉ♥♥ (read "렇", crop 0.0283, 5.8% under the cut) and ja-b1 p4's dripping ごぁ…… (read "공" at 0.27, crop 0.0718)
+ * were lettered "Right—" and "Gong"; of the 512 sweep pages only p30 needs it (p4 is large anyway). Test: pipeline.test.ts "on a page whose language nothing voted, a faint Korean-first reading is dropped at any crop size…". */
 const FAINT_SCRIBBLE = 0.03;
 /** Ink is grown by this many px into the walls of the paper test of `sharePaper`: the narrowest neck that still joins two lettering boxes
  * is a little over twice that wide. `SENTENCE_WALL`: two columns of one sentence join into one part (a hole in a printed line or two
@@ -110,13 +117,13 @@ const STRIP = 3;
  * on any sweep page. */
 const RUN_END = /[。．.!?！？…‥」』"”~～♥♡]\s*$/u, COLUMN_END = /[。？?♥♡~～」』）)]$/;
 /** Share of the ring round a free text box within 40 levels of its median colour (`ringStats`) from which the surface is flat: a caption, which
- * may start a run and be continued by the line below. The same question as pixels.ts `FLAT_SURROUND` (0.8, units sent to LaMa) but not the same
- * number, and the corpus does not separate them: of the 457 free parts of the 512 sweep pages the shares run 0.60 to 1.00 without a gap (7 parts
- * in each 0.02 step from 0.80 to 0.85, 4 in 0.86, 11 in 0.88, 15 in 0.90), and of the 35 line pairs one flat test sees 2, 3 and 2 at 0.80, 0.82
- * and 0.84. The cut-off sits inside the continuum, not on a gap (parts on both sides within 0.02 of it: flagged, inherited, not tuned);
- * moving it to 0.8 would flip about 14 captions (3%), whose request only a live render can judge. Kept at the inherited 0.85; unifying
- * with `FLAT_SURROUND` is for blind judging (phase 7). Probe (45 pages, 194 free parts): ja-fix (21 parts) 17 pass (nearest 0.933, 9.7% above: p87) and 4 fail (nearest 0.779, 8.3% below:
- * p85); validation nearest pass 0.8523 (0.3% above: ja-b1 p87), nearest fail 0.8492 (0.1% below: zh-soshiki-2 p23): THIN. Mutation: ±10% changes no sweep page, removing it 1 of 98. Behaviour
+ * may start a run and be continued by the line below. The same measure as pixels.ts `FLAT_SURROUND` (0.8) and deliberately not the same number: they decide different things and
+ * the 0.80-0.85 band goes opposite ways. Unifying at 0.85 (`FLAT_SURROUND` up) ghosts the pink lettering of one erased unit (es-strip es-121 p2, flat 0.8143: the outlined retry
+ * then runs and leaves pink fragments; 59-page suite, 6 differences all on that unit; the 0.836 unit on kuaikan-853722 p3 is unchanged); unifying at 0.8 (this constant down) makes 30 of the 686 free parts of 623
+ * pages captions (0 on ja-fix) and turns 9 more line pairs into a "continues" flag, 6 of them wrongly (zh-soshiki-2 p6, p25, p26, p30, p31, p34: a title bar or an ad strip piece "continuing" into another ad
+ * column, crop of p6 looked at) and 3 plausibly right (credit and stamp lines: es-113 p16, es-114 p2, p16): no gain to pay for the 6. The shares run 0.00 to 1.00 without a gap (30 parts in 0.80-0.85), so
+ * the cut-off sits inside the continuum, not on a gap (inherited, not tuned). Probe (45 pages, 194 free parts): ja-fix (21 parts) 17 pass (nearest 0.933, 9.7% above: p87) and 4 fail (nearest 0.779, 8.3% below:
+ * p85), none in 0.80-0.85; validation nearest pass 0.8523 (0.3% above: ja-b1 p87), nearest fail 0.8492 (0.1% below: zh-soshiki-2 p23): THIN. Mutation: ±10% changes no sweep page, removing it 1 of 98. Behaviour
  * test: rules-group.test.ts "free text on a flat surface is a caption…" (fails at 0 and at 1.1). Inherited (8772888). */
 const CAPTION_FLAT = 0.85;
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
@@ -129,7 +136,13 @@ const iou = (a: Box, b: Box) => overlap(a, b) / (area(a) + area(b) - overlap(a, 
  * pages: `add` pairs (overlapping boxes of one bubble) 0.00, 0.20, 0.25 fail, 0.90, 0.95, 1.00 pass; `sameBlock` pairs 0.00-0.30 fail (26) and 0.55 to
  * under 0.60 fail (6 pairs on ja-fix p1, zh-soshiki-2 p32, p34), 0.66 (es-116 p9), 0.69 (es-114 p4), 0.75 (ja-fix p87), 0.95, 1.00 pass. Nearest pass 0.656 (9.4% above),
  * nearest fail 0.596 (0.6% below: zh-soshiki-2 p34; ja-fix p1 0.563, 6.2% below): THIN on both sides, so it moves only with ja-fix evidence and a validation check
- * (raising it past 0.656 flips es-116 p9). Tuning (ja-fix): `sameBlock` p87 passes, p1 fails; `add` has two fails and no pass. Validation: `sameBlock` 5 pass 15 fail, `add` 5 pass
+ * (raising it past 0.656 flips es-116 p9). Phase 9 read the crops of every pair above 0.5 and the readings of all (623 pages: the 512 sweep pages and 111 of 127 Spanish pages, 16 es-strip strips do not open): the nearest
+ * REAL fail is p34 (0.596) and p32 (0.583), two texts of one ad strip; the nearest REAL pass is es-116 p9 (0.656: one sound effect, '줄렁~', read as '22' and '중 러 ~ 2'), then es-114 p10 (0.755) and es-112 p15 (0.76); es-114 p4 (0.69,
+ * two lines of one site stamp) and ja-fix p87 (0.75, junk readings of a notice) are the same either way. ja-fix p1 (0.563) is one text read twice (the tagline is inside the other box's reading) and sits below the real fails,
+ * so no share merges it without merging them. Better measures tried on these pairs: IoU (real passes 0.33-0.5, real fails 0.33-0.39) and share of the larger box (p1 0.05) do not separate; reading containment
+ * (share of the shorter reading's characters in the longer) does separate p1 (1.0) from p32/p34 (0.0) but fails es-116 p9 (0.5, junk) and passes a '哈' inside '哈咿' (1.0): it needs a length guard and a second cut-off for one
+ * ja-fix page, so it is not added. Not moved: the gap between the two real sides (0.596 to 0.656) is 10% wide, no value in it has 10% on both sides (0.626 would flip no page and have 4.8% each side), and no ja-fix
+ * pair prefers any value of [0.6, 0.656] (p87 17% above it, p1 11% below). Tuning (ja-fix): `sameBlock` p87 passes, p1 fails; `add` has two fails and no pass. Validation: `sameBlock` 5 pass 15 fail, `add` 5 pass
  * (nearest 0.93: zh-b1 p95) and 13 fail (nearest 0.28: ja-b1 p105). Mutation: `add` ±10% reaches no page, `sameBlock` ±10% changes the sent text on 3 and 2 sweep pages.
  * Behaviour tests: pipeline-steps.test.ts "free boxes covering 60% or more of the smaller are one part, less is two" (fails at 0.4 and 0.8) and "a zero-area text box in a bubble…".
  * The detector's own duplicate suppression
@@ -185,7 +198,8 @@ const inEdgeStrip = (b: Box, W: number) => b.x2 <= W * EDGE_STRIP.left || b.x1 >
  * (es-114 p12, 2.3% inside the cut-off), nearest fail 4.121 (es-114 p8, 3.0% outside): THIN (counting every box edge, as the mutation pass did: 3.975 on es-112 p23 and 4.007 on es-118 p3). Tuning (ja-fix,
  * 59 pages with such pairs): 154 pass, 53 fail, none within 10% (nearest 3.50 on p76, 4.57 on p68). Validation: 257 / 47, 1 / 1 within 10%. Mutation: 3 px changes 7 of 60 pages in band (examples: 2 better, an unread
  * credit now read and link text closer, 1 neutral, none worse, none on ja-fix; it flips 3 ja-fix pairs, p68 3.14 px, p61 3.41, p76 3.50, and changes no reading there), 5 px 6 of 50, no seam rule 109+ of 351 (truth 1 of 40).
- * Mis-set candidate L193 -1: its better examples are validation pages, ja-fix shows no gain, so not moved. */
+ * Mis-set candidate L193 -1: its better examples are validation pages, ja-fix shows no gain, so not moved. Second site (`detectChunks`): a box edge this close to a chunk edge was cut by the cut; only ja-b2 pages reach it,
+ * and no pass or fail value was measured there (3 and 5 px not tried at this site). */
 const SEAM_TOL = 4;
 /** Two seam-cut boxes are the halves of one box when their x extents (|dx1| + |dx2|) differ by at most this share of the wider box. Measured on the overlapping same-class pairs with an edge at a seam: nearest pass 0.2288
  * (es-118 p3, 8.5% below the cut-off), nearest fail 0.2574 (es-120 p2, 3.0% above): THIN (counting every pair, as the mutation pass did: 0.2496 on ja-fix p13 and 0.2500 on ko-strip-116 p3). Tuning (ja-fix, 57 pages): 154 pairs
@@ -251,6 +265,32 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
   return kept;
 }
 
+/**
+ * The detections of each chunk. A chunk shorter than a square tile (`side`: the image's width, the model's square) is squashed into one tile by `detectChunk`, and the cut that made it can
+ * slice a balloon (a chunk edge is a seam the next tile never looks past). The model finds a big balloon in one aspect or the other (ja-b2 p18 #5 only in the square tile, 0.90,
+ * and not in the squashed 1820 × 4102 one; p19's only in the squashed one), so such a chunk is detected a second time on a square tile reaching past it (memoised: neighbouring chunks share
+ * it) and the two views are joined: a detection only the square view has (and whose centre the chunk holds) is added, a box of the chunk cut at its edge (within `SEAM_TOL`) is replaced by
+ * the square view's box that is the same detection (`DUP_IOU`, `DUP_CONTAIN`: the whole one it is half of), the rest of the squashed view stands. No number of its own. Chunks as tall as the
+ * square (every strip) are detected once, as before. Cost: one more tile per such chunk, shared between neighbours. Measured on the 58 ja-b2 pages (the 57 en-b2 share their
+ * geometry; the sweep's 512 pages change on no other work), detector calls 158 → 273, a page's detection 2.1 → 3.4 s with a stub OCR; against HEAD no bubble of the 58 pages is lost
+ * (a HEAD box with half its area in none of the new ones: 0) and 16 are new (looked at: 14 balloons or caption boxes, 2 marks on a shirt, score over 0.5). Sweep (512 pages): 27 pages differ,
+ * all ja-b2, none elsewhere. Truth gate (40 pages): only ja-b2 p45 changes (a missed line found, one reading-order pair wrong). Square view alone: 14 of the 58 pages' bubbles lost (p19's too, in the suite), 16 found.
+ * Tests: rules-detect.test.ts "a text box a chunk cut slices…" and "a bubble only the square view finds…" (both fail on HEAD).
+ */
+async function detectChunks(env: Env, img: Img, chunks: Box[]): Promise<Det[][]> {
+  const side = Math.min(img.width, img.height), windows = new Map<number, Promise<Det[]>>();
+  return Promise.all(chunks.map(async (c) => {
+    const own = await detectChunk(env, img, c.y1, c.y2);
+    if (c.y2 - c.y1 >= side) return own;
+    const top = Math.min(c.y1, img.height - side), seen = await (windows.get(top) ?? windows.set(top, detectChunk(env, img, top, top + side)).get(top)!);
+    const view = seen.filter((d) => centre(d.box)[1] >= c.y1 && (centre(d.box)[1] < c.y2 || c.y2 === img.height));
+    const same = (a: Det, b: Det) => (a.cls === 0) === (b.cls === 0) && (iou(a.box, b.box) > DUP_IOU || overlap(a.box, b.box) >= DUP_CONTAIN * Math.min(area(a.box), area(b.box)));
+    const cut = (d: Det) => (c.y1 > 0 && Math.abs(d.box.y1 - c.y1) <= SEAM_TOL) || (c.y2 < img.height && Math.abs(d.box.y2 - c.y2) <= SEAM_TOL);
+    const kept = own.filter((d) => !(cut(d) && seen.some((w) => same(w, d))));
+    return [...kept, ...view.filter((w) => !kept.some((d) => same(w, d)))];
+  }));
+}
+
 /** Kinds that get no lettering. A bubble holds dialogue even when it is a lone sound ("아!", "아흣♥"): only a drawn sfx is junk. */
 const blank = (kind: string, free: boolean) => kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && free);
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -273,7 +313,8 @@ const romajiOf = (src: string) => {
 /**
  * English that is only the Hepburn spelling of its own kana ("ルツ" → "Rutsu") is a drawn sound effect that was
  * romanized, not translated. Spellings made only of voiced-interjection letters (h a e i o u n m: Ha, Haa, Nn, Hehe)
- * are kept: those are real laughs and gasps.
+ * are kept: those are real laughs and gasps. Only free text is tested (`applyReply`): a bubble is dialogue, and a breath
+ * the model spelled "Fuu…♥" or a cut-off "Sa—♥" is still its line (dropped, the bubble kept its Japanese: ja-fix p17's four breaths, p24).
  * No length floor is needed: a spelling of one letter (a i u e o n) is always such a voiced letter, so it never passes the last test.
  */
 const romanized = (src: string, en: string) => {
@@ -550,20 +591,25 @@ const FRAGMENT_SHARE = 0.6;
 const fragmented = (s: string) => { const l = letters(s); return l > 0 && (s.match(/\p{L}{3,}/gu) ?? []).join("").length <= l * FRAGMENT_SHARE; };
 /** With the series language known, a probe votes only with this many letters of its own: one or two stray glyphs read off art ("한\n안" off a Spanish page's artwork) are too weak a reading to overrule it. Reached on 8 suite pages (series known): all 32
  * probes pass, the nearest at exactly 3 letters (ko-strip-116 p2 in the suite's windows, at the cut-off; 4 letters in a whole-page probe), none fails, so the fail side is never in band; no ja-fix page has a series (so no ja-fix evidence). Mutation: 2 and 4 change no page. Kept, not deleted:
- * without it a two-glyph probe overrules the series (synthetic test "with the series language known a probe votes only with three letters of its own"). */
+ * without it a two-glyph probe overrules the series (synthetic test "with the series language known a probe votes only with three letters of its own").
+ * The same cut keeps a probed region's own reading against a page-language read that holds fewer letters (`readPage`): the passes are the Korean titles of es-121 p1 (5 letters), ko-strip-116 p1 (5) and
+ * es-113 p1 (4, truth gate), the nearest fail is "비를" (2, es-114 p5: a free region of art, junk either way): 33% and 33% from the cut, validation only (no ja-fix page has one). */
 const VOTE_LETTERS = 3;
-/** The page language: each probe (the language its region's text reads as, then that text) votes with the confidence mass of its reading (`OcrResult.mass`:
+/** The page language: each probe (`lang`: the language its region's text reads as; `letters`: of that reading, which a Chinese probe brings itself, it comes back as a bare id) votes with the confidence mass of its reading (`OcrResult.mass`:
  * the sum of its characters' probabilities, so how much was read and how surely), not with its region's area: a big region of art that a recognizer reads as
  * a few unsure letters is no evidence against a small one read confidently in another script. With the series
  * language known, one or two stray glyphs read off art ("한\n안" from a Spanish page's artwork) are too weak a reading to overrule it.
  * Nothing readable: the series language, else undefined. */
-export const languageVote = (probes: string[][], masses: number[], series?: Lang): Lang | undefined => {
+export const languageVote = (probes: { lang: string; mass: number; letters: number }[], series?: Lang): Lang | undefined => {
   const votes: Partial<Record<Lang, number>> = {};
-  for (const [i, [l, ...text]] of probes.entries()) if (LANGS.includes(l!) && (!series || letters(text.join("")) >= VOTE_LETTERS)) votes[l as Lang] = (votes[l as Lang] ?? 0) + masses[i]!;
+  for (const p of probes) if (LANGS.includes(p.lang) && (!series || p.letters >= VOTE_LETTERS)) votes[p.lang as Lang] = (votes[p.lang as Lang] ?? 0) + p.mass;
   return (Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? series) as Lang | undefined;
 };
 const key = (b: Box) => `${b.x1},${b.y1},${b.x2},${b.y2}`;
 
+/** The languages whose lettering a page language's recognizer can read: the Latin one only Latin, the Korean one Hangul and Latin, the CJK one kana, Han and Latin. A region of another script it
+ * reads as a few stray Latin letters ("i" for a Korean title on a Spanish page), where its own probe read it with the recognizer that knows the script. */
+const READS: Record<Lang, Lang[]> = { latin: ["latin"], korean: ["korean", "latin"], japanese: ["japanese", "chinese", "latin"], chinese: ["japanese", "chinese", "latin"] };
 /** How many of the largest regions (by box area) are asked which language their text is; they vote with the mass of their reading (`languageVote`). A count, not a measurement of a page: no nearest pass or fail. Mutation: 2 changes 210+ of 619 pages (5 neutral
  * examples), 4 changes 201+ (truth 0 of 40 each). Not tuned. Test: "only the three largest regions probe the page language". */
 const PROBES = 3;
@@ -575,19 +621,21 @@ const SHORT_READING = 2;
  * OCR needs no story context, so every region is read now, in parallel (the background runs it in its worker pool); translation stays
  * in order. Language: the three largest regions are each asked which language their text is ("auto": all three recognizers read the crop
  * and the one reading it most confidently wins, see ocr.ts) and vote with the confidence mass of that reading. Nothing readable in them (a page of sound effects,
- * a one-word page): the language of the previous pages (`env.lang`), else Korean first: Latin when what it read has no Hangul, Korean when it has letters, and none when
- * it has no letter at all (`lang` undefined, read as Korean). A text box in a bubble that reads as fragments, or Korean of one or two syllables ("…아니" read as "아"), is read again as the
- * whole bubble interior (and `regions` then holds that box), kept if that finds more letters. `ruby`: furigana boxes by region box;
+ * a one-word page): the language of the previous pages (`env.lang`), else Korean first: Latin when what it read has no Hangul, Korean when it has `VOTE_LETTERS` Hangul letters, and none when
+ * it has fewer (`lang` undefined, read as Korean: a lone stray glyph says nothing of the language, and a reading of it that was `faint` is dropped as scribble at any crop size). A text box in a bubble that reads as fragments, or Korean of one or two syllables ("…아니" read as "아"), is read again as the
+ * whole bubble interior (and `regions` then holds that box), kept if that finds more letters. A probed region whose script the page language's recognizer cannot read (`READS`: a Korean title on a Spanish page) keeps its probe's
+ * reading when the page-language read of it holds fewer letters; so does a region nobody probed that read nothing, if it asks and answers as another language. `ruby`: furigana boxes by region box;
  * `garbled`: the region boxes read as scribble.
  */
 async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
-  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), mass = new Map<string, number>();
+  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), auto = new Map<string, OcrResult>();
   const read1 = async (d: Det, lang: Lang | "auto") => {
     const [crop1, ox, oy] = crop(img, d.box);
     const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
-    if (r.mass !== undefined) mass.set(key(d.box), r.mass);
+    if (r.faint) faint.add(key(d.box)); else faint.delete(key(d.box));
+    if (lang === "auto") auto.set(key(d.box), r);
     return r.text;
   };
   const ocr = async (d: Det, lang: Lang | "auto") => {
@@ -603,12 +651,19 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => (cjk(lang) && lineStrips(img, d).length ? undefined : probed.get(d)) ?? ocr(d, lang)))));
   const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, PROBES);
   const probes = (await Promise.all(big.map((d) => ocr(d, "auto")))).map((v) => v.split("\n"));
-  let lang = languageVote(probes, big.map((d, i) => mass.get(key(d.box)) ?? letters(probes[i]!.slice(1).join(""))), env.lang); // a reading without a confidence (a test double) counts its letters
-  for (const [i, [l, ...text]] of probes.entries()) if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
+  // a reading without a confidence (a test double) counts its letters
+  let lang = languageVote(probes.map(([l, ...text], i) => { const r = auto.get(key(big[i]!.box)), n = letters(text.join("")); return { lang: l!, mass: r?.mass ?? n, letters: r?.letters ?? n }; }), env.lang);
+  // `own`: a region whose probe read another language than the page's, with the state of that reading (the page-language read below overwrites it)
+  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)) });
+  const own = new Map<Det, ReturnType<typeof snap>>();
+  for (const [i, [l, ...text]] of probes.entries()) {
+    if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
+    else if (lang && LANGS.includes(l!) && !READS[lang].includes(l as Lang) && letters(text.join("")) >= VOTE_LETTERS) own.set(big[i]!, snap(big[i]!, text.join("\n")));
+  }
   let read = await readAll(lang ?? "korean");
-  if (!lang) { // read as Korean: Latin when it holds no Hangul, Korean when it holds letters; no letter at all says nothing of the language
+  if (!lang) { // read as Korean: Latin when it holds no Hangul, Korean when it holds VOTE_LETTERS Hangul letters; fewer says nothing of the language
     const text = read.flat().join("");
-    lang = latinLooking(text) ? "latin" : letters(text) ? "korean" : undefined;
+    lang = latinLooking(text) ? "latin" : hangul(text) >= VOTE_LETTERS ? "korean" : undefined;
     if (lang === "latin") read = await readAll("latin");
   }
   const final: Lang = lang ?? "korean"; // what the page is read as
@@ -618,13 +673,20 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
       const alt = await ocr({ box: inset(b.box, BUBBLE_INSET), cls: 1, score: d.score }, final);
       if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box, BUBBLE_INSET) }; }
     }
-    // Still nothing in the page's language: the lettering may be another one (signs, borrowed words, a bubble in a
-    // second language), which a page-language vote must not discard. Only an identified different language counts.
-    if (!read[k]![i]!.trim()) {
+    // Nothing, or less than its own probe read, in the page's language: the lettering may be another one (a title, signs, borrowed words, a bubble in a
+    // second language), which a page-language vote must not discard. Only an identified different language counts; a region nobody probed is asked now when it read nothing.
+    let a = own.get(d);
+    if (!a && !read[k]![i]!.trim()) {
       const [l, ...text] = (await ocr(d, "auto")).split("\n");
-      if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) read[k]![i] = text.join("\n");
+      if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
+    }
+    if (a && (!read[k]![i]!.trim() || letters(a.text) > letters(read[k]![i]!))) {
+      read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby);
+      if (a.garbled) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     }
   })));
+  // No language voted and the Korean guess found no language either (fewer than VOTE_LETTERS Hangul): a reading it was unsure of (`faint`) is a stray glyph at any crop size; FAINT_SCRIBBLE spares small crops only where the page's language is known
+  if (!lang) for (const rs of regions) for (const d of rs) if (faint.has(key(d.box))) garbled.add(key(d.box));
   return { lang, final, read, ruby, garbled };
 }
 
@@ -908,7 +970,7 @@ function applyReply(parts: Part[], byId: Record<number, TlItem>) {
   for (const p of parts) {
     const t = byId[p.id], kind = t?.kind ?? p.kind;
     p.kind = kind === "sfx" ? "shout" : kind;
-    const roman = !!t && romanized(p.src, t.en);
+    const roman = !!t && p.free && romanized(p.src, t.en);
     p.en = blank(kind, p.free) || roman ? "" : cutOffDash(p.src, t?.en ?? "");
     if (roman || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);
   }
@@ -977,6 +1039,13 @@ export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick
  * that fails when it moves one step (2 to 1 or 3, 3 to 2 or 4, half to 0.2 or 0.9, 24 to 20 or 30). */
 const CHAT_MIN_LINES = 2, CHAT_MIN_LINES_PLAIN = 3, CHAT_NAMED = 0.5, CHAT_NAME_MAX = 24;
 const CHAT_LINE = new RegExp(`^[^:]{1,${CHAT_NAME_MAX}}:`), CHAT_BREAK = new RegExp(`\\s+(?=[^\\s:\\n]{1,${CHAT_NAME_MAX}}:\\s)`, "g");
+/** A bulleted or numbered list is lettered like a chat, one row per item (`Unit.chat`; a row wraps only when an item is wider than the room): at least `LIST_ITEMS` lines of the
+ * English start with a bullet mark or a number, and at least `LIST_MARKED` of all its lines do (an item whose bullet the translator dropped stays a row of its own). Before, every
+ * line break of a balloon was flattened and the items ran together as prose. The suite holds one list (ja-fix p26: 4 of 6 lines marked, 5 items); no other suite unit has two
+ * marked lines, so no nearest fail exists. Test: rules-group.test.ts "a list keeps one item per row" (fails at 1 and at 3 items, at 0.2 and at 0.9 marked).
+ * The mark is set as • and a space whatever the translator wrote (· ・ ● ...): every bundled face draws • at a good ink size (0.17 to 0.30 em) and none has ・ (U+30FB); Wild Words has no · (U+00B7) either, so a system font drew a 0.1 em speck.
+ * A dash or a number marks an item only with a space after it: '-W-wait!' / '-No!' (interrupted dialogue) and '1.5' are no list (P9Review). */
+const LIST_BULLET = "[•·・∙⋅‧●○▪◦‣]", LIST_ITEMS = 2, LIST_MARKED = 0.5, LIST_LINE = new RegExp(`^\\s*(?:${LIST_BULLET}|-\\s|\\d{1,2}[.)]\\s)`), LIST_MARK = new RegExp(`^\\s*${LIST_BULLET}\\s*`);
 /** Erased free text without a validated container may be lettered beyond its own box: by `FREE_GROW_X` of its width on each side and `FREE_GROW_Y` of its height above and below,
  * the room its surroundings leave. An allowance, not a decision: no pass or fail side, no nearest value. Moving either by ±10% or removing it changes `Unit.area` on the 6
  * suite pages that reach it and nothing else. Inherited (184fce1), no tuning page recorded. Test: rules-group.test.ts "free text on a flat page is lettered in an area wider
@@ -1016,15 +1085,18 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
     const ps = groups[i]!, p = ps[0]!, c = cs[k]!, chatKind = p.kind === "chat";
     if (chatKind) p.en = p.en!.replace(CHAT_BREAK, "\n");
     const lines = p.en!.split("\n");
-    // left-aligned message layout only for text that is actually "name: message" lines; the translator sometimes calls
-    // an ordinary bubble "chat" (seen: a gasp in a speech bubble rendered left-aligned and overflowing)
-    const chat = ps.length === 1 && (chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length;
-    const said = ps.map((q) => (chat ? q.en! : q.en!.replace(/\s*\n\s*/g, " ")));
+    // left-aligned rows only for text that is actually "name: message" lines (the translator sometimes calls an ordinary bubble "chat": seen, a gasp in a speech
+    // bubble rendered left-aligned and overflowing) or a bulleted/numbered list
+    const marked = lines.filter((l) => LIST_LINE.test(l)).length, list = marked >= LIST_ITEMS && marked >= LIST_MARKED * lines.length;
+    const chat = ps.length === 1 && ((chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length || list);
+    const said = ps.map((q) => (chat ? (list ? lines.map((l) => l.replace(LIST_MARK, "• ")).join("\n") : q.en!) : q.en!.replace(/\s*\n\s*/g, " ")));
     const layout = ps.map((q) => q.layout).reduce(union), lw = layout.x2 - layout.x1, lh = layout.y2 - layout.y1;
     // Validated caption containers bound the lettering; only unbounded erased art may grow.
-    const a = p.free && c.area ? c.area : p.free && c.erased && !chat
+    const room = p.free && c.area ? c.area : p.free && c.erased && !chat
       ? round({ x1: Math.max(0, layout.x1 - lw * FREE_GROW_X), y1: Math.max(0, layout.y1 - lh * FREE_GROW_Y), x2: Math.min(W, layout.x2 + lw * FREE_GROW_X), y2: Math.min(H, layout.y2 + lh * FREE_GROW_Y) })
       : p.free ? c.box : round(layout);
+    // Lettering with a glow (`LetterStyle.ink`: the face's own box) is centred on its face: the detector box and the block growth reach over the glow's tail, which is no lettering
+    const a = p.free && !c.area && c.style?.ink ? centreOn(room, c.style.ink, H) : room;
     // the patch covers whatever was painted, which can poke past the text box
     const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
     const text = round(ps.map((q) => q.text).reduce(union));
@@ -1054,7 +1126,7 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
  */
 export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const chunks = chunksOf(img);
-  const dets = await Promise.all(chunks.map((c) => detectChunk(env, img, c.y1, c.y2)));
+  const dets = await detectChunks(env, img, chunks);
   const { isWatermark, ignore, texts } = watermarks(dets.flat(), img.width, img.height);
   const regions = dets.map((ds) => regionsOf(ds, isWatermark));
   const { lang, final, read, ruby, garbled } = await readPage(env, img, dets, regions);

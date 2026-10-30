@@ -66,6 +66,23 @@ test("ring lettering needs 75% of its area in glyphs with counters", () => {
   expect(outlineOf(glyphs(8), PINK_INK)).toBeDefined(); // 80%
 });
 
+test("a band that shades from hue to hue is one band: a quarter of the mask lies within 45 of its median", () => {
+  // three rings round paper faces (a white halo of pink lettering reads like this), their pixels `share` the middle colour and the rest
+  // either side of it, so the per-channel median is the middle colour and `share` is the part of the mask within 45 of it
+  const MID: Rgb = [225, 140, 155], LOW: Rgb = [165, 80, 95], HIGH: Rgb = [255, 200, 215];
+  const rings = (share: number) => {
+    const f = image();
+    for (const left of [20, 60, 100]) for (let y = 20; y < 70; y++) for (let x = left; x < left + 24; x++) {
+      const edge = x < left + 6 || x >= left + 18 || y < 26 || y >= 64, k = (x * 73 + y * 151) % 100;
+      f.put(x, y, !edge ? BG : k < share * 100 ? MID : k < share * 100 + (100 - share * 100) / 2 ? LOW : HIGH);
+      f.mask.m[y * W + x] = edge ? 1 : 0;
+    }
+    return f;
+  };
+  expect(outlineOf(rings(0.2), PINK_INK)).toBeUndefined();
+  expect(outlineOf(rings(0.3), PINK_INK)).toBeDefined();
+});
+
 test("lettering under 6 px is not styled", () => {
   // a 1 px outline round a 4 px face passes the width test (1 <= 18% of 5.9) at both heights: the size guard alone decides
   const f = frame(4, 28, 1, plain(WHITE, BLUE));
@@ -281,6 +298,45 @@ test("a pale ring between the core and its halo is an outline when it dips under
   expect(outline(0.265, 0.5)).toBeUndefined();
   expect(outline(0.22, 0.28)).toBeDefined();
   expect(outline(0.22, 0.24)).toBeUndefined();
+});
+
+test("a pale ring in the holes of the strong ink at least 2 px deep is the face: white strokes in an orange glow", () => {
+  // two white "O"s of `t` px strokes in a strong orange glow (a 4 px stroke is 2 px deep at its middle, a 2 px one 1 px): the glow's core is the orange between and round the strokes, the pale ring beside it the strokes.
+  // A pale ring that thin is an outline (the 2 px border of "coherent soft halos retain their fill ..." in style.test.ts)
+  const SW = 160, SH = 100, CREAM: Rgb = [254, 246, 214], ORANGE: Rgb = [252, 174, 119], FACE: Rgb = [255, 250, 235];
+  type Rect = [number, number, number, number];
+  const dist = (r: Rect, x: number, y: number) => Math.hypot(Math.max(r[0] - x, 0, x - r[2]), Math.max(r[1] - y, 0, y - r[3]));
+  const read = (t: number) => {
+    const os = [0, 1].flatMap((i): Rect[] => { const x0 = 40 + i * 36; return [[x0, 30, x0 + 22, 29 + t], [x0, 64 - t, x0 + 22, 63], [x0, 30, x0 - 1 + t, 63], [x0 + 23 - t, 30, x0 + 22, 63]]; });
+    const px = new Uint8Array(SW * SH * 4), m = new Uint8Array(SW * SH);
+    for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) {
+      let keep = 1, face = 1e9;
+      for (const r of os) { const d = dist(r, x, y); face = Math.min(face, d); keep *= 1 - 0.85 * Math.exp(-(d * d) / 128); }
+      px.set([...(face === 0 ? FACE : CREAM.map((v, k) => Math.round(v + (1 - keep) * (ORANGE[k]! - v)))), 255], (y * SW + x) * 4);
+      if (face <= 20) m[y * SW + x] = 1;
+    }
+    return measureStyle(px, SW, { x: 0, y: 0, w: SW, h: SH, m }, CREAM, ORANGE, 70);
+  };
+  const wide = read(4), thin = read(2);
+  expect(wide?.fill).toEqual(FACE);
+  expect(wide?.glow?.color).not.toEqual(FACE);
+  expect(wide?.outline).toBeUndefined();
+  // the glow is measured outward from the face, so its strength is the source's opacity at the face edge (0.85, overlapping strokes a little more), not the tail's extrapolation
+  expect(wide?.glow?.strength).toBeGreaterThan(0.8);
+  // the face's own box (the strokes span x 40-99, y 30-64), not the glow's: the unit's English is centred on it
+  expect(wide!.ink!.x1).toBeGreaterThanOrEqual(40); expect(wide!.ink!.x2).toBeLessThanOrEqual(99); expect(wide!.ink!.y1).toBeGreaterThanOrEqual(30); expect(wide!.ink!.y2).toBeLessThanOrEqual(64);
+  expect(wide!.ink!.x2 - wide!.ink!.x1).toBeGreaterThan(50);
+  expect(thin?.fill).not.toEqual(FACE);
+});
+
+test("a pale ring is the face when over a tenth of it lies in thick holes", () => {
+  // a blue core in a 2 px pale border and a blue halo (an outline), with a pale bar 5 px wide laid along the core: its ring pixels at 2 px depth are 10 of 128 (a speck of a counter) or 15
+  const read = (rows: number) => {
+    const f = glowImage((r) => r <= 2 ? 0 : 0.55 * Math.exp(-((r - 2) ** 2) / 32), { px: (x, y, _r, c) => x >= 68 && x < 73 && y >= 40 && y < 40 + rows ? WHITE_BG : c });
+    return glowOf(f);
+  };
+  expect(read(12)?.outline).toBeDefined();
+  expect(read(17)?.fill).toEqual(WHITE_BG);
 });
 
 test("the outermost ring read is the surface: 8 px at least, a third of the glyph, 24 at most", () => {

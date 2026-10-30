@@ -24,8 +24,8 @@ export const SEG_MODEL: ModelFile = {
 
 /** How a net wants its crops: real pixels kept around the masked ones (the net rebuilds the art from them), the smallest
  * side (AOT's reflection padding fails on 64 px crops: 72 works, inpainters in other tools use 128; LaMa's cost grows
- * with the window, so it stays small), the side multiple, and whether a group wider than a crop is tiled (else one window,
- * shrunk to fit by `fitted`). */
+ * with the window, so it stays small), the side multiple, and whether a group wider than a crop is always tiled (else one window,
+ * shrunk to fit by `fitted` up to `FIT_MAX` times the cap, tiled beyond that). */
 type Tune = { context: number; minSide: number; align: number; tile: boolean };
 /** AOT's crops: `context` 32 px of real pixels around the masked ones, `minSide` 128 px (the other inpainting tools use 128; AOT itself runs from `MIN_CROP`), `align` 8 (the net's stride: a net contract) and `tile` (a group wider than a crop is tiled).
  * Inherited, tuned on no page; both numbers are sizes, not pass/fail, so there is no nearest pass or fail. Mutation (real suite, the 4 pages with an AOT unit; units routed to LaMa do not move): context 29 / 35 / 0 changes 4 / 3 / 4 units on 3 pages
@@ -33,7 +33,7 @@ type Tune = { context: number; minSide: number; align: number; tile: boolean };
  * difference is a handful of px in the antialiasing of an outline or hatching beside an erased bubble (at most 151 px of the 720 px render differ by more than 16 levels, 27 at +-10%), invisible at 1:1: all neutral, none better or worse.
  * Test: rules-clean.test.ts "an AOT crop keeps 32 px of real context and is at least 128 px, a multiple of 8". */
 const AOT: Tune = { context: 32, minSide: 128, align: 8, tile: true };
-/** LaMa's crops: `context` 48 px, `minSide` 192 px (LaMa's cost grows with the window, so it stays small; inherited from the bake-off, tuned on no page), `align` `ALIGN` 16 (a net contract), one window per group (`tile` false). Sizes, not pass/fail.
+/** LaMa's crops: `context` 48 px, `minSide` 192 px (LaMa's cost grows with the window, so it stays small; inherited from the bake-off, tuned on no page), `align` `ALIGN` 16 (a net contract), one window per group (`tile` false: shrunk by `fitted` up to `FIT_MAX` times the cap, tiled beyond it). Sizes, not pass/fail.
  * Mutation (real suite, the 13 pages with a LaMa unit): context 43 / 53 / 0 changes 29 / 32 / 39 units on 12-13 pages, minSide 173 (rounded up to 176) / 211 / 0 changes 5 / 14 / 5 units on 4-8 pages. Looked at (the changed units, before/after crops,
  * baseline-2b against runs `mut-s1-004..006` and `008..010`): at +-10% 27 of 29 and 26 of 32 units differ by under 100 px of the render, mostly under the English; the rest are the same soft smear re-shaped (ja-b1 p120 [22,201] a different dark band: neutral). Two are slightly worse at context +10%
  * (comic-fuz p1 [1037,463]: a pale ghost across the fence lines, 1230 px; ja-b1 p120 [33,1254]: ghost curls in the white smear), none is better. With no context at all (off) comic-fuz p1 gets a dark blob at the bottom of the unit (1317 px): a margin matters, its exact value does not within 10%.
@@ -132,20 +132,21 @@ export async function segMask(px: Uint8Array | Uint8ClampedArray, w: number, h: 
   return { ...keep, m };
 }
 
-/** The most a window may be shrunk to fit `maxSide` (`fitted`): a window up to this many times the cap is shrunk and enlarged back, a larger one is refused (the caller repaints that group with AOT and its tiling): at 3x the net sees a third of the resolution and the repaint is a blur, and the shrunken
- * box average is still one pass over the window. Pass = refused (`k > FIT_MAX`). 4 decisions on 3 pages (every unit whose window exceeds the cap, none above the cap's 1.34x): all fail, nearest fail k = 1.34 (-55%, kuaikan-855123 p4 [528,722,1242,999], validation), the rest 1.36-1.44 (-56% to -64%); nothing near 3: **never in band**, no pass.
- * ja-fix has none. Mutation: -10% and +10% change no page (not in band), the rule has no off mutant. A guard of the allocation and the net's contract, kept: lama.test.ts "a window past maxSide is shrunk to fit and enlarged back; one past 3x falls back to AOT with its tiling" fails at 2 and at 5. */
+/** How far past `maxSide` a LaMa window may be shrunk (`fitted`) before the group is tiled instead: a window up to this many times the cap is shrunk and enlarged back (one pass over the whole mask; at 3× the net sees a third of the resolution); a larger one is cut into tiles of
+ * at most the cap, each run at full resolution (`paint`). It used to be refused and the group went to AOT. Pass = tiled (`k > FIT_MAX`, k = the longer window side over the cap). 43 LaMa groups on 17 pages of the suite: 35 fit the cap (k up to 1.0), 8 are shrunk on 5 pages (k 1.094 to 1.344,
+ * all validation), none is tiled: nearest shrunk k = 1.344 (-55%, kuaikan-855123 p4 [633,748], validation), nearest tiled k = 3.875 (+29%, ja-b2 p29 [196,359,526,2233], validation, the free column of 330×1874 whose window is 432×1984; not in the suite list, rendered alone); ja-fix has no LaMa group. Not in band.
+ * Mutation: -10% (2.7) and +10% (3.3) change no window; FIT_MAX 1 tiles the 8 shrunk ones (compared with the shrunk renders, run `p9lamatile-A`: 6 invisible, ja-b1 p120 [33,1254] the same white smear, comic-fuz p1 [1037,463] a grey ghost beside the hand that the shrunk window did not leave: shrunk kept). Inherited from the refusal it replaces, tuned on none.
+ * Test: lama.test.ts "a LaMa window up to 3× the cap is shrunk to fit and enlarged back; a longer mask is tiled at full resolution, not refused" fails at 2 and at 5. */
 const FIT_MAX = 3;
 /**
  * `run` on a window larger than `maxSide`: shrunk to fit (the hole is every masked pixel of a box, the colours a box
- * average), repainted, enlarged bilinearly, so a big mask costs what a `maxSide` window costs. Windows beyond 3× the cap
- * are refused (the caller falls back to AOT's tiling).
+ * average), repainted, enlarged bilinearly, so a big mask costs what a `maxSide` window costs. `paint` never gives it a window
+ * beyond `FIT_MAX`× the cap.
  */
 export function fitted(run: InpaintFn, maxSide: number): InpaintFn {
   return async (job) => {
     const { width: w, height: h } = job, k = Math.max(w, h) / maxSide;
     if (k <= 1) return run(job);
-    if (k > FIT_MAX) throw new Error(`${w}×${h} window is more than ${FIT_MAX}× the ${maxSide} px cap`);
     const mw = Math.max(ALIGN, Math.floor(w / k / ALIGN) * ALIGN), mh = Math.max(ALIGN, Math.floor(h / k / ALIGN) * ALIGN), kx = w / mw, ky = h / mh;
     const rgb = new Uint8Array(mw * mh * 3), mask = new Uint8Array(mw * mh);
     for (let y = 0; y < mh; y++)
@@ -197,15 +198,15 @@ function merge(groups: Group[], context: number): Group[] {
 const MIN_CROP = 72;
 /**
  * Repaint every set pixel of `masks` in `px` (RGBA, w × h, changed in place). Masks within `context` / 2 of each other
- * share their crops; with AOT a group wider than a crop is tiled, each tile repainting only its own core (the next tile
- * then sees the finished one as context). Crops stay inside the page, so context is always real pixels. Sides are
- * multiples of the net's `align`, at least its `minSide` and at most `maxSide` (LaMa: its windows are shrunk to fit, see
- * `fitted`). Groups run concurrently: a worker pool takes them in turn. Every group runs to completion before the result is
+ * share their crops; a group wider than a crop is tiled with AOT, each tile repainting only its own core (the next tile
+ * then sees the finished one as context); with LaMa a group is one window, shrunk to fit up to `FIT_MAX` times the cap (see `fitted`) and
+ * tiled the same way beyond it. Crops stay inside the page, so context is always real pixels. Sides are
+ * multiples of the net's `align`, at least its `minSide` and at most `maxSide` (a LaMa window up to `FIT_MAX` times that). Groups run concurrently: a worker pool takes them in turn. Every group runs to completion before the result is
  * returned, and a failed group (a net error on any of its crops) restores the pixels it had pasted and fails only its own
  * masks: `failed` holds their indices in `masks`, `errors` the messages. `crops`: the number of crops run, `lama` how many of them LaMa ran.
  * `routes[i]` is what the cleaner knows of `masks[i]`'s unit: with `net.lama`, a unit `wantsLama` goes to LaMa (and a see-through
  * one gets its mask refined by `net.lama.seg` first, see `seeThrough`); if LaMa fails on a group (not downloaded yet, out of
- * memory, a window far over its cap) the group is repainted by AOT instead and the reason is in `fell`.
+ * memory) the group is repainted by AOT instead and the reason is in `fell`.
  */
 export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: number, masks: Mask[], net: Inpainter, routes: (Route | undefined)[] = []): Promise<{ crops: number; lama: number; failed: Set<number>; errors: string[]; fell: string[] }> {
   const fell: string[] = [];
@@ -233,7 +234,9 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
     };
     try {
       const cap = maxSide - 2 * t.context;
-      const nx = t.tile ? Math.ceil((g.x2 - g.x1) / cap) : 1, ny = t.tile ? Math.ceil((g.y2 - g.y1) / cap) : 1;
+      // a LaMa group whose window would be past FIT_MAX caps is cut into tiles instead of shrunk
+      const tile = t.tile || Math.max(side(g.x1, g.x2, w)[1], side(g.y1, g.y2, h)[1]) > FIT_MAX * maxSide;
+      const nx = tile ? Math.ceil((g.x2 - g.x1) / cap) : 1, ny = tile ? Math.ceil((g.y2 - g.y1) / cap) : 1;
       for (let ty = 0; ty < ny; ty++)
         for (let tx = 0; tx < nx; tx++) {
           const core: Box = {

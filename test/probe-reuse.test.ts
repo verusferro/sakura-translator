@@ -62,6 +62,41 @@ test("the page language goes to the script read with the most confidence, not to
   expect(await run({ text: "japanese\nやがて", mass: 1.6 })).toBe("latin");
 });
 
+// A region whose own probe read another language than the page's keeps that reading when the page-language recognizer reads less of it
+// (a Latin model has no Hangul: a Korean title on a Spanish page came back as "i"); one that reads more of it still wins.
+test("a probed region of another language keeps its own reading when the page-language read holds fewer letters", async () => {
+  const run = async (latin: string, korean = "야간\n경비원") => (await analyzeImage({
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2, 2, 2], boxes: [100, 100, 400, 300, 100, 350, 400, 540, 100, 560, 300, 590], scores: [0.9, 0.9, 0.9] }),
+    ocr: async (img, lang) => (img.height < 60 ? { text: lang === "auto" ? `korean\n${korean}` : lang === "latin" ? latin : "", mass: 3, ruby: [] } : { text: lang === "auto" ? "latin\nBUENOS DIAS" : "BUENOS DIAS", mass: 40, ruby: [] }),
+  }, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).regions.map((r) => r.src);
+  expect(await run("i")).toContain("야간\n경비원");
+  expect(await run("QUE DICES")).not.toContain("야간\n경비원");
+  expect(await run("i", "한안")).not.toContain("한안"); // two glyphs are too weak a reading to replace the page-language one (VOTE_LETTERS)
+});
+
+// Latin is read by every recognizer, so a Latin probe is no reason to prefer it to the page-language read ("TE t\nTL L:" off a Chinese bubble that reads "去打工?").
+test("a probed Latin region on a CJK page is read in the page language", async () => {
+  const srcs = (await analyzeImage({
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2, 2, 2], boxes: [100, 100, 400, 300, 100, 350, 400, 540, 100, 560, 300, 590], scores: [0.9, 0.9, 0.9] }),
+    ocr: async (img, lang) => (img.height < 60 ? { text: lang === "auto" ? "latin\nTE t\nTL L:" : "去打工?", mass: 3, ruby: [] } : { text: lang === "auto" ? "chinese" : "你好吗", mass: 40, ruby: [] }),
+  }, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).regions.map((r) => r.src);
+  expect(srcs).toContain("去打工?");
+});
+
+// A Chinese probe returns the bare id, so it brings its own letter count: with a series language known it overrules it only with three letters, like any probe.
+test("a Chinese probe overrules the series language with its letters, not its bare id", async () => {
+  const run = async (letters: number) => (await analyzeImage({
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2], boxes: [100, 100, 300, 300], scores: [0.9] }),
+    ocr: async (_img, lang) => (lang === "auto" ? { text: "chinese", mass: 9, letters, ruby: [] } : { text: "read", ruby: [] }),
+    lang: "korean",
+  }, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).lang;
+  expect(await run(12)).toBe("chinese");
+  expect(await run(2)).toBe("korean");
+});
+
 test("an OCR failure rejects analysis instead of being cached as an empty reading", async () => {
   const env: Env = {
     settings: DEFAULTS, log() {}, patch: async () => "AA==",

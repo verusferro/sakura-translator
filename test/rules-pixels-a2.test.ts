@@ -2,7 +2,7 @@
 // FACE_TOTAL, GROW_TONE, RUN_CAP, THICK_MIN), the line height they report (LINE_RUN_MIN, INK_FLOOR) and `artMask` (ART_PAD, ART_RADIUS, ART_DELTA, ART_STRONG, ART_HOLE, ART_N). Each case stands on
 // both sides of its cut-off by a few percent, so a moved or deleted value flips it. Synthetic images only: grey bars on a flat page.
 import { expect, test } from "bun:test";
-import { artMask, outlinedLetters, type Box, type Mask } from "../src/pixels";
+import { artMask, glyphMask, outlinedLetters, type Box, type Mask } from "../src/pixels";
 
 /** [x1, y1, x2, y2, grey] or [x1, y1, x2, y2, r, g, b], painted in order on a flat page of grey `bg`. */
 type Rect = [number, number, number, number, number, number?, number?];
@@ -232,4 +232,19 @@ test("hatching that fills 75% of the window is art, hatching that fills 66% is l
   };
   expect(hatch([4])).toBeNull();
   expect(hatch([4, 5])).not.toBeNull();
+});
+
+// ---- the line height weighs its runs of rows by their ink (`lineHeightOf`)
+/** One line of 8 H glyphs (stems 6 px thick, 26 rows tall, 38 px apart) on a dark page at rows 60-86, plus `cracks` streaks of art (60 x 3 px) inside the box, in rows of their own. */
+const lined = (cracks: number) => {
+  const w = 400, h = 200, rects: Rect[] = [];
+  for (let g = 0; g < 8; g++) rects.push([40 + g * 38, 60, 46 + g * 38, 86, 200], [58 + g * 38, 60, 64 + g * 38, 86, 200], [46 + g * 38, 70, 58 + g * 38, 74, 200]);
+  for (let k = 0; k < cracks; k++) rects.push([100, 100 + k * 12, 160, 103 + k * 12, 200]);
+  return glyphMask(paint(w, h, 10, rects), w, h, { x1: 30, y1: 40, x2: 360, y2: 175 }, [10, 10, 10], []);
+};
+
+test("a line of lettering keeps its own height beside the specks of art that fall in rows of their own", () => {
+  expect(lined(0)!.lineH).toBe(26);
+  expect(lined(4)!.lineH).toBe(26); // four 3-row runs outvoted the one real line in the median: 3
+  expect(lined(2)!.lineH).toBe(26); // two specks of three runs: 3 in the median, one vote each
 });

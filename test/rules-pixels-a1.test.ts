@@ -211,6 +211,12 @@ test("ink barely unlike the surface is not lettering: a face 117 from the surfac
   expect(face(216)).toBeNull();
   expect(face(214)).not.toBeNull();
 });
+test("the pale ink the gate drops is still traced when the caller asks for it: a face 117 from the surface", () => {
+  const px = page(140, 110);
+  rect(px, 140, 50, 45, 70, 65, 216);
+  expect(glyphMask(px, 140, 110, box, WHITE)).toBeNull();
+  expect(glyphMask(px, 140, 110, box, WHITE, [], 60, 24, true)).not.toBeNull();
+});
 
 // ---- leavesExtremes: specks darker than the ink by 60 luma that the trace did not take
 const traced = (w: number, h: number, b: Box) => {

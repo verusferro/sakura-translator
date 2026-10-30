@@ -111,22 +111,20 @@ test("LaMa windows are multiples of 16, at least 192, inside the page, with 48 p
   expect(sizes.sort((a, b) => a[1] - b[1])).toEqual([[192, 192], [192, 208]]);
 });
 
-test("a window past maxSide is shrunk to fit and enlarged back; one past 3× falls back to AOT with its tiling", async () => {
-  const w = 900, h = 900, seen: number[] = [], aot: number[] = [];
-  const net: Inpainter = { maxSide: 384, run: async (j) => { aot.push(j.width * j.height); return new Uint8Array(j.width * j.height * 3).fill(5); }, lama: { maxSide: 384, run: async (j) => { seen.push(Math.max(j.width, j.height)); return new Uint8Array(j.width * j.height * 3).fill(77); } } };
-  const px = page(w, h);
-  const r = await inpaint(px, w, h, [rect(100, 100, 500, 300)], net, [route()]);
-  expect(seen.length).toBe(1);
-  expect(seen[0]).toBeLessThanOrEqual(384);
-  expect(px[(250 * w + 300) * 4]).toBe(77);
-  expect(r.fell).toEqual([]);
-  // 3 × 384 = 1152 > 900: a 800-wide mask fits; make the cap tiny so the same window is over 3×
-  net.lama!.maxSide = 200;
-  const px2 = page(w, h), r2 = await inpaint(px2, w, h, [rect(100, 100, 500, 300)], net, [route()]);
-  expect(r2.fell.length).toBe(1);
-  expect(r2.fell[0]).toMatch(/LaMa failed, AOT used: .*3×/);
-  expect(aot.length).toBeGreaterThan(0);
-  expect(px2[(250 * w + 300) * 4]).toBe(5);
+test("a LaMa window up to 3× the cap is shrunk to fit and enlarged back; a longer mask is tiled at full resolution, not refused", async () => {
+  const w = 500, h = 2600;
+  // 600 and 1100 px tall: 1.4× and 2.3× windows, shrunk (one call each); 1900 px tall: 3.9×, the free column of b2 p29 (refused before: "432×1984 window is more than 3× the 512 px cap", the group went to AOT)
+  for (const [mh, calls] of [[600, 1], [1100, 1], [1900, 5]] as const) {
+    const seen: [number, number][] = [], aot: number[] = [];
+    const net: Inpainter = { maxSide: 512, run: async (j) => { aot.push(j.width); return new Uint8Array(j.width * j.height * 3).fill(5); }, lama: { maxSide: 512, run: async (j) => { seen.push([j.width, j.height]); return new Uint8Array(j.width * j.height * 3).fill(77); } } };
+    const px = page(w, h), r = await inpaint(px, w, h, [rect(100, 300, 320, mh)], net, [route()]);
+    expect(r.fell).toEqual([]);
+    expect(aot).toEqual([]);
+    expect(r.lama).toBe(calls);
+    for (const [cw, ch] of seen) { expect(cw).toBeLessThanOrEqual(512); expect(ch).toBeLessThanOrEqual(512); }
+    if (calls > 1) expect(seen.every(([cw]) => cw === 320 + 96)).toBe(true); // tiles keep their full width: no shrinking
+    for (let y = 280; y < 320 + mh; y++) for (const x of [99, 100, 260, 419, 420]) expect(px[(y * w + x) * 4]).toBe(x >= 100 && x < 420 && y >= 300 && y < 300 + mh ? 77 : 200); // every masked pixel painted, none beside
+  }
 });
 
 test("a LaMa error or a missing model repaints the unit with AOT, restores nothing it did not paint, and reports why", async () => {
@@ -206,16 +204,18 @@ test("the refined mask never holds a pixel outside the cleaner's own mask, and i
 });
 
 test("soft glowing lettering on a flat surface goes to LaMa with its whole mask (no glyph trimming); over art the see-through glyph mask still applies", async () => {
-  // six thick pink bars with a 14 px glow on a flat pink-white bubble (es-strip es-121 p1 shape: 0.72 of its text box); mid-grey stripes 9-15 px
-  // outside the bars keep the surface from fitting a plane, so the cleaner sends the unit to the inpainter. `art`: stripes right outside the text box too
-  const w = 400, h = 300, text = box(60, 40, 200, 130), bars = box(80, 56, 158, 98);
+  // six thick pink bars with a 14 px glow on a flat pink-white bubble (es-strip es-121 p1 shape: 0.72 of its text box). Faint noise (+-12 levels, under the ink tolerance) fills the
+  // text box round the lettering, so the surface it was drawn on fits neither a flat fill nor a plane and the cleaner sends the unit to the inpainter; the ring just outside the
+  // text box stays flat. `art`: mid-grey stripes right outside the text box (the surround is art).
+  const w = 400, h = 300, text = box(58, 20, 196, 170), bars = box(78, 40, 156, 130);
+  const hash = (x: number, y: number) => { let v = (x * 374761393 + y * 668265263) >>> 0; v = ((v ^ (v >>> 13)) * 1274126177) >>> 0; return ((v ^ (v >>> 16)) & 255) / 255; };
   const run = async (art: boolean) => {
     const px = new Uint8ClampedArray(w * h * 4);
     const set = (x: number, y: number, c: number[]) => { const i = (y * w + x) * 4; px[i] = c[0]!; px[i + 1] = c[1]!; px[i + 2] = c[2]!; px[i + 3] = 255; };
     const away = (x: number, y: number, b: Box) => Math.max(b.x1 - x, x - (b.x2 - 1), b.y1 - y, y - (b.y2 - 1));
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const o = away(x, y, bars), t = away(x, y, text);
-      set(x, y, (x * 7 + y * 3) % 20 < 7 && ((o >= 9 && o <= 15 && t < 1) || (art && t >= 1 && t <= 4)) ? [120, 120, 130] : [250, 238, 242]);
+      const o = away(x, y, bars), t = away(x, y, text), n = o >= 6 && t < 1 && o <= 20 ? Math.round((hash(x, y) - 0.5) * 24) : 0;
+      set(x, y, art && t >= 1 && t <= 4 && (x * 7 + y * 3) % 20 < 7 ? [120, 120, 130] : [250 + n, 238 + n, 242 + n]);
     }
     for (let k = 0; k < 6; k++) {
       const x0 = 92 + k * 24;

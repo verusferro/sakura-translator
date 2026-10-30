@@ -1,14 +1,15 @@
-import { components, delta, distance, exterior, median, type Mask, type Rgb } from "./pixels";
+import { bounds, components, delta, distance, exterior, median, type Box, type Mask, type Rgb } from "./pixels";
 
 /** Width and radius are source-image pixels. Glow radius is 2σ; strength is extrapolated radial
  * RGB opacity (0–1), an approximation rather than an exact CSS blur/convolution fit. `em`: the source glyph size in
  * pixels when the style was measured from the mask itself (a halo read by `haloStyle`), for sizes where the unit's
- * line height is no guide (a column whose halo joins its glyphs into one run). */
+ * line height is no guide (a column whose halo joins its glyphs into one run). `ink`: the box (page px) of the lettering's own face when it was read from the holes of a glow (`PALE_FACE`), which the glow, and so the unit's trace and box, extend past. */
 export type LetterStyle = {
   fill: Rgb;
   outline?: { color: Rgb; width: number };
   glow?: { color: Rgb; radius: number; strength: number };
   em?: number;
+  ink?: Box;
 };
 type Channels = [number[], number[], number[]];
 const channels = (): Channels => [[], [], []];
@@ -83,6 +84,8 @@ const BAND_FACE = 30;
  * an E has none), solid lettering does not. 3 decisions on 2 validation pages: 1 rejected (hollow share 0.3094, -58.7%, zh-soshiki-2 p6), 2 kept (nearest 0.9395, es-strip es-121 p3, +25%). Mutation: -10% /
  * +10% no page in band, off 0 of 1. Test `rules-style "ring lettering needs 75% of its area in glyphs with counters"` (70% and 80% of the area in rings). */
 const HOLLOW_MIN = 0.75;
+/** A whole-mask band (`kind` "mask") must be one band: its colour is the median of every mask pixel, so when the mask holds solid lettering bodies and a pale halo as well (pink letters in a white halo, an ellipse of light lines round them) that median is a pink no pixel has, and the paper the lines enclose reads as a face in an outline. At least `share` 0.25 of the mask's pixels must lie within `near` 45 RGB distance of the band colour (the shading of a real hue-to-hue outline keeps a good part of its pixels near the median). 3 reads on 2 validation pages: nearest kept 0.4135 (+65%, es-strip es-121 p3), the one rejected 0.0999 (-60%, es-strip es-121 p1, the pink title with a white halo). No ja-fix page has one. THIN in count (two pages), not in margin. Test `rules-style "a band that shades from hue to hue is one band: a quarter of the mask lies within 45 of its median"`. */
+const MASK_BAND = { near: 45, share: 0.25 };
 /** The enclosed face must be flat: `tol` 30 is how far a pixel may lie from the face's median to count as agreeing, `share` 0.7 the share of the enclosed pixels that must agree. `tol`: 162659 pixels on 9 pages, 120178 agree,
  * 42481 not; a continuum (nearest 30.0 each side, validation es-strip es-121 p3 / ko-strip-116 p1), THIN; mutation -10% / +10% 0 of 8 pages, off 1 of 8 (1 unit [fg, style]). `share`: 23 reads, 13 rejected (at or below 0.7), 10 kept;
  * validation nearest rejected 0.683 (-2.4%, es-strip es-121 p2) and kept 0.7441 (+6.3%, stop-smoking es-115 p2): THIN; mutation -10% 2 of 2 pages in band (3 units), +10% 1 of 2 (3), off 1 of 6. No ja-fix page. Test
@@ -139,15 +142,26 @@ const GLOW_GATE = { far: 45, norm: 2500 };
  * `proof-tested.ts`; the nearest suite value was 1790). Tests: `rules-style "a halo is fitted over four rings, from the third ring out"`, `"a ring needs an opacity above 3.5% to be part of the halo"`, `"a halo must fall to 65% of its first ring over the rings it is fitted on"`, `"a halo is no more than 30% of the glyph in sigma"`, `"a halo extrapolating to over 100% opacity is no glow of that colour, one under 12% is none at all"`,
  * `"a halo must follow a gaussian: the residual of the log profile is under 0.06"`, `"most pixels of the halo must agree with the fit: 60% within 32"`, `"a ring off the face-to-surface line by 14 or more is not part of a halo"`. */
 const GLOW_FIT = { r0: 3, alphaMin: 0.035, alphaMax: 0.7, error: 14, points: 4, decay: 0.65, coherentTol: 32, coherent: 0.6, residual: 0.06, sigmaMax: 0.3, strengthMin: 0.12, strengthMax: 1 };
-/** A pale ring between the glow's opaque core and its halo is an outline, not antialiasing, when its distance from the surface dips (the trough: ring 2 out to the halo's peak) to under `dip` 0.85 of the halo peak's distance and under `depth` 0.25 of the face's distance from the surface. Only on a fitted glow that has no outline yet.
+/** A pale ring between the glow's opaque core and its halo is an outline, not antialiasing, when its distance from the surface dips (the trough: ring 2 out to the halo's peak) to under `dip` 0.85 of the halo peak's distance and under `depth` 0.25 of the face's distance from the surface. Only on a fitted glow that has no outline yet, and not when it is the face (`PALE_FACE`).
  * `depth`: 12 reads on 3 validation pages, 11 under, 1 over; nearest under 38.60 (-3.1%) and over 40.80 (+2.4%, ko-strip-116 p1): THIN; mutation -10% 1 of 1 pages (2 units [fg, style]), +10% 1 of 1 (1), off 2 of 2 (10). `dip`: 15 reads, 12 under, 3 over; nearest under 22.05 (-4.2%, THIN, ko-strip-116 p1), nearest over 58.2 (+91%); mutation -10% 1 of 1 (1 unit), +10% no page in band, off 2 of 2 (10). No ja-fix page has a glow. Test
  * `rules-style "a pale ring between the core and its halo is an outline when it dips under 85% of the halo and 25% of the face"`. */
 const TROUGH = { dip: 0.85, depth: 0.25 };
+/** The pale ring `TROUGH` finds is the lettering's FACE, not an outline, when it lies in thick holes of the strong ink: white strokes inside a coloured glow (a white core, an orange glow, on cream) are pixels within `MIN_CONTRAST` of the surface that the ink
+ * (pixels farther than that, the glow's body) encloses, while the glow's outskirts open to the surface. An outline is a thin ring: `deep` 2 is how many px deep (distance from the nearest pixel that is not a hole, steps 1, 1.41, 2, 2.24...) a hole pixel
+ * must lie to count (a stroke of 3 px or more: 2 px outline and border read at 1.41 at most), and `share` 0.1 how much of the trough ring (ring pixels of the mask) must be such pixels. Pass = face (fill = median of the deep hole pixels, `holed`, the glow
+ * keeps the colour it was fitted in, no outline); fail = outline as before. 12 reads on 3 validation pages (59 suite pages, no ja-fix page has a trough): 2 pass (0.368 and 0.306, es-112 p8 [332,785,630,938] and [539,1161,706,1363]), 10 fail: nearest fail 0.0026
+ * (-97%, ko-strip-116 p1 [115,2519+15872,391,2693+15872], a 5,457 px ring) and nine at 0. A gap, not THIN. Mutation `share` -10% (0.09) / +10% (0.11): 0 of 6 pages (never in band); 0.004: 0; 0.002 and off (0): 1 of 6 (ko-strip-116 p1 [115,2519+15872,...] turns into a pale face); 0.5: 1 of 6 (p8 an orange face and a pale outline again). `deep` 1 (every hole
+ * pixel): 2 of 6 pages (p8: the face read from the strokes' edge pixels, 4 levels darker; the same ko-strip-116 unit); 3: 1 of 6 (p8 back to an orange face and a pale outline); 2.2 (+10%, 2.24 in steps of 1, 1.41, 2, 2.24): p8's face 3 levels lighter, the same decision. Tests `rules-style "a pale ring in the holes of the strong ink at least 2 px deep is the face ..."` (strokes of 5 and 3 px; the 2 px
+ * border of style.test "coherent soft halos retain their fill ..." stays an outline) and `"a pale ring is the face when over a tenth of it lies in thick holes"` (a pale bar laid along the ring: 10 or 15 of its 128 px). ponytail: depth is in source px, so an outline wider than 3 px that a strong halo
+ * encloses would read as a face. The glow of a face read this way is fitted again from the face outward (`measure`'s `face` argument: the deep hole pixels are the core of the rings, so rings and points start at the face edge, `alphaMax` does not apply to
+ * them and a strength over `GLOW_FIT.strengthMax` is clamped to it): fitted from the orange body, whose rings start where the glow's plateau ends, the same glow read as strength .53 and .48 against .94-.95 at the face edge (es-112 p8, both units: now 1, radius 18.6 and 15.6); when the second fit finds no
+ * glow (the surface is not reached within the rings, `RINGS`), the first fit stays. */
+const PALE_FACE = { deep: 2, share: 0.1 };
 /** Conservative single fill/band/halo inference on untouched pixels. No decoration means undefined.
  * ponytail: flat RGB/radial model, not text segmentation; textured art, broken outlines and multicolour
  * lettering can be rejected. A coloured counter identical to an outlined stroke is inherently ambiguous.
  */
-function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
+function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number, face?: { core: Uint8Array; fill: Rgb; ink?: Box }): (LetterStyle & { holed?: true }) | undefined {
   const { x, y, w, h, m } = mask;
   if (w < 3 || h < 3 || glyphH < MIN_GLYPH_H || m.length !== w * h) return undefined; // not tuned: w and h under 3 and a length that is not w * h are degenerate masks
   const offset = (p: number) => ((y + Math.floor(p / w)) * W + x + p % w) * 4;
@@ -186,6 +200,11 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     if (kind === "band" && delta(fill, ink) > BAND_FACE) return undefined;
     // Counters alone (an O, an A) are not a face: nearly all of outlined lettering encloses one (an I, an E), solid lettering does not.
     if (kind === "mask" && hollow(m, inside, w, h) < HOLLOW_MIN) return undefined;
+    if (kind === "mask") {
+      let near = 0;
+      for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, band) <= MASK_BAND.near) near++;
+      if (near < count * MASK_BAND.share) return undefined;
+    }
     let consistent = 0;
     for (let p = 0; p < m.length; p++) if (inside[p] && pixelDelta(p, fill) < FACE_AGREE.tol) consistent++;
     // Achromatic counters enclose background too; require chromatic evidence in that ambiguous case.
@@ -201,7 +220,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     if (width < OUTLINE_W.min || width > glyphH * OUTLINE_W.max) return undefined;
     return { fill, outline: { color: band, width: Math.round(width * 10) / 10 } };
   };
-  let result = inferOutline(ink, "ink");
+  let result: (LetterStyle & { holed?: true }) | undefined = inferOutline(ink, "ink"); // `holed`: the face was read from the holes of the glow (below), `measureStyle` keeps it
   if (!result) {
     // commonColor can select the face, not the band. One secondary palette candidate is enough;
     // reject colours along the face→surface segment, which are ordinary antialiasing/glow.
@@ -236,7 +255,8 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   const depth = distance(wall, w, h, 0);
   for (let p = 0; p < m.length; p++) if (wall[p] && depth[p]! >= Math.max(CORE_DEPTH.floor, glyphH * CORE_DEPTH.share)) append(coreSamples, p);
   const fill = result.outline ? result.fill : coreSamples[0].length >= MIN_SAMPLES ? color(coreSamples) : ink;
-  for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, result.outline?.color ?? fill) < CORE_TOL) core[p] = 1;
+  if (face) core.set(face.core);
+  else for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, result.outline?.color ?? fill) < CORE_TOL) core[p] = 1;
   const radii = distance(core, w, h, 1), maxR = Math.min(RINGS.cap, Math.max(RINGS.floor, Math.ceil(glyphH * RINGS.share)));
   const rings = Array.from({ length: maxR + 1 }, channels);
   for (let p = 0; p < m.length; p++) {
@@ -256,7 +276,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     if (!c) continue;
     const alpha = c.reduce((s, v, i) => s + (v - far[i]!) * vector[i]!, 0) / norm;
     const error = Math.hypot(...c.map((v, i) => v - far[i]! - alpha * vector[i]!));
-    if (alpha > GLOW_FIT.alphaMin && alpha < GLOW_FIT.alphaMax && error < GLOW_FIT.error) points.push([r, alpha]);
+    if (alpha > GLOW_FIT.alphaMin && alpha < (face ? 1 : GLOW_FIT.alphaMax) && error < GLOW_FIT.error) points.push([r, alpha]);
   }
   // A thin pale border can precede the halo's peak; fit only the descending halo, not that dip.
   const peak = points.reduce((best, p, i) => p[1] > points[best]![1] ? i : best, 0);
@@ -278,16 +298,31 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
       if (Math.hypot(px[i]! - far[0] - predicted * vector[0]!, px[i + 1]! - far[1] - predicted * vector[1]!, px[i + 2]! - far[2] - predicted * vector[2]!) < GLOW_FIT.coherentTol) coherent++;
     }
     // `sigma <=` also rejects a fit that rises or is flat (a NaN sigma, which would give a NaN radius); `tested` is at least 40 here, see GLOW_FIT
-    if (sigma <= glyphH * GLOW_FIT.sigmaMax && strength >= GLOW_FIT.strengthMin && strength <= GLOW_FIT.strengthMax && residual < GLOW_FIT.residual && coherent / tested > GLOW_FIT.coherent) {
-      result.fill = fill;
-      result.glow = { color: fill, radius: Math.round(sigma * 20) / 10, strength: Math.round(strength * 100) / 100 }; // not tuned: output rounding, radius 2σ to 0.1 px
+    if (sigma <= glyphH * GLOW_FIT.sigmaMax && strength >= GLOW_FIT.strengthMin && (face || strength <= GLOW_FIT.strengthMax) && residual < GLOW_FIT.residual && coherent / tested > GLOW_FIT.coherent) {
+      result.fill = face?.fill ?? fill;
+      result.glow = { color: fill, radius: Math.round(sigma * 20) / 10, strength: Math.round(Math.min(strength, GLOW_FIT.strengthMax) * 100) / 100 }; // not tuned: output rounding, radius 2σ to 0.1 px
+      if (face) { result.holed = true; result.ink = face.ink; }
       // A pale ring between an opaque coloured core and its halo is an outline, not antialiasing:
       // its distance from the surface must dip and then increase again outside it.
       const haloPeak = points[0]![0];
       let trough = 1;
       for (let r = 2; r < haloPeak; r++) if (colors[r] && delta(colors[r]!, far) <= delta(colors[trough] ?? fill, far)) trough = r; // not tuned: the search starts at ring 2 (ring 1 is the core edge) and takes the nearest ring of the pale minimum
-      if (!result.outline && trough >= 2 && colors[trough] && delta(colors[trough]!, far) < delta(colors[haloPeak]!, far) * TROUGH.dip && delta(colors[trough]!, far) < Math.sqrt(norm) * TROUGH.depth) {
-        result.outline = { color: colors[trough]!, width: Math.max(1, trough - 1.5) };
+      if (!face && !result.outline && trough >= 2 && colors[trough] && delta(colors[trough]!, far) < delta(colors[haloPeak]!, far) * TROUGH.dip && delta(colors[trough]!, far) < Math.sqrt(norm) * TROUGH.depth) {
+        // ...unless it is the face: white strokes inside a coloured glow lie in the holes of the strong ink (pixels over `MIN_CONTRAST` from the surface) and are thicker than an outline
+        const strong = m.map((v, p) => v && pixelDelta(p, bg) > MIN_CONTRAST ? 1 : 0), open = exterior(strong, w, h);
+        const holes = m.map((v, p) => v && !strong[p] && !open[p] ? 1 : 0), thick = distance(holes, w, h, 0), strokes = channels();
+        let ring = 0, stroke = 0;
+        for (let p = 0; p < m.length; p++) {
+          if (thick[p]! >= PALE_FACE.deep) append(strokes, p);
+          if (m[p] && Math.round(radii[p]!) === trough) { ring++; if (thick[p]! >= PALE_FACE.deep) stroke++; }
+        }
+        if (stroke > ring * PALE_FACE.share && strokes[0].length >= MIN_SAMPLES) {
+          // the glow was fitted from the orange body, whose rings start where the glow's plateau ends: measure it again outward from the face
+          const inkBox = bounds({ x, y, w, h, m: holes }) ?? undefined; // the whole face, thin strokes (a tilde) included: the box the English is centred on
+          const again = measure(px, W, mask, bg, ink, glyphH, { core: Uint8Array.from(thick, (d) => d >= PALE_FACE.deep ? 1 : 0), fill: color(strokes), ink: inkBox });
+          if (again?.glow) return again;
+          result.fill = color(strokes); result.holed = true; result.ink = inkBox;
+        } else result.outline = { color: colors[trough]!, width: Math.max(1, trough - 1.5) };
       }
     }
   }
@@ -303,6 +338,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
  */
 export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
   const style = measure(px, W, mask, bg, ink, glyphH) ?? haloStyle(px, W, mask, bg, ink);
+  if (style && "holed" in style && style.holed) { delete style.holed; return style; }
   // an outlined face was read from what the outline encloses; any other face is the lettering's own core. Only `fill` changes: a glow
   // keeps the colour its fit was validated against (`measure`'s own fill: the halo's pixels lie on that colour's line to the
   // surface), so `coreFace` replacing `fill` but not `glow.color` is intended.

@@ -2,7 +2,7 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter, type Route } from "./inpaint";
-import { artMask, bounds, bubbleInterior, components, count, dilate, exclude, FLAT_SURROUND, flatCaption, glyphMask, haloedGlyphs, HALO, inkOf, luma, maskRing, outlinedLetters, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
+import { artMask, bounds, bubbleInterior, components, count, dilate, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, luma, maskRing, outlinedLetters, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
@@ -116,9 +116,10 @@ const fringe = (a: Mask, b: Mask, r: number): Mask => {
 };
 /**
  * `a` (a part of `whole`, same rectangle) without its flecks: the 8-connected pieces of `whole` that are at most 2 px thick
- * (no 3×3 block of set pixels) and lie further than `r` px from every set pixel of `anchor` lose their pixels of `a`.
+ * (no 3×3 block of set pixels) and lie further than `r` px from every set pixel of `anchor` lose their pixels of `a`. A thin piece
+ * within `r` px of `anchor` is a stroke of the lettering (an "O" cut by the edge of the fill): all of it that `anchor` does not hold goes, not only what `a` held.
  */
-const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
+export const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
   const near = dilate(anchor, r), m = a.m.slice();
   for (const piece of components(whole.m, whole.w, whole.h, 1).comps) {
     const solid = piece.some((q) => {
@@ -126,7 +127,7 @@ const unfleck = (a: Mask, whole: Mask, anchor: Mask, r: number): Mask => {
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (x + dx < 0 || x + dx >= whole.w || y + dy < 0 || y + dy >= whole.h || !whole.m[q + dy * whole.w + dx]) return false;
       return true;
     });
-    if (!solid && !piece.some((q) => near.m[q])) for (const q of piece) m[q] = 0;
+    if (!solid) { const stroke = piece.some((q) => near.m[q]); for (const q of piece) m[q] = stroke && !anchor.m[q] ? 1 : 0; }
   }
   return { ...a, m };
 };
@@ -170,17 +171,18 @@ export function traceLettering(data: Page["data"], W: number, H: number, text: B
       const x = local.mask.x + (p % local.mask.w) - g.mask.x, y = local.mask.y + Math.floor(p / local.mask.w) - g.mask.y;
       if (x >= 0 && y >= 0 && x < g.mask.w && y < g.mask.h && near.m[y * g.mask.w + x]) m[y * g.mask.w + x] = 1;
     }
-    g = { ...g, mask: { ...g.mask, m } };
-  } else if (!g && local && (!inBubble || count(local.mask.m) < LOCAL_SHARE * (text.x2 - text.x1) * (text.y2 - text.y1))) g = local;
+    g = { ...g, mask: { ...g.mask, m }, traced: g.mask };
+  } else if (g) g = { ...g, traced: g.mask };
+  else if (local && (!inBubble || count(local.mask.m) < LOCAL_SHARE * (text.x2 - text.x1) * (text.y2 - text.y1))) g = local;
   return g;
 }
 /** The surface is light above this luma (pass = light): when nothing of the lettering was traced and none of its ink was found (`inkOf`), a unit is lettered in black on a light surface and white on a dark one. A midpoint of the 0-255 luma range, so either colour is a guess at it: 272 decisions on 49 pages, 267 light, 5 dark; nearest pass luma 167 (+30.5%, ja-b1 p120 [1006,131,1141,469], validation;
  * ja-fix 255), nearest fail 99.6 (-22.2%, stop-smoking es-114 p5 [142,5418,688,5516]); none within 10%, and the value only decides a pen colour when nothing was traced and no ink was found: **never in band**, no ±10% mutant changes a unit, no off mutant. Kept, because a bubble fill whose lettering is not traced still needs a pen colour: rules-clean.test.ts "an untraced lettering is lettered in black on a surface lighter than 128 and white on a darker one" (fails at 100, 115, 141 and 160).
  * Inherited, tuned on none. */
 const LIGHT_LUMA = 128;
-/** Outline specks (`rest`) just past a validated bubble fill are erased only from this many pixels (pass = erased): fewer is the outline's own antialiasing, repainting it changes nothing and would send the net out for nothing; other units (no fill) erase from one pixel (an emptiness guard, not tuned). 247 decisions on 46 pages, 4 pass and 243 fail: nearest pass 15 px (+87.5%, zh-b1 p9 [546,958,853,1705],
- * validation), nearest fail 3 px (-62.5%, ja-b1 p13 [809,376,979,641]); the ja-fix fails are 0 px (-100%). Not THIN. Mutation (erase side): 9 changes 2 units on korean-116 p3 (`stroke`, `pending`, 79 px: a speck of 8 px beside the "O" of "HIZO" is no longer sent to the net), off (0) changes 13 units on 3 pages (zh-soshiki-2 p6 and p39, kuaikan-853722 p3: every fill now sends an empty or one-pixel mask to the net and is marked
- * `stroke`, `pending`; no pixel differs). Looked at: +1 is neutral (the same faint speck either way), off is invisible in pixels but marks every unit as repainted by the net. Test: rules-clean.test.ts "outline ink just past a validated bubble fill is erased from 8 px, fewer are left" (an "O" whose ring straddles the edge of the fill, the shape of the real unit korean-116 p3 [26,5321,482,5548]: 9, 8 specks erased, 7 left; fails at 6, 7, 9, 10). */
+/** Lettering ink (`rest`) past a validated bubble fill is erased only from this many pixels (pass = erased): fewer is the outline's own antialiasing, repainting it changes nothing and would send the net out for nothing; other units (no fill) erase from one pixel (an emptiness guard, not tuned). 349 decisions on 56 pages (the 3 es-121 strips not re-measured), 4 pass and 345 fail: nearest pass 15 px (+87.5%, zh-b1 p9 [578,1035,821,1629], validation), the others 62, 112 and 172;
+ * nearest fail 2 px (-75%, es-120 p2 [298,16986,656,17184]), then 1 px (ja-b1 p104, es-120 p2); the ja-fix fails are 0 px (-100%). Not THIN: no decision lies between 2 and 15, so 7 and 9 change no unit (read off the decision list; the old run had korean-116 p3 [52,5362,413,5480], an "O" of "HIZO" cut by the edge of the fill, at exactly 8 px, on the cut-off: a thin stroke now goes whole, `unfleck`, so that unit has 62 px).
+ * Off (0) changed 13 units on 3 pages in the earlier run (zh-soshiki-2 p6 and p39, kuaikan-853722 p3: every fill sends an empty or one-pixel mask to the net and is marked `stroke`, `pending`; no pixel differs). Not re-run. Looked at: +1 is neutral (the same faint speck either way), off is invisible in pixels but marks every unit as repainted by the net. Test: rules-clean.test.ts "outline ink just past a validated bubble fill is erased from 8 px, fewer are left" (an "O" whose solid 4 px ring straddles the edge of the fill: 9, 8 px of it within 3 px of the fill erased, 7 left; fails at 6, 7, 9, 10). */
 const REST_MIN = 8;
 /** The erase mask is grown by `DILATE_SHARE` of the lettering's line height, rounded, between `DILATE_MIN` and `DILATE_MAX` px (about half to one stroke width), to take the antialiasing and halo round the glyphs. Sizes, not pass/fail (28 decisions on 15 pages, all clamped or rounded). Inherited, tuned on none; `DILATE_SHARE` 0.1.
  * Mutation (erase side, stub net, then looked at): `DILATE_SHARE` -10% / +10% change 1 / 2 units (ja-b1 p104 [the vertical "なんで俺がこんなこと…!"], kuaikan-853722 p3), off (radius = `DILATE_MIN`) changes 1 unit (547 px) and the unit count there: a one-pixel smaller or larger mask, 893 px of the render differ at -10% (a one-pixel ring at the mask edge), 914 at +10%: neutral to slightly worse.
@@ -249,7 +251,8 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
       // not tuned: as above, 2 px beyond the detector box
       const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
       out.interior = roomSpans(data, W, interior.mask, g?.mask, interior.color, padded, clip, centre(text)[0]) ?? undefined;
-      // lettering just past the fill (poking out through the outline) is erased like free text; art further out stays
+      // lettering just past the fill (poking out through the outline) is erased like free text; art further out stays, unless it is a thin
+      // stroke of the lettering beside it (a glyph cut by the edge of the fill goes whole, not as the half within EDGE px)
       // ...but not flecks: ink just past the fill that is at most 2 px thick and touches none of the lettering inside it (a
       // speck of the outline's antialiasing, its broken inner ring) is the bubble's own outline; repainting it changes nothing
       if (rest) {
@@ -262,14 +265,16 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
     }
     if (rest && rest.m.reduce((a, v) => a + v, 0) >= (interior ? REST_MIN : 1)) { // not tuned: 1 = a mask with a pixel (emptiness guard)
       // Scale expansion to the lettering's height (≈0.5–1 stroke width, 1–4 px), and inside a rejected bubble keep a
-      // 3 px protected band around its contour so dilation cannot eat into the border.
+      // 3 px protected band around its contour so dilation cannot eat into the border. The glyph trace itself (`traced`, never the
+      // local-contrast pixels added beside it, which may be the outline) is not cut by the band: a stroke that pokes out past the detector box is lettering up to its tip.
       const r = Math.max(DILATE_MIN, Math.min(DILATE_MAX, Math.round(g!.lineH * DILATE_SHARE))), raw = exclude(dilate(rest, r), ignore);
-      const banded = bubble && !interior
-        ? { ...raw, m: raw.m.map((v, p) => {
-          const x = raw.x + p % raw.w, y = raw.y + Math.floor(p / raw.w);
+      const band = (m: Mask): Mask => bubble && !interior
+        ? { ...m, m: m.m.map((v, p) => {
+          const x = m.x + p % m.w, y = m.y + Math.floor(p / m.w);
           return v && x >= bubble.x1 + EDGE && x < bubble.x2 - EDGE && y >= bubble.y1 + EDGE && y < bubble.y2 - EDGE ? 1 : 0;
         }) }
-        : raw;
+        : m;
+      const exempt = bubble && !interior ? g!.traced : undefined, banded = exempt ? unite(band(raw), exclude(exempt, ignore)) : band(raw);
       // furigana beside the lettering: a ruby's halo is thinner than the trace's bridging, so the trace dropped it with
       // the surface; OCR found its column, and that column's own ink goes with the lettering (never art outside it)
       const ruby = !interior && g && job.ruby?.length ? rubyInk(data, W, H, job.ruby, bg, g.base ?? g.ink, ignore) : null;
@@ -288,7 +293,8 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
       else {
         const surface = smoothSurface(data, W, mask, ignore);
         if (surface) { planes.push([mask, surface]); painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); }
-        else if (net) { art = mask; painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); if (halo) snap = bg; }
+        // a net repaints the mask: lettering with a soft glow has its hole taken to the end of the glow (`glowMask`), or the net extends the fade inward; the specks of a validated bubble fill are no lettering
+        else if (net) { art = interior ? mask : exclude(unite(band(glowMask(data, W, H, mask, g!.lineH)), mask), ignore); painted = hull(painted, bounds(art)); out.stroke = true; addHalo(); if (halo) snap = bg; }
         else return reject("no validated surface and no inpainter");
       }
     }

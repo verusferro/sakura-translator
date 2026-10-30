@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { bubbleInterior, flatCaption, glyphMask, interiorSpans, layoutRoom, maskRing, paint, paintPlane, roomSpans, rubyInk, smoothSurface } from "../src/pixels";
+import { bubbleInterior, distance, flatCaption, glowMask, glyphMask, interiorSpans, layoutRoom, maskRing, paint, paintPlane, roomSpans, rubyInk, smoothSurface } from "../src/pixels";
 import type { Box, Mask } from "../src/pixels";
 import { inpaint } from "../src/inpaint";
-import { cleaner, haloMask, patchPixels } from "../src/clean";
+import { cleaner, haloMask, patchPixels, unfleck } from "../src/clean";
 import { clean } from "./erase";
 
 test("patch cutouts copy painted pixels plus a 2 px seam, and leave the corners of their box and distant pixels transparent", () => {
@@ -72,7 +72,8 @@ test("constant-fill rejects gradients and bubble fills with source centres cut b
     const v = x < 23 || x >= 169 || y < 23 || y >= 137 || (y >= 78 && y <= 82) ? 0 : 255;
     for (let c = 0; c < 3; c++) px[(y * w + x) * 4 + c] = v;
   }
-  expect(bubbleInterior(px, w, h, { x1: 20, y1: 20, x2: 172, y2: 140 }, [{ x1: 50, y1: 50, x2: 140, y2: 110 }])).toBeNull();
+  // a line through the lettering's centre leaves no flat fill: the balloon is at most a room for the English (`shape`, nothing painted)
+  expect(bubbleInterior(px, w, h, { x1: 20, y1: 20, x2: 172, y2: 140 }, [{ x1: 50, y1: 50, x2: 140, y2: 110 }])?.shape).toBe(true);
 });
 
 test("smooth fill reconstructs a held-out gradient only inside glyph masks and rejects crossing structure", () => {
@@ -342,6 +343,50 @@ test("lettering overlapping a thick art stroke that leaves its box is erased; th
   for (let y = 20; y < 180; y++) for (let x = 30; x < 170; x++) if (y < 23 || y >= 177 || x < 33 || x >= 167) expect(px(x, y)).toBe(before[(y * w + x) * 4]!); // the outline
 });
 
+test("dark specks of tone beside the balloon, inside a lettering box that runs past its outline, are not erased; the lettering is", async () => {
+  const w = 220, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+  rect(30, 20, 170, 180, 0); rect(33, 23, 167, 177, 255); // the balloon's 3 px outline
+  const letters: [number, number, number, number][] = [[70, 45, 75, 80], [70, 45, 105, 50], [95, 60, 100, 100]];
+  for (const l of letters) rect(...l, 0);
+  const specks: [number, number][] = [];
+  for (let y = 40; y < 150; y += 7) for (let x = 176; x < 196; x += 6) { rect(x, y, x + 3, y + 3, 120); specks.push([x + 1, y + 1]); } // screentone dots beyond the outline, 6 px from it
+  const text = { x1: 60, y1: 40, x2: 200, y2: 150 }, bubble = { x1: 30, y1: 20, x2: 170, y2: 180 }; // the box runs 30 px past the balloon
+  const result = await clean({ data, width: w, height: h }, [{ text, free: false, bubble }], { bubbles: [], ignore: [], log: () => {} });
+  expect(await result.finished).toEqual([true]);
+  const px = (x: number, y: number) => data[(y * w + x) * 4]!;
+  for (const [x1, y1, x2, y2] of letters) expect(px((x1 + x2) >> 1, (y1 + y2) >> 1)).toBe(255);
+  for (const [x, y] of specks) expect(px(x, y)).toBe(120);
+});
+
+test("lettering that pokes out past a detector box with no outline of its own is erased to its tip, not cut at the box edge", async () => {
+  for (const tone of [null, 245]) { // a flat page (filled) and a faint 4 px checker (repainted by the net)
+    const w = 200, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(255);
+    const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+    if (tone) for (let y = 0; y < h; y += 4) for (let x = 0; x < w; x += 4) if ((x + y) % 8) rect(x, y, x + 4, y + 4, tone);
+    rect(60, 40, 70, 120, 0); rect(100, 80, 110, 140, 0); rect(60, 80, 110, 90, 0); // a tall stroke whose top rises 20 px above the box
+    const text = { x1: 50, y1: 70, x2: 150, y2: 150 }, bubble = { x1: 40, y1: 60, x2: 160, y2: 160 }; // a detector box, no balloon drawn
+    const result = await clean({ data, width: w, height: h }, [{ text, free: false, bubble }], { bubbles: [], ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
+    expect(await result.finished).toEqual([true]);
+    for (let y = 40; y < 120; y++) for (let x = 60; x < 70; x++) expect(data[(y * w + x) * 4]!).toBeGreaterThan(200);
+  }
+});
+
+test("outline ink beside lettering inside the 3 px band of a rejected bubble's box is left alone, though local contrast takes it for lettering", async () => {
+  for (const tone of [null, 245]) { // a flat page (filled) and a faint 4 px checker (repainted by the net)
+    const w = 200, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(255);
+    const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+    if (tone) for (let y = 0; y < h; y += 4) for (let x = 0; x < w; x += 4) if ((x + y) % 8) rect(x, y, x + 4, y + 4, tone);
+    rect(30, 20, 33, 180, 0); // one side of an outline on the box edge, no closed ring: no interior is found
+    rect(35, 60, 40, 110, 0); rect(35, 60, 80, 65, 0); rect(70, 60, 75, 110, 0); // lettering 2 px from it
+    const text = { x1: 36, y1: 56, x2: 90, y2: 115 }, bubble = { x1: 30, y1: 20, x2: 170, y2: 180 };
+    const result = await clean({ data, width: w, height: h }, [{ text, free: false, bubble }], { bubbles: [], ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
+    expect(await result.finished).toEqual([true]);
+    for (let y = 20; y < 180; y++) for (let x = 30; x < 33; x++) expect(data[(y * w + x) * 4]!).toBe(0);
+    expect(data[(85 * w + 72) * 4]!).toBeGreaterThan(200); // the lettering is gone
+  }
+});
+
 test("a balloon whose outline is a dotted ring is filled inside it, never out through the gaps; a ring open too wide is not", async () => {
   const dotted = (spacing: number) => {
     const w = 220, h = 260, data = new Uint8ClampedArray(w * h * 4).fill(255);
@@ -391,6 +436,24 @@ test("flecks of a bubble's outline just past the fill are left alone, not sent t
     if (!blob) { expect(calls).toBe(0); for (let y = 62; y < 135; y += 6) expect(px(35, y)).toBe(0); } // flecks stay, the net never runs
     else expect(px(37, 142)).toBe(255); // the blob is repainted
   }
+});
+
+test("a thin stroke of the lettering cut by the edge of the fill goes whole, a thick blob only where it was taken, a thin fleck far from the lettering not at all", () => {
+  // the "O" of korean-116 p3 [26,5321,482,5548]: its ring lies past the edge of the flat fill (x < 50), a few px of it touch the lettering inside it; `edge` is what lies within 3 px of the fill
+  const w = 120, h = 60, ring = (lo: number, hi: number) => Uint8Array.from({ length: w * h }, (_, p) => { const d = Math.hypot((p % w) - 54, ((p / w) | 0) - 30); return d >= lo && d <= hi ? 1 : 0; });
+  const mask = (m: Uint8Array): Mask => ({ x: 0, y: 0, w, h, m });
+  const cut = (m: Uint8Array, keep: (x: number) => boolean) => mask(m.map((v, p) => (v && keep(p % w) ? 1 : 0)));
+  for (const [lo, hi, whole] of [[8.5, 10, true], [6, 10.5, false]] as const) { // 1.5 px thick, then 4.5 px thick
+    const m = ring(lo, hi), inside = cut(m, (x) => x >= 50), edge = cut(m, (x) => x >= 47 && x < 50);
+    const got = unfleck(edge, mask(m), inside, 3);
+    expect(got.m.some((v, p) => v && p % w < 47)).toBe(whole); // the ring's far side
+    expect(got.m.some((v, p) => v && p % w >= 47 && p % w < 50)).toBe(true); // the part just past the fill goes in both cases
+    expect(got.m.some((v, p) => v && p % w >= 50)).toBe(false); // the fill itself is no business of the net
+  }
+  const fleck = Uint8Array.from({ length: w * h }, (_, p) => ((p % w) === 10 && ((p / w) | 0) >= 20 && ((p / w) | 0) < 30 ? 1 : 0)); // a 1 px line 40 px from the lettering
+  const both = ring(8.5, 10).map((v, p) => v | fleck[p]!);
+  const got = unfleck(cut(both, (x) => (x >= 47 && x < 50) || x === 10), mask(both), cut(both, (x) => x >= 50), 3);
+  expect(got.m.some((v, p) => v && p % w === 10)).toBe(false); // flecks go
 });
 
 test("white letters in a thick black outline over busy art are traced as faces plus outline, not as scraps of the art", async () => {
@@ -584,3 +647,97 @@ test("free text with no glyph trace is erased from its local contrast mask at an
   const boxed = await clean({ data: art.slice(), width: w, height: h }, [{ text, free: false, bubble }], { bubbles: [bubble], ignore: [], log: () => {}, net });
   expect(boxed.cleaned[0]!.rejected).toBeDefined();
 }, 30_000);
+
+// Glow lettering: white cores in an orange glow on a cream surface that darkens at the left towards the glow's colour (the real case: a "Rolled omelette"
+// sound effect on a yellow gradient, white glyph cores left as blobs after the erase). The ordinary trace is the whole lettering, but `glyphMask`'s gate drops it
+// (its commonest ink colour is the glow's pale outskirts, under 120 from the surface); the tone retrace takes the white core for the surface and reaches the
+// cores through the tone pixels beside the glow, so a glyph whose glow fades into the surface is missed and a face wider than the growth is left hollow.
+// Pseudo-random JPEG-like noise, the same every run. `shift`: how far the second and third glyph are moved left, so that the glows touch. `p`: surface at the left and right, glow colour and strength, sigma and core width in px, the rim round the core.
+type Glow = { bgL: number[]; bgR: number[]; glow: number[]; strength: number; sigma: number; coreW: number; rim: number; rimA: number; noise: number };
+async function glowCoresLeft(p: Glow, k: number, shift: number) {
+  const w = 240 * k, h = 120 * k, data = new Uint8ClampedArray(w * h * 4).fill(255), core = new Uint8Array(w * h), white = [255, 252, 238], rimColor = [232, 179, 135];
+  const segs = ([[40, 40, 40, 80], [40, 60, 62, 60], [62, 44, 62, 78], [90, 44, 130, 44], [130, 44, 130, 78], [90, 78, 130, 78], [160, 42, 190, 80], [190, 42, 162, 82]] as number[][]).map((s, i) => s.map((v, j) => (v - (i >= 3 && j % 2 === 0 ? shift : 0)) * k) as [number, number, number, number]);
+  const near = (x: number, y: number) => Math.min(...segs.map(([x1, y1, x2, y2]) => { const dx = x2 - x1, dy = y2 - y1, t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy))); return Math.hypot(x - x1 - t * dx, y - y1 - t * dy); }));
+  let seed = 7;
+  const noise = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed / 4294967296 - 0.5) * 2 * p.noise; };
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const d = near(x, y), a = p.strength * Math.exp(-((d / p.sigma) ** 2) / 2), o = (y * w + x) * 4, r = p.coreW / 2;
+    const c = p.bgL.map((v, i) => v + (p.bgR[i]! - v) * (x / w)).map((v, i) => v + (p.glow[i]! - v) * a);
+    const px = d <= r - 0.5 ? white : d < r + p.rim + 0.5 ? c.map((v, i) => v + (rimColor[i]! - v) * p.rimA) : c;
+    if (d <= r - 0.5) core[y * w + x] = 1;
+    for (let i = 0; i < 3; i++) data[o + i] = px[i]! + noise();
+  }
+  const trace: Mask[] = [], net = { maxSide: 512, run: async (j: { rgb: Uint8Array }) => new Uint8Array(j.rgb.length).fill(128) };
+  const result = await clean({ data, width: w, height: h }, [{ text: { x1: 36 * k, y1: 36 * k, x2: 196 * k, y2: 86 * k }, free: true }], { bubbles: [], ignore: [], log: () => {}, trace, net });
+  expect(await result.finished).toEqual([true]);
+  let cores = 0, left = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (core[y * w + x]) { cores++; if (!trace.some((m) => x >= m.x && y >= m.y && x < m.x + m.w && y < m.y + m.h && m.m[(y - m.y) * m.w + x - m.x])) left++; }
+  return { cores, left };
+}
+test("the cores of glow lettering are erased with their glow, also where the glow fades into a darker surface", async () => {
+  const r = await glowCoresLeft({ bgL: [254, 192.02, 172.51], bgR: [255, 240.22, 227.02], glow: [251.03, 162.45, 91.03], strength: 0.9223, sigma: 6.0242, coreW: 4.5933, rim: 0.1857, rimA: 0.8157, noise: 4.603 }, 1.5, 30);
+  expect(r.cores).toBeGreaterThan(1000);
+  expect(r.left).toBe(0); // 252 white core pixels of the left glyph stayed
+}, 30_000);
+test("the face of glow lettering wider than the retrace grows is erased too: the holes the glow and its rim enclose are filled", async () => {
+  const r = await glowCoresLeft({ bgL: [254, 204.57, 193.99], bgR: [255, 247.94, 220.28], glow: [250.52, 154.1, 100.5], strength: 0.8878, sigma: 5.7729, coreW: 21.806, rim: 0.622, rimA: 0.7762, noise: 1.7353 }, 2, 0);
+  expect(r.cores).toBeGreaterThan(10000);
+  expect(r.left).toBe(0); // 4589 core pixels stayed
+}, 30_000);
+
+// Outlined lettering with a soft shadow over speed lines (the shape of ja-b1 p120 "本当に気持ちいい…"): the mask the net repaints must reach the end of the
+// shadow. A hole that stops inside the fade hands the net a dark ramp to extend inward, and it paints a smear where each glyph was.
+test("the net's hole takes the whole shadow round outlined lettering over speed lines", async () => {
+  const w = 240, h = 320, faces = [[100, 40, 108, 90], [100, 100, 108, 150], [100, 160, 124, 168], [100, 200, 108, 260]] as const;
+  const far = (x: number, y: number) => Math.min(...faces.map(([x1, y1, x2, y2]) => Math.max(x1 - x, x - (x2 - 1), y1 - y, y - (y2 - 1), 0))); // Chebyshev distance from the faces
+  const data = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const d = far(x, y), v = d === 0 ? 10 : d <= 5 ? 255 : d <= 14 ? 100 + ((d - 6) * 140) / 8 : x % 4 === 0 ? 170 : 245; // face, 5 px outline, shadow fading from 100 to 240 over d 6-14, paper with speed lines
+    for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v;
+  }
+  const before = data.slice(), trace: Mask[] = [];
+  const result = await clean({ data, width: w, height: h }, [{ text: { x1: 80, y1: 24, x2: 144, y2: 276 }, free: true }], { bubbles: [], ignore: [], log: () => {}, trace, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(128) } });
+  expect(await result.finished).toEqual([true]);
+  const m = trace.at(-1)!, held = (d: number) => { // every pixel d px from the faces, left of the third face, is in the mask
+    for (let y = 100; y < 150; y++) for (let x = 0; x < 100; x++) if (far(x, y) === d && !m.m[(y - m.y) * m.w + x - m.x]) return false;
+    return true;
+  };
+  expect(held(5)).toBe(true); // the outline
+  expect(held(13)).toBe(true); // the shadow, nearly to its end
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (far(x, y) > 24) for (let c = 0; c < 3; c++) expect(data[(y * w + x) * 4 + c]).toBe(before[(y * w + x) * 4 + c]!); // the art far from the lettering is untouched
+});
+
+// `glowMask`: lettering `s` (a 30 x 60 rectangle) on white paper, its surround at chamfer distance k from the mask `prof[k]` levels dark (0 beyond the array), grown 1 px at a time to the end of the ramp.
+const glowOn = (prof: number[], lines = false) => {
+  const w = 200, h = 220, m = new Uint8Array(w * h), s = { x: 0, y: 0, w, h, m };
+  for (let y = 80; y < 140; y++) for (let x = 85; x < 115; x++) m[y * w + x] = 1;
+  const d = distance(m, w, h, 1), px = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let q = 0; q < w * h; q++) {
+    const v = m[q] ? 0 : 255 - (prof[Math.ceil(d[q]!)] ?? 0) - (lines && q % w % 4 === 0 ? 70 : 0);
+    for (let c = 0; c < 3; c++) px[q * 4 + c] = v;
+  }
+  // the ring (px from the mask) the grown mask reaches: the largest k with a set pixel
+  return (lineH = 20) => { const g = glowMask(px, w, h, s, lineH); let reach = 0; for (let q = 0; q < g.m.length; q++) if (g.m[q]) reach = Math.max(reach, Math.ceil(d[(g.y + ((q / g.w) | 0)) * w + g.x + (q % g.w)]!)); return reach; };
+};
+test("a glow attached to the lettering is taken to the end of its ramp and 4 px past, other fades are left alone", () => {
+  expect(glowOn([0, 60, 40, 25, 12, 5])()).toBe(10); // the ramp ends at the first shell on the surface (6), and the hole goes 4 px past it
+  expect(glowOn([0, 60, 40, 25, 12, 5], true)()).toBe(10); // speed lines (every 4th column) do not move the medians
+  expect(glowOn([0, 0, 0, 0, 0, 60, 40, 25, 12, 5])()).toBe(14); // the deepest shell may lie 5 shells out (paper between it and the mask)...
+  expect(glowOn([0, 0, 0, 0, 0, 0, 60, 40, 25, 12, 5])()).toBe(0); // ...6 out is a ring of other art (a bubble's outline), unchanged
+  expect(glowOn([0, 16, 12, 8, 4])()).toBe(9); // a deepest shell 16 off is glow...
+  expect(glowOn([0, 15, 12, 8, 4])()).toBe(0); // ...15 off is not
+  expect(glowOn([0, 60, 40, 25, 12, 7, 7, 7])()).toBe(9); // the ramp ends 7 off the surface: taken
+  expect(glowOn([0, 60, 40, 25, 12, 8, 8, 8])()).toBe(0); // 8 off: the fade never reached the surface (a step edge), unchanged
+  expect(glowOn(Array.from({ length: 40 }, (_, k) => 90 - 2 * k))()).toBe(0); // a ramp still running at the reach (30 px) is no glow of the lettering
+  const slow = [0, 50, 45, 40, 35, 30, 25, 20, 15, 10, 5];
+  expect(glowOn(slow)()).toBe(15); // an 11 px ramp of a 20 px line (reach 30) is a glow...
+  expect(glowOn(slow)(9)).toBe(15); // a 9 px line (reach 14) sees it to its end, with the 3 shells of surface beyond...
+  expect(glowOn(slow)(8)).toBe(0); // ...an 8 px line (reach 12) does not: the fade is still running in the shells that stand for the surface
+});
+test("a surface with no glow, a gradient or a step edge is left alone", () => {
+  const w = 200, h = 220, m = new Uint8Array(w * h);
+  for (let y = 80; y < 140; y++) for (let x = 85; x < 115; x++) m[y * w + x] = 1;
+  const s = { x: 0, y: 0, w, h, m };
+  const page = (v: (x: number, y: number) => number) => { const px = new Uint8ClampedArray(w * h * 4); for (let q = 0; q < w * h; q++) for (let c = 0; c < 3; c++) px[q * 4 + c] = v(q % w, (q / w) | 0); return px; };
+  for (const v of [() => 255, (x: number) => 100 + x * 0.7, (x: number) => (x < 100 ? 60 : 255)]) expect(glowMask(page(v), w, h, s, 20)).toBe(s);
+});

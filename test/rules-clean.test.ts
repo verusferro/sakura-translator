@@ -178,8 +178,8 @@ test("pixels a net returns within 3 levels of a flat surround go back to it, oth
 });
 
 test("outline ink just past a validated bubble fill is erased from 8 px, fewer are left", () => {
-  // the real unit (korean-116 p3 [26,5321,482,5548]): an "O" of the lettering whose ring straddles the edge of the flat fill (the paper beside it is a shade the fill does not take);
-  // the ring's solid pieces past the fill survive `unfleck`. `drop` greys single pixels of the ring to set how many of them are left: 9, 8, 7 and 6.
+  // an "O" of the lettering whose 4 px ring straddles the edge of the flat fill (the paper beside it is a shade the fill does not take); the solid ring past the fill survives `unfleck`, only its pixels within 3 px of the fill count.
+  // `drop` greys single pixels of the ring to set how many of them are left: 9, 8, 7 and 6.
   const specks = (drop: [number, number][]) => {
     const w = 200, h = 160, data = new Uint8ClampedArray(w * h * 4).fill(255);
     const fill = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };

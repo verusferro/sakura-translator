@@ -1,7 +1,7 @@
 // One behaviour test per grouping and unit rule of pipeline.ts that no other test file pins: which text boxes are one part, one balloon, one
 // block, which read first, which are captions, how a unit is lettered. Synthetic images only (no fixture pages), no calls.
 import { expect, test } from "bun:test";
-import { analyzeImage, sharePaper, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, centreOn, sharePaper, type Env, type Img, type Unit } from "../src/pipeline";
 import { DEFAULTS, PROVIDER_IDS, PROVIDERS, type Settings } from "../src/settings";
 
 const settings: Settings = {
@@ -158,6 +158,12 @@ test("free text on a flat page is lettered in an area wider and taller than its 
   expect((100 - area!.y1) / 60).toBeGreaterThan(0.25); expect((100 - area!.y1) / 60).toBeLessThan(0.45);
 });
 
+// A glow's tail made the detector box and the block growth taller than the lettering, whose English was centred low (es-112 p8 '삐약': box 1185-1329 over a face at 1201-1245).
+test("the lettering area of a glow is moved to the middle row of the face, not resized or sideways, and stays on the page", () => {
+  expect(centreOn({ x1: 539, y1: 1135, x2: 682, y2: 1379 }, { x1: 565, y1: 1201, x2: 645, y2: 1245 }, 4000)).toEqual({ x1: 539, y1: 1101, x2: 682, y2: 1345 });
+  expect(centreOn({ x1: 0, y1: 5, x2: 100, y2: 105 }, { x1: 10, y1: 0, x2: 50, y2: 40 }, 4000)).toEqual({ x1: 0, y1: 0, x2: 100, y2: 100 }); // the top of the page stops the move
+});
+
 // A unit is a chat (left-aligned "name: message" lines) when the translator calls it chat and gives two lines, or calls it anything else and gives
 // three, and at least half the lines start with a name of at most 24 characters and a colon.
 const chat = async (kind: string, en: string) => {
@@ -175,6 +181,24 @@ test("a chat needs the lines to be named messages: how many lines, how many of t
   expect((await chat("speech", "hi\nA: b\nc")).chat).toBe(false); // 1 of 3
   expect((await chat("speech", names(24))).chat).toBe(true); // names of 24 characters
   expect((await chat("speech", names(25))).chat).toBe(false); // of 25
+});
+
+// A bulleted or numbered list stays one item per row (lettered like a chat): two lines or more start with a bullet or a number, and at least half of all its lines do.
+test("a list keeps one item per row: how many items, how many of the lines marked", async () => {
+  const list = "·Pads ×4\n·Clip (small)\n·Electrode";
+  expect(await chat("speech", list)).toEqual({ chat: true, en: "• Pads ×4\n• Clip (small)\n• Electrode" }); // rows, not prose; the mark is a • and a space
+  expect((await chat("speech", "· Pads\n・Clip\n●Electrode\n•  Plug")).en).toBe("• Pads\n• Clip\n• Electrode\n• Plug"); // whatever mark the translator used
+  expect((await chat("speech", "1. Pads\n2) Clip")).en).toBe("1. Pads\n2) Clip"); // a number or a dash stays
+  expect((await chat("speech", "- Pads\n- Clip")).en).toBe("- Pads\n- Clip");
+  expect((await chat("speech", "·Pads ×4\nClip")).chat).toBe(false); // one item
+  expect((await chat("speech", "·Pads ×4\n·Clip")).chat).toBe(true); // two
+  expect((await chat("speech", "Needs:\n·Pads\n·Clip")).chat).toBe(true); // a title above (2 of 3)
+  expect((await chat("speech", "·Pads\n·Clip\nthen\nthe\nrest")).chat).toBe(false); // 2 of 5
+  expect((await chat("speech", "·Pads\n·Clip\nthen\nthe")).chat).toBe(true); // 2 of 4
+  expect((await chat("speech", "1. Pads\n2) Clip")).chat).toBe(true); // numbered
+  expect((await chat("speech", "Wait\n1000 times\nfor real")).chat).toBe(false); // a number is not an item mark
+  expect((await chat("speech", "-W-wait!\n-No, don't!")).chat).toBe(false); // interrupted dialogue: a dash marks an item only with a space after it
+  expect((await chat("speech", "1.5 times\n2.5 times")).chat).toBe(false); // a decimal is no number mark
 });
 
 // The translator sometimes writes an HTML line break inside a string or follows its object with more text: the longest valid JSON prefix is the answer.

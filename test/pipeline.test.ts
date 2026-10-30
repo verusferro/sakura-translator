@@ -676,18 +676,22 @@ test("a box whose text ends its sentence closes the run, and the next box starts
   });
 });
 
-// A drawn sound effect the model romanized instead of leaving alone is dropped; real laughs and gasps keep their English
-test("English that is only the romaji of its own kana is dropped, interjections are kept", async () => {
+// A drawn sound effect the model romanized instead of leaving alone is dropped; real laughs and gasps keep their English. A bubble is
+// dialogue (the prompt says so): a breath the model spelled "Fuu…♥" or a cut-off "Sa—♥" keeps what it was given (ja-fix p17 and p24 kept their Japanese)
+test("English that is only the romaji of its own kana is dropped from a drawn effect, never from a bubble; interjections are kept", async () => {
   const run = async (src: string, en: string, detect: Env["detect"]) => {
     const env: Env = { settings: config("clinepass", { clinepass: "k" }), detect, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? `japanese\n${src}` : src, ruby: [] }) };
     let units: Unit[] = [];
     await withNetwork({ "api.cline.bot": () => completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en, same_as: null }] })) }, async () => { units = await (await analyzeImage(env, image())).translate(fresh()); });
     return units.map((u) => u.en);
   };
+  expect(await run("ルツ", "Rutsu!", freeText)).toEqual([]);
+  expect(await run("げんこ", "GENKO", freeText)).toEqual([]);
+  expect(await run("シャッ", "Sha", freeText)).toEqual([]);
+  expect(await run("ふー…♥", "Fuu…♥", freeText)).toEqual([]);
+  expect(await run("ふー…♥", "Fuu…♥", inBubble)).toEqual(["Fuu…♥"]);
+  expect(await run("さ…っ♥", "Sa—♥", inBubble)).toEqual(["Sa—♥"]);
   for (const detect of [freeText, inBubble]) {
-    expect(await run("ルツ", "Rutsu!", detect)).toEqual([]);
-    expect(await run("げんこ", "GENKO", detect)).toEqual([]);
-    expect(await run("シャッ", "Sha", detect)).toEqual([]);
     expect(await run("ハッ", "Ha!", detect)).toEqual(["Ha!"]);
     expect(await run("ハハハ", "Ha ha ha", detect)).toEqual(["Ha ha ha"]);
     expect(await run("ルツ", "Sorry", detect)).toEqual(["Sorry"]);
@@ -772,6 +776,15 @@ test("a faint reading is dropped as scribble only when its crop is a large ballo
     expect((await analyzeImage(env(sized([100, 100, 190, 190])), image())).sources).toEqual(["之"]); // 90 x 90: 1.5%
   });
   expect(calls).toBe(0);
+});
+
+// ja-fix p30 (おほぉ♥♥ read "렇") and ja-b1 p4 (a dripping ごぁ…… read "공"): with no series and nothing readable to vote, the page is read as Korean first, and a lone glyph that guess read unsurely is not a word of any language.
+test("on a page whose language nothing voted, a faint Korean-first reading is dropped at any crop size; a language (the series, or three Hangul letters) keeps a small one", async () => {
+  const small = async () => ({ labels: [2], boxes: [100, 100, 190, 190], scores: [0.9] }); // 90 x 90: 1.5% of the page width squared, spared by FAINT_SCRIBBLE
+  const env = (text: string, lang?: Env["lang"]): Env => ({ settings: config("clinepass", { clinepass: "k" }), detect: small, log() {}, patch: async () => "AA==", lang, ocr: async (_i, l) => ({ text: l === "auto" ? "" : text, ruby: [], faint: true as const }) });
+  expect((await analyzeImage(env("공"), image())).sources).toEqual([]);
+  expect((await analyzeImage(env("공", "korean"), image())).sources).toEqual(["공"]);
+  expect((await analyzeImage(env("이거 너"), image())).sources).toEqual(["이거 너"]); // three Hangul letters make the page Korean
 });
 
 // A name read once from garbled OCR is how invented names ("Sam", a misread kanji pair) reached the series glossary.
@@ -866,7 +879,7 @@ test("cutOffDash turns the trailing ellipsis of a ッ/っ cut-off into a dash an
 test("a unit moved down takes the text boxes of its parts and rooms with it", () => {
   const box = { x1: 10, y1: 20, x2: 50, y2: 90 };
   const rows = { y0: 20, step: 4, spans: [[10, 50]] as [number, number][] };
-  const u: Unit = { box, area: box, bg: [255, 255, 255], fg: [0, 0, 0], en: "a b", src: "あ", kind: "speech", chat: false, text: box, interior: rows, rooms: [{ en: "a", src: "あ", box, room: rows }, { en: "b", src: "あ", box: { x1: 60, y1: 30, x2: 80, y2: 70 }, room: rows }], parts: [{ en: "a", room: rows }] };
+  const u: Unit = { box, area: box, bg: [255, 255, 255], fg: [0, 0, 0], en: "a b", src: "あ", kind: "speech", chat: false, text: box, interior: rows, rooms: [{ en: "a", src: "あ", box, room: rows }, { en: "b", src: "あ", box: { x1: 60, y1: 30, x2: 80, y2: 70 }, room: rows }], parts: [{ en: "a", room: rows }], style: { fill: [255, 255, 255], ink: { x1: 12, y1: 30, x2: 48, y2: 60 } } };
   const down = shifted(u, 1000);
   expect(down.rooms!.map((r) => [r.box.y1, r.box.y2])).toEqual([[1020, 1090], [1030, 1070]]);
   expect(down.rooms!.map((r) => [r.box.x1, r.box.x2])).toEqual([[10, 50], [60, 80]]);
@@ -875,4 +888,6 @@ test("a unit moved down takes the text boxes of its parts and rooms with it", ()
   expect(u.rooms![0]!.room.y0).toBe(20);
   expect(down.interior!.y0).toBe(1020);
   expect(u.rooms![0]!.box.y1).toBe(20); // the original is untouched
+  expect(down.style!.ink).toEqual({ x1: 12, y1: 1030, x2: 48, y2: 1060 }); // the face box a glow unit is centred on moves too
+  expect(u.style!.ink!.y1).toBe(30);
 });

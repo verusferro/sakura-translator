@@ -4,6 +4,7 @@
 import { expect, test } from "bun:test";
 import { analyzeImage, languageVote, lineStrips, watermarks, type Env, type Img } from "../src/pipeline";
 import { DEFAULTS } from "../src/settings";
+import { gutterRows, planCuts, quietRow } from "../src/strip";
 import type { Lang } from "../src/ocr";
 
 const W = 720;
@@ -65,6 +66,44 @@ test("a duplicate of a box cut by a tile seam extends it, when its edge is withi
   expect((await run(715, 60)).y2).toBe(715); // 5 px short: an ordinary duplicate, dropped
   expect((await run(716, 60)).x2).toBe(360); // x extents differ by 60 of 260 wide: 23%
   expect((await run(716, 75)).x2).toBe(300); // 75 of 275: 27%
+});
+
+// A chunk is cut at a gutter, else at its quietest row: where neither exists (here every row is striped) the cut can slice a balloon, and a chunk shorter than the page is wide is squashed
+// into the detector's square tile. The model finds a big balloon in one view or the other (ja-b2 p18 only in the square tile, p19 only in the squashed one), a text box the cut slices
+// as two halves. A chunk shorter than a square tile is therefore detected a second time on a square tile reaching past it: what only that view finds is added, a box the cut slices is replaced by the whole.
+const tallPage = () => {
+  const w = 3000, h = 3400, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let y = 0; y < h; y++) {
+    for (let x = 1; x < w; x++) if (x % 40 < 20) data.fill(0, (y * w + x) * 4, (y * w + x) * 4 + 3);
+    data[y * w * 4] = y >> 4; data[y * w * 4 + 1] = (y & 15) * 16; data[y * w * 4 + 2] = 0; // column 0 says which row it is: the stub detector finds the tile it is given
+  }
+  return { data, w, h, cut: planCuts(gutterRows(data, w, h), h, undefined, undefined, (a, b, c) => quietRow(data, w, a, b, c))[1]! };
+};
+/** The regions of the tall page when the detector shows `world` boxes (label, box, the share of it a tile must hold to find it, and the tile shapes that find it): a squashed tile is shorter than 3000. */
+const seenIn = async (page: ReturnType<typeof tallPage>, world: { label: number; box: number[]; seen: number; view?: "square" | "squashed" }[]) => {
+  const env: Env = {
+    settings: DEFAULTS, log() {}, patch: async () => "AA==", ocr: async (_img, l) => ({ text: l === "auto" ? "japanese\nそもそも" : "そもそも", ruby: [] }),
+    detect: async (chw, _w, th) => {
+      const top = (Math.round(chw[0]! * 255) << 4) + Math.round((chw[640 * 640]! * 255) / 16), out = { labels: [] as number[], boxes: [] as number[], scores: [] as number[] };
+      for (const b of world) {
+        const y1 = Math.max(b.box[1]!, top), y2 = Math.min(b.box[3]!, top + th);
+        if (y2 - y1 >= b.seen * (b.box[3]! - b.box[1]!) && (!b.view || (b.view === "square") === (th === 3000))) { out.labels.push(b.label); out.boxes.push(b.box[0]!, y1 - top, b.box[2]!, y2 - top); out.scores.push(0.9); }
+      }
+      return out;
+    },
+  };
+  return (await analyzeImage(env, { data: page.data, width: page.w, height: page.h })).regions.map((r) => r.box);
+};
+
+test("a text box a chunk cut slices is replaced by the whole box, held by the chunk its centre is in", async () => {
+  const page = tallPage(), at = (y: number) => [{ label: 1, box: [1000, y - 150, 2000, y + 150], seen: 0.4 }];
+  expect(await seenIn(page, at(page.cut))).toEqual([box(1000, page.cut - 150, 2000, page.cut + 150)]); // one box across the cut, not two halves
+  expect(await seenIn(page, at(page.cut - 1000))).toEqual([box(1000, page.cut - 1150, 2000, page.cut - 850)]); // both views see it whole: one box
+});
+
+test("a bubble only the square view finds, or only the squashed one, is kept, and one both find is one bubble", async () => {
+  const page = tallPage(), bubble = (view?: "square" | "squashed") => [{ label: 0, box: [500, page.cut - 1300, 2500, page.cut - 700], seen: 0.99, view }];
+  for (const view of ["square", "squashed", undefined] as const) expect(await seenIn(page, bubble(view))).toHaveLength(1); // a bubble with no text box is read whole: its region
 });
 
 const stampedAt = (at: number[], w: number, count: number, h = 100, y = 500) => Array.from({ length: count }, (_, i) => ({ box: box(at[0]!, y + i * 400, at[0]! + w, y + i * 400 + h), cls: 2, score: 0.9 }));
@@ -156,8 +195,8 @@ test("only the three largest regions probe the page language", async () => {
 });
 
 test("with the series language known a probe votes only with three letters of its own", () => {
-  expect(languageVote([["korean", "한안"]], [100], "latin")).toBe("latin");
-  expect(languageVote([["korean", "한안녕"]], [100], "latin")).toBe("korean");
+  expect(languageVote([{ lang: "korean", mass: 100, letters: 2 }], "latin")).toBe("latin");
+  expect(languageVote([{ lang: "korean", mass: 100, letters: 3 }], "latin")).toBe("korean");
 });
 
 /** One text box in a bubble: its own crop reads `first`; the re-read of the whole bubble (a crop wider than 300 px) reads `again`. */
@@ -193,6 +232,18 @@ test("with no language voted a reading whose letters are under 30% Hangul is rea
   };
   expect(await final("한".repeat(7) + "A".repeat(17))).toBe("latin"); // 7 of 24 letters: 29%
   expect(await final("한".repeat(8) + "A".repeat(18))).toBe("korean"); // 8 of 26: 31%
+});
+
+// A lone Hangul glyph read off lettering the recognizers cannot read (a jagged balloon of huge kana read as "렇") is no evidence of a language: the page keeps none, and so
+// the background does not store Korean as the series language of a Japanese work.
+test("with no language voted a reading under VOTE_LETTERS Hangul letters leaves the page without a language", async () => {
+  const final = async (text: string) => {
+    const env: Env = { settings: DEFAULTS, log() {}, patch: async () => "AA==", detect: async () => ({ labels: [2], boxes: [100, 100, 300, 200], scores: [0.9] }), ocr: async (_i, l) => ({ text: l === "auto" ? "" : text, ruby: [] }) };
+    return (await analyzeImage(env, page(600))).lang;
+  };
+  expect(await final("렇")).toBeUndefined();
+  expect(await final("L 국")).toBeUndefined();
+  expect(await final("이거 너")).toBe("korean");
 });
 
 test("a page that reads no letter at all has no language, and keeps the series language when there is one", async () => {

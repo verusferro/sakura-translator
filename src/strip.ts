@@ -1,5 +1,6 @@
 // Cutting long webtoon strips into chunks without slicing through speech bubbles.
 // Works on raw RGBA (ImageData.data in the extension, sharp raw output in the spike).
+import { luma } from "./pixels";
 
 type Pixels = Uint8Array | Uint8ClampedArray;
 
@@ -25,7 +26,7 @@ export function gutterRows(rgba: Pixels, width: number, height: number, minRun =
     if (y < height) {
       let lo = 255, hi = 0;
       for (let x = 0, i = y * width * 4; x < width; x += 2, i += 8) {
-        const l = (rgba[i]! * 77 + rgba[i + 1]! * 150 + rgba[i + 2]! * 29) >> 8;
+        const l = luma(rgba[i]!, rgba[i + 1]!, rgba[i + 2]!);
         if (l < lo) lo = l;
         if (l > hi) hi = l;
       }
@@ -102,7 +103,7 @@ export function quietRow(rgba: Pixels, width: number, from: number, to: number, 
   for (let y = lo; y < hi; y++) {
     let first = -1, last = -1, e = 0, run = 0, longest = 0;
     for (let x = 0, i = y * width * 4; x < width; x++, i += 4) {
-      lum[x] = (rgba[i]! * 77 + rgba[i + 1]! * 150 + rgba[i + 2]! * 29) >> 8;
+      lum[x] = luma(rgba[i]!, rgba[i + 1]!, rgba[i + 2]!);
       if (lum[x]! < WALL_DARK) { if (first < 0) first = x; last = x; longest = Math.max(longest, ++run); } else run = 0;
       if (x && Math.abs(lum[x]! - lum[x - 1]!) > EDGE_STEP) e++;
     }

@@ -8,15 +8,17 @@ export type Box = { x1: number; y1: number; x2: number; y2: number };
 export type Mask = { x: number; y: number; w: number; h: number; m: Uint8Array };
 /** A traced lettering. `ink`: the colour for English (the pen: the extreme end of thin strokes' antialiasing ramp). `base`: the
  * commonest ink colour, which every tracing decision uses, so how the English is coloured never changes what is erased.
- * `faces`: for outlined lettering, the letter faces alone (`mask` also holds their outline). */
-export type Traced = { ink: Rgb; lineH: number; mask: Mask; base?: Rgb; faces?: Mask };
+ * `faces`: for outlined lettering, the letter faces alone (`mask` also holds their outline). `traced`: the glyph trace alone, before `traceLettering`
+ * added local-contrast pixels to `mask` (absent when `mask` is local contrast alone). */
+export type Traced = { ink: Rgb; lineH: number; mask: Mask; base?: Rgb; faces?: Mask; traced?: Mask };
 
 const dist = (p: Pixels, i: number, c: Rgb) => Math.abs(p[i]! - c[0]) + Math.abs(p[i + 1]! - c[1]) + Math.abs(p[i + 2]! - c[2]);
 /** Euclidean distance of two colours (RGB steps, or ΔE76 between two Lab colours from `lab`). */
 export const delta = (a: Rgb, b: Rgb) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 /** Median of `a` (sorts it). */
 export const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1] ?? 0;
-export const luma = (r: number, g: number, b: number) => r * 0.3 + g * 0.59 + b * 0.11;
+/** Luma, 0-255 integer: `(77r + 150g + 29b) >> 8`. The one luma of the extension (strip.ts cuts and pixels.ts decisions). */
+export const luma = (r: number, g: number, b: number) => (r * 77 + g * 150 + b * 29) >> 8;
 /** Per-channel median colour of the pixels at the RGB offsets `idx` of `px` (RGBA, or packed RGB). */
 export const medianRgb = (px: Pixels, idx: number[]): Rgb => [median(idx.map((i) => px[i]!)), median(idx.map((i) => px[i + 1]!)), median(idx.map((i) => px[i + 2]!))];
 /** Set pixels of a mask. */
@@ -113,15 +115,26 @@ const inAny = (x: number, y: number, boxes: Box[]) => boxes.some((g) => x >= g.x
  * THIN on both sides, so no fixture decides the value and it stays as inherited. Mutation (-10% / +10% / off): the retry 0 of 3 erase
  * pages, 0 of 3, off 1 unit (box, fg, glyphH, style, patch) on ≥1 of 11 pages (comic-fuz ja-44997 p1); the LaMa route 0 of 3, 0 of 4,
  * off 0 of 9 (the screening's stub inpainter cannot show a route change); suite 0 pages each. No render pair was judged (the erase
- * screening lists fields, not images). The caption test of `pipeline.ts` asks the same question of the same `flat` with 0.85.
+ * screening lists fields, not images). The caption test of `pipeline.ts` (`CAPTION_FLAT` 0.85) asks the same question of the same `flat` and is kept apart on evidence (phase 9): this constant at 0.85
+ * ghosts the pink lettering of es-strip es-121 p2 [653,39356,958,39563] (flat 0.8143: the retry runs and leaves pink fragments, 59-page suite, that unit only, crops looked at), while `CAPTION_FLAT` at 0.8 flags 6 false
+ * line continuations for 3 plausible ones (its doc comment has the pairs). ja-fix has no unit between 0.7878 and 0.8694. Phase 9 measured a nearer validation pass than the 0.836 above:
+ * 0.8143 (1.8% above the cut-off: that es-121 p2 unit), so the validation side of this cut-off is THIN as well.
+ * Third site, `growBlock` (a free box on art or a gradient is not grown, its ring has no paper colour to measure ink against): 39 growth
+ * decisions on 16 suite pages, none on ja-fix (no ja-fix free part reached `growBlock`); 23 below (0.007 to 0.788), 16 at or over (0.82 to
+ * 1.00): nearest below 0.788 (1.5%, es-strip es-112 p8, no visible change), nearest over 0.820 (2.5%, stop-smoking es-114 p1, refused by GROW_MAX
+ * anyway) and 0.845 (5.6%, es-115 p3): THIN, validation only. It changes 4 pages: kuaikan-855123 p4 (0.327, gold lettering on a blurred gradient: the
+ * box ran 1.9× over it, the English was set 3× too large over a doodle), es-strip es-120 p2 (0.753, text placed at its source; erased clean with the
+ * ink-weighted `lineHeightOf`), ja-b1 p104 (0.264, 37 → 36 px), es-114 p1 (0.28, a request's run flag only). Test: rules-pixels-b "a box on a gradient is not grown…".
  */
 export const FLAT_SURROUND = 0.8;
 /**
  * How far (px) the faint halo and JPEG ringing of lettering on a flat surface reach: `soak` takes the paper-coloured pixels within it
- * into the erase, and `haloMask` judges a surface flat by the pixels beyond it. It was two separate 8s. A reach, not a threshold: no
+ * into the erase, `haloMask` judges a surface flat by the pixels beyond it, and the `glow` retry of `flatInterior` lets the flood cross
+ * the tint of lettering that far beyond a lettering box. It was two separate 8s. A reach, not a threshold: no
  * decision is recorded, so there is no nearest pass or fail; inherited, not tuned alone. Reached on 16 of 59 suite pages (ja-fix p011,
  * p012 and 14 validation pages). Mutation (7 / 9 / off): 1 unit (box, patch) of ja-fix p011 each, on ≥1 of 15 erase pages, suite 0
- * pages; no render pair judged.
+ * pages; no render pair judged. The glow site (measured on the glowing lettering of ko-strip-116 p1: the tint ends 8 to 10 px past the
+ * ink, and the box sits at the ink) runs only where the plain flood failed: 5 balloons on 5 validation pages (4 found), none on ja-fix.
  */
 export const HALO = 8;
 /**
@@ -157,7 +170,7 @@ const INK = 60;
 const RING = 4;
 /**
  * Distance (L1 levels) from the ring's median colour within which a ring pixel is flat surface (`flat`, the share the callers
- * compare with `FLAT_SURROUND` 0.8 and `CAPTION_FLAT` 0.85, and the surface colour's own sample). Per pixel, so a continuum: 1.17
+ * compare with `FLAT_SURROUND` 0.8 and `CAPTION_FLAT` 0.85: two numbers on purpose), and the surface colour's own sample). Per pixel, so a continuum: 1.17
  * million decisions on 50 pages, 23,193 within 10%; ja-fix nearest pass 39 (2.5%, p004), fail 41 (2.5%, p068), validation pass 40
  * (0.0%), fail 41 (kuaikan-855123 p4). Inherited, not tuned. Mutation (-10% = 36 / +10% = 44 / off): erase 0 of 49 / 0 of 47
  * pages, off 1 unit (korean 116 p2: box, fg, glyphH, patch); sweep 1 page of 257 / 255 / 267 (a sent text); no render pair judged.
@@ -456,7 +469,8 @@ const MOSTLY_INK = 0.5;
  * real glyphs joined an outline or panel through their glow and were kept, only the glow would be erased (pink streaks under near-white
  * English). The numbers are INK.nearBg of the `INK` doc: 281 decisions, 11 under (null), ja-fix nearest over 357 (198% over the 120),
  * validation under 92 (23%), over 195 (63%): none within 10%. Mutation (108 / 132): no page in band; off: 2 units (box, fg, glyphH,
- * patch). Test `rules-pixels-a1 "ink barely unlike the surface"` (faces at 117 and 123 from the surface, flips at 108 and 132).
+ * patch). Test `rules-pixels-a1 "ink barely unlike the surface"` (faces at 117 and 123 from the surface, flips at 108 and 132). The trace the gate drops is not lost:
+ * `haloedGlyphs` adds it to its retrace (`glyphMask(..., pale)`, test `rules-pixels-a1 "the pale ink the gate drops ..."`).
  */
 const BG_UNLIKE = 2;
 /**
@@ -469,8 +483,9 @@ const BG_UNLIKE = 2;
  * `b` (detector boxes sat ~20 px off the glyphs of a 26k px page: "BIEN" counted as outline and stayed).
  * Two candidate masks: pixels far from `bg`, then pixels close to the found ink colour, for the part of a bubble drawn
  * over a panel edge (grey behind "TE?" of "¿LO VISTE?": the grey reached the panel border, so its glyphs stayed).
+ * `pale`: skip the `BG_UNLIKE` gate and return the trace whose ink is barely unlike the surface too (`haloedGlyphs` adds the pieces of it that touch its retrace).
  */
-export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = INK, margin = GLYPH_MARGIN): Traced | null {
+export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = INK, margin = GLYPH_MARGIN, pale = false): Traced | null {
   const ix1 = Math.max(0, b.x1), iy1 = Math.max(0, b.y1), ix2 = Math.min(w, b.x2), iy2 = Math.min(h, b.y2);
   if (ix2 <= ix1 || iy2 <= iy1) return null;
   const x1 = Math.max(0, ix1 - margin), y1 = Math.max(0, iy1 - margin), x2 = Math.min(w, ix2 + margin), y2 = Math.min(h, iy2 + margin);
@@ -525,7 +540,7 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
   const inkC = faceColor(px, bw, bh, strong, at, bg, false);
   // ink barely unlike the surface: the real glyphs joined an outline or panel through their glow and were kept, only
   // the glow would be erased (pink streaks under near-white English)
-  if (!inkC || Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < BG_UNLIKE * tol) return null;
+  if (!inkC || (!pale && Math.abs(inkC[0] - bg[0]) + Math.abs(inkC[1] - bg[1]) + Math.abs(inkC[2] - bg[2]) < BG_UNLIKE * tol)) return null;
   // second pass: the pen colour itself, wherever the surface behind it changes. The pen, not the commonest colour: thin
   // lettering's commonest colour is mid-gray antialiasing, and pixels near it include a faint gray bubble outline, whose
   // fragments inside the box were then erased as "lettering" and grown into the outline and the art beyond it.
@@ -602,6 +617,14 @@ const GROW_MAX = 8;
  * around the face, so trace against the box's lightest (then darkest) tone instead, and take the halo (pixels of that
  * tone within a few px of the face) with it. `first` is the ordinary trace against `ring`: kept unless it is missing or
  * leaves clearly more extreme pixels untraced, so lettering that already traces cleanly is unchanged.
+ * Glow lettering (a white core in a coloured glow, over a gradient): the ordinary trace is the whole lettering, but its commonest ink colour is the
+ * glow's pale outskirts, which `glyphMask`'s gate (`BG_UNLIKE`) takes for glow fragments, so `first` is missing; and the tone retrace takes the lightest tone,
+ * the white core, for the surface: it traces only the part of the glow that stands out of the gradient and reaches the cores through the tone pixels beside it
+ * (grown at most `GROW_MAX`; the rim round a core is no tone). Wherever the glow fades into the surface the cores are left outside the mask. So when `first` is
+ * missing, the pieces of the ordinary trace the gate dropped (`glyphMask(..., pale)`: pixels far from the surface, rims and cores that stand out included) that touch the
+ * retrace are added to it (a glow surrounds its cores; the speckle, chains and speed lines of the art round the lettering do not touch a traced glyph: unrestricted, the gated
+ * traces of ja-b1 p104 and p120 put 600 to 14,000 px of such art into 5 units), and the holes the two enclose, the cores the glow surrounds, are filled. Only that case changes: the
+ * mask grows, the ink colour stays the retrace's. No cut-off: the touch reach is one pixel.
  */
 export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb, ignore: Box[], first: Traced | null, tol = INK): Traced | null {
   if (first && !leavesExtremes(px, w, h, b, first, ring, ignore, tol)) return first;
@@ -629,6 +652,14 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
       const grown = dilate(m, 1), next = grown.m.slice();
       for (let p = 0; p < next.length; p++) if (next[p] && !m.m[p] && dist(px, ((m.y + ((p / m.w) | 0)) * w + m.x + (p % m.w)) * 4, tone) > tol) next[p] = 0; // not tuned: 4 is the RGBA stride
       m = { ...m, m: next };
+    }
+    // the plain trace that the gate of `glyphMask` dropped (its ink is pale: the glow's outskirts, and glyphs too faint for the tone) goes with it
+    const plain = first ? null : glyphMask(px, w, h, b, ring, ignore, tol, GLYPH_MARGIN, true);
+    if (plain) {
+      // only the pieces of it that touch the retrace's own mask: a glow surrounds its cores, speckle and chains of the art round the lettering do not
+      const u = m.m.slice();
+      for (const comp of components(plain.mask.m, m.w, m.h, 1).comps) if (comp.some((q) => m.m[q])) for (const q of comp) u[q] = 1;
+      m = { ...m, m: filled(u, m.w, m.h) };
     }
     return { ...g, mask: m };
   }
@@ -794,16 +825,27 @@ export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore
  * change a reading (s1), the suite's glyphH field changes on 1 / 1 / 3+ of 35-50 pages (off: 15 units, glyphH, box, patch fields); no looked-at pairs. Test: rules-pixels-a2.test.ts "a run of 3 rows is a
  * text line, a run of 2 rows a speck". */
 const LINE_RUN_MIN = 3;
-/** Line height from per-row ink counts: each run of rows holding at least `floor` ink is one text line (runs under 3 rows are
- * specks). 0 if none. */
+/** Line height from per-row ink counts: each run of rows holding at least `floor` ink is a candidate line (runs under `LINE_RUN_MIN` rows are specks), and the line height
+ * is the median of the runs' lengths WEIGHTED BY THEIR INK, so a crack, a frame's edge or a few strokes of art the trace took count by their pixels, not one vote each
+ * (one vote each: lettering slanted over a plum screen with a frame parallel to it had 3 specks beside the one run of its 72 rows, a line height of 5, so the erase mask grew
+ * 1 px instead of 4 and left the dark ring of every letter, and the English cap and outline share were computed from 5). No cut-off: for runs of equal ink it is the plain
+ * median (the upper one of two, as before). 0 if none. Of the 683 distinct calls on the 59 suite pages 235 change (142 by more than 15%, 138 of them on ja-fix, where a line
+ * of 20 reads 21 or 22: the unweighted median counted every small run); 17 pages show a changed unit. ja-fix (tuning): only p39 'Hah' changes visibly, 11 → 19 px (a size under
+ * the page minimum fixed). Validation: es-120 p2 erased clean (no ghost of the source letters), es-112 p8 glow cores gone, ja-b1 p120 and zh-b1 p119 remnants gone,
+ * es-121 p1 'WAH!' 61.5 → 79.5 px, korean-116 p3 re-wrapped 'Ugh, I've taught her a pretty weird habit…' at a similar size, ja-b1 p104 'You damn pervert…!' 20 → 14 px
+ * (a tall unit: its size cap ignores the line height; the larger erase margin, 1 → 2 px, widens its erase box and room by 1 px, and the whole-word stack there reaches `WHOLE_FROM` × the minimum, 1.16, by a hair). Test: rules-pixels-a2 "a line of lettering keeps its own height beside the specks of art…" (fails on HEAD: 3). */
 function lineHeightOf(rowInk: number[], floor: number): number {
-  const runs: number[] = [];
-  let run = 0;
+  const runs: [rows: number, ink: number][] = [];
+  let run = 0, ink = 0;
   for (const n of [...rowInk, 0]) {
-    if (n >= floor) run++;
-    else { if (run >= LINE_RUN_MIN) runs.push(run); run = 0; }
+    if (n >= floor) { run++; ink += n; }
+    else { if (run >= LINE_RUN_MIN) runs.push([run, ink]); run = 0; ink = 0; }
   }
-  return median(runs);
+  // ink-weighted median of the run lengths: a run counts by its pixels
+  const total = runs.reduce((a, r) => a + r[1], 0);
+  let acc = 0, line = 0;
+  for (const [rows, ink] of runs.slice().sort((a, b) => a[0] - b[0])) { acc += ink; if (acc * 2 > total) { line = rows; break; } } // not tuned: the weighted median, where the ink passes half
+  return line;
 }
 /** A row counts as a gap when its ink is under 15% of the busiest row's (and under 2 px), not a fixed share of the width: dense chat lines touch (ascenders, descenders, JPEG noise), and with a fixed
  * threshold the whole block read as one giant line. No decision value is recorded (the floor is derived); mutation share -10% / +10% / off: 1+ of 324 pages change a reading (s1; off 3: s3), the suite's
@@ -1217,6 +1259,75 @@ export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = PAPER): Mask 
 }
 
 /**
+ * How far past the lettering `glowMask` looks for the end of a glow, in lines of its text (`lineH`): 1.5. The last three shells inside it stand for the surface the fade ends in, so a fade still running there (`end > last - 3`) is no glow of the lettering. A size: the 4 accepted glows of the
+ * suite (all ja-b1 p120, validation) end 6, 4, 9 and 15 px out on lines of 29, 25, 33 and 17 px, so the widest needs a reach of 1.06 lines (the value is +42% above it). No real unit is refused by the guard alone (the one that reaches it, zh-b1 p13 [805,374], end 32 of 33, is refused by `GLOW_CORE` too).
+ * ja-fix has no glow. Test: clean.test.ts "a glow attached to the lettering is taken ..." (a fade 11 px long is taken by a 9 px line, whose reach is 14, and not by an 8 px line, whose reach is 12; fails at 1.1, 1.4, 1.7 and 2).
+ */
+const GLOW_REACH = 1.5;
+/**
+ * The deepest shell of a glow is at least this many luma levels off the surface (pass = glow). The suite's 49 calls on the 21 pages that send a mask to the net (not a bubble fill's specks): 4 pass every test (depth 22, 29, 53 and 97, all ja-b1 p120, validation); nearest pass 22 (+37%, [982,107]).
+ * Of the calls that clear `GLOW_CORE` and `GLOW_REST` and fail only this, the nearest is depth 6 (-62%, kuaikan-855123 p4 [582,722]), then 5 (es-112 p8 [517,1153]) and 1-3 (ko-strip-116 p1, es-120 p2, ja-fix p11 [62,249], depth 1): nothing between 6 and 22, no decision within 10%. ja-fix: p11 (fail, depth 1), p12 and p39 (decided by `GLOW_CORE`).
+ * From the logged values 14.4 and 17.6 change no unit (not re-rendered). Tuned on none (validation only). Test: clean.test.ts "a glow attached to the lettering ..." (a deepest shell 16 off is glow, 15 is not; fails at 15 and 17).
+ */
+const GLOW_MIN = 16;
+/**
+ * The deepest shell lies at most this many shells from the mask (pass = attached to the lettering: the fade starts at its edge). A deeper one is a ring of other art (a bubble's outline with paper between it and the lettering) or a band of tone further out. The 4 accepted glows have it at shell 1, 1, 1 and 4 (ja-b1 p120 [982,107], [1078,1110], [0,179] and [29,1250]:
+ * nearest pass 4, -20%). Calls that clear the other tests and fail here: ja-fix p39 [1017,53] at shell 7 (nearest fail, +40%): the black outline of the jagged bubble with 6 px of paper between it and the text (depth 86, fading to 1 off the surface). Without this test that unit's bubble paper goes to the net (the first run of this change, which had no such limit, repainted it as dark
+ * hatching: worse); then 28 (zh-b1 p13 [805,374], depth 20, rest 0). Others fail more tests: 15, 16, 20, 30, 40. One decision on ja-fix (p39, fail). Test: clean.test.ts "a glow attached to the lettering ..." (the deepest shell 5 out is taken, 6 is not; fails at 4 and 6).
+ * Held-out (96 random pages outside the suite, every detection erased as speech, real LaMa on the accepted ones; P9OutlineSmear): 142 calls, 4 accepted: 3 better (ja-b1 p89 white text on grey, kuaikan-853722 p5 outlined text on green,
+ * es-112 p26 a site banner) and 1 false accept exactly at this cut-off (b2 p7 [3701,4281], core at shell 5, a box of tone and line art with no lettering, lineH 9: the tone became a smoother wash).
+ * 4 would refuse it but also the p120 unit at shell 4: no margin on either side. All the glow constants are tuned on validation (p120) only; ja-fix has no glow lettering.
+ */
+const GLOW_CORE = 5;
+/**
+ * The fade's last shell is within this many levels of the surface (pass = the fade reached the surface, so the hole ends on it). A step edge (the lettering beside a dark panel, a tone the far shells do not share) never gets there. The 4 accepted glows end 2, 2, 2 and 0 off (nearest pass 2, -75%); calls that clear the other tests and fail here: 14 (+75%, stop-smoking es-114 p1 [182,1047], depth exactly 16),
+ * 18 and 21 (ja-b1 p104 [78,996], [1088,1167]) and 29 to 226 (the rest). Nothing between 2 and 14. ja-fix p39 [1017,53] ends 1 off (pass; refused by `GLOW_CORE`). Tuned on none. Test: clean.test.ts "a glow attached to the lettering ..." (a fade ending 7 off is taken, 8 is not; fails at 7 and 9).
+ */
+const GLOW_REST = 8;
+/**
+ * Px the hole goes past the end of the ramp (a size). The ramp ends where its median stops approaching the surface, which is not where the net stops seeing it (2 off the surface at [1078,1110], 0 at [29,1250]); a hole that ends there keeps a faint ghost where each glyph was. Measured on ja-b1 p120 [1078,1110] and [29,1250] (validation, headless real LaMa, ramps ending 4 and 15 px out):
+ * 0, 1 and 2 px leave grey fragments, 3 and 6 are clean; 4 is the largest growth of the trace (`DILATE_MAX`, clean.ts). Nearest fail 2 (-50%), nearest pass 3 (-25%), THIN on the pass side (two units of one page). No ja-fix evidence (no glow). Test: clean.test.ts "a glow attached to the lettering ..." (the hole is 4 px past the end; fails at 3 and 5).
+ */
+const GLOW_PAD = 4;
+/** The fewest pixels a shell of `glowMask` holds to have a median (a sliver at a page edge says nothing). A size guard, not a pass/fail on any unit. Test: clean.test.ts "a glow attached to the lettering ...". */
+const GLOW_SHELL = 32;
+/**
+ * `s` (lettering the net will repaint) grown to the end of its glow. A blur or shadow round the lettering fades into the art over a few px; a hole that stops inside the fade hands the net a ramp to extend inward, and it paints a dark (or pale) smear where each glyph was (ja-b1 p120 'やっべぇいい…', '本当に気持ちいい…').
+ * The fade is read from the pixels: the median luma of each shell of pixels `k` px from `s` (chamfer distance, k = 1 to `GLOW_REACH` lines of text, `lineH`) against the surface beyond it (the median of the last three shells). The shell farthest from the surface is the glow's core. It is a glow when the core is at least `GLOW_MIN` levels off
+ * the surface (`GLOW_MIN`), within `GLOW_CORE` shells of the mask (attached to the lettering) and its ramp approaches the surface shell by shell until within `GLOW_REST` of it, inside the reach; the mask then grows to the end of the ramp plus `GLOW_PAD`. Lettering with no glow (every shell at the surface), a gradient (a shell's median is its mid value), a step edge
+ * and a ring of art beyond paper are returned unchanged. Speed lines and tone are thin or speckled: the median ignores them.
+ */
+export function glowMask(px: Pixels, w: number, h: number, s: Mask, lineH: number, ignore: Box[] = []): Mask {
+  const R = Math.round(GLOW_REACH * lineH);
+  if (R < 4) return s; // not tuned: a reach under 4 px holds no ramp (guard)
+  const x = Math.max(0, s.x - R), y = Math.max(0, s.y - R), W = Math.min(w, s.x + s.w + R) - x, H = Math.min(h, s.y + s.h + R) - y;
+  const m = new Uint8Array(W * H);
+  for (let p = 0; p < s.m.length; p++) if (s.m[p]) m[(s.y + ((p / s.w) | 0) - y) * W + s.x + (p % s.w) - x] = 1;
+  const d = distance(m, W, H, 1), shells: number[][] = Array.from({ length: R + 1 }, () => []);
+  for (let q = 0; q < d.length; q++) {
+    const k = Math.ceil(d[q]!);
+    if (k < 1 || k > R) continue;
+    const px0 = x + (q % W), py0 = y + ((q / W) | 0);
+    if (inAny(px0, py0, ignore)) continue;
+    const i = (py0 * w + px0) * 4;
+    shells[k]!.push(luma(px[i]!, px[i + 1]!, px[i + 2]!));
+  }
+  let last = 0;
+  while (last < R && shells[last + 1]!.length >= GLOW_SHELL) last++;
+  if (last < 4) return s; // not tuned: with fewer than 4 shells there is no ramp and no surface beyond it (guard, same bound as the reach)
+  const med = shells.map((a) => (a.length ? median(a) : 0));
+  const surface = median(med.slice(last - 2, last + 1)), off = (k: number) => Math.abs(med[k]! - surface); // not tuned: the last three shells stand for the surface
+  let core = 1;
+  for (let k = 2; k <= last; k++) if (off(k) > off(core)) core = k;
+  let end = core;
+  while (end < last && off(end + 1) < off(end)) end++;
+  if (core > GLOW_CORE || off(core) < GLOW_MIN || off(end) >= GLOW_REST || end > last - 3) return s; // not tuned: the last three shells are the surface the fade is measured against
+  const grown = new Uint8Array(W * H);
+  for (let q = 0; q < d.length; q++) if (d[q]! <= end + GLOW_PAD) grown[q] = 1;
+  return { x, y, w: W, h: H, m: grown };
+}
+
+/**
  * The search window of `flatCaption` round a free text: this many px (`min`) or this share of the text's own size (`share`, per
  * side), whichever is larger. A caption that ends inside the window, with a closed flat rectangle round the text, gets its box as the
  * lettering room; one that ends beyond it keeps the normal art layout ("search one text-sized margin"). The flood then works in the
@@ -1239,7 +1350,7 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | 
 
 /**
  * The largest channel difference (levels) from the paper colour that a gradient, screentone, soft edge or ghost line stays within and
- * an outline, lettering or line art exceeds. Two sites, one question ("is this still faint paper?"): `layoutRoom` calls a pixel
+ * an outline, lettering or line art exceeds. Four sites, one question ("is this still faint paper?"): `layoutRoom` calls a pixel
  * crisp (a wall for the column repair) when it is over SOFT from `bg` (mutation id `SOFT.crisp`), and `flatInterior` floods the loose
  * flood within SOFT of the paper colour, whose extra over the strict `PAPER` flood is what `LOOSE_GROW` reads as shading (`SOFT.flood`;
  * a caption uses `PAPER + CAPTION_LOOSE` instead). Inherited from the flood and not tuned on its own: both sites take every
@@ -1254,6 +1365,11 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | 
  * [interior, patch] (the room is identical, only the erase mask moves), off 11 units on ja-fix p010-p012 (p011: the touching
  * balloons regroup, the left unit's box grows over the lower balloon; neutral). Tests: test/clean.test.ts "the repair leaves out a
  * crisp break..." fails with the crisp site off; "a bubble with a soft outline..." fails with the flood at the strict tolerance.
+ * Third site, `glow` in `flatInterior` (`SOFT.glow`): a pixel within SOFT is the tint of lettering, which the retry may cross within `HALO`
+ * px of a lettering box. A reach of the same level, no decision of its own: 5 balloons of the suite retry (ko-strip-116 p1 and p2, es-120 p2,
+ * es-121 p1 and p2), none on ja-fix. Test: test/rules-room.test.ts "a glow ringing the lettering does not wall the flood in" (fails with the retry off).
+ * Fourth site, the crisp reading of `INK_SHARE` (`SOFT.ink`): ink over SOFT is a drawing, ink between `PAPER` and SOFT is the glow of lettering; the
+ * decisions and nearest values are in its doc.
  */
 export const SOFT = 70;
 
@@ -1331,27 +1447,41 @@ const LEAK_CLOSE = 4;
  * caller inpaints the glyphs instead, unless the interior is plainly one flat colour in a closed outline:
  * - the flood leaks far past the box (outline gap) or fills a sliver of it, or more than the box (`BOX_FILL`);
  * - a much looser flood (`SOFT`) finds a lot more (`LOOSE_GROW`): a gradient, screentone or soft edge, not a crisp outline (unless that flood got
- *   out past the box: a hatched or dotted outline, which leaves only the `shape`, see below);
- * - glyph pixels are over `INK_SHARE` of it, or a lettering box barely lies inside it (`COVER`).
+ *   out past the box: a hatched or dotted outline, which leaves only the `shape`, see below; or the glow of the lettering walled the strict flood
+ *   in, which the last retry crosses, see `glow` in `flatInterior`);
+ * - crisp ink (over `SOFT`) is over `INK_SHARE` of it, or a lettering box barely lies inside it (`COVER`).
  * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
- * Where only the flat-colour test fails (everything about the shape held), the interior comes back as `shape`: lettering may
- * be laid out in it, nothing may be painted over it.
+ * Where only the flat-colour test fails, or the ink is over `INK_SHARE` only by its tint (everything about the shape held), the interior comes
+ * back as `shape`: lettering may be laid out in it, nothing may be painted over it. So it does where lettering joined to the outline walls the
+ * paper between its strokes off, so that no flat interior is found (`COVER`): the last try floods again through the lettering's own boxes
+ * (`cross`, see `flatInterior`), every other check as before, and what it finds is only ever a `shape` (the strokes in the boxes are no paper to paint).
  */
 export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = PAPER): Interior | null {
   // An outline with gaps (dotted, sketchy, a broken corner) lets the flood out into the panel. When the flood leaked, try
   // again with the outline thickened by 1-3 more px (closing gaps up to 2×gap px wide); every check still has to pass.
   const leak = { leaked: false };
+  const crossed = () => {
+    for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
+      leak.leaked = false;
+      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, false, false, true);
+      if (found || !leak.leaked) return found;
+    }
+    return null;
+  };
   for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
     leak.leaked = false;
     const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak);
-    if (found || !leak.leaked) return found;
-  }
-  // Still no interior, only because the loose flood found much more: see `soft` in `flatInterior`.
-  for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
-    const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, true);
     if (found) return found;
+    if (!leak.leaked) return crossed();
   }
-  return null;
+  // Still no interior: the loose flood found much more, because of a soft outline (`soft` in `flatInterior`) or because the glow of the lettering walled the
+  // strict flood in (`glow`).
+  for (const [soft, glow] of [[true, false], [false, true]] as const)
+    for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
+      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, soft, glow);
+      if (found) return found;
+    }
+  return crossed();
 }
 
 /**
@@ -1502,14 +1632,21 @@ const LOOSE_GROW = 1.2;
 const BEYOND = 0.12;
 
 /**
- * The share of the flooded interior (`area`) that may be ink (glyph pixels over `PAPER` from the paper, inside the eroded interior):
- * over it the balloon holds a drawing or heavy lettering, not paper with some glyphs, and painting it flat would erase them. 296
- * decisions, 48 pages: 3 over, 293 not; nearest over 7.2% (ko-strip-116 p1, the pink glowing lettering), nearest not over 1.1%
- * (ja-b1 p120) on validation; ja-fix: 13.8% under at p030, none over. THIN on validation (1.1%, 7.2%). Mutation: -10% 1 unit of
- * zh-b1 p9 [bg, box, glyphH, interior, patch], +10% and off 2 units of ko-strip-116 p1 [box, interior, patch, stroke];
- * looked-at example (+10%, ko-strip-116 p1): a plain white balloon with pink glowing lettering gets its room and flat fill instead of
- * inpainting: better, but validation only, so not moved. Synthetic test: test/rules-room.test.ts "a balloon whose interior is over a
- * third drawing is no flat balloon" (fails with the rule off).
+ * The share of the flooded interior (`area`) that may be ink (glyph pixels over `PAPER` from the paper, inside the eroded interior): over
+ * it the balloon holds a drawing or heavy lettering, not paper with some glyphs, and painting it flat would erase them. Two readings of
+ * one number: when the ink over `SOFT` (crisp: strokes, outlines, art) is over it, the interior is none (`null`, the glyphs are inpainted
+ * and the English is set in the lettering's box); when only the tint between `PAPER` and `SOFT` takes it over (the glow of lettering: it
+ * is no drawing, but the paper under it is not flat) the balloon is still where the English goes, so it comes back as the layout-only
+ * `shape` and the lettering is erased as before. 549 decisions, 57 pages (537 bubbles, 12 caption rectangles, which stay none).
+ * Crisp reading, bubbles: 1 over, 536 not; nearest over 21.6% (zh-b1 p7, 0.4255, a sound effect over art), nearest not over 13%
+ * (zh-b1 p9, 0.3044), then 18% (ja-fix p039, 0.286) and 22% (ja-fix p030, 0.2728), ko-strip-116 p1's glowing lettering at most 0.2463
+ * (30% under). Tint reading (crisp not over): 4 over, 532 not; nearest over 0.3% (ja-fix p039, 0.351, a jagged balloon with an inner
+ * outline) and 7.2%, 8.6% and 34% (ko-strip-116 p1, pink glowing lettering), nearest not over 1.5% (ko-strip-116 p1, 0.3448), then 9.4%
+ * (zh-b1 p9) and 13.8% (ja-fix p030, 0.3015): THIN on the tuning set, but it only decides a flat fill against a layout-only room.
+ * Not moved. Mutation (inherited, when over meant none): -10% 1 unit of zh-b1 p9 [bg, box, glyphH, interior, patch], +10% and off
+ * 2 units of ko-strip-116 p1 [box, interior, patch, stroke]. Tests: test/rules-room.test.ts "a balloon whose interior is over a third
+ * drawing is no flat balloon" (crisp reading) and "lettering whose glow takes over a third of the balloon keeps the balloon as its room"
+ * (tint reading; fails with the old `null`).
  */
 const INK_SHARE = 0.35;
 
@@ -1532,7 +1669,8 @@ const RECT_FILL = 0.98;
 /**
  * The share of a lettering box that the flooded interior must cover: ink joined to an outline or panel line, or a half-covered box,
  * leaves source characters behind and gives typesetting no room (the centre must also lie inside). 635 decisions, 47 pages: 1 under
- * (rejected), 634 not; nearest rejected 40% under (ja-b1 p104, validation), nearest not rejected 9.9% over (zh-b1 p9,
+ * (no flat interior), 634 not; nearest under 40% under (ja-b1 p104, validation: 36% covered, the 'は' joined to the outline walls its
+ * paper off; it is laid out in the `shape` of the lettering-crossing flood, nothing painted), nearest not under 9.9% over (zh-b1 p9,
  * validation: THIN) and 20.9% over on ja-fix (p030). Mutation: +10% 1 unit of zh-b1 p9 [bg, box, glyphH, interior, patch],
  * -10% and off no page. Synthetic test: test/rules-room.test.ts "a lettering box that art covers by more than 40% leaves source
  * characters behind" (fails at 0). Not moved.
@@ -1558,7 +1696,7 @@ const NEAR_TEXT = 6;
  */
 const SAMPLE_MIN = 32;
 
-function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false): Interior | null {
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false, glow = false, cross = false): Interior | null {
   const x1 = Math.max(0, bubble.x1 - CROP), y1 = Math.max(0, bubble.y1 - CROP), x2 = Math.min(w, bubble.x2 + CROP), y2 = Math.min(h, bubble.y2 + CROP);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   // the crop side must reach `MIN_CROP` (an isolated mark on a thin page is no bubble)
@@ -1592,12 +1730,20 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   const flood = (t: number) => {
     const near = new Uint8Array(n), start = new Uint8Array(n);
     for (let p = 0; p < n; p++) near[p] = +(Math.abs(rgb[p * 3]! - bg[0]) <= t && Math.abs(rgb[p * 3 + 1]! - bg[1]) <= t && Math.abs(rgb[p * 3 + 2]! - bg[2]) <= t);
+    // `glow`: the pale tint of lettering (past `t`, within SOFT, up to `HALO` px beyond a lettering box) may be crossed, so that the glow of lines
+    // set close together does not wall the seeds in; the flood still only holds the pixels within `t` (it is sampled for the paper colour)
+    const pass = glow || cross ? near.slice() : near;
+    if (cross) for (const b of ts) for (let y = b.y1; y < b.y2; y++) for (let x = b.x1; x < b.x2; x++) pass[y * cw + x] = 1; // the lettering's own boxes are crossed whatever is in them: ink joined to the outline walls the paper between its strokes off
+    if (glow) for (const b of ts)
+      for (let y = Math.max(0, b.y1 - HALO); y < Math.min(ch, b.y2 + HALO); y++)
+        for (let x = Math.max(0, b.x1 - HALO); x < Math.min(cw, b.x2 + HALO); x++) { const o = (y * cw + x) * 3; if (Math.abs(rgb[o]! - bg[0]) <= SOFT && Math.abs(rgb[o + 1]! - bg[1]) <= SOFT && Math.abs(rgb[o + 2]! - bg[2]) <= SOFT) pass[y * cw + x] = 1; }
     // seeds from the middle of each box: a box poking past a curved outline must not seed the panel outside
     for (const b of ts) {
       const mx = (b.x2 - b.x1) * SEED_INSET, my = (b.y2 - b.y1) * SEED_INSET;
       for (let y = Math.ceil(b.y1 + my); y < b.y2 - my; y += 3) for (let x = Math.ceil(b.x1 + mx); x < b.x2 - mx; x += 3) start[y * cw + x] = 1;
     }
-    const m = connected(erode(near, gap, 1), cw, ch, start);
+    const m = connected(erode(pass, gap, 1), cw, ch, start);
+    if (glow) for (let p = 0; p < n; p++) m[p] = m[p]! & near[p]!;
     for (let k = 1; k < gap; k++) {
       const grown = m.slice();
       for (let p = 0; p < n; p++) {
@@ -1643,10 +1789,15 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     if (hit(bx, x, y)) left++; else if (!os.some((o) => hit(o, x, y))) beyond++;
   }
   const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
-  let inkPixels = 0;
-  for (let p = 0; p < n; p++) if (inner[p] && Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2])) > tol) inkPixels++;
+  let inkPixels = 0, crisp = 0;
+  for (let p = 0; p < n; p++) {
+    if (!inner[p]) continue;
+    if (cross && ts.some((t) => p % cw >= t.x1 && p % cw < t.x2 && ((p / cw) | 0) >= t.y1 && ((p / cw) | 0) < t.y2)) continue; // the lettering is no drawing
+    const d = Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2]));
+    if (d > tol) { inkPixels++; if (d > SOFT) crisp++; }
+  }
   if (!rectangle && beyond > box * BEYOND && leak) leak.leaked = true;
-  if ((!rectangle && (beyond > box * BEYOND || left < box * BOX_FILL[0] || left > box * BOX_FILL[1])) || inkPixels > area * INK_SHARE) return null;
+  if ((!rectangle && (beyond > box * BEYOND || left < box * BOX_FILL[0] || left > box * BOX_FILL[1])) || crisp > area * INK_SHARE) return null;
   if (rectangle) {
     const b = bounds({ x: x1, y: y1, w: cw, h: ch, m: inner });
     // Closure at the search/page edge is not evidence of a caption boundary. A rectangular component must fill its
@@ -1661,6 +1812,9 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     const cx = Math.floor((t.x1 + t.x2) / 2), cy = Math.floor((t.y1 + t.y2) / 2);
     if (covered < lettering * COVER || !inner[cy * cw + cx]) return null;
   }
+  // A piece of the interior with no flooded paper in it is a pocket, not the balloon: `detach` took specks of screentone for lettering where the
+  // lettering box runs past the balloon over art. Lettering is always beside the paper the flood reached; nothing is painted or laid out there.
+  for (const piece of components(inner, cw, ch, 1).comps) if (!piece.some((p) => reach[p])) for (const p of piece) inner[p] = 0;
   // text-free evidence only: lettering and its glow (pink/black halos pass the flood tolerance) are not the background
   const sample = erode(reach, 2), idx: number[] = [];
   const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - NEAR_TEXT && x < t.x2 + NEAR_TEXT && y >= t.y1 - NEAR_TEXT && y < t.y2 + NEAR_TEXT);
@@ -1670,9 +1824,9 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // flatness test still has to pass, so a glow around the lettering fails it)
   if (idx.length < SAMPLE_MIN) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
   const color = flatSurface(px, w, idx, bubble);
-  // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise):
-  // nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
-  return color && !soft ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
+  // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise) or its ink is over `INK_SHARE` only
+  // by its tint (the glow of lettering): nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
+  return color && !soft && !cross && inkPixels <= area * INK_SHARE ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
 /**
@@ -1927,10 +2081,11 @@ const GROW = { band: 6, caption: 0.5, border: 0.9, margin: 0.1, gap: 1.2, line: 
  * a panel apart), stopping at anything taller than 1.6× (art, not a line), then widens to the ink's horizontal extent.
  * The line height is measured inside the box, not taken as the box height: for a multi-line chat block the box
  * height allowed 360 px gaps and the box swallowed the neighbouring blocks.
- * Known watermark boxes are ignored, so the scan can safely include text near either page edge.
+ * Known watermark boxes are ignored, so the scan can safely include text near either page edge. A box whose ring is not a flat surface (`FLAT_SURROUND`)
+ * is left as it is: ink is measured against the ring's median colour, which only is the paper on a flat surface.
  */
 export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = [], tol = INK): Box {
-  const { bg } = ringStats(px, w, h, b, ignore); // the median still lands on the surface: glyphs are the minority
+  const { bg, flat } = ringStats(px, w, h, b, ignore); // on a flat surface the median lands on it: glyphs are the minority
   // the box may be a whole caption box (white panel on a black page): its interior, not the ring outside it, is the
   // surface. Return just the glyphs on it instead of "growing" across the page. Rows/columns that differ from the
   // interior almost end to end are the panel border or the page beyond it, not lettering.
@@ -1949,6 +2104,9 @@ export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[
     const xs = col.flatMap((n, x) => (n > 0 && n < bh * GROW.border ? [x] : [])), ys = row.flatMap((n, y) => (n > 0 && n < bw * GROW.border ? [y] : []));
     return xs.length && ys.length ? { x1: b.x1 + xs[0]!, y1: b.y1 + ys[0]!, x2: b.x1 + xs.at(-1)! + 1, y2: b.y1 + ys.at(-1)! + 1 } : b;
   }
+  // A box on art or a gradient (`flat` under `FLAT_SURROUND`, the same question as the retry in clean.ts) has no paper colour: the ring's median is one
+  // tone of the surface, every row and column of the other tones reads as ink, and the box ran over the blurred gradient round it (and its doodle).
+  if (flat < FLAT_SURROUND) return b;
   const sx1 = Math.max(0, Math.round(b.x1 - (b.x2 - b.x1) * GROW.margin));
   const sx2 = Math.min(w, Math.round(b.x2 + (b.x2 - b.x1) * GROW.margin));
   const rowInk = (y: number) => {

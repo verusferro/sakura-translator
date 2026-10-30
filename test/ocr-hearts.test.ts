@@ -114,3 +114,15 @@ test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-latin.
   }
   expect((await ocr(only, "latin")).text).toBe("♥");
 }, 60_000);
+
+// A small glyph with two hearts stacked under it (a gasp, "っ♥♥"): the detector boxes the glyph and at most a sliver of a heart, so the crop was no vertical block by its
+// boxes: its rows reading dropped the hearts ("つ"; the glyph's size too) and the weak reading went on to manga-ocr, which cannot see the hearts either. A cross stands for the glyph.
+test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-cjk.onnx`))("a glyph with two hearts stacked under it reads as one column with its hearts", async () => {
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  const heart = (cy: number, k: number) => (x: number, y: number) => { const u = (x - 34) / k, v = -(y - cy) / k + 0.15; return (u * u + v * v - 1) ** 3 - u * u * v ** 3 <= 0; };
+  const hearts = [heart(50, 7), heart(78, 7)], glow = [heart(50, 7.5), heart(78, 7.5)]; // a faint rim, as in a scan
+  const crop = canvas(69, 110, (x, y) => ((x >= 25 && x < 43 && y >= 26 && y < 29) || (x >= 32.5 && x < 35.5 && y >= 18 && y < 38) || hearts.some((h) => h(x, y)) ? 30 : glow.some((h) => h(x, y)) ? 190 : 255));
+  const r = await ocr(crop, "japanese");
+  expect(r.text).toMatch(/^.♥♥$/u);
+  expect(r.weak).toBeUndefined(); // a sure reading: manga-ocr never re-reads it
+}, 60_000);
