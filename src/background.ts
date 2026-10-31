@@ -18,7 +18,7 @@ import { createEraseStatus, ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 63; // restructure: phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
+const CACHE_VERSION = 64; // restructure: line gap 0.17 → 0.37 em (`LINE_GAP`, 64); phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {

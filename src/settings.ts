@@ -21,21 +21,28 @@ export const FACES: Record<string, { file: string; weight: number; range?: strin
 };
 export const faceCss = (name: string, url: string) => `@font-face{font-family:${name};font-weight:${FACES[name]!.weight};src:url(${url});${FACES[name]!.range ? `unicode-range:${FACES[name]!.range}` : ""}}`;
 /**
+ * The blank between two lines of lettering, in em, on top of the face's cap height. Not a cut-off: a style value set by the user's blind judging (2026-10-31, 24 pairs
+ * each, Wild Words, ja-fix and held-out pages mixed): 0.37 (`lead20`, line height ×1.2) 17 preferred / 5 either / 2 old preferred; 0.27 (`lead10`) 12 / 9 / 3; a 4.25 px floor
+ * for small lettering only (`leadfloor`) 6 / 15 / 1. The old 0.17 left small lettering tight (outline, halo and antialiasing do not shrink with the size). Cost: where the
+ * lines fill the room the lettering is smaller (lead20 pairs: median -6%, worst -13%), which the verdicts accepted. Crops: fixtures/regress/rules/LINE_GAP/.
+ */
+const LINE_GAP = 0.37;
+/**
  * Lettering fonts. `stack` is tried in order, so the personal-only faces fall back to a bundled one. `lh` is the line-height ratio
  * the layout breaks lines for. scanlation = the look of the official English release (Blambot Anime Ace, ALL CAPS); its fallback
  * is Bubblegum Sans, the closest free (OFL) face we tested. Wild Words' lowercase letters are alternate capital glyphs, so
  * `caps` is false for it: the translation is set as written, never forced to uppercase.
- * Leading: an all-caps face sets its lines a letterer's distance apart, its measured cap height (canvas `actualBoundingBoxAscent`
- * of "H": Wild Words 0.82 em, Boogaloo 0.73, Patrick Hand 0.66) plus 0.17 em, so the visible lines fill the room the layout gives
- * them; the CSS line box does not matter for ink. Official look (Anime Ace, not bundled, so unmeasured) and Comic Neue (lowercase
- * with descenders) keep the looser 1.05 and 1.1.
+ * Leading: an all-caps face sets its lines its measured cap height (canvas `actualBoundingBoxAscent` of "H": Wild Words 0.82 em,
+ * Boogaloo 0.73, Patrick Hand 0.66) plus `LINE_GAP` apart, so the visible lines fill the room the layout gives them; the CSS line box
+ * does not matter for ink. Official look (Anime Ace, not bundled, so unmeasured) and Comic Neue (lowercase with descenders) keep
+ * their looser leading, 0.08 and 0.13 em above the measured faces' (1.05 and 1.1 at a 0.17 em gap).
  */
 export const FONTS = {
-  scanlation: { label: "Official look", stack: "TLAA,TLBG,TLPH", caps: true, weight: 400, lh: 1.05 },
-  boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 0.9 },
-  patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 0.83 },
-  comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 1.1 },
-  wildwords: { label: "Wild Words", stack: "TLWW", caps: false, weight: 400, lh: 0.99 },
+  scanlation: { label: "Official look", stack: "TLAA,TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
+  boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
+  patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
+  comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
+  wildwords: { label: "Wild Words", stack: "TLWW", caps: false, weight: 400, lh: 0.82 + LINE_GAP },
 } as const;
 type BundledFont = keyof typeof FONTS;
 /**
@@ -61,7 +68,7 @@ export function fontSpec(id: FontId, users: readonly UserFont[], allCaps: boolea
   const u = isUserFont(id) ? users.find((f) => f.id === id) : undefined;
   if (!u) { const f = FONTS[isUserFont(id) ? DEFAULTS.font as BundledFont : id]; return { ...f, caps: f.caps || allCaps }; }
   // the leading stays in a sane range for an odd font's measurements
-  return { label: u.name, stack: userFace(u.id), caps: allCaps, weight: 400, lh: Math.min(1.4, Math.max(0.8, u.cap + (allCaps ? 0 : u.drop) + 0.17)) };
+  return { label: u.name, stack: userFace(u.id), caps: allCaps, weight: 400, lh: Math.min(1.4, Math.max(0.8, u.cap + (allCaps ? 0 : u.drop) + LINE_GAP)) };
 }
 
 export type ProviderConfig = { key: string; model: string };

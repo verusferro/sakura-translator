@@ -63,7 +63,7 @@ test("an imported font is set as written with its measured leading; one no longe
   const users = userFontsOf([{ id: "user:0123456789abcdef", name: "WildWords Roman", cap: 0.82, drop: 0.06 }, { id: "user:zz", name: "bad", cap: 0.8, drop: 0 }, { id: "user:fedcba9876543210", name: "unmeasured" }]);
   expect(users.map((u) => u.id)).toEqual(["user:0123456789abcdef"]);
   const spec = fontSpec("user:0123456789abcdef", users, false);
-  expect({ ...spec, lh: +spec.lh.toFixed(2) }).toEqual({ label: "WildWords Roman", stack: "TLU0123456789abcdef", caps: false, weight: 400, lh: 1.05 });
+  expect({ ...spec, lh: +spec.lh.toFixed(2) }).toEqual({ label: "WildWords Roman", stack: "TLU0123456789abcdef", caps: false, weight: 400, lh: +(FONTS.wildwords.lh + 0.06).toFixed(2) }); // the bundled face's leading plus room for its descenders
   expect(fontSpec("user:fedcba9876543210", users, false)).toEqual(FONTS[DEFAULTS.font as keyof typeof FONTS]);
   expect(normalize({ font: "user:0123456789abcdef" }).font).toBe("user:0123456789abcdef");
   for (const junk of ["user:", "user:xyz", "comicsans", 3]) expect(normalize({ font: junk }).font).toBe(DEFAULTS.font);
@@ -71,7 +71,7 @@ test("an imported font is set as written with its measured leading; one no longe
 
 test("ALL CAPS sets every font in capitals; an imported font then leads like the bundled capital faces (no descender room)", () => {
   const users = userFontsOf([{ id: "user:0123456789abcdef", name: "WildWords Roman", cap: 0.82, drop: 0.06 }]);
-  expect(+fontSpec("user:0123456789abcdef", users, true).lh.toFixed(2)).toBe(0.99); // the bundled Wild Words' measured 0.82 + 0.17
+  expect(fontSpec("user:0123456789abcdef", users, true).lh).toBeCloseTo(FONTS.wildwords.lh, 6); // measured like the bundled Wild Words: its 0.82 cap height, no descender room
   expect(fontSpec("user:0123456789abcdef", users, true).caps).toBe(true);
   expect(fontSpec("comic", users, true)).toMatchObject({ caps: true, stack: FONTS.comic.stack });
   expect(fontSpec("comic", users, false).caps).toBe(false);
