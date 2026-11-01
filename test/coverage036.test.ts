@@ -94,6 +94,51 @@ test('an omitted ID is recovered by the existing bounded second request', async 
     expect(calls).toBe(2);
   } finally { globalThis.fetch = realFetch; }
 });
+// Gemini 3.1 Flash Lite on 7 items answered 8: it split item 1 in two and numbered everything after it one higher, so every balloon got its neighbour's line.
+const shifted = (items: { id: number }[]) => items.flatMap((p, i) => i ? [{ id: p.id + 1, kind: 'speech', en: `Line ${i + 1}`, same_as: null }] : [{ id: p.id, kind: 'speech', en: 'Line 1', same_as: null }, { id: p.id + 1, kind: 'speech', en: 'Line 1 again', same_as: null }]);
+test('a reply with an id the request never had is retried, and a shifted retry fails the window before any erase', async () => {
+  const realFetch = globalThis.fetch, logs: string[] = [];
+  let calls = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    calls++;
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: shifted(items) }) } }] } }));
+  }) as typeof fetch;
+  try {
+    const { env, img, patches } = fixture();
+    env.log = (m) => logs.push(m);
+    await expect((await analyzeImage(env, img)).translate({ previous: [], glossary: {} })).rejects.toThrow('does not match the page (unknown #5');
+    expect(calls).toBe(2); expect(patches).toHaveLength(0);
+    expect(logs.some((m) => m.startsWith('translation reply defective (unknown #5'))).toBe(true);
+  } finally { globalThis.fetch = realFetch; }
+});
+test('an unknown id is a shift whatever its en holds: a retry with a malformed extra item still fails the window', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    calls++;
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [...items.map((p, i) => ({ id: p.id, kind: 'speech', en: `Line ${i + 1}`, same_as: null })), { id: 99, kind: 'speech', en: null, same_as: null }] }) } }] } }));
+  }) as typeof fetch;
+  try {
+    const { env, img, patches } = fixture();
+    await expect((await analyzeImage(env, img)).translate({ previous: [], glossary: {} })).rejects.toThrow('does not match the page (unknown #99');
+    expect(calls).toBe(2); expect(patches).toHaveLength(0);
+  } finally { globalThis.fetch = realFetch; }
+});
+test('a shifted first reply is recovered when the second one answers the ids asked', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: ++calls === 1 ? shifted(items) : items.map((p, i) => ({ id: p.id, kind: 'speech', en: `Line ${i + 1}`, same_as: null })) }) } }] } }));
+  }) as typeof fetch;
+  try {
+    const { env, img } = fixture();
+    expect((await (await analyzeImage(env, img)).translate({ previous: [], glossary: {} })).map((u) => u.en)).toEqual(['Line 1', 'Line 2', 'Line 3', 'Line 4']);
+    expect(calls).toBe(2);
+  } finally { globalThis.fetch = realFetch; }
+});
 test('a free edge stamp still stays out of the translation selection', async () => {
   const { env, img } = fixture();
   env.detect = async () => ({ labels: [2], scores: [.95], boxes: [10, 100, 35, 250] });
@@ -126,11 +171,11 @@ test('credit stamps are dropped but dialogue that merely looks like one is kept'
   for (const s of ['https://site.example/x', 'www.mangasite.com', 'MANGASITE.COM', 'Lee antes en nuestro sitio', 'Translation: Foo Scans', 'Traducción: @grupo', 'link en tu navegador']) expect(isCredit(s)).toBe(true);
   for (const s of ['Ya basta.Me voy', 'Es de mejor calidad', 'Traducción: la verdad', 'Mira.To', 'Discord is down', 'Best quality ever']) expect(isCredit(s)).toBe(false);
 });
-test('two boxes of one bubble that read the same line stay two lines', async () => {
+test('two boxes of one bubble that read the same line stay two parts, never merged by their text', async () => {
   const { env, img } = fixture();
   env.detect = async () => ({ labels: [0, 1, 1], scores: [.95, .95, .95], boxes: [20, 100, 200, 300, 40, 120, 100, 150, 40, 220, 100, 250] });
   env.ocr = async (_i, lang) => ({ text: lang === 'auto' ? 'korean\n아니야!' : '아니야!', ruby: [] });
-  expect((await analyzeImage(env, img)).sources).toEqual(['아니야!\n아니야!']);
+  expect((await analyzeImage(env, img)).sources).toEqual(['아니야!', '아니야!']);
 });
 test('a same_as chain C→B→A joins all three boxes and leaves none unerased', async () => {
   const realFetch = globalThis.fetch, width = 720, height = 720, data = new Uint8ClampedArray(width * height * 4).fill(255);

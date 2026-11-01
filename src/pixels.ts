@@ -1150,11 +1150,25 @@ const evalSurface = (plane: Plane, u: number, v: number): Rgb => {
  */
 const SMOOTH_PLANE = { wall: 150, samples: 64, tile: 8, tiles: 4 } as const;
 /**
+ * How far (ΔE76, `delta` of the median) the 3 px just outside the mask may lie from the plane fitted to the ring beyond them. The fit skips those 3 px
+ * (the lettering's glow and antialiasing sit there), but they are still the surface the plane is painted over: when their median is another colour,
+ * the lettering sits on art the ring beyond does not describe, and the plane paints a patch of the wrong surface over it. The case: white lettering on a
+ * dark hatched strip as wide as the mask, so the only pixels the fit may sample (the dark hatching is wall, `SMOOTH_PLANE.wall`) are the white
+ * margin beyond the strip; the plane came out white and the English was lettered on a white blotch. Pass = plane kept (`median <= SMOOTH_BESIDE`), over = refused: the net repaints
+ * the lettering from the art around it. Per call, the median over the pixels beside the mask: the nearest pass and fail are the two ends of a gap and no call lies near the cut-off (**never in band**).
+ * Measured headless (every detection erased as speech, stub net; the 60 suite pages and the 96 held-out pages of P9OutlineSmear, 247 `smoothSurface` calls, 15 of which fit a plane before this rule): 14 pass with a median of 0.0 to 1.0
+ * (nearest pass 1.0, -95%: korean-116 p1 [74,19393,462,19577], suite; kuaikan-853722 p5 [579,241,723,277] and [137,336,281,372], held-out, whose bubble outline lies in that ring: 0.0) and 1 fails with 74.4 (+272%: zh-soshiki-2 p6 [1020,182,1084,534], the strip above, suite).
+ * ja-fix (5 calls, none a plane) has no decision. The share of those 3 px more than 40 off the plane is 0.00 to 0.16 for the passes and 0.60 for the fail. Mutation: 18 and 22 (±10%) change no call; off (no check) is the strip's one unit
+ * (erased by the net now instead of the white plane, see the suite crops). Tuned on none: no ja-fix call, and a gap this wide needs none. Tests: rules-pixels-b.test.ts "a plane is refused when the 3 px beside the mask are another colour ..." (fails at 0, 18, 22 and with the rule off; 183 and 185 grey beside the mask are 20.38 and 19.65 off) and "white lettering on a dark hatched strip ..." (the strip; fails with the rule off).
+ * Validation (every page but ja-fix; the tuning set has no decision): over the 60 suite and 96 held-out pages this rule refuses 1 plane, the strip's, and no other; re-measured on the JMerge tree (zero LLM calls): 74.42 (strip), 1.01 (korean-116 p1), 0.00 and 0.00 (kuaikan-853722 p5). Crops: `SMOOTH_BESIDE/`.
+ */
+const SMOOTH_BESIDE = 20;
+/**
  * Smooth background behind a glyph mask: a quadratic RGB surface fitted to the unmasked pixels within 9 px (the 3 px
  * next to the mask, where lettering glow sits, and near-black outline pixels are not samples). Alternate pixels are held
  * out, and the fit may trim at most a fifth of its training samples but never a held-out one: in every judged 3×3
  * tile of the mask the held-out ΔE76 must stay within the surface budget (`SURFACE_P95`, `SURFACE_P99`), so lines, texture and art
- * edges fail and go to the inpainter. The evidence it needs is `SMOOTH_PLANE`. `ignore` pixels (watermarks) are skipped.
+ * edges fail and go to the inpainter, and so does a plane the 3 px beside the mask disagree with (`SMOOTH_BESIDE`). The evidence it needs is `SMOOTH_PLANE`. `ignore` pixels (watermarks) are skipped.
  */
 export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Plane | null {
   const inner = dilate(s, 3).m, around = dilate(s, 9).m, K = 6, n = s.w * s.h;
@@ -1212,7 +1226,16 @@ export function smoothSurface(px: Pixels, w: number, s: Mask, ignore: Box[]): Pl
   const occupied = tiles.filter((t) => t.length >= SMOOTH_PLANE.tile);
   if (occupied.length < SMOOTH_PLANE.tiles) return null;
   for (const es of occupied) if (!withinBudget(es)) return null;
-  return plane;
+  // the 3 px beside the mask (skipped by the fit) must be the surface the plane stands in for: see `SMOOTH_BESIDE`
+  const beside: number[] = [];
+  for (let p = 0; p < n; p++) {
+    if (!inner[p] || s.m[p]) continue;
+    const x = p % s.w, y = (p - x) / s.w;
+    if (inAny(s.x + x, s.y + y, ignore)) continue;
+    const i = ((s.y + y) * w + s.x + x) * 4;
+    beside.push(delta(lab([px[i]!, px[i + 1]!, px[i + 2]!]), lab(evalSurface(plane, x / s.w, y / s.h))));
+  }
+  return beside.length && median(beside) > SMOOTH_BESIDE ? null : plane;
 }
 
 export function paintPlane(px: Pixels, w: number, s: Mask, plane: Plane) {
@@ -1548,6 +1571,79 @@ function detach(rgb: Uint8Array, bg: Rgb, tol: number, ts: Box[], cw: number, ch
   }
   const taken = morph(take, 2, false);
   return shut.map((v, p) => v | (taken[p]! & (1 - art[p]!)));
+}
+
+/**
+ * How many times the typical size of a bubble's lettering (`drawings`: the longer side that half of its ink lies in pieces up to) both sides of a piece of ink outside the lettering boxes must
+ * reach for it to be a drawing in the balloon, a small head or chibi face, and stay (pass = drawing). Lettering is glyph-sized pieces; what the reader missed (a stray "…", a heart, a neighbour's glyph the
+ * flood reached) is about a glyph across; a head is a few glyphs. Measured with the ratio shorter side / size over the 22,043 pieces of at least 12 px of every flat balloon job on 140 pages (45 suite pages, 23 of them ja-fix, the tuning set, 4,039 pieces; and 95 jump pages): 192 lie outside the boxes. Two pass, both validation (Dandadan p9 the ponytail head 54 × 58 against a size of 23, ratio 2.35, +57%; Dandadan p8 the head 46 × 45 against 22, 2.05, +37%); nearest fails 1.13
+ * (-25%, Dandadan p9, a 26 × 30 dark wedge mark above-left of the head, which joins the head by `DRAWING_REACH`), then 1.12 and 1.04 (Dandadan p14, a 29 × 47 piece beside the lettering), 0.96 and 0.95; ja-fix (tuning): 52 pieces outside the boxes, the largest 0.87 (-42%, p11, 20 × 22 against 23), none passes. Not THIN by margin, but the passing side is two drawings. The cut-off lies
+ * in the empty range 1.13 to 2.05 of the data, so it is not tuned on ja-fix (which holds no drawing) and is the validation's to confirm. Mutation (decision list, no piece lies between 1.13 and 2.05): 1.35 (-10%) and 1.65 (+10%) change no decision on any page. Test: rules-pixels-b.test.ts "a piece outside the lettering boxes
+ * with both sides 1.5 times the lettering's size is a drawing" (36 px against 24 passes, 35 fails; fails at 1.4 and 1.6); clean.test.ts "a small drawing floating in a bubble's paper ..." (fails without the rule: the head is erased). Validation result: both heads kept (Dandadan p8, p9: the 2 pages whose erase pixels changed), 60 suite pages 0 differences. Crops: `DRAWING_SIDE/`.
+ */
+const DRAWING_SIDE = 1.5;
+
+/**
+ * The share of a piece of ink that must lie in a lettering box for it to be lettering (`drawings`; pass = lettering): lettering pokes a few px out of its detector box, a drawing lies beside it. Same 22,043 pieces: 21,851 are
+ * lettering, 192 not. The pieces that can decide anything are the ones as large as `DRAWING_SIDE` asks: 17 lettering pieces reach it and all lie wholly in their boxes (share 1.00), the 2 drawings share 0.00; no big piece lies in between. Over all pieces the nearest
+ * lettering shares 0.51 (+2%, Dandadan p18, 10 × 20) and the nearest drawing 0.47 (-6%, ko-strip-116 p2, a 6 × 4 speck): THIN (a continuum of two pieces), but too small to be a drawing, so only their few px of ink weigh into the size. ja-fix: every piece
+ * is 0.00 or 1.00 (4,039 pieces), so it is not tuned on ja-fix. Mutation (decision list): 0.45 and 0.55 change no drawing on any page; validation result: no decision of any drawing moves. Test: rules-pixels-b.test.ts "a piece is lettering when half of it lies in a lettering box" (20 of 40 columns is, 19 is not; fails at 0.45 and 0.55). Crops: `LETTERING_SHARE/`.
+ */
+const LETTERING_SHARE = 0.5;
+
+/**
+ * How far from a drawing, in typical lettering sizes, a piece of ink outside the lettering boxes still goes with it (its eyes, its hair, the marks that point at it): ink outside the boxes links when
+ * within this many sizes (rounded to px) of each other. Two drawings on the 140 pages, one decision that depends on it: the dark wedge mark 26 × 30 above-left of Dandadan p9's head, 6 px from the head or less (0.26 sizes of 23): at 0.1 (2 px) it is left out, the box
+ * shrinks from [554,456,617,523] to [563,465,617,523] and the wedge is erased (nearest fail, -80%); from 0.25 (nearest pass, 6 px, -50%) to 1.0 (+100%) the box is the same on both pages (re-measured at 0.1, 0.25, 0.5, 1.0), so there is no fail side above (nothing else lies near a drawing).
+ * One case on one drawing. Not tuned on ja-fix (no drawing); validation result: p8, p9 boxes unchanged by 0.25 to 1.0, suite 0 differences. Mutation: 0.4 and 0.6 change nothing; 0.1 changes the p9 box. Test: rules-pixels-b.test.ts "a small mark goes with the drawing within half a lettering size" (12 px of 24 joins, 13 does not; fails at 0.4 and 0.6). Crops: `DRAWING_REACH/`.
+ */
+const DRAWING_REACH = 0.5;
+
+/**
+ * The drawings in the flat interior `s` of a bubble (`room`: its detector box, nothing outside it is looked at: the flood leaks into a neighbouring balloon through a neck; paper `bg`;
+ * `letters` the boxes of its lettering): the boxes of the ink that is no lettering. Painting the interior
+ * flat is right for lettering, but a drawing floating on the paper (the small head of the speaker between the columns of a balloon) is
+ * a hole of the flood like a glyph's counter, so it was filled with it. A piece of ink (8-connected) is lettering when `LETTERING_SHARE`
+ * of it lies in the lettering boxes; the typical lettering size is the longer side that half of the lettering's ink lies in pieces up to (ink-weighted median: a thin
+ * face breaks into small pieces that would pull a plain median down). A piece outside the boxes with both
+ * sides `DRAWING_SIDE` times that or more is a drawing, together with every piece outside the boxes within `DRAWING_REACH` sizes
+ * of it; the result is one tight box per drawing (never grown: the lettering beside a drawing must stay erasable). None without a
+ * lettering piece to measure by.
+ */
+export function drawings(px: Pixels, w: number, s: Mask, bg: Rgb, letters: Box[], room: Box): Box[] {
+  const on = new Uint8Array(s.m.length);
+  for (let p = 0; p < on.length; p++) {
+    const x = s.x + (p % s.w), y = s.y + ((p / s.w) | 0), i = (y * w + x) * 4;
+    if (s.m[p] && x >= room.x1 && x < room.x2 && y >= room.y1 && y < room.y2) on[p] = +(Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])) > PAPER);
+  }
+  const pieces = components(on, s.w, s.h, 1).comps, lettering = pieces.map((c) => c.filter((p) => inAny(s.x + (p % s.w), s.y + ((p / s.w) | 0), letters)).length >= c.length * LETTERING_SHARE);
+  const side = pieces.map((c) => { const e = extent(c, s.w); return [e.x2 - e.x1 + 1, e.y2 - e.y1 + 1] as const; });
+  const inked = pieces.flatMap((c, k) => (lettering[k] ? [[Math.max(...side[k]!), c.length] as const] : [])).sort((a, b) => a[0] - b[0]);
+  const total = inked.reduce((t, [, n]) => t + n, 0);
+  let size = 0, seen = 0;
+  for (const [longer, n] of inked) { seen += n; if (!size && seen * 2 >= total) size = longer; }
+  if (!size) return [];
+  // The ink outside the lettering joins by pieces, not by pixels: a piece joins a drawing when one of its pixels lies within `reach` of one of the drawing's (Chebyshev, as `components`
+  // links); a summed-area table of the drawing counts the drawing's pixels in the window round a pixel. A drawing is a piece with both sides `DRAWING_SIDE` sizes and what it grows to.
+  const loose = pieces.flatMap((_, k) => (lettering[k] ? [] : [k])), reach = Math.round(DRAWING_REACH * size), W1 = s.w + 1, taken = new Set<number>(), groups: number[][] = [];
+  const near = (group: number[]) => {
+    const sat = new Int32Array(W1 * (s.h + 1)), mine = new Uint8Array(s.m.length);
+    for (const k of group) for (const p of pieces[k]!) mine[p] = 1;
+    for (let y = 0; y < s.h; y++) for (let x = 0; x < s.w; x++) sat[(y + 1) * W1 + x + 1] = mine[y * s.w + x]! + sat[y * W1 + x + 1]! + sat[(y + 1) * W1 + x]! - sat[y * W1 + x]!;
+    const within = (p: number) => {
+      const x = p % s.w, y = (p - x) / s.w, x1 = Math.max(x - reach, 0), y1 = Math.max(y - reach, 0), x2 = Math.min(x + reach + 1, s.w), y2 = Math.min(y + reach + 1, s.h);
+      return sat[y2 * W1 + x2]! - sat[y1 * W1 + x2]! - sat[y2 * W1 + x1]! + sat[y1 * W1 + x1]! > 0;
+    };
+    return loose.filter((j) => !taken.has(j) && pieces[j]!.some(within));
+  };
+  for (const k of loose) {
+    if (taken.has(k) || Math.min(...side[k]!) < DRAWING_SIDE * size) continue;
+    const group = [k];
+    taken.add(k);
+    for (let joined = near(group); joined.length; joined = near(group)) for (const j of joined) { taken.add(j); group.push(j); }
+    groups.push(group);
+  }
+  return groups.sort((a, b) => Math.min(...a) - Math.min(...b)).map((g) => { const e = extent(g.flatMap((k) => pieces[k]!), s.w); return { x1: s.x + e.x1, y1: s.y + e.y1, x2: s.x + e.x2 + 1, y2: s.y + e.y2 + 1 }; });
 }
 
 /**
@@ -2146,4 +2242,92 @@ export function growBlock(px: Pixels, w: number, h: number, b: Box, ignore: Box[
     if (n > 0 && n < (y2 - y1) * GROW.border) { if (x < x1) x1 = x; if (x + 1 > x2) x2 = x + 1; }
   }
   return { x1, y1, x2, y2 };
+}
+
+/**
+ * `growColumn`: a row is lettering when at least `COLUMN.ink` of its pixels (inside the column's x extent) lie within `INK` of the column's pen colour; the column ends when the next inked row is more than `COLUMN.gap` column
+ * widths away: the widest gap inside the one title it grows (chainsaw-man p1, the "…" dots and the gap before "！") is 53 rows, 0.49 of its 109 px width (51% below the cut-off, the nearest pass); it never grows past `COLUMN.reach` times the
+ * length it started with (that title: 548 rows grown to 1035, 1.89 times, 37% below 3; the bound never binds there: the top ends on a gap, the bottom on the page edge), a bound against pen-coloured art, which keeps every row inked (none seen: 0 rows of the pen colour
+ * outside the title in its columns on that page). `ink`: whole pixels, a row of the pen colour shorter than three is a speck, not lettering (that title: 16 rows of 1 or 2 pixels, one of them the row above its top, against 16 rows of 3; a 2 would move the top by one row; 33% below). Only the recovered columns of `weakColumns` reach it: none on the 512
+ * sweep pages (the 90 ja-fix pages among them), so no nearest fail, no tuning or validation pass beyond that one title (0 readings changed on the sweep). THIN: one example, a validation page; `reach` is a guard without a measured case.
+ */
+const COLUMN = { ink: 3, gap: 1, reach: 3 } as const;
+/**
+ * Extend the box of a vertical column of display lettering (a title the detector found only in pieces) to where its pen colour stops. The pen is the commonest strong colour of the
+ * box (`inkOf`) against the ring's surface; rows are scanned up and down over the box's own x extent, across gaps under one column width, and the box ends on the last inked row
+ * before a longer gap, the length bound or the page edge. The x extent is the box's own: the glyphs may overhang it by a few px, which the erase's glyph margin takes in.
+ */
+export function growColumn(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = []): Box {
+  const x1 = Math.max(0, Math.round(b.x1)), x2 = Math.min(w, Math.round(b.x2)), cw = x2 - x1, box = { x1, y1: Math.max(0, Math.round(b.y1)), x2, y2: Math.min(h, Math.round(b.y2)) };
+  const pen = inkOf(px, w, h, box, ringStats(px, w, h, box, ignore).bg);
+  if (!pen) return box;
+  const inked = (y: number) => { let n = 0; for (let x = x1; x < x2; x++) if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, pen) <= INK) n++; return n >= COLUMN.ink; };
+  const room = (box.y2 - box.y1) * (COLUMN.reach - 1) / 2;
+  let { y1, y2 } = box;
+  for (const dir of [-1, 1]) {
+    for (let y = dir < 0 ? y1 - 1 : y2, gap = 0; y >= Math.max(0, box.y1 - room) && y < Math.min(h, box.y2 + room) && gap <= cw * COLUMN.gap; y += dir) {
+      if (inked(y)) { if (dir < 0) y1 = y; else y2 = y + 1; gap = 0; } else gap++;
+    }
+  }
+  return { x1, y1, x2, y2 };
+}
+
+/**
+ * `PEN`: lettering of a chromatic pen is told from the lines and art round it by hue. `chroma`: the least spread of a pixel's channels (max - min, 0-255) for it to have a hue at all: the dark pixels of a line have 2 at the median and 27 at the 90th
+ * percentile (a dark-brown hair line reaches 59; chainsaw-man p1 title column), the pink gradient of a panel 2 to 31 (a patch of p1), the pale glow of pink lettering 40 to 63 (es-121 p3 and the fringe of the red title alike): so 40 sits on the lowest glow pixel
+ * (0%) and the gradient's top is 22% below it, a continuum with the dark lines' tail. `sat` (HSV): the least saturation of a pixel taken as the pen's ink (`ownInk`, strict) and of the pen itself: the red title it
+ * was made for is 0.99 (a black pen has 0), its furigana's pen-hue pixels 0.17 to 0.61 (median 0.30: 0.25 takes 67% of them, the paler fringe goes) and the gradient behind it 0.01 to 0.13 (median of a patch), so 0.25 takes the furigana
+ * and leaves the gradient (nearest fail 0.13, 48% below; the furigana fringe at 0.17 to 0.24 is the nearest to the cut-off, 4% to 32% below it). Growth past the
+ * ink (`keepOwn`) takes any pixel of the hue with `chroma`: the pale glow of pink lettering stays erased (the suite's es-strip pages, where the first version, which asked `sat` of the glow too, left pink ghosts: the pink unit u24 of es-121 p3 alone holds 6974 such glow pixels). `hue`: the most degrees a
+ * pixel's hue may differ from the pen's: the furigana's median lies 6.0° from the pen (90th percentile 11.4°, its anti-aliased fringe to 23.7°), the skin and hair beside it 24.1° (10th percentile 20.7°; the dark hair outline pixels sit from 15.1°, 0.7% over the cut-off): the margin is a guess between two measured groups
+ * of one page, which overlap in their tails. All THIN, one example (chainsaw-man p1, validation; ja-fix has no chromatic pen reaching the net route): held-out result: the first version (sat asked of the glow) changed 6 suite pages, with pink ghosts on es-121 p3; this one changes 6 of the 60
+ * suite pages by 233 pixels in 11 small clusters (kuaikan-855123 p4, es-112 p8, es-120 p2, es-121 p2 and p3, es-114 p1), judged hair-fine tone differences, and only chainsaw-man p1 among the 11 jump pages.
+ */
+const PEN = { sat: 0.25, chroma: 40, hue: 15 } as const;
+const hsv = (r: number, g: number, b: number): [number, number, number] => {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  if (!d) return [0, 0, 0];
+  const hue = mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [hue * 60, d / mx, d];
+};
+/** Whether the pixel at `i` has the pen's hue (`strict`: and the pen's saturation, for ink rather than its glow); null when the pen is not chromatic (a black or grey pen cannot be told from lines by hue: nothing is filtered then). */
+export function ownHue(px: Pixels, pen: Rgb): ((i: number, strict?: boolean) => boolean) | null {
+  const [ph, ps, pc] = hsv(...pen);
+  if (ps < PEN.sat || pc < PEN.chroma) return null;
+  return (i, strict = false) => {
+    const [h, s, c] = hsv(px[i]!, px[i + 1]!, px[i + 2]!), d = Math.abs(h - ph);
+    return c >= PEN.chroma && (!strict || s >= PEN.sat) && Math.min(d, 360 - d) <= PEN.hue;
+  };
+}
+/**
+ * The mask of a chromatic pen's own ink in `b`: every pixel of its hue and saturation (`ownHue`, strict) clearly unlike the surface `bg` (`INK`). It finds what the trace of `glyphMask` leaves of the lettering when a pale or small part sits where the
+ * surface changes (furigana over a pink panel, the tail of a stroke beside a border), without taking art of another hue.
+ */
+export function ownInk(px: Pixels, w: number, h: number, b: Box, bg: Rgb, own: (i: number, strict?: boolean) => boolean, ignore: Box[] = []): Mask | null {
+  const x1 = Math.max(0, b.x1), y1 = Math.max(0, b.y1), x2 = Math.min(w, b.x2), y2 = Math.min(h, b.y2), mw = x2 - x1, mh = y2 - y1;
+  if (mw <= 0 || mh <= 0) return null;
+  const m = new Uint8Array(mw * mh);
+  for (let p = 0; p < m.length; p++) {
+    const i = ((y1 + ((p / mw) | 0)) * w + x1 + (p % mw)) * 4;
+    if (dist(px, i, bg) > INK && own(i, true) && !inAny(x1 + (p % mw), y1 + ((p / mw) | 0), ignore)) m[p] = 1;
+  }
+  return m.includes(1) ? { x: x1, y: y1, w: mw, h: mh, m } : null;
+}
+/**
+ * `LINE_DARK`: a line of another hue is darker than the pen by this share (its luma under `LINE_DARK` of the pen's): a panel border is black (luma 40 to 58 on chainsaw-man p1 after JPEG, the red pen 72: 0.56 to 0.8 of it), the
+ * glow and halo that stay erased are not (the pink-grey ghosts the first version left round the pink lettering of the es-strip pages, es-121 p3: luma 131 against a pink pen of 145, 0.9). Measured over the pixels of another hue within 4 px of the pen's ink: on chainsaw-man p1 the highest that stays is 0.761 (5% below the cut-off) and the lowest erased
+ * 0.817 (2% above); on es-121 p3 (the pink pen at 152 by the commonest-colour pick) 0.796 stays and 0.803 is erased (0.5% each side): a continuum, no gap at the cut-off. THIN, two pages, neither a ja-fix page; held-out result as for `PEN`.
+ */
+const LINE_DARK = 0.8;
+/** `grown` (a mask grown past the lettering `core`) without the lines of another hue: a pixel outside `core` that is clearly unlike the surface `bg` (`INK`), has no part of the pen's hue and is darker than the pen (`LINE_DARK`: a panel border under the lettering, an outline of the art) stays. */
+export function keepOwn(px: Pixels, w: number, grown: Mask, core: Mask, bg: Rgb, own: (i: number, strict?: boolean) => boolean, pen: Rgb): Mask {
+  const m = grown.m.slice(), dark = LINE_DARK * luma(...pen);
+  for (let p = 0; p < m.length; p++) {
+    if (!m[p]) continue;
+    const x = grown.x + (p % grown.w), y = grown.y + ((p / grown.w) | 0), cx = x - core.x, cy = y - core.y;
+    if (cx >= 0 && cy >= 0 && cx < core.w && cy < core.h && core.m[cy * core.w + cx]) continue;
+    const i = (y * w + x) * 4;
+    if (dist(px, i, bg) > INK && !own(i) && luma(px[i]!, px[i + 1]!, px[i + 2]!) < dark) m[p] = 0;
+  }
+  return { ...grown, m };
 }

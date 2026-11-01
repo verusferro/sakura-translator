@@ -69,6 +69,65 @@ test("columns that span alike and stand close are one part; staggered or distant
   expect(await run([280, 110, 310, 250])).toBe(2); // 80 px of space against a column 30 wide
 });
 
+// A text box of two columns or more is an utterance of its own, in each lobe of a peanut balloon, in each of two bubbles of one balloon or stacked in one bubble: one request item
+// each, even where the two boxes stand side by side and span alike (it once joined them as one sentence, and a bubble's boxes whatever they were). Two single columns beside each
+// other are one shout cut in two; a box another covers (the same lines found twice) joins it.
+test("each text of two or more columns is a request item of its own, aligned or stacked, in one bubble or two; single columns beside each other and a box another covers join", async () => {
+  const items = async (d: Det, read: (img: Img) => string) => (await replying(async () => { await units(env(d, read), page()); }))[0]!.items.map((i) => i.src).sort();
+  const one = (img: Img) => (img.width < 60 ? "うふふふふ" : "そもそも"), two = (img: Img) => (img.width < 60 ? "うふ\nふふ" : "そも\nそも"), mixed = (img: Img) => (img.width < 60 ? "うふふふふ" : "そも\nそも");
+  const lobes = (second: [number, number, number, number]) => det([100, 100, 330, 400, 0], [210, second[1] - 20, 390, second[3] + 10, 0], [120, 120, 200, 380, 1], [...second, 1] as never);
+  expect(await items(lobes([225, 110, 255, 250]), one)).toHaveLength(1); // single columns, aligned
+  expect(await items(lobes([225, 110, 255, 250]), two)).toHaveLength(2); // two columns each
+  expect(await items(lobes([225, 110, 255, 250]), mixed)).toHaveLength(2); // one of them two
+  const stacked = det([100, 100, 300, 520, 0], [120, 120, 280, 250, 1], [130, 290, 270, 440, 1]);
+  expect(await items(stacked, (img) => (img.width > 150 ? "そもそも" : "うふふふふ"))).toHaveLength(2); // two boxes of one bubble, one above the other
+  expect(await items(det([100, 100, 300, 520, 0], [120, 120, 280, 250, 1], [125, 125, 275, 245, 1]), two)).toHaveLength(1); // the same lines found twice
+});
+
+// What the old grouping joined (columns side by side, boxes of one bubble) is offered to the translator as a continuation: the second item carries "continues", and where the
+// translator links it ("same_as") the balloon is one part again, as before; where it does not, each text is a part of its own.
+test("a text the old grouping joined is a continuation the translator may link; linked it is one part, unlinked two", async () => {
+  const realFetch = globalThis.fetch, two = (img: Img) => (img.width < 60 ? "うふ\nふふ" : "そも\nそも");
+  const d = det([100, 100, 260, 400, 0], [210, 90, 330, 260, 0], [120, 120, 200, 380, 1], [225, 110, 255, 250, 1]);
+  const run = async (link: boolean) => {
+    const seen: { items: { id: number; continues?: boolean }[] }[] = [];
+    globalThis.fetch = (async (_i: unknown, init?: RequestInit) => {
+      const body = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as (typeof seen)[number];
+      seen.push(body);
+      const items = body.items.map((i, k) => ({ id: i.id, kind: "speech", en: k && link ? "" : `line ${i.id}`, same_as: k && link ? body.items[0]!.id : null }));
+      return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items, glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    try { const out = await units(env(d, two), page([[140, 140, 160, 360, 0], [238, 130, 250, 230, 0], [96, 86, 334, 89, 0], [96, 401, 334, 404, 0], [96, 86, 99, 404, 0], [331, 86, 334, 404, 0]])); return { seen, out }; } finally { globalThis.fetch = realFetch; }
+  };
+  const linked = await run(true), apart = await run(false);
+  expect(linked.seen[0]!.items.map((i) => i.continues === true)).toEqual([false, true]);
+  expect(linked.out).toHaveLength(1);
+  expect(linked.out[0]!.src.split("\n")).toHaveLength(4); // one part over both texts
+  expect(linked.out[0]!.parts).toBeUndefined();
+  expect(apart.out).toHaveLength(1);
+  expect(apart.out[0]!.en).toContain("line 1"); expect(apart.out[0]!.en).toContain("line 2"); // two parts of one balloon, each its own English
+});
+// Two continuations linked to one head (B and C to A) read in request order, A B C: the unit's source is what the next windows take as story context.
+test("several continuations linked to one head keep the request's order in the unit's source", async () => {
+  const realFetch = globalThis.fetch, seen: string[] = [];
+  const d = det([100, 100, 300, 700, 0], [120, 120, 280, 250, 1], [130, 290, 270, 440, 1], [140, 480, 260, 620, 1]);
+  globalThis.fetch = (async (_i: unknown, init?: RequestInit) => {
+    const body = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number; src: string }[] };
+    seen.push(...body.items.map((i) => i.src));
+    const items = body.items.map((i, k) => ({ id: i.id, kind: "speech", en: k ? "" : "All of it", same_as: k ? body.items[0]!.id : null }));
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items, glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const glyphs: Paint = [[190, 140, 210, 230, 0], [190, 310, 220, 420, 0], [190, 500, 230, 600, 0]], frame: Paint = [[96, 96, 304, 99, 0], [96, 701, 304, 704, 0], [96, 96, 99, 704, 0], [301, 96, 304, 704, 0]];
+    // each glyph column is wider than the one above, so the crop's ink count tells the three texts apart
+    const read = (img: Img) => { let n = 0; for (let i = 0; i < img.data.length; i += 4) if (img.data[i]! < 128) n++; return n < 2500 ? "そもそも" : n < 3500 ? "うふふふふ" : "あいうえお"; };
+    const out = await units(env(d, read), page([...frame, ...glyphs], 720, 800));
+    expect(seen.length).toBeGreaterThan(2);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.src.split("\n")).toEqual(seen);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 // Ink is a pixel whose three channels sum under PAPER_INK (mean 200): a light-grey fuzz line (190) stands for an outline, a pale one (230) is paper.
 test("the paper test counts mid-grey lines as outlines and pale ones as paper", () => {
   const a = { x1: 10, y1: 10, x2: 40, y2: 90 }, b = { x1: 60, y1: 10, x2: 90, y2: 90 };
@@ -107,6 +166,30 @@ test("a page of which exactly half the boxes are tall keeps the detector's order
   const wide = [[100, 420, 400, 480], [420, 440, 570, 500]] as [number, number, number, number][];
   expect(await reads(left, right, ...wide)).toBe("いあえう"); // two of four: not more than half; left first by its top edge
   expect(await reads(left, right, wide[0]!)).toBe("あいえ"); // two of three
+});
+test("boxes that are neither tall nor wide (a title line of single characters) do not outvote the tall ones", async () => {
+  const left = [350, 20, 450, 340] as [number, number, number, number], right = [540, 40, 600, 360] as [number, number, number, number];
+  const squares = [[20, 420, 200, 600], [250, 420, 430, 600], [470, 420, 650, 600]] as [number, number, number, number][];
+  expect(await reads(left, right, ...squares)).toBe("あいえええ"); // two tall of five boxes, but no box is wide: read in bands
+  expect(await reads(left, right, ...squares, [100, 640, 400, 700], [420, 650, 640, 710])).toBe("いあえええええ"); // two tall, two wide: a tie, the detector's order
+});
+// A margin strip (an ad or credit column down the page edge) overlaps the rows of panels it runs along: SPAN_ROWS (3) rows. It stands alone at its
+// top edge and does not chain those rows into one band (which would read all of them right to left across the rows).
+test("a margin strip down the page does not chain the rows of panels into one band", async () => {
+  const strip = [20, 105, 80, 705] as [number, number, number, number];
+  const row1 = [[540, 100, 600, 230], [350, 110, 450, 240]] as [number, number, number, number][], row2 = [[500, 330, 640, 460], [250, 340, 430, 470]] as [number, number, number, number][];
+  const last = [300, 560, 380, 690] as [number, number, number, number];
+  expect(await reads(...row1, strip, ...row2, last)).toBe("あいあうえい"); // row 1, the strip, row 2, the last box
+  expect(await reads(...row1, strip, ...row2)).toBe("あういえあ"); // the strip overlaps only two stacked boxes: it chains both rows, read right to left
+});
+// Panels (panelFrames: gutters of the page colour between the frames) are read one after another, right to left in a row, rows top to bottom, each in bands
+// of its own. Two panels side by side: by bands alone the right panel's lower balloon (い) would wait for the left panel's upper one (う), which is higher.
+const framed = (x1: number, x2: number): Paint => [[x1, 20, x2, 23, 0], [x1, 697, x2, 700, 0], [x1, 20, x1 + 3, 700, 0], [x2 - 3, 20, x2, 700, 0]];
+test("two panels side by side are read one panel after the other, not band by band across both", async () => {
+  const right = [[600, 40, 660, 200], [450, 330, 550, 500]] as [number, number, number, number][], left = [[180, 100, 320, 330], [60, 380, 240, 680]] as [number, number, number, number][];
+  const readsOn = async (paint: Paint) => (await analyzeImage(env(det(...[...right, ...left].map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), page(paint, 720, 720))).sources.join("");
+  expect(await readsOn([...framed(380, 700), ...framed(20, 340)])).toBe("あいうえ"); // right panel, then left panel
+  expect(await readsOn([])).toBe("あういえ"); // no panels found: the bands, right panel's い after the left panel's う
 });
 test("a box joins a band only when it overlaps the band by more than a quarter of its own height", async () => {
   const left = [350, 20, 450, 340] as [number, number, number, number];

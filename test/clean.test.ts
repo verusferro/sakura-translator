@@ -249,6 +249,29 @@ test("watermark stamps inside a bubble are not painted by the interior fill", as
   expect(data[(105 * w + 150) * 4]).toBe(236); // stamp untouched
 });
 
+test("a small drawing floating in a bubble's paper between its lettering (a character's head) is left, the lettering and a heart-sized mark are erased", async () => {
+  const w = 260, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(80);
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => {
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v;
+  };
+  rect(20, 20, 240, 180, 0);
+  rect(23, 23, 237, 177, 240);
+  for (const x of [150, 170, 190, 210]) rect(x, 50, x + 8, 74, 0); // the right column: 8 × 24 px pieces
+  for (const x of [40, 60, 80]) rect(x, 120, x + 8, 144, 0); // the left column
+  // the head: a 44 px disc with a 3 px outline and two eyes, below the right column and right of the left one
+  for (let y = 118; y < 162; y++) for (let x = 128; x < 172; x++) { const d = Math.hypot(x - 150, y - 140); if (d <= 22 && d > 19) rect(x, y, x + 1, y + 1, 0); }
+  rect(140, 135, 144, 139, 0); rect(154, 135, 158, 139, 0);
+  rect(200, 130, 218, 148, 0); // a mark no bigger than a glyph, outside every lettering box
+  const right = { x1: 145, y1: 45, x2: 222, y2: 79 }, left = { x1: 35, y1: 115, x2: 92, y2: 149 };
+  const result = await clean({ data, width: w, height: h }, [{ text: { x1: 35, y1: 45, x2: 222, y2: 149 }, free: false, bubble: { x1: 20, y1: 20, x2: 240, y2: 180 }, columns: [right, left] }], { bubbles: [], ignore: [], log: () => {} });
+  expect(result.cleaned[0]!.interior).toBeDefined();
+  const at = (x: number, y: number) => data[(y * w + x) * 4];
+  expect([at(154, 60), at(64, 130)]).toEqual([240, 240]); // lettering gone
+  expect([at(150, 119), at(129, 140), at(141, 137), at(155, 137)]).toEqual([0, 0, 0, 0]); // the head's outline and eyes stay
+  expect(at(209, 139)).toBe(240); // the mark is erased with the paper
+  expect(at(20, 100)).toBe(0); // the balloon's outline is untouched
+});
+
 // Six vertical strokes 15 px apart on white, 40 px tall: `paint` gives the pixel runs [dx, y0, y1, rgb] of each stroke.
 const WHITE: [number, number, number] = [255, 255, 255], BOX = { x1: 5, y1: 5, x2: 105, y2: 55 };
 const strokes = (runs: [number, number, number, number | [number, number, number]][]) => {

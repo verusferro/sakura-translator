@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { barGlyph, baselineDrop, bulletAt, faint, flagged, kanjiRead, pickLang, scribble, stray, type Reading } from "../src/ocr";
+import { barGlyph, baselineDrop, bulletAt, faint, flagged, kanjiRead, pickLang, scribble, settledStat, stray, tally, trimmed, type Reading, type Stat } from "../src/ocr";
+import { unsure } from "../src/unsure";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
 
@@ -36,6 +37,62 @@ test("faint: one letter or more and none above 0.35 (a scribble read small); a 0
   expect(faint({ letters: 2, peak: 0.34 })).toBe(true);
   expect(faint({ letters: 2, peak: 0.45 })).toBe(false); // ふむ…… reads 0.48, a lone bold あ？ 0.55
   expect(faint({ peak: 0.1 })).toBe(false); // no letter at all
+});
+
+test("doubt: a non-Japanese reading carries its weakest letter under 0.3, whatever else it holds; `unsure` judges it with the letters of its text", () => {
+  const read = (text: string, doubts: [number, number][], lang: "japanese" | "chinese" | "korean" | "latin", vertical: boolean) => flagged({ text, ruby: [] }, { sum: 3, n: 3, ...(doubts.length && { doubts }) }, lang, vertical);
+  expect(read("山…\n3月", [[0, 0.16]], "chinese", true).doubt).toBe(0.16); // zh-soshiki-2 p39
+  expect(read("최 명하원\n경", [[2, 0.24], [1, 0.29]], "korean", false).doubt).toBe(0.24); // weakest of two letters
+  expect(read("電撃", [], "chinese", true).doubt).toBeUndefined(); // the same logo read right: no letter under 0.3
+  expect(read("¡SÍ!", [[0, 0.2]], "latin", false).doubt).toBe(0.2);
+  expect(read("やだ", [[0, 0.2]], "japanese", true).doubt).toBeUndefined(); // manga-ocr decides Japanese
+  expect(unsure(6, 0.29)).toBe(true);
+  expect(unsure(6, 0.3)).toBe(false); // 0.3 is the cut
+  expect(unsure(7, 0.1)).toBe(false);
+  expect(unsure(0, 0.1)).toBe(false); // no letter in the text
+  expect(unsure(2, undefined)).toBe(false);
+});
+
+// 'l' is the recognizer's guess for a bar cell the shape then says is ー (or a dash ―), '…' for dots: no letter of the reading's text, so no doubt of it
+test("what a column finally says: a cell a shape replaced or a sideways run took has no letters or doubts, a cell recovered brings its own", () => {
+  const cell = (ch: string, v: number) => { const st: Stat = { sum: 0, n: 0 }; tally(st, ch, v); return st; };
+  const per = [cell("山", 0.9), cell("l", 0.12), cell("月", 0.95), { sum: 0, n: 0 }, cell("x", 0.1)];
+  const kinds = ["", "bar", "", "", ""];
+  const settled = settledStat(per, kinds, new Map(), new Map(), new Set());
+  expect(settled.ul).toBe(3); // 山, 月, x: the bar's 'l' is no letter
+  expect(settled.doubts).toEqual([[2, 0.1]]);
+  expect(settledStat(per, kinds, new Map([[4, ""]]), new Map(), new Set()).doubts).toBeUndefined();
+  const recovered = settledStat(per, kinds, new Map(), new Map([[3, cell("道", 0.2)]]), new Set());
+  expect(recovered.ul).toBe(4); // the cell the first decoding lost counts, with its confidence
+  expect(recovered.doubts).toEqual([[2, 0.2], [3, 0.1]]);
+});
+
+test("a reading cut by `tidied` keeps the letters and doubts of the glyphs left", () => {
+  const st: Stat = { sum: 4, n: 5, ul: 4, doubts: [[3, 0.1], [0, 0.2]] };
+  const left = trimmed(st, "山月道z。", "山月道。"); // the stray Latin z was the weak letter
+  expect(left.ul).toBe(3);
+  expect(left.doubts).toEqual([[0, 0.2]]);
+  expect(trimmed(st, "山月道z。", "山月道z。").doubts).toEqual([[3, 0.1], [0, 0.2]]);
+});
+
+test("tidying a repeated letter discards only the removed occurrence's doubt", () => {
+  const reading = (first: number, last: number) => {
+    const st: Stat = { sum: 0, n: 0 };
+    for (const [ch, v] of [["z", first], ["山", 0.9], ["月", 0.9], ["z", last]] as const) tally(st, ch, v);
+    return trimmed(st, "z山月z", "z山月");
+  };
+  expect(reading(0.1, 0.9).doubts).toEqual([[0, 0.1]]);
+  expect(reading(0.9, 0.1).doubts).toEqual([]);
+  const twoLines: Stat = { sum: 0, n: 0 };
+  for (const [ch, v] of [["山", 0.9], ["z", 0.1], ["z", 0.2], ["月", 0.9]] as const) tally(twoLines, ch, v);
+  expect(trimmed(twoLines, "山z\nz月", "山\nz月").doubts).toEqual([[1, 0.2]]);
+});
+
+test("a digit-bearing bar cell keeps its literal letters and their doubts", () => {
+  const st: Stat = { sum: 0, n: 0 };
+  tally(st, "1", 0.95); tally(st, "l", 0.1);
+  expect(settledStat([st], ["bar"], new Map(), new Map(), new Set([0])).doubts).toEqual([[0, 0.1]]);
+  expect(settledStat([st], ["bar"], new Map(), new Map(), new Set()).doubts).toBeUndefined();
 });
 
 test("stray: a short vertical reading of Latin letters and digits only is strokes misread, not lettering", () => {

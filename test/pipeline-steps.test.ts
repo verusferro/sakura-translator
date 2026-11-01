@@ -137,3 +137,14 @@ test("each utterance of a balloon gets its own flooded room, cut from its siblin
   expect(spans[0]![0]![0]).toBe(100); // the first keeps the left edge of its own flood
   expect(roomed([rows(100, 220), undefined, rows(280, 420)])[0]!.rooms).toBeUndefined(); // one block where an utterance has no room of its own
 });
+
+// The lobes of a peanut lie side by side. Each text goes to the lobe it sits in, whatever order the page read them in: a page that is not read in vertical bands
+// reads by top edge, so the left column of a right-to-left balloon can come first.
+test("each text of a peanut balloon is lettered in the lobe it sits in, in whatever order the page read them", () => {
+  const lobes = [rows(100, 220), rows(280, 400)]; // left, right
+  const u: Unit = { box: cell(0), area: cell(0), bg: [255, 255, 255], fg: [0, 0, 0], en: "", src: "", kind: "speech", chat: false, interior: rows(100, 400) };
+  const lettering = (said: string[], seeds: [number, number][]): Lettering => ({ said, seeds, texts: seeds.map(([x]) => cell(x)), srcs: ["あ", "い"], bubble: true, rtl: true });
+  const lettered = (said: string[], seeds: [number, number][]) => { const v = { ...u }; letterRooms([v], [lettering(said, seeds)], [{ interior: { ...rows(100, 400), lobes } }]); return v.parts!.map((p) => [p.en, p.room.spans[0]![0]]); };
+  expect(lettered(["right", "left"], [[350, 500], [150, 500]])).toEqual([["right", 280], ["left", 100]]); // read right first: as the lobes are taken
+  expect(lettered(["left", "right"], [[150, 500], [350, 500]])).toEqual([["right", 280], ["left", 100]]); // read left first
+});

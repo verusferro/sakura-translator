@@ -2,7 +2,7 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 import { inpaint, type Inpainter, type Route } from "./inpaint";
-import { artMask, bounds, bubbleInterior, components, count, dilate, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, luma, maskRing, outlinedLetters, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
+import { artMask, bounds, bubbleInterior, components, count, dilate, drawings, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, keepOwn, luma, maskRing, outlinedLetters, ownHue, ownInk, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
@@ -209,7 +209,7 @@ export function snapToSurface(data: Page["data"], W: number, art: Mask, c: Rgb) 
  * Without `net`, lettering without a validated flat/smooth reconstruction is rejected before any painting.
  * `trace` receives every mask that gets painted (tests check that no pixel outside them changes).
  */
-export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbles: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
+export function cleaner(img: Page, { bubbles, ignore: stamps, net, log, trace }: { bubbles: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
   const { data, width: W, height: H } = img;
   let spent = 0;
   const analyse = (job: Job): Plan => {
@@ -219,7 +219,9 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
     const bubble = job.free ? undefined : job.bubble;
     const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], bubbles.filter((b) => b.x1 !== bubble.x1 || b.y1 !== bubble.y1 || b.x2 !== bubble.x2 || b.y2 !== bubble.y2));
     const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
-    if (interior) interior.mask = exclude(interior.mask, ignore); // watermark stamps inside a bubble are never painted
+    // never painted nor traced inside a bubble: watermark stamps, and the drawings that float in the paper between its lettering (a small head)
+    const ignore = interior && bubble ? [...stamps, ...drawings(data, W, interior.mask, interior.color, job.columns ?? [text], bubble)] : stamps;
+    if (interior) interior.mask = exclude(interior.mask, ignore);
     const surround = ringStats(data, W, H, text, ignore);
     const bg = interior?.color ?? surround.bg;
     const g = traceLettering(data, W, H, text, padded, bg, ignore, surround.flat, !!interior, !!bubble);
@@ -267,7 +269,11 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
       // Scale expansion to the lettering's height (≈0.5–1 stroke width, 1–4 px), and inside a rejected bubble keep a
       // 3 px protected band around its contour so dilation cannot eat into the border. The glyph trace itself (`traced`, never the
       // local-contrast pixels added beside it, which may be the outline) is not cut by the band: a stroke that pokes out past the detector box is lettering up to its tip.
-      const r = Math.max(DILATE_MIN, Math.min(DILATE_MAX, Math.round(g!.lineH * DILATE_SHARE))), raw = exclude(dilate(rest, r), ignore);
+      // A chromatic pen (red lettering over black panel borders) is told from the lines and art round it by hue: the pen's own ink the trace left joins the lettering, and what the growth below takes past it
+      // is only that or what is barely unlike the surface, never a line of another hue (the borders under the lettering were smeared with it).
+      const own = !interior ? ownHue(data, g!.ink) : null, penInk = own ? ownInk(data, W, H, text, bg, own, ignore) : null;
+      if (penInk) rest = unite(rest, penInk);
+      const r = Math.max(DILATE_MIN, Math.min(DILATE_MAX, Math.round(g!.lineH * DILATE_SHARE))), raw = exclude(own ? keepOwn(data, W, dilate(rest, r), rest, bg, own, g!.ink) : dilate(rest, r), ignore);
       const band = (m: Mask): Mask => bubble && !interior
         ? { ...m, m: m.m.map((v, p) => {
           const x = m.x + p % m.w, y = m.y + Math.floor(p / m.w);
@@ -294,7 +300,7 @@ export function cleaner(img: Page, { bubbles, ignore, net, log, trace }: { bubbl
         const surface = smoothSurface(data, W, mask, ignore);
         if (surface) { planes.push([mask, surface]); painted = hull(painted, bounds(mask)); out.stroke = true; addHalo(); }
         // a net repaints the mask: lettering with a soft glow has its hole taken to the end of the glow (`glowMask`), or the net extends the fade inward; the specks of a validated bubble fill are no lettering
-        else if (net) { art = interior ? mask : exclude(unite(band(glowMask(data, W, H, mask, g!.lineH)), mask), ignore); painted = hull(painted, bounds(art)); out.stroke = true; addHalo(); if (halo) snap = bg; }
+        else if (net) { art = interior ? mask : exclude(unite(band(own ? keepOwn(data, W, glowMask(data, W, H, mask, g!.lineH), mask, bg, own, g!.ink) : glowMask(data, W, H, mask, g!.lineH)), mask), ignore); painted = hull(painted, bounds(art)); out.stroke = true; addHalo(); if (halo) snap = bg; }
         else return reject("no validated surface and no inpainter");
       }
     }

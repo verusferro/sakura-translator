@@ -610,8 +610,9 @@ const pieces = (text: string, n: number) => Array.from({ length: Math.ceil(text.
 // three free-text lines: ids 1 and 2 stack into one block (2 continues 1), id 3 is far below
 const stacked = (): Img => {
   const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4).fill(255);
+  // each line is a row of 3 px stems like lettering: a solid bar is traced only along its edge, and the bar left beside the mask is not paper
   for (const [y1, y2] of [[100, 130], [134, 164], [400, 430]]) for (let y = y1!; y < y2!; y++) for (let x = 100; x < 240; x++) {
-    const i = (y * width + x) * 4; data[i] = data[i + 1] = data[i + 2] = 0;
+    if ((x - 100) % 8 < 3) { const i = (y * width + x) * 4; data[i] = data[i + 1] = data[i + 2] = 0; }
   }
   return { data, width, height };
 };
@@ -763,6 +764,39 @@ test("a bubble whose reading is scribble is neither sent to the translator nor e
     expect((await (await analyzeImage(env(false), image())).translate(fresh())).map((u) => u.en)).toEqual(["Hah…"]);
     expect(calls).toBe(1);
   });
+});
+
+// zh-soshiki-2 p39's margin strip read "山…\n3月" and ko-strip-116 p1's logo "최 명하원\n경": text the recognizer hardly read, lettered as a name or a sign by the translator.
+test("a free reading the recognizer is unsure of is neither sent nor erased; the same reading in a bubble is dialogue and goes", async () => {
+  const env = (detect: Env["detect"]): Env => ({ settings: config("clinepass", { clinepass: "k" }), detect, log() {}, patch: async () => "AA==", ocr: async (_i, lang) => ({ text: lang === "auto" ? "korean\n최 명하원\n경" : "최 명하원\n경", ruby: [], doubt: 0.24 }) });
+  let calls = 0;
+  await withNetwork({ "api.cline.bot": () => { calls++; return completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hmm", same_as: null }] })); } }, async () => {
+    const free = await analyzeImage(env(freeText), image());
+    expect(free.sources).toEqual([]);
+    expect(await free.translate(fresh())).toEqual([]);
+    expect(calls).toBe(0);
+    expect((await analyzeImage(env(inBubble), image())).sources).toEqual(["최 명하원\n경"]);
+  });
+});
+
+// A text read in strips (`lineStrips`: a wide box of alike lines, each read alone) is judged once, as the text that stands: its letters over all strips, the weakest letter of any.
+test("a free text read in strips is unsure by its joined letters: an empty strip adds none, a sure strip adds its letters, over six letters it is no longer unsure", async () => {
+  const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4).fill(255);
+  for (const y0 of [100, 150]) for (let y = y0; y < y0 + 25; y++) for (let x = 100; x < 500; x += 10) for (let dx = 0; dx < 4; dx++) { const i = (y * width + x + dx) * 4; data[i] = data[i + 1] = data[i + 2] = 0; }
+  const wide = async () => ({ labels: [2], boxes: [100, 100, 500, 175], scores: [0.9] });
+  const sent = async (strips: [string, number?][]) => {
+    let at = 0;
+    const env: Env = { settings: config("clinepass", { clinepass: "k" }), detect: wide, log() {}, patch: async () => "AA==", lang: "chinese", ocr: async (_i, lang) => {
+      if (lang === "auto") return { text: "chinese", ruby: [], mass: 3, letters: 4 };
+      const [text, doubt] = strips[at++]!;
+      return { text, ruby: [], ...(doubt !== undefined && { doubt }) };
+    } };
+    return (await analyzeImage(env, { data, width, height })).sources;
+  };
+  expect(await sent([["山月", 0.2], ["道路"]])).toEqual([]); // 2 + 2 letters, one read at 0.2: the joined reading is unsure (the strip alone was, the other is not)
+  expect(await sent([["山月", 0.2], [""]])).toEqual([]); // an empty strip clears nothing
+  expect(await sent([["山月道路", 0.2], ["山月道路", 0.2]])).toEqual(["山月道路\n山月道路"]); // 8 letters: past UNSURE_LETTERS, each strip's 4 are not the text's
+  expect(await sent([["山月", 0.2], ["道路"]].map(([t]) => [t!] as [string]))).toEqual(["山月\n道路"]); // no doubt anywhere
 });
 
 // The same scribble read smaller or recompressed has no sure letter but few of them (`faint`): a large balloon is scribble, a small crop is a

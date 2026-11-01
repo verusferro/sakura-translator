@@ -428,7 +428,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
   type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; up: number; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean };
-  const plan = (u: Unit, shared: boolean, others: Unit[]): Plan => {
+  const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => { // `lettered`: `u.text` is the lettering of one utterance (not the union of a balloon's several)
     let text = u.en;
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
@@ -458,13 +458,16 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     else if (tall || shared) region = regionOf(u, W, H, longDialogue ? TALL_AIR.long : TALL_AIR.short, text.length <= TALL_AIR.shortText);
     // A tall bubble under NARROW_W of the page's width (median interior row) is too narrow for English at the size the page
     // is lettered in: its longest word sets the size and the height goes unused. The block may run wider than the interior,
-    // centred, by up to a quarter of the interior's width, as far as the outline's outer edge (the air plus `OUTLINE` of the page; 1% where no
-    // interior was measured and the outline is only a guess) and never past a neighbouring unit's box. So is a tall unit with neither a measured interior nor a validated container (free text over art, an
+    // by up to a quarter of the interior's width on each side, as far as the outline's outer edge (the air plus `OUTLINE` of the page; 1% where no
+    // interior was measured and the outline is only a guess) and never past a neighbouring unit's box (the smaller room of its two sides, so a side with an outline keeps its margin) or the page's edge (a balloon the edge cuts has no outline there: that side alone keeps the air, and the block's centre moves to the free side, `widen`). So is a tall unit with neither a measured interior nor a validated container (free text over art, an
     // oval whose outline was not found): its area is only the source's column, and no outline stands in the way of a wider block.
     const rows = u.interior?.spans.map(([l, r]) => r - l).filter((w) => w > 0).sort((a, b) => a - b);
-    if (tall && !u.chat && ((!u.interior && !u.contained) || (rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1)) < NARROW_W * W)) { // not tuned: 2 x half is the room's width
+    const room = rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1); // not tuned: 2 x half is the room's width
+    // Lettering that stood wider than that room (a shout drawn over the art beside its strip of paper) shows that nothing held it there: the English may run as far past the interior as the lettering did. A part of a balloon (a lobe, an utterance) and the one block of several utterances have no lettering of their own: their text box is the whole balloon's.
+    const overhang = lettered && !shared && !u.parts && u.text ? (u.text.x2 - u.text.x1 - room) / 2 : 0;
+    if (tall && !u.chat && ((!u.interior && !u.contained) || room < NARROW_W * W || overhang > 0)) {
       const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => others.reduce((g, o) => !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
-      region = widen(region, overflowBy(w0, region.air ?? 0, (u.interior ? OUTLINE : OUTLINE_GUESS) * W, gap(-1), gap(1)));
+      region = widen(region, overflowBy(w0, region.air ?? 0, (u.interior ? OUTLINE : OUTLINE_GUESS) * W, gap(-1), gap(1), overhang), W);
     }
     if (!u.chat) text = englishBreaks(text); // a last resort: `layoutAt` breaks a word only where no stack of whole words fits
     // `fill`: the block may take 94% of the region's height instead of the usual whitespace (see "Size rule" below)
@@ -496,8 +499,11 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       }
     }
     if (!fit) {
-      const tiny = largest(at(region), 0.1, min); // not tuned: any positive size under the minimum will do. Impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
-      if (!tiny && u.chat) return plan({ ...u, chat: false }, shared, others); // rows that no band of the balloon holds (rows are only a list's or a chat's look): lettered as prose
+      const tinyAt = (q: Region) => largest(at(q), 0.1, min); // not tuned: any positive size under the minimum will do. Impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
+      // a tall or shared unit is centred in the room it has even then (`centred` above found no readable fit, so the block stayed on the interior's centroid, off its midline)
+      const c = narrowDialogue || shared || tall ? centred(region, tinyAt, reach) : null, tiny = c ? c.fit : tinyAt(region);
+      if (c) region = c.region;
+      if (!tiny && u.chat) return plan({ ...u, chat: false }, shared, others, lettered); // rows that no band of the balloon holds (rows are only a list's or a chat's look): lettered as prose
       fit = tiny!;
     }
     // Size rule (typeset.ts `fillSize`): a unit fills its bubble by default, at 95% of the largest size that fits the whole region (edge
@@ -559,7 +565,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       ok = clear(best);
     }
     // The balloon is one block where its parts cannot clear each other at the readable minimum, or where the block would be `BLOCK_OVER` times bigger than its smallest part.
-    const one = plan(block, false, rest);
+    const one = plan(block, false, rest, false);
     if (ok && place([one], 0).lay.size < BLOCK_OVER * Math.min(...best.laid.map((q) => q.lay.size))) {
       const list = rooms.map((p) => ({ en: p.en, room: p.room }));
       list.forEach((p, k) => planned.set(p, best.its[k]!));

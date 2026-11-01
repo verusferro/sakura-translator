@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { cachedModel, type ModelFile, type Store } from "../src/models";
-import { escalator, greedy, MANGA_DOUBT, MAX_TOKENS, pixels, SIZE, STOP, SURE_P, withMangaOcr } from "../src/manga-ocr";
+import { escalator, greedy, MANGA_DOUBT, MAX_TOKENS, pixels, restoreDigits, RUBY_PAD, SIZE, STOP, SURE_P, withMangaOcr } from "../src/manga-ocr";
 import { createPool, type PoolHost } from "../src/pool";
 import { asFetch } from "./fetch-mock";
 
@@ -175,6 +175,30 @@ test("withMangaOcr: a text manga-ocr is sure of is no scribble, a read it fails 
   expect(await withMangaOcr(faint, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
 });
 
+test("withMangaOcr writes a furigana column PP-OCR left unread after its kanji: once in the text, kana only, surely read; the reader gets the column's own pixels", async () => {
+  const W = 40, data = new Uint8ClampedArray(W * 40 * 4);
+  for (let p = 0; p < W * 40; p++) data.set([p % W, Math.floor(p / W), 0, 255], p * 4); // every pixel tells where it is
+  const crop = () => ({ data: data.slice(), width: W, height: 40 });
+  const ruby = [{ x1: 10, y1: 5, x2: 16, y2: 25, base: "東国" }, { x1: 11, y1: 5, x2: 17, y2: 25, base: "東国" }, { x1: 30, y1: 5, x2: 36, y2: 25, base: "国" }];
+  const base = (text: string, weak = false) => async () => ({ text, ruby, ...(weak ? { weak: true as const } : {}) });
+  const seen: { w: number; h: number; first: number[] }[] = [];
+  const reader = (text: string, minP = 0.9) => async (i: { data: Uint8ClampedArray | Uint8Array; width: number; height: number }) => { seen.push({ w: i.width, h: i.height, first: [...i.data.subarray(0, 2)] }); return { text, minP }; };
+  // 東国 stands once (written after it) and is read once though two boxes carry it; 国 is a single kanji (RUBY_BASE_MIN): not read. The crop is the box and RUBY_PAD px round it
+  const out = await withMangaOcr(base("japanese\n東国にて"), reader("オスタニア"))(crop(), "auto");
+  expect(out.text).toBe("japanese\n東国(オスタニア)にて");
+  expect(seen).toEqual([{ w: 6 + 2 * RUBY_PAD, h: 20 + 2 * RUBY_PAD, first: [10 - RUBY_PAD, 5 - RUBY_PAD] }]);
+  // a reading that is not kana, or not sure, or a base that is not in the text: the text stays
+  expect((await withMangaOcr(base("東国にて"), reader("Ostania"))(crop(), "japanese")).text).toBe("東国にて");
+  expect((await withMangaOcr(base("東国にて"), reader("オスタニア", SURE_P - 0.01))(crop(), "japanese")).text).toBe("東国にて");
+  expect((await withMangaOcr(base("北にて"), reader("オスタニア"))(crop(), "japanese")).text).toBe("北にて");
+  // one column of furigana is one script: a reading mixing hiragana and katakana (ヒこし for じこし) is a misread, no hint is better than a wrong one
+  expect((await withMangaOcr(base("東国にて"), reader("ヒこし"))(crop(), "japanese")).text).toBe("東国にて");
+  // the weak re-read's text takes the reading too, and the ruby boxes stay as they were
+  const weak = await withMangaOcr(base("旧", true), async (i) => ({ text: i.width === W ? "東国で" : "オスタニア", minP: 1 }))(crop(), "japanese");
+  expect(weak.text).toBe("東国(オスタニア)で");
+  expect(weak.ruby).toEqual(ruby);
+});
+
 // ja-fix p22's jagged balloon of drawn strokes: PP-OCR read two unsure letters "正く", manga-ocr "じゃ、" at 0.072, which a plain weak crop took and the translator lettered as 'Well then,'
 test("withMangaOcr: a short weak crop whose manga-ocr reading it doubts itself is scribble; a longer one, a failed read, or a doubt above MANGA_DOUBT is not", async () => {
   const says = (minP: number) => async () => ({ text: "新", minP });
@@ -250,4 +274,19 @@ test("withMangaOcr through the real escalator: a scribble or faint crop keeps PP
   expect((await withMangaOcr(pp(plain), open(0.9))(img(), "korean")).text).toBe("旧");
   const broken = escalator({ run: async () => { throw new Error("no model"); }, stop() {} }, undefined, 0);
   expect((await withMangaOcr(pp(plain), broken)(img(), "japanese")).text).toBe("旧"); // a model not stored yet: PP-OCR's reading stays
+});
+
+// Chainsaw Man p5: "1800" set sideways in one cell of a column; PP-OCR read it, manga-ocr (which replaces the weak reading) gave "100円" and the translator lettered "100 yen".
+test("a digit run manga-ocr shortened is PP-OCR's run again, any other difference is manga-ocr's", async () => {
+  expect(restoreDigits("もう残り\n1800円に\nなっちゃった", "もう残り100円になっちゃった")).toBe("もう残り1800円になっちゃった");
+  expect(restoreDigits("1０００年も", "1000年も")).toBe("1000年も"); // the same digits: not a dropped one
+  expect(restoreDigits("1800円", "1900円")).toBe("1900円"); // not a part of it
+  expect(restoreDigits("5万Fと3人", "5万Fと30人")).toBe("5万Fと30人"); // longer than PP-OCR's
+  expect(restoreDigits("12円", "円")).toBe("円"); // no run to restore into
+  expect(restoreDigits("1800円と5人", "100円と5人")).toBe("1800円と5人");
+  expect(restoreDigits("1800円", "100円と5人")).toBe("100円と5人"); // another number of runs
+  const weak = async (lang: string) => ({ text: lang === "auto" ? "japanese\nもう残り\n1800円に" : "もう残り\n1800円に", ruby: [], weak: true as const });
+  const says = async () => ({ text: "もう残り100円に", minP: 0.65 });
+  expect((await withMangaOcr(async (_i, l) => weak(l), says)(img(), "japanese")).text).toBe("もう残り1800円に");
+  expect((await withMangaOcr(async (_i, l) => weak(l), says)(img(), "auto")).text).toBe("japanese\nもう残り1800円に");
 });

@@ -72,6 +72,14 @@ test("a heart is owned by the column or row it sits on or ends, the nearest one,
   expect(heartOwner([100, 54, 102, 76], rows, [30, 30], false)).toBe(0); // a row's height is no glyph width: no width bound there
 });
 
+// Chainsaw Man p5: the top stroke of こ in a 19 px column of この7万 (a wedge, 9 x 5 px, its IoU with a heart 0.79) was a heart: "この" read "♥の". A heart is at least HEART_MIN (7) px a side.
+test("a 9 x 5 px wedge stroke of a kana is no heart, the same shape at twice the resolution still is", () => {
+  const wedge = ["#########", "#########", ".########", "...####..", "...##...."];
+  const at = (scale: number) => canvas(60, 60, (x, y) => { const px = Math.floor((x - 20) / scale), py = Math.floor((y - 20) / scale); return px >= 0 && py >= 0 && py < wedge.length && px < 9 && wedge[py]![px] === "#" ? 40 : 255; });
+  expect(heartBoxes(at(1), 19)).toEqual([]);
+  expect(heartBoxes(at(2), 19)).toHaveLength(1); // a size in pixels: the same wedge at twice the resolution is a heart by shape (the known limit of the cut-off)
+});
+
 // Guards that never fired on the 50-page suite or the OCR sweep, each kept for an off-suite case (see the doc comment on the guard).
 test("a decorative heart 0.55 of a glyph beside a column is art, in a row the same offset is the row's heart", () => {
   const column: [number, number, number, number][] = [[100, 10, 130, 300]];

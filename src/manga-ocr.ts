@@ -5,6 +5,7 @@
 import { cachedModel, hasModel, type ModelFile } from "./models";
 import { triangle } from "./resample";
 import type { Env, Img } from "./pipeline";
+import type { OcrResult } from "./ocr";
 import type { Pool } from "./pool";
 
 // --- the model: not in the XPI, downloaded in the background at startup from a pinned revision and checked against pinned hashes
@@ -117,21 +118,72 @@ export const SURE_P = 0.4;
  * (ja-b1 p87 0.085): THIN on the pass side, a validation page, so the evidence to move it is missing and nothing was tuned on it; -10% / +10% change 0 / 1 texts
  * sent (the +10% one is p97), off: the 7 texts above are sent. */
 export const MANGA_DOUBT = 0.1;
+const DIGITS = /[0-9０-９]+/g; // not tuned: ASCII and full-width digit runs
+/** manga-ocr gives up digits it cannot resolve: a run of four set sideways in one cell of a column read "100" for 1800 (Chainsaw Man p5, `1800円`), where PP-OCR, which reads a character at a time, had all four. A digit run of manga-ocr's reading that is
+ * a part of PP-OCR's run in the same place (both readings have as many runs) is a dropped digit, and PP-OCR's run stands. Any other difference between the two readings' digits is manga-ocr's. No cut-off. Evidence is that one crop (a validation page): of the
+ * 354 re-reads of the 512-page sweep (manga-ocr run on every weak crop) 8 have digits in both readings; 7 read the same digits (ja-fix p3, p24, p40, p81, ja-b2 p10, p21, p32) and one is a scribble (PP-OCR "111", manga-ocr "(3)W(--6"), so nothing else changes. */
+export function restoreDigits(pp: string, m: string): string {
+  const was = pp.match(DIGITS) ?? [], now = m.match(DIGITS) ?? [];
+  if (was.length !== now.length) return m;
+  let i = 0;
+  return m.replace(DIGITS, (run) => {
+    const a = was[i++]!, kept = a.normalize("NFKC"), got = run.normalize("NFKC");
+    let k = 0;
+    for (const c of kept) if (c === got[k]) k++;
+    return kept.length > got.length && k === got.length ? a : run;
+  });
+}
+/** A furigana column that PP-OCR (ocr.ts, `ruby` boxes with a `base`) found beside kanji and could not read as an annotation, because its kana are too small for the recognizer (ウェスタリス at 5 px a glyph reads
+ * 'スのス'), is cut out of the crop with `RUBY_PAD` px of paper round it and read by manga-ocr, which reads it whole. A reading of kana only at SURE_P or better is written after the kanji (`東国(オスタニア)`), when those
+ * stand once in the text (twice, there is no telling which they belong to). One column of furigana is one script: a reading mixing hiragana and katakana (ヒこし for じこし) is a misread. RUBY_PAD: a whole number of px
+ * so that a column the detector's box cut keeps its anti-aliased edge; not tuned. */
+export const RUBY_PAD = 2; // not tuned: 2 px of paper round the column (see above)
+/** Each read costs one manga-ocr run, on a phone seconds: only a compound of at least this many kanji is worth it. A single kanji's furigana is nearly always its ordinary reading (万 まん, 内 うち, 前 まえ), which the translator knows: 23 of the 39
+ * reads the 12 Jump pages would otherwise add are single kanji (SpyRuby2's count; 企 and 奴 stay unread), names and made-up readings (東国 オスタニア, 西国 ウェスタリス, 黄昏 たそがれ) sit on compounds. Not a cut-off: a count of kanji chosen for
+ * cost (one read per column), no reading quality measured at another count; the Jump counts are the only evidence. */
+export const RUBY_BASE_MIN = 2; // not tuned: a count (2 kanji) chosen for cost, see above
+const KANA_ONLY = /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u; // not tuned: hiragana, katakana and ー
+/** `ruby` columns of `r` that carry a `base` of at least RUBY_BASE_MIN kanji, cut out of `img` (a new buffer each: the reader takes the pixels it is given). */
+function rubyCrops(r: OcrResult, img: Img): { base: string; img: Img }[] {
+  return r.ruby.flatMap((b) => {
+    if (!b.base || b.base.length < RUBY_BASE_MIN) return [];
+    const x1 = Math.max(0, b.x1 - RUBY_PAD), y1 = Math.max(0, b.y1 - RUBY_PAD), x2 = Math.min(img.width, b.x2 + RUBY_PAD), y2 = Math.min(img.height, b.y2 + RUBY_PAD), width = x2 - x1, height = y2 - y1;
+    if (width <= 0 || height <= 0) return [];
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) data.set(img.data.subarray(((y1 + y) * img.width + x1) * 4, ((y1 + y) * img.width + x2) * 4), y * width * 4);
+    return [{ base: b.base, img: { data, width, height } }];
+  });
+}
+async function withFurigana(r: OcrResult, columns: { base: string; img: Img }[], read: (img: Img) => Promise<Reading | undefined>, head: string): Promise<OcrResult> {
+  const body = r.text.slice(head.length), notes: [number, string][] = [];
+  for (const base of new Set(columns.map((c) => c.base))) {
+    if (body.split(base).length !== 2) continue;
+    const m = await read(columns.find((c) => c.base === base)!.img);
+    if (m && m.minP >= SURE_P && KANA_ONLY.test(m.text) && !(/\p{Script=Hiragana}/u.test(m.text) && /\p{Script=Katakana}/u.test(m.text))) notes.push([body.indexOf(base) + base.length, `(${m.text})`]);
+  }
+  return { ...r, text: head + notes.sort((p, q) => q[0] - p[0]).reduce((t, [at, note]) => t.slice(0, at) + note + t.slice(at), body) };
+}
 /** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, a vertical glyph under 0.4, or any rows reading of a crop at least as tall as wide, see `flagged` in ocr.ts) with `read`. Wide
  * crops, other languages and a failed read keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
  * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes any reading, but a garbled, faint or `rows` one needs
  * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it, and a rows reading is often right (a horizontal sign in a tall crop). A `short` crop
  * whose manga-ocr reading is under MANGA_DOUBT is `garbled`: it took a plain weak crop's any reading, and a fluent phrase for
- * strokes ("じゃ、" for ja-fix p22's balloon) went to the translator as dialogue. */
+ * strokes ("じゃ、" for ja-fix p22's balloon) went to the translator as dialogue. The furigana PP-OCR left unread are then read (`RUBY_PAD`), in the reading that stands. */
 export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<Reading | undefined>): Env["ocr"] {
   return async (img, lang) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
     const copy = { data: img.data.slice(), width: img.width, height: img.height }; // `ocr` transfers the pixels away
     const r = await ocr(img, lang);
-    if (!r.weak) return r;
-    const m = await read(copy);
-    const { weak: _, short, garbled, faint, rows, ...rest } = r;
-    if (m && m.minP >= (garbled || faint || rows ? SURE_P : short ? MANGA_DOUBT : 0)) return { ...rest, text: lang === "auto" ? `${r.text.slice(0, r.text.indexOf("\n") + 1)}${m.text}` : m.text };
-    return { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
+    const columns = rubyCrops(r, copy); // before `read` takes the crop's pixels
+    let out = r;
+    if (r.weak) {
+      const m = await read(copy);
+      const { weak: _, short, garbled, faint, rows, ...rest } = r;
+      if (m && m.minP >= (garbled || faint || rows ? SURE_P : short ? MANGA_DOUBT : 0)) {
+        const head = lang === "auto" ? r.text.slice(0, r.text.indexOf("\n") + 1) : "";
+        out = { ...rest, text: head + restoreDigits(r.text.slice(head.length), m.text) };
+      } else out = { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
+    }
+    return columns.length ? withFurigana(out, columns, read, lang === "auto" ? out.text.slice(0, out.text.indexOf("\n") + 1) : "") : out;
   };
 }

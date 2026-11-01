@@ -170,6 +170,12 @@ test("a balloon whose text boxes overlap in both axes is lettered as parts too, 
   expect(texts(layer)).toHaveLength(2);
 });
 
+test("the union of a balloon's text boxes is no lettering that stood past its room: the balloon stays parts", async () => {
+  const layer = hook.newLayer(img, [{ ...columns(400), text: box(40, 300, 460, 700) }]);
+  await hook.show(layer, ok(0));
+  expect(texts(layer)).toHaveLength(2);
+});
+
 test("the parts of a balloon stand in their own rooms: one room high on the right and one low on the left give a staggered pair", async () => {
   const u = columns(400, [box(250, 220, 360, 520), box(110, 420, 220, 720)]);
   u.rooms![0]!.room = half(strip(100, 400, 200, 800)!, 200, 520); // the right utterance's room: the upper part
@@ -253,6 +259,15 @@ const bar = (x1: number, x2: number, y1 = 200, y2 = 440): Unit["interior"] => ({
 const tallUnit = (en: string, x1: number, x2: number, text = { x1: 120, y1: 280, x2: 150, y2: 360 }): Unit => ({ ...unit(135, 320, en, bar(x1, x2)), text });
 const sizeOf = (layer: El) => layer.querySelectorAll(".tl-text").map((t) => ({ size: Number(t.style["--s"]), text: t.textContent.replace(/\n/g, "|") }));
 
+test("lettering that ran over the art beside its room lets the English run as wide as that lettering stood", async () => {
+  // a shout drawn 240 px wide over a strip of paper 60 px wide: the strip is no wall (the lettering crossed it)
+  const shout = (text: Unit["text"]): Unit => ({ ...tallUnit("Got it!", 105, 165, text), kind: "speech" });
+  const held = hook.newLayer(img, [shout({ x1: 120, y1: 280, x2: 150, y2: 360 })]), over = hook.newLayer(img, [shout({ x1: 15, y1: 280, x2: 255, y2: 360 })]);
+  await hook.show(held, ok(0));
+  await hook.show(over, ok(0));
+  expect(sizeOf(over)[0]!.size).toBeGreaterThan(1.3 * sizeOf(held)[0]!.size);
+});
+
 test("a lone word whose source lettering is small stays near that size, however much room its bubble has", async () => {
   const layer = hook.newLayer(img, [tallUnit("is—", 100, 180, { x1: 130, y1: 300, x2: 140, y2: 330 })]);
   await hook.show(layer, ok(0));
@@ -271,7 +286,7 @@ test("an interior whose centroid lies outside it (a C) is lettered on its widest
 });
 
 // "Prepare my meal" in a room 140 wide: whole words letter at 33, with the cut "Pre-pare" at 36 (+9%).
-const meal = (x2: number, text = { x1: 110, y1: 300, x2: 170, y2: 400 }) => ({ ...unit(115, 290, "Prepare my meal", bar(100, x2, 200, 380)), src: "ああ", glyphH: 20, text });
+const meal = (x2: number, text = { x1: 102, y1: 300, x2: 122, y2: 400 }) => ({ ...unit(115, 290, "Prepare my meal", bar(100, x2, 200, 380)), src: "ああ", glyphH: 20, text });
 
 test("a word is cut only where whole words reach under 1.16 times the readable minimum, however much a cut would gain", async () => {
   const wide = hook.newLayer(img, [meal(240)]);
@@ -404,4 +419,17 @@ test("a loud Latin-source unit is lettered no larger than its source, a Japanese
   expect(await sizeOf2("警備員")).toBeGreaterThan(60 * 1.27 * 1.05);
   expect(await sizeOf2("警備員A")).toBeGreaterThan(60 * 1.27 * 1.05); // a Latin letter in a Japanese line (an acronym, a name, 'w') does not make it a Latin source
   expect(await sizeOf2("マジかよw")).toBeGreaterThan(60 * 1.27 * 1.05);
+});
+
+test("a block widened for a narrow column keeps its centre when a neighbour holds one side: the free side's outline keeps its margin", async () => {
+  const run = async (at: ReturnType<typeof box> | null) => {
+    const units = [column(false), ...(at ? [{ ...unit(at.x1 + 60, (at.y1 + at.y2) / 2, "Hello there"), box: at, area: at }] : [])], layer = hook.newLayer(img, units);
+    await hook.show(layer, ok(...units.map((_, i) => i)));
+    return extents(layer)[0]!;
+  };
+  const alone = await run(null), held = await run(box(458, 380, 560, 420)); // a box touching the column's right edge, on the rows of the block
+  const centre = (e: { x1: number; x2: number }) => (e.x1 + e.x2) / 2;
+  expect(alone.size).toBeGreaterThan(held.size); // the neighbour holds the widening
+  expect(centre(held)).toBeCloseTo(centre(alone), 6); // and the free left side does not take the room: the block stays centred
+  expect(held.x2).toBeLessThanOrEqual(458 + 1e-6);
 });

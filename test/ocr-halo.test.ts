@@ -76,6 +76,17 @@ test("a faces reading of digits or Latin letters alone never replaces the kept r
   expect(cleanWins({ sum: 1.0, n: 2 }, "日口", 0)).toBe(false); // under CLEAN_FLOOR on average
 });
 
+test("a faces reading sure of every glyph replaces a held one with an unsure glyph, however much mass the held one holds", () => {
+  // zh-b1 p119's 但是 over a column of dots: the outlined faces read 伯旨正……· (6 cells, weakest glyph 0.65, mass 4.8), the halo faces 但是 / … (weakest 0.94, mass 2.9), the kept reading held 2.4
+  const garbage = { stat: { sum: 4.8, n: 6, min: 0.65 }, floor: 2.4 }, sure = { sum: 2.9, n: 3, min: 0.94 };
+  expect(cleanWins(sure, "但是\n…", 4.8)).toBe(false); // by mass alone it loses
+  expect(cleanWins(sure, "但是\n…", 4.8, garbage)).toBe(true);
+  expect(cleanWins(sure, "但是\n…", 4.8, { ...garbage, floor: 3.1 })).toBe(false); // it still has to beat the kept reading
+  expect(cleanWins(sure, "但是\n…", 4.8, { stat: { sum: 4.8, n: 6, min: 0.9 }, floor: 2.4 })).toBe(false); // the held one is sure too: mass decides
+  expect(cleanWins({ sum: 2.9, n: 3, min: 0.7 }, "但是\n…", 4.8, garbage)).toBe(false); // an unsure replacement
+  expect(cleanWins({ sum: 0.94, n: 1, min: 0.94 }, "三", 1.86, { stat: { sum: 1.86, n: 3, min: 0.32 }, floor: 0 })).toBe(false); // one glyph is a fragment, not a reading
+});
+
 test("the paper inside a frame is no face: what a halo encloses must be a small part of the crop, as glyphs are", () => {
   // a 100 x 100 sign: a thick dark frame on pale paper, the pale inside the frame most of the crop
   const sign = { d: new Uint8ClampedArray(100 * 100 * 4), w: 100, h: 100 };

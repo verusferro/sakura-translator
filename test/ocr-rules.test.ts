@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test";
-import { blocksOf, borderBg, CLOSING, columnRuns, columnsWin, detections, edgeInk, pixelBox, sidewaysRuns, surfaceOf, wordGaps } from "../src/ocr";
+import { blocksOf, bracketFits, bracketOf, borderBg, CLOSING, columnRuns, columnsWin, cutInk, detections, edgeInk, pairedBrackets, pixelBox, sidewaysRuns, speckColumn, surfaceOf, thirds, unsureCell, wordGaps } from "../src/ocr";
 
 test("columns: runs of ink split at blank columns; a dip nearly blank beside both peaks splits touching columns, a glyph's own gap does not", () => {
   expect(columnRuns([0, 0, 5, 6, 5, 0, 0, 4, 5, 0], 10)).toEqual([[12, 15], [17, 19]]);
   expect(columnRuns([0, 9, 9, 9, 0, 9, 9, 9, 0], 0)).toEqual([[1, 4], [5, 8]]); // one blank pixel apart
   expect(columnRuns([0, 9, 9, 3, 9, 9, 0], 0)).toEqual([[1, 6]]); // a left-right glyph such as 啊 dips to a few pixels
   expect(columnRuns([20, 20, 0, 2, 2], 0)).toEqual([[0, 5]]); // a thin fringe of the wide column is no column
+  // furigana a single blank column from its base (ink 1 against a ruby peak of 20, a ratio over the depth cut): its own run, not part of the base column
+  expect(columnRuns([17, 21, 20, 34, 37, 34, 36, 39, 35, 20, 28, 28, 23, 26, 17, 9, 4, 1, 4, 9, 19, 18, 20, 15, 7, 2], 0)).toEqual([[0, 17], [18, 26]]);
+  expect(columnRuns([17, 21, 20, 34, 37, 34, 36, 39, 35, 20, 28, 28, 23, 26, 17, 9, 4, 1, 4, 9, 19, 18, 20, 15, 7, 2].reverse(), 0)).toEqual([[0, 26]]); // the narrow part on the left is a glyph's radical (喂), not furigana
+  expect(columnRuns([9, 9, 9, 9, 9, 9, 1, 9, 9, 9, 9, 9, 9], 0)).toEqual([[0, 13]]); // two halves of one width: a left-right glyph
 });
 
 test("blocks: boxes that stack up are one vertical block, short wide lines are not vertical, force makes one block of everything", () => {
@@ -73,6 +77,58 @@ test("border ink: ink joined to the block's edge, across a 1 px gap too, is outl
   const apart = edgeInk(wrap, W, H);
   expect(apart[at(0, 3)]).toBe(1); // it is on the edge itself
   expect(apart[at(W - 6, 1)]).toBe(0); // a chain that stays off the edge is not joined to it by a wrapped step
+});
+
+test("cut ink: a glyph joined to the box's border that ends inside the window is lettering the box cuts through; ink running on to the window's edge is outline or art", () => {
+  const W = 40, H = 30, inner: [number, number, number, number] = [10, 5, 30, 25], ink = new Uint8Array(W * H), at = (x: number, y: number) => y * W + x;
+  for (let y = 10; y < 18; y++) for (let x = 27; x < 36; x++) ink[at(x, y)] = 1; // a furigana glyph over the box's right side (x 29) and 6 px past it
+  for (let x = 0; x < W; x++) ink[at(x, 5)] = 1; // an outline along the block's top edge, running through the window's
+  ink[at(20, 15)] = 1; // lettering inside, joined to nothing
+  const found = cutInk((x, y) => ink[at(x, y)] === 1, W, inner, [0, 0, W, H]);
+  expect(found.length).toBe(1);
+  expect(found[0]!.length).toBe(8 * 9);
+  expect(found[0]).toContain(at(33, 12));
+  expect(found[0]).not.toContain(at(3, 5));
+  expect(found[0]).not.toContain(at(20, 15));
+  // a piece joined to one that was dropped is dropped with it (an outline met from the other side), and the window only holds what the box can reach
+  const joined = new Uint8Array(W * H);
+  for (let x = 10; x < W; x++) joined[at(x, 5)] = 1;
+  for (let y = 5; y < 15; y++) joined[at(10, y)] = 1;
+  expect(cutInk((x, y) => joined[at(x, y)] === 1, W, inner, [0, 0, W, H])).toEqual([]);
+  expect(cutInk((x, y) => joined[at(x, y)] === 1, W, inner, [5, 0, 32, 28])).toEqual([]);
+});
+
+test("vertical brackets: a flat, cell-wide shape the recognizer is unsure of is the bracket it draws; sure readings, small glyphs and square ones are not", () => {
+  // each shape as the [left, right, ink] of its rows: 〈 is ∧ (apex in the middle on top, arms below), 〉 is ∨, 「 a bar on top with a leg at the right, 」 a bar below with a leg at the left
+  const bw = 40, rows = (f: (y: number) => [number, number, number]) => Array.from({ length: 18 }, (_, y) => f(y));
+  const angle = (up: boolean) => rows((y) => { const k = up ? y : 17 - y, l = 20 - Math.round((k * 20) / 17), r = 19 + Math.round((k * 20) / 17); return [l, r, 2 * (r - l > 0 ? 2 : 1)]; });
+  const corner = (barOnTop: boolean, bars = 1) => rows((y) => { const bar = barOnTop ? y < 3 || (bars > 1 && y >= 5 && y < 8) : y >= 15 || (bars > 1 && y >= 10 && y < 13); return bar ? [0, 39, 40] : barOnTop ? [36, 39, 4] : [0, 3, 4]; });
+  const of = (spans: [number, number, number][], h = 18, cw = 40) => bracketOf(thirds(spans, bw), bw, h, cw);
+  expect(of(angle(true))).toBe("〈");
+  expect(of(angle(false))).toBe("〉");
+  expect(of(corner(true))).toBe("「");
+  expect(of(corner(false))).toBe("」");
+  expect(of(corner(true, 2))).toBe("『");
+  expect(of(corner(false, 2))).toBe("』");
+  expect(of(angle(true), 18, 80)).toBeUndefined(); // 40 px in an 80 px em: a small glyph
+  expect(of(angle(true), 40)).toBeUndefined(); // as tall as wide: a kana
+  expect(unsureCell(undefined)).toBe(true);
+  expect(unsureCell(0.41)).toBe(true);
+  expect(unsureCell(0.704)).toBe(true); // ja-fix p14: a real 『 misread as 』
+  expect(unsureCell(0.976)).toBe(false); // Spy p14: sure kana must not become a false bracket pair
+  expect(bracketFits("〈", 0, 5)).toBe(true); // 〈黄昏〉: an opening bracket starts a column
+  expect(bracketFits("〈", 4, 5)).toBe(false); // but never ends one (へ, 。 and ！ read as 〈 at a column's end)
+  expect(bracketFits("〉", 0, 5)).toBe(false); // a closing one never starts a column
+  expect(bracketFits("」", 4, 5)).toBe(true);
+});
+
+test("a bracket drawn from a shape stands only with its partner in the reading: opener before closer of its kind, one partner each", () => {
+  expect(pairedBrackets(["〈", "〉"])).toEqual([true, true]); // 〈黄昏〉
+  expect(pairedBrackets(["「"])).toEqual([false]); // 「ぐ
+  expect(pairedBrackets(["〉", "〈"])).toEqual([false, false]); // wrong order
+  expect(pairedBrackets(["『", "」"])).toEqual([false, false]); // another kind
+  expect(pairedBrackets(["「", "「", "」"])).toEqual([false, true, true]); // one closer serves one opener
+  expect(pairedBrackets(["『", "「", "」", "』"])).toEqual([true, true, true, true]); // nested
 });
 
 test("a detector box in the last sliver of the detector map, beyond the crop's edge, covers no pixels instead of a negative size", () => {
@@ -148,4 +204,12 @@ test("the surface of a text line is the median of its top and bottom rows: black
   const W = 100, H = 20, grey = (x: number, y: number) => ((y === 0 || y === H - 1) ? (x < 49 ? 0 : 255) : x === 0 || x === W - 1 ? 0 : 128); // top and bottom: 51 white, 49 black each; sides black
   expect(borderBg(grey, 0, 0, W, H, false)).toBe(255);
   expect(borderBg(grey, 0, 0, W, H)).toBe(0); // a block's whole border: the sides count
+});
+
+test("a ruby candidate of specks (a drawn effect's strand or a fringe of art beside a column) carries no furigana, a column of kana does", () => {
+  const kana = [...Array(6)].flatMap(() => [...Array(5).fill(4), 0, 0]); // six kana of 5 rows, 2 blank rows between
+  expect(speckColumn(kana, 100, 5)).toBe(false);
+  const specks = Array.from({ length: 80 }, (_, y) => (y % 25 < 2 ? 3 : 0)); // ink in 2 rows of every 25
+  expect(speckColumn(specks, 100, 5)).toBe(true);
+  expect(speckColumn([], 100, 5)).toBe(true);
 });

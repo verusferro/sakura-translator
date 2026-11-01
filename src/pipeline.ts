@@ -4,12 +4,14 @@
 import { gutterRows, planCuts, quietRow } from "./strip";
 import { cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Plan } from "./clean";
 import { apart, balloonParts, without, type Rows } from "./typeset";
-import { components, dilate, growBlock, median, ringStats, type Box, type Mask, type Rgb } from "./pixels";
+import { panelFrames } from "./panels";
+import { components, dilate, growBlock, growColumn, median, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
 import { complete } from "./providers";
 import type { Settings } from "./settings";
 import type { Lang, OcrResult } from "./ocr";
+import { unsure } from "./unsure";
 import { mergeGlossary, SENT_LINES, type Pins } from "./glossary";
 
 export type Img = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
@@ -225,6 +227,48 @@ const DUP_CONTAIN = 0.8;
  * 1 fails (0.245, p87). Validation (corpus) 2 / 6 within 10%. Mutation: 0.63 changes 3+ of 7 pages in band (crops only), 0.77 2+ of 2, no such rule 37+ of 62 (truth 0 of 40); 0.77 turns a real banner 女子高生... into nothing (2 worse examples).
  * Kept as it is. */
 const TWIN_IOU = 0.7;
+/** A text box scoring at least this (and under `TEXT_FLOOR`) is a vote for a column of display lettering (`weakColumns`): display lettering far larger than the text the detector was trained on (a magazine's
+ * title down the page edge) scores 0.15-0.32 in pieces of a glyph or two and never as one box. The 512 sweep pages hold no weak group that this floor decides (see `WEAK_VOTES`); the one example, chainsaw-man p1, has
+ * four distinct votes (0.316, 0.276, 0.184, 0.154) and needs three: it passes at any floor up to 0.184 (23% above the cut-off, the nearest pass) and fails from 0.185. Nearest piece above the cut-off: 0.151 (ja-fix p88's third vote,
+ * 0.7% above; that page fails `tall` anyway) and 0.154 (chainsaw-man p1's fourth vote, 2.7%, not needed). Going down is untested. No fail example: no page is lost to this floor.
+ * THIN: one example, a validation page (ja-fix holds no passing group: tuning has nothing to say); held-out result: 0 changes on the OCR sweep and the 60-page suite, only chainsaw-man p1 among the 11 jump pages. Evidence to move it: more titles the detector scores low. */
+const WEAK_FLOOR = 0.15;
+/** A column of weak boxes is a title (`weakColumns`) with at least this many distinct votes: pieces that are not near copies of each other (`DUP_IOU`, `DUP_CONTAIN`: the detector's many queries for one region come back as
+ * copies, and a column of copies is one weak region, not a long line: ja-b1 p74 and p89 and zh-b1 p73 and p89 each hold 3 to 6 weak boxes of one or two regions, which swallowed real lines when counted raw). Probed
+ * on the 512 sweep pages (the 90 ja-fix pages tune, the rest validate): 22 groups of 2 or more distinct votes, 21 with 2 (nearest fail, 33% below the cut-off: zh-soshiki-2 p40, 230 px wide = 0.13 of the page and 3.06 tall, and comic-fuz p1,
+ * 243 px = 0.18 wide and 1.69 tall, are wide and tall enough) and 1 with 3 (ja-fix p88: 3 votes of 0.387, 0.213, 0.151, 1038 px wide and 1.14 tall: it fails `tall`); no page passes. The one pass is chainsaw-man p1 (4 votes, 33% above the
+ * cut-off, a validation page); ja-fix has none. Held-out result: 0 readings changed on the sweep, 0 differences on the 60-page suite, only chainsaw-man p1 among the 11 jump pages. THIN: one pass example. */
+const WEAK_VOTES = 3;
+/** A weak column is a title only when it is at least this share of the page's width: smaller lettering that the detector lost is not display lettering. Nearest pass 0.125 (chainsaw-man p1: 109 of 870 px, with its furigana column), no group of 3 or more
+ * distinct votes fails on width alone (ja-fix p88 is 0.81 wide), so no nearest fail among those (groups of 2 votes, which `WEAK_VOTES` stops first, run down to 0.059 and 0.061: zh-soshiki-2 p40): the cut-off is a guess below the one example. `tall` (`TALL_BOX`, 1.6) decides the rest: pass 5.0 (chainsaw-man p1: 548 rows of 109 px), nearest fail 1.14 (ja-fix p88). THIN: one example, a validation page; no ja-fix group. */
+const WEAK_WIDE = 0.08;
+/** A kept free box inside a recovered column is the column's own furigana when it is at most this share of the column's width: `RUBY_BESIDE.narrower` of ocr.ts (0.55: a ruby column is narrower than its base) reused, not tuned here (its evidence is in ocr.ts). Nearest pass
+ * 0.27 (しょう: 29 of 109 px, chainsaw-man p1); no fail example in the corpus (no recovered column holds another kept text box). */
+const WEAK_RUBY = 0.55; // not tuned: RUBY_BESIDE.narrower of ocr.ts, reused
+/**
+ * Display lettering the detector cannot box (a vertical magazine title, 少年は渇望する…！: four distinct pieces at 0.15-0.32 (thirteen with copies), and a box of 0.47 for its furigana alone) is recovered from its weak
+ * detections. Free-text boxes scoring `WEAK_FLOOR` to `TEXT_FLOOR` that lie in no kept box are first deduplicated like the detector's own (`DUP_IOU`, `DUP_CONTAIN`), then chained when their x extents agree
+ * (`CLIP_PAIR`) and each is less than a column width from the next. A chain of `WEAK_VOTES` or more, at least `WEAK_WIDE` of the page wide and `tall`, is one text box over the column, as strong as its
+ * strongest vote, and `growColumn` takes it to where its ink ends (the detector saw about half of this title: 548 of 1035 rows). A kept free box inside it that is no wider than `WEAK_RUBY` of the column is the title's furigana,
+ * which the detector does find: dropped, since the column's reading and erase cover it (it was sent alone as '…' and lettered beside the unread title). Vertical columns only (a horizontal title is a
+ * row the detector scores whole). Tests: rules-title.test.ts.
+ */
+export function weakColumns(img: Img, raw: Det[], kept: Det[]): Det[] {
+  const W = img.width, distinct: Det[] = [];
+  for (const d of raw.filter((d) => d.cls !== 0 && d.score >= WEAK_FLOOR && d.score < TEXT_FLOOR && !kept.some((k) => (k.cls === 0 ? inside(d.box, k.box) : overlap(d.box, k.box) >= SAME_BOX * area(d.box)))).sort((a, b) => b.score - a.score))
+    if (!distinct.some((k) => iou(k.box, d.box) > DUP_IOU || overlap(k.box, d.box) >= DUP_CONTAIN * Math.min(area(k.box), area(d.box)))) distinct.push(d);
+  const groups = sets(distinct.length);
+  for (const [i, a] of distinct.entries()) for (const [j, b] of distinct.entries()) {
+    const wa = a.box.x2 - a.box.x1, wb = b.box.x2 - b.box.x1;
+    if (j > i && Math.abs(a.box.x1 - b.box.x1) + Math.abs(a.box.x2 - b.box.x2) <= CLIP_PAIR * Math.max(wa, wb) && Math.max(a.box.y1, b.box.y1) - Math.min(a.box.y2, b.box.y2) <= Math.min(wa, wb)) groups.join(i, j);
+  }
+  const out = new Map<number, { box: Box; votes: number; score: number }>();
+  for (const [i, d] of distinct.entries()) {
+    const g = out.get(groups.root(i));
+    out.set(groups.root(i), { box: g ? union(g.box, d.box) : d.box, votes: (g?.votes ?? 0) + 1, score: Math.max(g?.score ?? 0, d.score) });
+  }
+  return [...out.values()].filter((g) => g.votes >= WEAK_VOTES && g.box.x2 - g.box.x1 >= WEAK_WIDE * W && tall(g.box)).map((g): Det => ({ box: growColumn(img.data, W, img.height, g.box), cls: 2, score: g.score }));
+}
 async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<Det[]> {
   const W = img.width, H = y1 - y0, step = Math.round(W * 0.75), th = Math.min(W, H), tops: number[] = []; // not tuned: geometry, tiles start 0.75 of their size apart
   for (let top = 0; ; top += step) {
@@ -262,7 +306,8 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
     if (d.cls !== 0 && kept.some((k) => k.cls !== 0 && iou(k.box, d.box) > TWIN_IOU)) continue; // same line as both text_bubble and text_free
     kept.push(d);
   }
-  return kept;
+  const columns = weakColumns(img, raw, kept);
+  return [...kept.filter((k) => k.cls === 0 || !columns.some((c) => overlap(k.box, c.box) >= DUP_CONTAIN * area(k.box) && k.box.x2 - k.box.x1 <= WEAK_RUBY * (c.box.x2 - c.box.x1))), ...columns];
 }
 
 /**
@@ -420,11 +465,14 @@ async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] =
 - Cut-off or interrupted speech (broken mid-word or mid-phrase, an abrupt stop, often ッ or a dash in the src, or the next speaker cutting in) ends with an em dash ("Wai—", "I'm gonna—"). A src ending in a small ッ/っ, even after …, with or without a following ! or ?, is a cut-off: "But—", "But—!", never "…" or "…!". "…" only for trailing off, hesitation or silence: never at line breaks or on every line end. One "…" is the only ellipsis mark: a src "……" or "‥" is one pause, so write "then…", never "then……" or "then...". A line starts with "…" only when its src starts with …, ‥ or ・・: never add a leading "…".
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
   Text "where":"bubble" is always dialogue (speech/thought/shout/whisper) and always gets English, even a lone sound like 아! or 쿵. If its src is garbled or damaged, give your best reading from the story; if it cannot be recovered, a short interjection matching its length and punctuation (NGH!, AHN♥, HAAH…, Hm?).
-  sfx: a sound effect drawn in the art outside bubbles, never translated or romanized (not "Rutsu", "Genko"). credit: scanlation group credits, recruiting, donation or site ads, series promos. watermark: a site name or URL stamped on the page.
-  noise: OCR garbage with no text of the page's language: stray marks, digits, a stray 1-2 letter fragment (oL, u, %). A bubble whose src has any words, kana, hanzi or hangul is never noise, however garbled.
+  sfx: a sound effect drawn in the art outside bubbles, never translated or romanized (not "Rutsu", "Genko"). credit: the credits of the scanlation group or site that posted the pages (translators, editors, recruiting, donation or site ads). watermark: a site name or URL stamped on the page.
+  sign: text printed on the page that is not dialogue or narration, including what the publisher printed: a series title, "new series", release dates, author and artist credits, ads for other books. It gets English; a book or series title is lettered as a title, without 『』 or quote marks.
+  noise: OCR garbage with no text of the page's language: stray marks, digits, a stray 1-2 letter fragment (oL, u, %). A bubble whose src has any words, kana, hanzi or hangul is never noise, however garbled. Free text of two or more kana, hanzi or hangul in a row is noise only when nothing the story could say reads that way (a credit, name tag, watermark or date stamp has its own kind or is noise); a free line that looks like a damaged thought or caption gets your best reading from the neighbouring lines, as a thought or narration, not noise.
   sfx, credit, watermark and noise get "en": "".
 - Items marked "continues": true sit directly below the previous item, as the next line(s) of the same text block. Only when such an item continues the previous item's sentence, put the whole translation on the first id and give the continuing items "en": "" and "same_as": <that first id>. Every other item (each bubble, each separate box) keeps its own English and "same_as": null, even when a sentence runs from one box into the next: split it between them, each box translating only its own text, never repeating another's.
-- Items sharing a "run" id are consecutive caption boxes of one sentence: each box still translates only its own words, so a part may be a fragment that continues in the next box.
+- Items sharing a "run" id are consecutive caption boxes in reading order: one sentence or several. Translate box by box: each item's English renders its own src and nothing of its neighbours' src. Never move a phrase, clause, subject or verb into the previous or next box to make the English read better, and never leave one of a box's own words to a neighbour. A box may be an incomplete fragment ("Not to friends…", "And thus the world…") or a whole sentence. Before answering, check each box's English against its own src.
+- Answer exactly one item per input item, with the same id: a src of several sentences stays one item holding all its English; never split an item in two or join two.
+- A src word followed by (kana) carries that word's furigana reading: use it to read names and unusual words, never copy the brackets or kana into the English.
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
   const run = runsOf(parts);
@@ -628,13 +676,14 @@ const SHORT_READING = 2;
  * `garbled`: the region boxes read as scribble.
  */
 async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
-  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), auto = new Map<string, OcrResult>();
+  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>();
   const read1 = async (d: Det, lang: Lang | "auto") => {
     const [crop1, ox, oy] = crop(img, d.box);
     const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     if (r.faint) faint.add(key(d.box)); else faint.delete(key(d.box));
+    if (r.doubt !== undefined) doubt.set(key(d.box), r.doubt); else doubt.delete(key(d.box));
     if (lang === "auto") auto.set(key(d.box), r);
     return r.text;
   };
@@ -642,7 +691,9 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     const strips = lang !== "auto" && cjk(lang) ? lineStrips(img, d) : [];
     if (!strips.length) return read1(d, lang);
     ruby.set(key(d.box), []);
-    const text = (await Promise.all(strips.map((s) => read1(s, lang)))).filter((t) => t.trim()).join("\n");
+    const lines = (await Promise.all(strips.map(async (s) => [await read1(s, lang), doubt.get(key(s.box))] as const))).filter(([t]) => t.trim());
+    const text = lines.map(([t]) => t).join("\n"), weakest = lines.flatMap(([, v]) => (v === undefined ? [] : [v]));
+    if (weakest.length) doubt.set(key(d.box), Math.min(...weakest)); else doubt.delete(key(d.box)); // `unsure` judges the joined reading, once (see `readPage`'s end)
     if (strips.every((s) => garbled.has(key(s.box)))) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     return text;
   };
@@ -654,7 +705,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   // a reading without a confidence (a test double) counts its letters
   let lang = languageVote(probes.map(([l, ...text], i) => { const r = auto.get(key(big[i]!.box)), n = letters(text.join("")); return { lang: l!, mass: r?.mass ?? n, letters: r?.letters ?? n }; }), env.lang);
   // `own`: a region whose probe read another language than the page's, with the state of that reading (the page-language read below overwrites it)
-  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)) });
+  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)) });
   const own = new Map<Det, ReturnType<typeof snap>>();
   for (const [i, [l, ...text]] of probes.entries()) {
     if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
@@ -683,14 +734,19 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     if (a && (!read[k]![i]!.trim() || letters(a.text) > letters(read[k]![i]!))) {
       read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby);
       if (a.garbled) garbled.add(key(d.box)); else garbled.delete(key(d.box));
+      if (a.doubt !== undefined) doubt.set(key(d.box), a.doubt); else doubt.delete(key(d.box));
     }
   })));
   // No language voted and the Korean guess found no language either (fewer than VOTE_LETTERS Hangul): a reading it was unsure of (`faint`) is a stray glyph at any crop size; FAINT_SCRIBBLE spares small crops only where the page's language is known
   if (!lang) for (const rs of regions) for (const d of rs) if (faint.has(key(d.box))) garbled.add(key(d.box));
-  return { lang, final, read, ruby, garbled };
+  // `unsure` (ocr.ts) is judged on the text that stands: its letters, and the weakest letter any part of it was read with
+  const doubtful = new Set<string>();
+  for (const [k, rs] of regions.entries()) for (const [i, d] of rs.entries()) if (unsure(letters(read[k]![i]!), doubt.get(key(d.box)))) doubtful.add(key(d.box));
+  return { lang, final, read, ruby, garbled, unsure: doubtful };
 }
 
-type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; ignore: Box[]; texts: Box[] };
+/** `frames`: the page's panels, found on first use and shared by every chunk (a long strip has many chunks, `panelFrames` reads the whole image). */
+type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[] };
 
 const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
@@ -758,45 +814,58 @@ export const sharePaper = (img: Img, a: Box, b: Box, wall: number) => {
 };
 
 /**
- * Which detector bubbles are one balloon, and which of those hold one sentence. One balloon the detector boxed twice or more (a spike
- * holding lettering of another size, the columns of a cloud) gives overlapping bubbles. They are one balloon when the paper round the
- * lettering of two of them is one connected area, and no straight dark line (the side of a frame: much longer than a glyph stroke) runs
- * down the gap between the lettering: two rectangular caption boxes side by side share paper where their frames overlap, but each keeps
- * its own side. `utterance`: bubbles joined into one part; `whole`: into one balloon.
+ * Which detector bubbles are one balloon, and which of its text boxes are one part. One balloon the detector boxed twice or more (a spike holding lettering of another size, the lobes
+ * of a peanut, the columns of a cloud) gives overlapping bubbles. They are one balloon (`whole`) when the paper round the lettering of two of them is one connected area, and no
+ * straight dark line (the side of a frame: much longer than a glyph stroke) runs down the gap between the lettering: two rectangular caption boxes side by side share paper where their
+ * frames overlap, but each keeps its own side.
+ * `utterance`: text boxes joined into one part, so one request item and one lettered block. Two boxes join when one covers the other (`sameBox`: the same lines found twice), or when
+ * they are one sentence cut in two: each is a single column of lettering, they stand side by side (`aligned`), the column read first does not end an utterance (`COLUMN_END`), no frame
+ * side runs between them and the paper round them is one area at `SENTENCE_WALL`. A box of two columns or more is an utterance of its own: of the 24 pairs of text boxes of one balloon
+ * that HEAD joined as "aligned" on the 225 pages probed (all of ja-fix, the regression suite's book pages and chapter 1 of Chainsaw Man; no strips), 21 are two utterances, one in each
+ * lobe of a peanut or in each of two bubbles of a balloon (Chainsaw Man p4, p5, p7, p18-p20, p28, p29; ja-fix p16, p21 twice, p27, p32, p34, p47, p52, p79; ja-b1 p37; zh-b1
+ * p125; zh-soshiki-2 p6), and every one has a box of two columns or more; one is a pair of single columns of one shout (ja-fix p12 'ちょ!!' beside '待ッ'), and 2 more are a sentence
+ * carried from one column cluster to the next (ja-fix p13, p14, p48) that either part count translates. The paper test cannot tell the kinds apart: the waist between the texts of a
+ * peanut is 0.15 to 0.98 of the narrower text's height, a shout's 0.66. HEAD also joined every box of one detector bubble, whatever its columns: a bubble of three lobes
+ * (Chainsaw Man p1) lettered two of its three texts as one.
  */
 function balloonSets(img: Img, bubbles: Det[], regions: Det[], read: string[]) {
   const owner = regions.map((d) => { const h = bubbleOf(d.box, bubbles); return h ? bubbles.indexOf(h) : -1; });
   const texted = regions.flatMap((_, i) => (read[i]!.trim() && owner[i]! >= 0 ? [i] : []));
-  // …and only one sentence cut in two: when the part read first (the right column) already ends an utterance (。？♥~ or a
-  // closing bracket), the next column is a new utterance in the same balloon and keeps its own part.
+  // …when the part read first (the right column) already ends an utterance (。？♥~ or a closing bracket), the next column is a new utterance in the same balloon and keeps its own part.
   const ended = (i: number, j: number) => {
     const first = regions[i]!.box.x1 + regions[i]!.box.x2 > regions[j]!.box.x1 + regions[j]!.box.x2 ? i : j;
     return COLUMN_END.test(read[first]!.trim());
   };
-  const utterance = sets(bubbles.length), whole = sets(bubbles.length);
+  const column = (i: number) => !read[i]!.trim().includes("\n");
+  const utterance = sets(regions.length), whole = sets(bubbles.length), block = sets(bubbles.length);
   for (const i of texted) for (const j of texted) {
     const a = owner[i]!, b = owner[j]!, p = regions[i]!.box, q = regions[j]!.box;
     if (i >= j || overlap(bubbles[a]!.box, bubbles[b]!.box) <= 0) continue;
-    const together = whole.root(a) === whole.root(b), sentence = utterance.root(a) !== utterance.root(b) && !ended(i, j) && aligned(p, q) && !framed(img, p, q) && sharePaper(img, p, q, SENTENCE_WALL);
+    const together = whole.root(a) === whole.root(b), cut = !ended(i, j) && aligned(p, q) && !framed(img, p, q) && sharePaper(img, p, q, SENTENCE_WALL);
+    const sentence = sameBox(p, q) || (utterance.root(i) !== utterance.root(j) && column(i) && column(j) && cut);
+    if (cut) block.join(a, b);
     // …and two rectangular caption boxes that share a frame side are two balloons, however the paper connects
-    if (sentence) { utterance.join(a, b); whole.join(a, b); } else if (!together && !(framed(img, p, q) && boxy(img.data, img.width, bubbles[a]!.box) && boxy(img.data, img.width, bubbles[b]!.box)) && sharePaper(img, p, q, BALLOON_WALL)) whole.join(a, b);
+    if (sentence || cut) { if (sentence) utterance.join(i, j); whole.join(a, b); } else if (!together && !(framed(img, p, q) && boxy(img.data, img.width, bubbles[a]!.box) && boxy(img.data, img.width, bubbles[b]!.box)) && sharePaper(img, p, q, BALLOON_WALL)) whole.join(a, b);
   }
-  return { utterance, whole };
+  return { utterance, whole, block };
 }
 
-// Vertical lettering is manga: bands of boxes with overlapping heights (a row of panels or bubbles) read top to
-// bottom, each band right to left. Sorting every tall box by x alone put the bubbles of a page's lower rows ahead
-// of its upper ones. Everything else reads top to bottom, left to right.
-/** A box is a vertical column when it is at least this many times as high as wide (`readingOrder`; `growFree` leaves such a free box alone: it already spans its column). Of 551 probed boxes on 65 pages 361
+// Vertical lettering is manga: the panels (`panelFrames`) read one after another, rows top to bottom, a row right to left; inside a panel, bands of
+// boxes with overlapping heights (a row of bubbles) read top to bottom, each band right to left. Bands over the whole page put a bubble of the left
+// panel of a row ahead of the lower bubbles of the right panel; sorting every tall box by x alone put the bubbles of a page's lower rows ahead of its
+// upper ones. A page with no panels found reads in bands over the page. Everything else reads top to bottom, left to right.
+/** A box is a vertical column when it is at least this many times as high as wide, and a row when it is at least this many times as wide as high (`readingOrder`; `growFree` leaves a tall free box alone: it already spans its column). Of 551 probed boxes on 65 pages 361
  * pass and 190 fail with no gap between them: nearest pass 1.600 (0.0% above: ja-fix p23; zh-soshiki-2 p31 1.605), nearest fail 1.594 (0.3% below: ja-fix p59; ja-b2 p11 1.599): THIN on both sides and in
  * ja-fix, a continuum no value separates. It stays until ja-fix evidence and a validation check move it. Mutation: -10% and +10% change the order or the sent text on 18 of 177 and 28 of 190 sweep pages and on at least 1 of 22 and 1 of 24 suite pages; +10% changes
  * the truth gate on 2 of 40 pages, removing it on 4. Behaviour tests: rules-group.test.ts "a page of which exactly half the boxes are tall…" (fails at 4 and 0.3) and pipeline.test.ts "a free vertical CJK column keeps its
  * own box…". Inherited (c2e2dd8). */
 const TALL_BOX = 1.6;
-/** A page of Japanese or Chinese is read in vertical bands only when more than this share of its boxes are tall; at exactly half (a tie) the detector's order by top edge stands. Of 74 probed chunks 47 pass (nearest
- * 0.538 or 7 of 13: 7.7% above, zh-soshiki-2 p23 and p33) and 27 fail (nearest exactly 0.5: 4 chunks tie, ja-b1 p3 and p45, zh-soshiki-2 p5 and p19; the 512-page sweep logged 71): THIN on both sides, as a tie is
- * common. ja-fix (19 chunks): 14 pass (nearest 25% above: p37), 5 fail (14% below: p39). Mutation: -10% and +10% change the sent text on 11 and 3 of 54 sweep pages. Behaviour test: rules-group.test.ts "a page of which exactly
- * half the boxes are tall…" (fails at 0.4 and 0.7). Inherited (cf26ace). */
+/** A page of Japanese or Chinese is read in vertical bands only when more than this share of its directional boxes are tall (a directional box is tall, or wide: at least `TALL_BOX` times as wide as high; a squarish one, such as a title line of single
+ * characters or a two-column caption, is neither and does not vote: the six single-character boxes of a title line outvoted the five columns below it, so a page of vertical captions was read by top edge and a row of columns came out left to right). At exactly half
+ * (a tie) the detector's order by top edge stands. Of 53 probed chunks with a directional box (suite and jump pages, 8 more have none) 47 pass (nearest 0.75 or 3 of 4: 50% above, ja-b2 p19) and 6 fail (2 ties at exactly 0.5: ja-b2 p29,
+ * jump ja-spyxfamily-1 p6, no margin by construction; the nearest other 0.4 or 2 of 5: 20% below, jump ja-chainsaw-man-1 p1). Counting every box (the previous test) passed 33 of the 58 chunks with a box and failed 25. Tuning (ja-fix, 24 chunks, all vertical manga): 24 pass
+ * (nearest 0.857 or 6 of 7: 71% above, p6), none fail; the previous test failed 5 (p3, p22, p39, p47, p81: 0.33 to 0.43). Validation (29 chunks): 23 pass, 6 fail. Mutation: -10% (0.45) turns the 2 ties to bands, +10% (0.55) changes none. Behaviour tests: rules-group.test.ts
+ * "a page of which exactly half the boxes are tall…" (fails at 0.4 and 0.7) and "boxes that are neither tall nor wide…" (fails with the count over every box). Inherited (cf26ace); the denominator (every box before) changed on the ja-fix evidence above. */
 const VERTICAL_PAGE = 0.5;
 /** In a vertical page a box joins the band above it when it overlaps the band's lowest edge by more than this share of its own height; otherwise it starts the next band. Of 360 probed boxes on 44 pages 234 join
  * (nearest 0.2521, 0.8% above: ja-fix p42; ja-b1 p7 0.2528) and 126 start a band (nearest 0.2492, 0.3% below: ja-fix p10; zh-b1 p47): a continuum, THIN on both sides and in ja-fix. Mutation: -10% changes the
@@ -804,17 +873,55 @@ const VERTICAL_PAGE = 0.5;
  * a quarter of its own height" (fails at 0.1 and 0.4). Inherited (cf26ace). */
 const BAND_OVERLAP = 0.25;
 const tall = (b: Box) => b.y2 - b.y1 >= TALL_BOX * (b.x2 - b.x1);
-const readingOrder = (regions: Det[], final: Lang) => {
-  const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
-  if (cjk(final) && order.filter(([d]) => tall(d.box)).length > VERTICAL_PAGE * order.length) {
-    const bands: (typeof order)[] = [];
-    for (const r of order) {
-      const band = bands.at(-1);
-      if (band && r[0].box.y1 < Math.max(...band.map(([d]) => d.box.y2)) - BAND_OVERLAP * (r[0].box.y2 - r[0].box.y1)) band.push(r); else bands.push([r]);
-    }
-    return bands.flatMap((band) => band.sort((a, b) => b[0].box.x1 - a[0].box.x1));
+const wide = (b: Box) => b.x2 - b.x1 >= TALL_BOX * (b.y2 - b.y1);
+/** A box that overlaps this many rows (boxes stacked one above another that would not join a band together: each starts below the one above it, up to `BAND_OVERLAP` of its own height) spans rows: a margin strip (an ad or
+ * credit column down the page edge), not a bubble. It stands alone in the order at its top edge and never joins or lengthens a band: it chained the rows of panels it ran along into one band, read right to left across all of them
+ * (a row's lower bubbles came after the next row's). Of 421 probed boxes on 46 vertical pages (the 39 whose order the first fix changed, and 7 more that the cut-off then changed) 15 pass (the nearest, 10 at exactly 3 rows: 9 margin strips on
+ * zh-soshiki-2 p3, p7, p14, p19, p21, p26, p28, p32, p39 and one bubble, ja-b2 p50; 5 more strips at 4 or 6 rows: p3, p23, p24, p25, p37) and 406 fail (nearest 2 rows: 24 boxes, 9 more margin strips and 15 bubbles); an integer count, one row is 33% of the
+ * cut-off, so there is no finer margin. Tuning (ja-fix, 11 pages): none pass and 3 boxes fail at 2 rows (p9, p53 twice), so the cut-off rests on validation pages alone (zh-soshiki-2 carries the strips). Validation order (the 14 pages the sweep lists, plus p24 and p37 it masks; judged): better p3, p19, p21, p24, p25,
+ * p28, p37, p39 and zh-b1 p3; p32 gives back a little of the first fix's gain (still better than the old order); p7 mixed; same p23, p26, zh-b1 p93, tofu p50 (junk boxes only); worse p14 (an empty strip at the page border no longer chains the rows, so the tall right
+ * panel's two bubbles are split by the left column); p17 (no strip, its boxes are 2 rows) unchanged. Mutation: 2 changes the order of 11 more pages (25 in all), 4 keeps 5 of the 15
+ * boxes and changes 5 pages (p3, p23, p24, p25, p37). Truth pages (15 vertical ja/zh): 11 of 279 pairs in the wrong order at 2, 3 and 4, as without the rule. Behaviour test: rules-group.test.ts "a margin strip down the page does not chain the rows of panels into one band". */
+const SPAN_ROWS = 3;
+const spansRows = (box: Box, others: Box[]) => {
+  let rows = 0, end = -Infinity;
+  for (const u of others.filter((u) => Math.min(box.y2, u.y2) - Math.max(box.y1, u.y1) > BAND_OVERLAP * (u.y2 - u.y1)).sort((a, b) => a.y1 - b.y1)) if (u.y1 >= end - BAND_OVERLAP * (u.y2 - u.y1)) { rows++; end = u.y2; }
+  return rows >= SPAN_ROWS;
+};
+type Ordered = readonly [Det, number];
+/** `items` (top edge first) in bands: boxes of overlapping heights are one band, read right to left; bands read top to bottom. */
+const bandOrder = (items: Ordered[]) => {
+  const bands: Ordered[][] = [];
+  let open: Ordered[] | undefined;
+  for (const r of items) {
+    if (spansRows(r[0].box, items.filter((o) => o !== r).map(([d]) => d.box))) { bands.push([r]); continue; }
+    if (open && r[0].box.y1 < Math.max(...open.map(([d]) => d.box.y2)) - BAND_OVERLAP * (r[0].box.y2 - r[0].box.y1)) open.push(r); else bands.push(open = [r]);
   }
-  return order;
+  return bands.flatMap((band) => band.sort((a, b) => b[0].box.x1 - a[0].box.x1));
+};
+/** The panel (`panelFrames`) a box overlaps most, -1 when it overlaps none. */
+const panelOf = (box: Box, frames: Box[]) => {
+  let best = -1, most = 0;
+  frames.forEach((f, k) => {
+    const area = Math.max(0, Math.min(box.x2, f.x2) - Math.max(box.x1, f.x1)) * Math.max(0, Math.min(box.y2, f.y2) - Math.max(box.y1, f.y1));
+    if (area > most) { best = k; most = area; }
+  });
+  return best;
+};
+const readingOrder = (regions: Det[], final: Lang, panels: () => Box[]) => {
+  const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
+  const columns = order.filter(([d]) => tall(d.box)).length, rows = order.filter(([d]) => wide(d.box)).length;
+  if (!cjk(final) || columns <= VERTICAL_PAGE * (columns + rows)) return order;
+  const frames = panels();
+  if (!frames.length) return bandOrder(order);
+  // panels in reading order, each read in bands; a box in no panel (a margin strip, a masthead) stands at its top edge among the panels
+  const inside = frames.map(() => [] as Ordered[]), loose: Ordered[] = [], out: Ordered[] = [];
+  for (const r of order) { const k = panelOf(r[0].box, frames); (k < 0 ? loose : inside[k]!).push(r); }
+  frames.forEach((f, k) => {
+    while (loose.length && loose[0]![0].box.y1 <= f.y1) out.push(loose.shift()!);
+    out.push(...bandOrder(inside[k]!));
+  });
+  return [...out, ...loose];
 };
 
 /** `sameBlock`: two touching free boxes are one block read twice when at least this share of the shorter reading's words occur in the longer. Only the 32 sweep
@@ -896,19 +1003,20 @@ const LAYOUT_INSET = 0.12;
 /** One chunk's parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as). Returns
  * them with the chunk's detected bubble boxes. Ids come from `id`, one counter for the whole page. */
 function chunkParts(pg: Page, k: number, id: () => number) {
-  const { img, final, garbled, ignore } = pg, regions = pg.regions[k]!, read = pg.read[k]!, bubbles = pg.dets[k]!.filter((d) => d.cls === 0);
-  const { utterance, whole } = balloonSets(img, bubbles, regions, read);
+  const { img, final, garbled, unsure, ignore } = pg, regions = pg.regions[k]!, read = pg.read[k]!, bubbles = pg.dets[k]!.filter((d) => d.cls === 0);
+  const { utterance, whole, block } = balloonSets(img, bubbles, regions, read);
   const balloons = new Map<number, Balloon>();
   bubbles.forEach((d, i) => {
     const g = whole.root(i), balloon = balloons.get(g) ?? balloons.set(g, { members: new Map() }).get(g)!;
     balloon.members.set(i, { box: d.box, owned: [...pg.texts, ...regions.map((r) => r.box)].filter((t) => bubbleOf(t, bubbles) === d) });
   });
-  const parts: Part[] = [], byBubble: Record<number, Part> = {};
-  const add = (text: Box, src: string, ruby: Box[]) => {
+  const parts: Part[] = [], byUtterance: Record<number, Part> = {}, byBlock: Record<number, Part> = {}, heads = new Map<Part, Part>();
+  const add = (idx: number, text: Box, src: string, ruby: Box[]) => {
     if (!src.trim() || isCredit(src) || (img.height > STRIP * img.width && inEdgeStrip(text, img.width))) return;
-    const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = own >= 0 ? utterance.root(own) : -1, bad = garbled.has(key(text));
-    if (bi >= 0 && byBubble[bi]) {
-      const p = byBubble[bi];
+    // `unsure` (ocr.ts): outside a bubble it is as good as scribble (nothing says what the text should be); in a bubble the translator is told it is dialogue and reads it from the story
+    const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = utterance.root(idx), bad = garbled.has(key(text)) || (own < 0 && unsure.has(key(text)));
+    if (own >= 0 && byUtterance[bi]) {
+      const p = byUtterance[bi];
       // the same lines found as both text_bubble and text_free must not be translated twice
       const dup = sameBox(p.text, text); // never by text: a bubble may repeat a line
       if (!dup) p.src += "\n" + src;
@@ -920,29 +1028,37 @@ function chunkParts(pg: Page, k: number, id: () => number) {
       p.garbled &&= bad;
       return;
     }
-    const b = own >= 0 ? bubbles[own]!.box : null;
-    // provisional kind; the translator labels the real one
-    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
+    const b = own >= 0 ? bubbles[own]!.box : null, head = own >= 0 ? byBlock[block.root(own)] : undefined;
+    // provisional kind; the translator labels the real one. A box that stands apart from the earlier one of the part the old grouping made (`block`) is offered to the translator as its continuation
+    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }), ...(head && { continues: true }) };
     parts.push(p);
-    if (bi >= 0) byBubble[bi] = p;
+    if (head) heads.set(p, head);
+    if (own >= 0) { byUtterance[bi] = p; byBlock[block.root(own)] ??= p; }
   };
-  for (const [d, i] of readingOrder(regions, final)) add(d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
+  for (const [d, i] of readingOrder(regions, final, pg.frames)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
   mergeBlocks(parts);
   // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
   for (let i = parts.length - 1; i >= 0; i--) if (parts[i]!.garbled) parts.splice(i, 1);
   growFree(img, parts, final, ignore);
   if (!cjk(final)) parts.sort((a, b) => a.text.y1 - b.text.y1);
+  // a box offered as a continuation follows the box it continues (a merge needs an unbroken chain), whatever lies between them in reading order
+  for (const [p, head] of heads) if (!parts.includes(head)) p.continues = false;
+  const placed = parts.filter((p) => !heads.has(p) || !parts.includes(heads.get(p)!)).flatMap((p) => [p, ...parts.filter((q) => heads.get(q) === p)]);
+  parts.splice(0, parts.length, ...placed);
   markCaptions(img, parts, ignore);
   return { parts, bubbles: bubbles.map((d) => d.box) };
 }
 
 /** What the reply says about each part: its items by id, the defects that call for a second request, and the merges it asks for. Merges
- * only run along an unbroken "continues" chain (the translator once joined blocks on opposite sides of an art panel). */
+ * only run along an unbroken "continues" chain (the translator once joined blocks on opposite sides of an art panel). An id the request never
+ * had is a defect, and `shifted`: the model split or joined an item, so every id after it carries its neighbour's line and none can be trusted. */
 function checkReply(parts: Part[], items: TlItem[], run: Record<number, number>) {
-  const byId: Record<number, TlItem> = {}, issues: string[] = [], merges: [Part, Part][] = [];
+  const byId: Record<number, TlItem> = {}, issues: string[] = [], merges: [Part, Part][] = [], ids = new Set(parts.map((p) => p.id));
+  let shifted = false;
   for (const t of items) {
-    if (typeof t?.en !== "string" || byId[t.id]) issues.push(`${byId[t?.id] ? "duplicate" : "unusable"} #${t?.id}`);
+    if (t?.id != null && !ids.has(t.id)) { shifted = true; issues.push(`unknown #${t.id} (the request has ${ids.size} items, ids ${[...ids].join(",")}, and no such id: answer exactly those ids, one item each; translate an item's whole text as one item, never split it in two or join two)`); }
+    else if (typeof t?.en !== "string" || byId[t.id]) issues.push(`${byId[t?.id] ? "duplicate" : "unusable"} #${t?.id}`);
     else byId[t.id] = t;
   }
   for (const [pi, p] of parts.entries()) {
@@ -957,12 +1073,12 @@ function checkReply(parts: Part[], items: TlItem[], run: Record<number, number>)
     const target = to !== p.id ? parts.find((x) => x.id === to) : undefined;
     const ti = target ? parts.indexOf(target) : -1;
     // every box between target and p must be linked too, else the target's box would grow over a box with its own English
-    if (target && ti < pi && parts.slice(ti + 1, pi + 1).every((x) => x.continues && byId[x.id]?.same_as != null)) merges.push([target, p]);
+    if (target && ti < pi && target.balloon === p.balloon && parts.slice(ti + 1, pi + 1).every((x) => x.continues && byId[x.id]?.same_as != null)) merges.push([target, p]);
     // A repeated phrase elsewhere is still a separate visible bubble, not a continuation.
     else if (target && !p.free && !target.free && p.src === target.src && byId[target.id]?.en.trim()) t.en ||= byId[target.id]!.en;
     else issues.push(`same_as #${p.id}->#${to} (only a "continues" item may link to the one above; give every other item its own English)`);
   }
-  return { byId, issues, merges };
+  return { byId, issues, merges, shifted };
 }
 /** The reply's kinds and English onto the parts. Returns the junk parts (romanized sounds and blank kinds), which a run never fills. */
 function applyReply(parts: Part[], byId: Record<number, TlItem>) {
@@ -987,23 +1103,32 @@ function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, m
   }
 }
 /** Translate the parts and settle the reply onto them. A defective reply is retried once; after that every valid item is kept and a
- * defective one stays untranslated (omitted, unusable en) or independent (invalid same_as), never failing the whole window. */
+ * defective one stays untranslated (omitted, unusable en) or independent (invalid same_as). A shifted reply (an id the request never had)
+ * fails the window instead: its ids no longer say which balloon a line belongs to. */
 async function settle(env: Env, parts: Part[], ctx: Context) {
   let redo: string[] = [];
   const run = runsOf(parts);
   for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
     const tl = await translate(env, parts, ctx, redo);
-    const { byId, issues, merges } = checkReply(parts, tl.items, run);
+    const { byId, issues, merges, shifted } = checkReply(parts, tl.items, run);
     if (issues.length) {
       if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; continue; }
+      // a shifted reply's items are not "valid": lettering them would put each balloon's neighbour's line in it, so the window fails explicitly, as an empty reply does
+      if (shifted) throw new Error(`Translation reply does not match the page (${issues.join(", ")})`);
       env.log(`translation reply still defective (${issues.join(", ")}): keeping the valid items`);
     }
     if (!Object.keys(byId).length) throw new Error("Translation returned no usable items");
     const junk = applyReply(parts, byId);
     fillRuns(parts, run, junk, new Set(merges.map(([, p]) => p)));
     mergeGlossary(ctx, tl.glossary_add, (term) => Object.hasOwn(ctx.glossary, term) || attested(term, ctx.previous, parts)); // a term the user fixed or deleted is theirs (glossary.ts)
+    // the merged source reads in request order, whatever the geometry's order: each merge feeds the head of its chain (B and C linked to A, or C to B to A, read A B C)
+    const head = new Map<Part, Part>();
+    for (const [target, p] of merges) { const h = head.get(target) ?? target; head.set(p, h); if (h.members && p.members) h.src += `\n${p.src}`; }
     // reverse order: in a chain C→B→A, C joins B before B joins A, so A's union ends up covering all three
-    for (const [target, p] of merges.reverse()) { target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); p.en = ""; }
+    for (const [target, p] of merges.reverse()) {
+      target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); p.en = "";
+      if (target.members && p.members) for (const m of p.members) target.members.add(m); // boxes of one balloon the translator joined: one part again, over every bubble they sit in
+    }
     break;
   }
 }
@@ -1021,7 +1146,9 @@ export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick
     u.interior = room;
     // a peanut's lobes come from the cleaner's uncut interior: they give up what `apart` gave the neighbours, too
     const others = rooms.flatMap((r, j) => (r && j !== k ? [r] : [])), lobes = cleaned[k]!.interior?.lobes?.map((l) => without(l, others));
-    const parts = bubble ? balloonParts({ ...room, lobes }, said, rtl) : undefined;
+    // the lobes lie side by side: with a text for each, each goes to the lobe it sits in, whatever order the page read them in (a page not read in vertical bands reads by top edge)
+    const byLobe = lobes?.length === said.length ? said.map((_, n) => n).sort((a, b) => (seeds[a]![0] - seeds[b]![0]) * (rtl ? -1 : 1)) : said.map((_, n) => n);
+    const parts = bubble ? balloonParts({ ...room, lobes }, byLobe.map((n) => said[n]!), rtl) : undefined;
     if (parts) { u.parts = parts; if (parts.length !== said.length) u.spread = true; }
     else if (bubble && said.length > 1 && floods?.every(Boolean)) {
       // each utterance in the room of its own flood, cut against its sibling's (between the lettering) and against the neighbouring units' rooms
@@ -1129,8 +1256,9 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const dets = await detectChunks(env, img, chunks);
   const { isWatermark, ignore, texts } = watermarks(dets.flat(), img.width, img.height);
   const regions = dets.map((ds) => regionsOf(ds, isWatermark));
-  const { lang, final, read, ruby, garbled } = await readPage(env, img, dets, regions);
-  const pg: Page = { img, dets, regions, read, final, ruby, garbled, ignore, texts };
+  const { lang, final, read, ruby, garbled, unsure } = await readPage(env, img, dets, regions);
+  let framed: Box[] | undefined;
+  const pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, ignore, texts, frames: () => (framed ??= panelFrames(img.data, img.width, img.height)) };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flatMap((b) => b.parts), bubbles = built.flatMap((b) => b.bubbles);

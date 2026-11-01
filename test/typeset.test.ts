@@ -388,14 +388,37 @@ test("a widened narrow region gives the same text a bigger size, with the same a
   expect(size(w)).toBeGreaterThan(size(r) * 1.2);
 });
 
-test("a narrow bubble overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour", () => {
+test("a narrow bubble overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour, the same on both sides", () => {
   const reach = OUTLINE * 1280; // 2.6 px on a page 1280 wide: lettering touches the outline, it does not cross it (the outline is about 3 px)
   expect(overflowBy(20, 6, reach, Infinity, Infinity)).toBeCloseTo(4, 6); // 0.125 * (20 + 12) = 4: a quarter of the width in all
   expect(overflowBy(60, 6, reach, Infinity, Infinity)).toBeCloseTo(6 + reach, 6); // the outline's outer edge
   expect(overflowBy(200, 6, reach, Infinity, Infinity)).toBeCloseTo(6 + reach, 6);
   expect(overflowBy(60, 6, reach, 2, Infinity)).toBe(2);
-  expect(overflowBy(60, 6, reach, Infinity, 0)).toBe(0);
+  expect(overflowBy(60, 6, reach, Infinity, 0)).toBe(0); // a neighbour on one side holds both: the free side keeps its margin to its outline
   expect(overflowBy(60, 6, reach, -3, Infinity)).toBe(0); // a neighbour already inside the interior's edge
+});
+
+test("lettering that stood past the interior lets the English run as far past it, a neighbour still bounds it", () => {
+  const reach = OUTLINE * 1280;
+  expect(overflowBy(150, 6, reach, Infinity, Infinity, 44)).toBe(44); // no outline held the lettering: the outline's outer edge no longer bounds it
+  expect(overflowBy(150, 6, reach, Infinity, Infinity, 1)).toBeCloseTo(6 + reach, 6); // a small overhang keeps the outline's bound: continuous, no cliff
+  expect(overflowBy(150, 6, reach, Infinity, Infinity, -20)).toBeCloseTo(6 + reach, 6); // lettering narrower than the interior proves nothing
+  expect(overflowBy(150, 6, reach, 10, Infinity, 44)).toBe(10);
+});
+
+test("a balloon the page edge cuts is never lettered past the edge, keeps its air from it, and takes the room on its free side", () => {
+  const W = 100, spans: [number, number][] = [[0, 0], ...Array.from({ length: 30 }, (): [number, number] => [20, W]), [0, 0]]; // the interior runs on to the edge: no outline there
+  const r = spanRegion(0, 10, spans, 65, 150, 4), reach = OUTLINE * 1280, text = "Catch your breath, quickly.";
+  const edges = (q: typeof r) => { const c = centred(q, (z) => largest((s) => layoutAt(text, m, z, s), 6, 80))!, h = c.region.half(c.region.cy - c.fit.h / 2, c.region.cy + c.fit.h / 2); return { size: c.fit.size, left: c.region.cx - h, right: c.region.cx + h }; }; // the room's two limits at the block's rows
+  const extra = overflowBy(2 * r.half(10, 39), r.air!, reach, Infinity, Infinity);
+  const sym = edges(widen(r, 0)), wide = edges(widen(r, extra, W)), unclamped = edges(widen(r, extra));
+  expect(unclamped.right).toBeGreaterThan(W - r.air! + 1); // the page's edge is what stops it: the interior alone would let it run on
+  expect(wide.right).toBeLessThanOrEqual(W - r.air! + 1e-6);
+  expect(wide.left).toBeLessThan(sym.left - 1); // the free side's room is taken: the room is not left with a margin on the left
+  expect(wide.size).toBeGreaterThan(sym.size);
+  const axis = widen(r, 3, W).axis!(70); // its right side has 0 room at the centroid: 3 on the left, the centre moves 1.5 toward it
+  expect(axis.cx).toBe(70);
+  expect(axis.half(10, 39)).toBeCloseTo(Math.min(r.axis!(71.5).half(10, 39) + 1.5, W - 70 - r.air!), 6);
 });
 
 // rows of a balloon: `width(row)` wide around x = 100, one row per 4 px

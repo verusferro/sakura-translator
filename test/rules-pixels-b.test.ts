@@ -2,7 +2,7 @@
 // flatCaption, growBlock). Each straddles its cut-off: the value one step inside passes, the value one step outside does not, so a
 // constant moved by 10% (or by one) or a rule switched off fails the test. The doc of every constant names its test.
 import { expect, test } from "bun:test";
-import { flatCaption, growBlock, maskRing, rubyInk, smoothSurface, type Box, type Mask } from "../src/pixels";
+import { drawings, flatCaption, growBlock, maskRing, rubyInk, smoothSurface, type Box, type Mask } from "../src/pixels";
 
 type Px = Uint8ClampedArray;
 type C = number | [number, number, number];
@@ -121,6 +121,29 @@ test("a held-out tile counts from 8 pixels and the plane needs four tiles", () =
   expect(bad(8)).toBeNull(); // 8: judged, and rejected
 });
 
+test("a plane is refused when the 3 px beside the mask are another colour (median 20 ΔE76 off the plane), kept when a minority is", () => {
+  // the 3 px round the glyph (page 30..49) are `g`; `side`: only the 3 columns left of it, the rest paper
+  const beside = (g: number, side = false) => {
+    const px = page(80, 80, 240);
+    for (let y = 27; y < 53; y++) for (let x = 27; x < (side ? 30 : 53); x++) if (side || x < 30 || x >= 50 || y < 30 || y >= 50) set(px, 80, x, y, g);
+    return smoothSurface(px, 80, glyph(), []);
+  };
+  expect(beside(185)).not.toBeNull(); // ΔE76 19.65 off the 240 paper
+  expect(beside(183)).toBeNull(); // 20.38
+  expect(beside(189)).not.toBeNull(); // 18.19: a cut-off of 18 would refuse it
+  expect(beside(179)).toBeNull(); // 21.85: a cut-off of 22 would keep it
+  expect(beside(0, true)).not.toBeNull(); // a bubble outline along one side (a quarter of the ring), black: the median is still paper
+});
+
+test("white lettering on a dark hatched strip as wide as the mask gets no white plane from the paper beyond the strip", () => {
+  const w = 100, h = 140, px = page(w, h, 255);
+  for (let y = 0; y < h; y++) for (let x = 30; x < 70; x++) set(px, w, x, y, (x + y) % 8 < 2 ? 110 : 25); // near-black strip with light diagonal lines (wall and sample)
+  const m = new Uint8Array(64 * 100);
+  for (const y0 of [10, 42, 74]) for (let y = y0; y < y0 + 20; y++) for (let x = 10; x < 54; x++) m[y * 64 + x] = 1; // three bars across it (page x 28..72), the lettering and its outline
+  // the only samples the fit may take are the margin beyond the strip: a white plane over the strip
+  expect(smoothSurface(px, w, { x: 18, y: 30, w: 64, h: 100, m }, [])).toBeNull();
+});
+
 // ---------------------------------------------------------------------------------------------------------------------------
 // flatCaption: CAPTION_SEARCH
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -235,4 +258,50 @@ test("a caption's glyph columns exclude a column inked on 180 of 200 rows (90%, 
   rect(px, w, 240, 150, 260, 250, 0); // lettering in the middle
   const g = growBlock(px, w, h, box);
   expect([g.x1, g.x2]).toEqual([120, 260]);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// drawings: DRAWING_SIDE, LETTERING_SHARE, DRAWING_REACH
+// ---------------------------------------------------------------------------------------------------------------------------
+/** A 200 × 120 flat balloon interior: four 8 × 24 px glyphs in the lettering box (typical lettering size 24), plus `art` painted on it. */
+const balloon = (art: (px: Px, w: number) => void, extra: Box[] = []) => {
+  const w = 200, h = 120, px = page(w, h);
+  for (const x of [20, 60, 100, 140]) rect(px, w, x, 5, x + 8, 29, 0);
+  art(px, w);
+  const room: Box = { x1: 0, y1: 0, x2: w, y2: h }, mask: Mask = { x: 0, y: 0, w, h, m: new Uint8Array(w * h).fill(1) };
+  return drawings(px, w, mask, [255, 255, 255], [{ x1: 10, y1: 0, x2: 190, y2: 35 }, ...extra], room);
+};
+
+test("a piece outside the lettering boxes with both sides 1.5 times the lettering's size is a drawing: 36 px of 24 is, 35 is not", () => {
+  expect(balloon((px, w) => rect(px, w, 80, 60, 116, 96, 0))).toEqual([{ x1: 80, y1: 60, x2: 116, y2: 96 }]);
+  expect(balloon((px, w) => rect(px, w, 80, 60, 115, 95, 0))).toEqual([]);
+});
+
+test("a piece is lettering when half of it lies in a lettering box: 20 of 40 columns is, 19 is a drawing", () => {
+  const square = (px: Px, w: number) => rect(px, w, 100, 55, 140, 95, 0);
+  expect(balloon(square, [{ x1: 0, y1: 50, x2: 120, y2: 100 }])).toEqual([]); // 50%
+  expect(balloon(square, [{ x1: 0, y1: 50, x2: 119, y2: 100 }])).toEqual([{ x1: 100, y1: 55, x2: 140, y2: 95 }]); // 47.5%
+});
+
+test("a small mark goes with the drawing within half a lettering size (12 px of 24): 12 px away joins, 13 does not", () => {
+  const near = (gap: number) => (px: Px, w: number) => { rect(px, w, 100, 55, 140, 95, 0); rect(px, w, 139 + gap, 70, 144 + gap, 75, 0); };
+  expect(balloon(near(12))).toEqual([{ x1: 100, y1: 55, x2: 156, y2: 95 }]);
+  expect(balloon(near(13))).toEqual([{ x1: 100, y1: 55, x2: 140, y2: 95 }]);
+  expect(balloon((px, w) => rect(px, w, 150, 70, 155, 75, 0))).toEqual([]); // a mark alone is no drawing
+});
+
+test("marks chain onto a drawing (each within half a size of the one before), by the nearest pixels in both axes, and a far drawing stays its own", () => {
+  expect(balloon((px, w) => { rect(px, w, 100, 55, 140, 95, 0); rect(px, w, 150, 70, 155, 75, 0); rect(px, w, 165, 70, 170, 75, 0); })).toEqual([{ x1: 100, y1: 55, x2: 170, y2: 95 }]);
+  const corner = (dx: number) => (px: Px, w: number) => { rect(px, w, 100, 55, 140, 95, 0); rect(px, w, 139 + dx, 106, 144 + dx, 111, 0); }; // 12 px below the drawing's last row
+  expect(balloon(corner(12))).toEqual([{ x1: 100, y1: 55, x2: 156, y2: 111 }]);
+  expect(balloon(corner(13))).toEqual([{ x1: 100, y1: 55, x2: 140, y2: 95 }]);
+  expect(balloon((px, w) => { rect(px, w, 100, 55, 140, 95, 0); rect(px, w, 160, 60, 196, 96, 0); })).toEqual([{ x1: 100, y1: 55, x2: 140, y2: 95 }, { x1: 160, y1: 60, x2: 196, y2: 96 }]);
+});
+
+test("ink outside the balloon's own box is not looked at", () => {
+  const w = 200, h = 120, px = page(w, h);
+  for (const x of [20, 60, 100, 140]) rect(px, w, x, 5, x + 8, 29, 0);
+  rect(px, w, 80, 60, 120, 100, 0);
+  const mask: Mask = { x: 0, y: 0, w, h, m: new Uint8Array(w * h).fill(1) };
+  expect(drawings(px, w, mask, [255, 255, 255], [{ x1: 10, y1: 0, x2: 190, y2: 35 }], { x1: 0, y1: 0, x2: w, y2: 50 })).toEqual([]);
 });

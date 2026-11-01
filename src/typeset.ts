@@ -136,9 +136,25 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
   };
 }
 
-/** The same room, `extra` wider on each side wherever it has any (centred; axis and midline kept). `air` is the margin the room already keeps off the outline. */
-export const widen = (r: Region, extra: number): Region =>
-  ({ ...r, half: (a, b) => { const h = r.half(a, b); return h > 0 ? h + extra : 0; }, ...(r.axis && { axis: (x: number) => widen(r.axis!(x), extra) }) });
+/**
+ * The same room, `extra` wider on each side wherever it has any (axis and midline kept), except where the page's edge (`W` wide) is: a balloon the edge cuts has no outline there, so the block keeps the air `r` has off an
+ * outline from that edge and grows by what room is left between it and the edge, and the other side keeps its own `extra`: the lines' centre moves by half the difference toward the free side (`cx`, `mid` and `axis` follow).
+ * A side held by a neighbour's box is the caller's: it limits both sides alike (`overflowBy`). `air` is the margin the room already keeps off the outline.
+ */
+export const widen = (r: Region, extra: number, W = Infinity): Region => {
+  const h0 = r.half(r.cy - 1, r.cy + 1), air = r.air ?? 0;
+  return grow(r, Math.max(0, Math.min(extra, r.cx - h0 - air)), Math.max(0, Math.min(extra, W - air - r.cx - h0)), W);
+};
+/** `widen` with the extras already limited by the page; the clamp of `half` keeps a block whose centre `axis` moved inside the page as well. */
+const grow = (r: Region, left: number, right: number, W: number): Region => {
+  const extra = (left + right) / 2, shift = (right - left) / 2, cx = r.cx + shift, air = r.air ?? 0;
+  return {
+    ...r, cx,
+    half: (a, b) => { const h = r.half(a, b); return h > 0 ? Math.min(h + extra, cx - air, W - cx - air) : 0; },
+    ...(r.mid && { mid: (a: number, b: number) => r.mid!(a, b) + shift }),
+    ...(r.axis && { axis: (x: number) => grow(r.axis!(x - shift), left, right, W) }),
+  };
+};
 
 /**
  * An outline's thickness as a share of the page width: how far lettering may run past a bubble's interior (`overflowBy`) before it
@@ -163,11 +179,14 @@ export const OUTLINE = 0.002;
  * overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour" (fails at ±10%).
  */
 const OVERFLOW_SHARE = 0.125;
-/** How far (px, each side) a narrow bubble's English may run past its interior: up to a quarter of the interior's width
+/** How far (px, each side) a tall unit's English may run past its interior. A narrow bubble: up to a quarter of the interior's width
  * (`width`, plus the `air` kept off the outline on both sides) in all, as far as the outline's outer edge (the air plus `reach`: the
- * outline's thickness, `OUTLINE` of the page's width), and never into the room (`left`, `right`) a neighbouring unit leaves. */
-export const overflowBy = (width: number, air: number, reach: number, left: number, right: number): number =>
-  Math.max(0, Math.min(OVERFLOW_SHARE * (width + 2 * air), air + reach, left, right));
+ * outline's thickness, `OUTLINE` of the page's width). Lettering that stood past the interior (`overhang`: how far each side, 0 where it did not) proves no
+ * outline held it, so the English may run as far as that lettering did; continuous in the overhang, so no cut-off decides which units it reaches.
+ * Never into the room (`left`, `right`) a neighbouring unit leaves: the same on both sides, the smaller of the two (the block keeps its margin to an outline
+ * on the free side; only the page's edge, which has no outline, is limited alone: `widen`). */
+export const overflowBy = (width: number, air: number, reach: number, left: number, right: number, overhang = 0): number =>
+  Math.max(0, Math.min(Math.max(Math.min(OVERFLOW_SHARE * (width + 2 * air), air + reach), overhang), left, right));
 
 /**
  * How far a block may sit off the middle of its usable height, as a share of it, when the room is not shared (a tall narrow bubble: still reads as centred) and the default of `centred`. Size, no pass or fail (0.3.2 9b9e505: '±5% of the usable
