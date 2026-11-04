@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { heartGlyph, rubyBands, rubyBeside, rubyGlyphs, rubySure } from "../src/ocr";
+import { heartGlyph, kanaSpan, rubyBands, rubyBeside, rubyGlyphs, rubySure } from "../src/ocr";
 
 test("vertical ruby belongs only to the nearby larger column on its left", () => {
   const base = { x1: 30, x2: 77, y1: 9, y2: 366 };
@@ -65,4 +65,17 @@ test("heart silhouettes accept filled and outlined glyphs, not circles, squares 
   expect(heartGlyph(circle, w, h)).toBe(false);
   const stroke = Uint8Array.from({ length: w * h }, (_, p) => p % w < 3 || Math.floor(p / w) > h - 4 ? 1 : 0);
   expect(heartGlyph(stroke, w, h)).toBe(false);
+});
+
+// Spy p7: 奴を辞任に beside the tall こいつがあれば, furigana between them. The furigana column is cut from the taller column's block, so its box reaches 66 px past its base column's end and `rubyBeside`
+// refused it: じにん was read as a column of its own ("3…") and 辞任 lost its reading. By the rows of its kana it ends within the base.
+test("a furigana column of a taller neighbour's block is judged by its kana's rows, a single stroke is no column", () => {
+  const base = { x1: 74, x2: 94, y1: 26, y2: 148 };
+  const box = { x1: 96, x2: 106, y1: 24, y2: 214 };
+  const ink = (spans: [number, number][]) => Array.from({ length: box.y2 - box.y1 }, (_, i) => (spans.some(([a, b]) => box.y1 + i >= a && box.y1 + i < b) ? 6 : 0));
+  const span = kanaSpan(ink([[31, 41], [44, 52], [80, 90], [93, 103], [106, 116]]), box.y1, 10);
+  expect(span).toEqual([31, 116]);
+  expect(rubyBeside(box, base)).toBe(false);
+  expect(rubyBeside({ ...box, y1: span![0], y2: span![1] }, base)).toBe(true);
+  expect(kanaSpan(ink([[196, 208]]), box.y1, 10)).toBeUndefined(); // one stroke of a balloon's edge
 });

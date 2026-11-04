@@ -163,12 +163,12 @@ test("caption layout bounds require a closed flat rectangle, not OCR bounds, unb
     for (let y = 40; y < 135; y++) for (let x = kind === "page-edge" ? 0 : 30; x < 210; x++) {
       if (kind === "jagged" && x < 30 + Math.abs(y % 40 - 20)) continue;
       const border = kind === "outlined-white" && (x < 33 || x >= 207 || y < 43 || y >= 132);
-      const v = border ? 0 : kind === "gradient" ? 150 + Math.floor(x / 4) : value;
+      const v = border ? 0 : kind === "gradient" ? 150 + Math.floor(x / 2) : value; // 90 levels across: past the paper tolerance, so no one flood holds the rectangle
       for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v;
     }
     for (const x0 of [75, 115, 155]) for (let y = 65; y < 105; y++) for (let x = x0; x < x0 + 5; x++)
       for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = value === 0 ? 255 : 0;
-    const area = flatCaption(data, w, h, text);
+    const area = flatCaption(data, w, h, text)?.area ?? null;
     if (["gray", "black", "outlined-white"].includes(kind)) {
       expect(area).not.toBeNull();
       expect(area!.x1).toBeGreaterThanOrEqual(30);
@@ -182,6 +182,46 @@ test("caption layout bounds require a closed flat rectangle, not OCR bounds, unb
       expect(out.box).not.toEqual(area); // layout discovery must not enlarge the erasure patch
     } else expect(area).toBeNull();
   }
+});
+
+test("a thin frame round a caption keeps its place and bounds the lettering, whatever its colour and the textured paper inside it (a white frame round white letters, a black one round black)", async () => {
+  for (const dark of [true, false]) {
+    // 300 × 190: a 3 px frame with rounded corners (outer x 60-260, y 60-130, radius 8) round textured paper (halftone: ±5 levels), the text box 4 px inside its left side, touching its top and bottom, 14 px from its right side
+    const w = 300, h = 190, data = new Uint8ClampedArray(w * h * 4), face = dark ? 255 : 0, paper = (x: number, y: number) => (dark ? 14 : 240) + ((x * 7 + y * 13) % 11);
+    const inRound = (x: number, y: number, x1: number, y1: number, x2: number, y2: number, r: number) => x >= x1 && x < x2 && y >= y1 && y < y2 && Math.hypot(Math.max(x1 + r - x - 0.5, 0, x + 0.5 - (x2 - r)), Math.max(y1 + r - y - 0.5, 0, y + 0.5 - (y2 - r))) <= r;
+    const frame = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      frame[y * w + x] = +(inRound(x, y, 60, 60, 260, 130, 8) && !inRound(x, y, 63, 63, 257, 127, 5));
+      for (let c = 0; c < 4; c++) data[(y * w + x) * 4 + c] = c === 3 ? 255 : frame[y * w + x] ? face : paper(x, y);
+    }
+    const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
+    for (const x of [90, 130, 170]) rect(x, 80, x + 6, 110, face); // the lettering: 3 bars, about 36% ink of the text box
+    const before = data.slice(), text = { x1: 67, y1: 63, x2: 243, y2: 127 }, trace: Mask[] = [];
+    const result = await clean({ data, width: w, height: h }, [{ text, free: true }], { bubbles: [], ignore: [], log: () => {}, trace, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(128) } });
+    expect(await result.finished).toEqual([true]);
+    const c = result.cleaned[0]!, px = (x: number, y: number) => data[(y * w + x) * 4]!;
+    expect(c.erased).toBe(true);
+    expect(c.area!.x1).toBeGreaterThanOrEqual(63); expect(c.area!.x2).toBeLessThanOrEqual(257); expect(c.area!.y1).toBeGreaterThanOrEqual(63); expect(c.area!.y2).toBeLessThanOrEqual(127); // the English is bounded by the frame
+    expect(Math.abs(c.bg[0] - (dark ? 19 : 245))).toBeLessThan(30); // the surface is the paper inside the frame, not the frame on the ring
+    expect(px(132, 95)).not.toBe(before[(95 * w + 132) * 4]!); // a letter gone
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (frame[y * w + x] || x < 60 || x >= 260 || y < 60 || y >= 130) expect(px(x, y)).toBe(before[(y * w + x) * 4]!); // the frame, its corners too, and all outside it untouched
+  }
+});
+
+test("what a neighbouring unit plans to paint never reaches a caption's frame, whatever its colour: the frame is cut out of that mask when everything is painted", () => {
+  const w = 300, h = 190, data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const frame = x >= 60 && x < 260 && y >= 60 && y < 130 && (x < 63 || x >= 257 || y < 63 || y >= 127);
+    for (let c = 0; c < 4; c++) data[(y * w + x) * 4 + c] = c === 3 ? 255 : frame ? 255 : 14 + ((x * 7 + y * 13) % 11);
+  }
+  for (const x of [90, 130, 170]) for (let y = 80; y < 110; y++) for (let dx = 0; dx < 6; dx++) for (let c = 0; c < 3; c++) data[(y * w + x + dx) * 4 + c] = 255;
+  const before = data.slice(), planner = cleaner({ data, width: w, height: h }, { bubbles: [], ignore: [], net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length) }, log: () => {} });
+  const caption = planner.plan({ text: { x1: 67, y1: 63, x2: 243, y2: 127 }, free: true }), other = planner.plan({ text: { x1: 20, y1: 10, x2: 120, y2: 40 }, free: true });
+  other.fills = [[{ x: 40, y: 40, w: 100, h: 100, m: new Uint8Array(100 * 100).fill(1) }, [128, 128, 128]]]; // a mask that covers the frame's top left corner and the paper beside it
+  planner.paint([other, caption]);
+  const at = (x: number, y: number) => data[(y * w + x) * 4]!;
+  expect(at(70, 100)).toBe(128); // inside the container the mask is painted (a frame may hold several lettering boxes)
+  for (let y = 60; y < 130; y++) for (let x = 60; x < 260; x++) if (x < 63 || x >= 257 || y < 63 || y >= 127) expect(at(x, y)).toBe(before[(y * w + x) * 4]!);
 });
 
 test("black lettering with a white halo over mixed-tone art is traced against its halo, halo included, instead of dropped as one blob with the art", async () => {
@@ -521,8 +561,8 @@ test("a closed bubble whose paper is not one flat colour gives its shape for lay
   expect(at(shaded!, 70, 70)).toBe(1);
   expect(at(shaded!, 21, 70)).toBe(0);
   expect(shaded!.mask.m.reduce((a, v) => a + v, 0)).toBe(flat!.mask.m.reduce((a, v) => a + v, 0));
-  // a rectangular caption (`flatCaption`) never takes the shape fallback
-  expect(flatCaption(make(true), w, h, text)).toBeNull();
+  // a faintly shaded closed rectangle (within the paper tolerance) is a caption container too: laid out in, never painted, so no `shape` and no flatness needed
+  expect(flatCaption(make(true), w, h, text)).not.toBeNull();
 });
 
 test("a row of a bubble's interior is one run across a speck gap, two runs across a real one", () => {

@@ -148,3 +148,24 @@ test("each text of a peanut balloon is lettered in the lobe it sits in, in whate
   expect(lettered(["right", "left"], [[350, 500], [150, 500]])).toEqual([["right", 280], ["left", 100]]); // read right first: as the lobes are taken
   expect(lettered(["left", "right"], [[150, 500], [350, 500]])).toEqual([["right", 280], ["left", 100]]); // read left first
 });
+
+// A text the translator leaves as drawn (a credit) is no neighbouring erase's to take: the erase of a line just below it traced its glyphs, which lie in the 8 px the trace grows past the text box.
+test("an erase never takes the glyphs of a kept neighbour, only its own", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number; src: string }[] };
+    const reply = items.map((i) => (i.src === "HELLO THERE" ? { id: i.id, kind: "sign", en: "Hi", same_as: null } : { id: i.id, kind: "credit", en: "", same_as: null }));
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: reply, glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    // the credit: bars y 93-98, box y 91-99; the line to erase: bars y 105-135, box y 100-138 (its trace box reaches up to y 92)
+    const bars = (y1: number, y2: number) => Array.from({ length: 20 }, (_, i): [number, number, number, number, number] => [100 + i * 10, y1, 104 + i * 10, y2, 0]);
+    const img = page(720, 600, [...bars(93, 98), ...bars(105, 135)]), before = img.data.slice();
+    const e: Env = { settings, lang: "latin", log() {}, patch: async () => "AA==", detect: async () => ({ labels: [2, 2], boxes: [98, 91, 304, 99, 98, 100, 304, 138], scores: [0.9, 0.9] }), ocr: async (c, l) => { const t = c.height < 45 ? "CREDIT HERE" : "HELLO THERE"; return { text: l === "auto" ? `latin\n${t}` : t, ruby: [] }; } };
+    const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
+    expect(units.map((u) => u.en)).toEqual(["Hi"]);
+    const same = (y: number) => img.data[(y * 720 + 101) * 4] === before[(y * 720 + 101) * 4];
+    for (let y = 93; y < 98; y++) expect(same(y)).toBe(true); // the credit's glyphs, the rows the trace box reaches included
+    expect(same(120)).toBe(false); // the line's own are gone
+  } finally { globalThis.fetch = realFetch; }
+});

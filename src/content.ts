@@ -2,7 +2,7 @@
 import "./ext";
 import type { PatchReply, TranslateReply } from "./ext";
 import type { Unit } from "./pipeline";
-import { airFor, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, tightest, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
@@ -203,12 +203,6 @@ function extent(u: Unit, W: number, H: number) {
   return { cx, cy, hw: Math.min(hw, cx, W - cx), hh: Math.min(hh, cy, H - cy) };
 }
 // The docs of the constants below read as the legend at the top of typeset.ts does ("A+B/C+D pages", "user -10% / +10%": after / before better+preferred, 'before' = the value in the code).
-/**
- * Air off a measured bubble's outline (`regionOf`): the share of its smaller side, then clamped to 6..36 px by `airFor` (decides for bubbles 60 to 360 px across). Size, no pass or fail (0.3.0 cf26ace, no page recorded). Mutation (phase-4 code): -10% (0.09) changes
- * 1+14/21+29 pages (69 parts), +10% (0.11) 2+15 (64 parts): mostly validation pages. User -10%: after 0+2, before 0+1 (es-120 p2 and es-121 p1 went the lower value's way, korean-116 p3 the current one's); +10%: before 0+1, both bad 2 (ja-fix p26, p39: bad for reasons
- * outside the number: the list that should be rows, an unclear sfx; korean-116 p3 the current value). No test fails at ±10%. Not moved: the user's summary, no layout number loses on its own.
- */
-const AIR_DEFAULT = 0.1;
 /**
  * The room of a bubble with no measured interior (`regionOf`): the ellipse inscribed in its area at `share` of the half-extents, `air` of the half-width kept off its edge (bigger would leave rectangular captions, which are labelled speech too). 11 pages use it (2 ja-fix, 9
  * validation). Sizes, no pass or fail. Mutation: share -10% (0.855) changes 2+8/2+9 pages (19 parts, size ≤16%), +5% (0.9975) 2+8 (20 parts, ≤29%), off (the whole area) 2+8 (20 parts); air -10% 0+1 (1 part), +10% 0+1 (1 part), off 1+8 (19 parts). User share -10%:
@@ -564,9 +558,9 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       best = letter((scale = Math.max(scale * SHRINK, floor)));
       ok = clear(best);
     }
-    // The balloon is one block where its parts cannot clear each other at the readable minimum, or where the block would be `BLOCK_OVER` times bigger than its smallest part.
+    // The balloon is one block where its parts cannot clear each other at the readable minimum, or where the block would be `BLOCK_OVER` times bigger than its tightest part (`tightest`: a fragment in a sliver of paper is none).
     const one = plan(block, false, rest, false);
-    if (ok && place([one], 0).lay.size < BLOCK_OVER * Math.min(...best.laid.map((q) => q.lay.size))) {
+    if (ok && place([one], 0).lay.size < BLOCK_OVER * tightest(best.laid.map((q) => q.lay.size))) {
       const list = rooms.map((p) => ({ en: p.en, room: p.room }));
       list.forEach((p, k) => planned.set(p, best.its[k]!));
       return { ...block, parts: list, spread: true };
@@ -634,7 +628,7 @@ function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
   if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
   const shadows: string[] = [];
   if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, outlineEm(u)));
-  else if (stroke && !u.style?.glow) shadows.push(ring(`rgb(${u.bg})`, BG_RING));
+  else if (stroke && !u.style?.glow) shadows.push(ring(`rgb(${ringColour(u.bg, u.fg)})`, BG_RING));
   if (u.style?.glow) {
     const g = u.style.glow, radius = g.radius / sourceEm(u);
     // The measured glow is a profile from the lettering's edge (a plateau of `strength`, then a gaussian tail of radius 2σ). A blur of the lettering itself keeps only about a third of the strength at the edge of thin strokes, so the glow is drawn

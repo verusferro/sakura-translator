@@ -15,8 +15,9 @@ export type Furigana = Box & { base?: string };
  * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
  * lettering the translation replaces, so its erase must take them too. `mass` (`"auto"` only, when a language was named): the confidence
  * mass of the winning reading, the sum of its characters' probabilities: how much was read, and how surely (the page language vote weighs probes by it).
- * `letters` (`"auto"`, a Chinese reading only): its letter count, since that reading comes back as the bare id without its text. */
-export type OcrResult = { text: string; ruby: Furigana[]; mass?: number; letters?: number; weak?: true; rows?: true; short?: true; garbled?: true; faint?: true; doubt?: number };
+ * `letters` (`"auto"`, a Chinese reading only): its letter count, since that reading comes back as the bare id without its text. `span`: a crop read in windows (`manga-ocr.ts` `windows`) took
+ * its text from the windows from `span[0]` to `span[1]`, in crop pixels along the crop's long side: the rest of the crop (a logo, a date) was not read, so it is none of the reading's lettering. */
+export type OcrResult = { text: string; ruby: Furigana[]; mass?: number; letters?: number; weak?: true; rows?: true; short?: true; garbled?: true; faint?: true; doubt?: number; span?: [number, number] };
 /** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
  * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
  * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
@@ -28,6 +29,10 @@ export function barGlyph(before: string, after: string): string {
   const digit = /^[0-9０-９]/.exec(after)?.[0];
   return digit ? (digit > "9" ? "１" : "1") : "一";
 }
+/** Whether a bar the recognizer reads as a digit surely (`BAR_DIGIT`) is that digit: not when it follows kana and no digit or kanji (a counter: 1人) follows it in the column, where it is the prolonged-sound mark that ends a drawn-out
+ * call (ん― read ん1: a numeral never ends a column after a kana). `before`: the column's text so far, `after`: the next cell's reading. The sweep holds no such bar (it reads no digit-bar after a kana), so no nearest pass or fail.
+ * Tests: ocr.test.ts "a bar read as a 1 after kana ends the column as ー". */
+export const digitBar = (before: string, after: string) => !/[\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(before.replace(/\([^)]*\)$/, "")) || /^[\p{Script=Han}0-9０-９]/u.test(after);
 /** The recognizer reads カ for the kanji 力 whenever katakana follow it (全力フェラ → 全カフェラ: alone, or between kanji, it says 力 at
  * 0.99-1.0, so its scores and alternates cannot tell; its context decides). Fonts draw kana smaller than kanji: on the fixtures カ's ink
  * is 0.74–0.82 of the column width `cw` wide and 0.83–0.87 tall, 力's 0.91 and 0.96–1.0. So a カ right after a kanji, as large as the
@@ -82,7 +87,7 @@ const WEAK = 0.4;
  * The other readings between 0.315 and 0.385 are probe readings of crops that never reach the translator as that reading.
  * Of the 3995 crops of the sweep, 12 non-Japanese readings turn faint and 5 texts stop reaching the translator, all junk (ja-b1 p4 "공" at 0.27, ja-fix p30 "렇", ja-fix p61 "C N" and "d", zh-b1 p61 "C"). */
 const GARBLED_LETTERS = 4, GARBLED_PEAK = 0.6, GARBLED_SURE = 2, GARBLED_FAINT = 0.35;
-export type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sure?: number; ul?: number; doubts?: [number, number][]; sideways?: true; cut?: true }; // confidence mass, weakest emitted glyph; recognized letters, peak and sure count; ul: final letters; doubts: zero-based letter positions and probabilities under UNSURE_FLOOR; sideways Latin run; cut column end
+export type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sure?: number; ul?: number; doubts?: [number, number][]; sideways?: true; cut?: true; ambiguous?: number }; // confidence mass, weakest emitted glyph; recognized letters, peak and sure count; ul: final letters; doubts: zero-based letter positions and probabilities under UNSURE_FLOOR; sideways Latin run; cut column end; ambiguous: kanji cells a kana-only reading contradicts (see `doubtedKanji`)
 /** A second reading of a crop (the columns retry, the faces-only retry) with its confidence. */
 type Reread = { r: OcrResult; stat: Stat };
 /** One recognized character's confidence `v` into `stat`. */
@@ -93,6 +98,7 @@ export const tally = (stat: Stat, ch: string, v: number) => {
 const absorb = (to: Stat, from: Stat) => {
   to.sum += from.sum; to.n += from.n;
   if (from.cut) to.cut = true;
+  if (from.ambiguous) to.ambiguous = (to.ambiguous ?? 0) + from.ambiguous;
   if (from.min !== undefined) to.min = Math.min(to.min ?? 1, from.min);
   if (from.letters) { to.letters = (to.letters ?? 0) + from.letters; to.peak = Math.max(to.peak ?? 0, from.peak ?? 0); to.sure = (to.sure ?? 0) + (from.sure ?? 0); }
   if (from.doubts) for (const [at, v] of from.doubts) (to.doubts ??= []).push([(to.ul ?? 0) + at, v]);
@@ -187,7 +193,7 @@ export const unsureRows = (st: Stat) => (st.letters ?? 0) >= GARBLED_LETTERS && 
 /** `v`'s flags from its confidence `st`. Both paths: `garbled` (scribble), and `faint` (any language on the rows path; on the vertical path, and for `stray`, Japanese only). The vertical path (Japanese only; Chinese keeps its
  * reading as it is) also sets `weak`, and `short` when fewer than GARBLED_LETTERS letters were recognized. A sideways Latin run is read by the Latin recognizer, which manga-ocr can't match (it read a kanji for the H of a
  * band name): such a reading stays unflagged and is never re-read.
- * The rows path of Japanese is also `garbled` when it is `unsureRows`.
+ * The rows path of Japanese is also `garbled` when it is `unsureRows`. The vertical path is also `weak` when a cell is `ambiguous` (`Stat.ambiguous`, see `doubtedKanji`): the line's own reading cannot tell a kanji from a kana there.
  * `tall`: the crop of a rows-path reading (`vertical` false) is at least as tall as wide. A Japanese rows reading of such a crop is `weak` whatever it scored, and `rows`
  * (manga-ocr must then be sure of its own reading to replace it, see `withMangaOcr` and SURE_P): columns set so tight that the detector joined them into rows read as the right glyphs in
  * the wrong order, as confidently as in the right one ("時見私|にえし|なか|い" at 0.87 for 私しか見えない時に), and a crop's glyph confidence cannot show it; manga-ocr reads the whole
@@ -206,7 +212,7 @@ export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean, t
   return {
     ...v,
     ...doubt,
-    ...(vertical && (st.min ?? 1) < WEAK ? { weak: true as const, ...((st.letters ?? 0) < GARBLED_LETTERS ? { short: true as const } : {}) } : japanese && !vertical && tall ? { weak: true as const, rows: true as const } : {}),
+    ...(vertical && ((st.min ?? 1) < WEAK || st.ambiguous) ? { weak: true as const, ...((st.letters ?? 0) < GARBLED_LETTERS ? { short: true as const } : {}) } : japanese && !vertical && tall ? { weak: true as const, rows: true as const } : {}),
     ...(scribble(st, lang !== "latin" && /[A-Za-z\u00c0-\u024f]/.test(v.text)) || (japanese && !vertical && unsureRows(st)) ? { garbled: true as const } : faint(st) || (japanese && stray(v.text)) ? { faint: true as const } : {}),
   };
 }
@@ -312,6 +318,14 @@ const SLANT_VOTE = { elongation: 3, angle: 0.5 } as const;
  * RUBY_BESIDE.gap: ja-fix pass 0.6% / fail 2.0% from the cut, validation 2.6% / 1.0%; -10% / +10% change 2 / 0 pages' readings, off 2.
  * RUBY_BESIDE.reach: ja-fix pass 89% / fail 118% from the cut, validation 20% / 45%; -10% / +10% change 0 / 0 pages' readings, off 3. */
 const RUBY_BESIDE = { minWidth: 5, narrower: 0.55, gap: 0.7, reach: 0.25 } as const;
+/** The rows a furigana column's kana occupy, from the first kana's top to the last one's bottom (`rowInk`: its ink per row from `y0`, `g`: its glyph size), or undefined with fewer than two kana (`rubyBands`: one stroke, such as
+ * the hatching of a balloon's edge, is no column). A column cut from a block spans the rows of the whole block: Spy p7's じにん beside 辞任 (read "3…" and lost) stands in the block of the taller column beside it, so its box reaches
+ * 80 px past its base column, where `rubyBeside` allows `reach` (a quarter of the base's width); by its kana it ends within the base's rows. No cut-off of its own (RUBY_BESIDE's and the two-kana count of `kana`).
+ * Tests: ocr-furigana.test.ts "a furigana column of a taller neighbour's block is judged by its kana's rows". */
+export const kanaSpan = (rowInk: number[], y0: number, g: number): [number, number] | undefined => {
+  const bands = rubyBands(rowInk, y0, g);
+  return bands.length >= 2 ? [bands[0]![0], bands.at(-1)![1]] : undefined;
+};
 export function rubyBeside(r: { x1: number; x2: number; y1: number; y2: number }, b: { x1: number; x2: number; y1: number; y2: number }): boolean {
   const rw = r.x2 - r.x1, bw = b.x2 - b.x1;
   return rw >= RUBY_BESIDE.minWidth && rw <= RUBY_BESIDE.narrower * bw && r.x1 >= b.x2 && r.x1 - b.x2 <= RUBY_BESIDE.gap * bw
@@ -702,6 +716,14 @@ const SQUARE = 1.3;
 /** A cell is `w` glyph widths wide by `h` pitches tall (room for a glyph that overhangs its column or its grid), and the cells of a column are read side by side `gap` pitches apart
  * (CTC merges glyphs that touch). Layout geometry, not a decision between readings: untuned; the retries of LOST read the same cells at other gaps. */
 const CELL = { w: 1.2, h: 1.1, gap: 0.35 } as const;
+/** `own`: the columns of BIG_COLUMN are read on their own size and pitch; `found`: the pass saw such a column (so a second pass with `own` is worth its time). */
+type Grid = { own: boolean; found: boolean };
+/** A column of lettering at least this many times the glyph width of the median of the other columns (with two or more others) is read a second time on its own size and pitch (`vertical`). It decides only whether the second reading is made: which reading stands
+ * is decided by confidence (mass and mean), so a wrong cut costs time, not readings. Nearest pass 2.24 (lockbox ja-689426 p26: the bold shout 征くぞ!火山へ!! beside three columns of body text, common grid 'Z〈A〉', own grid 征くぞ！火山へ!!! at the 0.9 level; +12% over the
+ * cut), nearest fail 1.94 among crops of three or more columns (4 crops of the 512 sweep at 1.9 and over: -3%). On the sweep 44 of the 3988 crops make the second reading (1.1%) and it stood in 28 of them on mass alone; with mass and mean the readings that change are 10 on 13 pages: junk for different junk on the margin ads of zh-soshiki-2 (005, 023, 026, 028, 034: 005, 026
+ * and 028 now hold a real phrase, 大好評発売中), zh-b1 p7 better ('来到乐园啦' for '2年二0-一1三…'), ja-b1 p65 'うっ……・' -> '1|うっ……！' (mixed), ja-fix p87 and ja-b2 p11 (junk probe readings that change the page-language probe's text, neutral). Mass alone took in junk glyphs
+ * beside a column of dots (zh-b1 p131 and p67: worse) and is why the mean is asked too. THIN (a continuum 1.9 to 2.3), validation evidence except ja-fix p87. */
+const BIG_COLUMN = 2;
 /** The thickness of a thin stroke over the glyph width: a bar (the prolonged-sound mark in a cell), a free-standing dash and a glyph too thin to be a small kana (`baselineDrop`: a stroke, a dot) share it (one decision, three places). Sweep: bar cells 2448 pass /
  * 34645 fail, dash candidates 4960 / 1930, nearest 0.300 pass and 0.301 fail (widths of whole pixels over a whole-pixel glyph width: 298 and 222 within 10%, a continuum; ja-fix 0.300 / 0.304).
  * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/):
@@ -717,6 +739,12 @@ const THIN = 0.3;
  * DOTS.thin: ja-fix pass 0.0% / fail 0.4% from the cut, validation 0.0% / 0.2%; -10% / +10% change 5 / 2 pages' readings, off 123.
  * DOTS.run: ja-fix pass 2.4% / fail 11% from the cut, validation 0.0% / 0.3%; -10% / +10% change 7 / 2 pages' readings, off 122. */
 const BAR = { thin: THIN, tall: 0.5, fill: 0.4 } as const, DOTS = { thin: 0.45, run: 0.3 } as const;
+/** A tilde ～ drawn down a vertical column is a thin wave as tall as a cell, which the recognizer (trained on horizontal text, where S is the nearest glyph) reads as a Latin S, "あSSSSS♥♥". A cell read as S (or s) whose ink is shaped like
+ * a bar or dots (at most `DOTS.thin` glyph widths wide, at least `BAR.tall` pitches tall: the cut-offs above, no new ones) is that tilde, written 〜 like the ones the recognizer does read. A Latin letter is never so narrow
+ * and tall: the sweep's other Latin letters in such a cell are Y, L, A, C, D and i (6 cells), none S, and every S in a cell of this shape is a wave (the 11 of ja-689426 p17, p19, p21 and p24 are 0.33-0.375 wide
+ * against the cut 0.45, 17-27% under it; the sweep's pages hold no S in such a cell, so there is no nearest fail). Japanese only, as the other cell shapes.
+ * Tests: ocr.test.ts "a Latin S in a thin, tall cell is a drawn tilde". */
+export const waveCell = (read: string, size: [number, number], cw: number, pitch: number) => /^[Ss]$/.test(read) && size[0] <= DOTS.thin * cw && size[1] >= BAR.tall * pitch;
 /** Small kana (ぁぃぅぇぉっゃゅょ, ッ…) are at most `SMALL_KANA` of the em (the glyph width `cw`, at most the pitch: merged columns can make `cw` wider than a glyph, ja-b1 p95's 見 was 0.56 of a 41 px `cw`) wide and tall.
  * In a vertical column they float high in their cell (upper right of the em square); the recognizer was trained on horizontal lines, where they sit on the baseline, and reads a small ぇ floating mid-cell as 元
  * (ja-fix p16's ねぇ♥ read ね元♥), a っ as 可 (ja-fix p53), a の as 刀 (ja-b2 p14), a ぇ as 光 (ja-b1 p82). Kanji fill their cell in vertical text, so a cell of this size read as a kanji (`kanjiRead`:
@@ -791,6 +819,25 @@ const BRACKET_KINDS = ["〈〉", "「」", "『』"]; // not tuned: the three op
 type Seen = { order: number; i: number; ch: string; shaped: boolean };
 /** Whether a cell's reading holds a kanji and the language is Japanese: the case where a small-kana-sized cell is suspect (no small kana on a Chinese page; a small cell read as kana is left alone). */
 export const kanjiRead = (text: string, lang: Lang) => lang === "japanese" && /\p{Script=Han}/u.test(text);
+/** Hand-lettered kana of a vertical column share their strokes with kanji (ハ read 八, ん 九, 才 for オ, 口 for ロ), and a recognizer that sees one cell at a time cannot tell which the line means: 八ラ空かして (Chainsaw Man p29), 八メてくだひゃい
+ * (ja-689426 p21). A single-glyph cell of `cell` read as a kanji is asked again with only kana allowed (decode `KANA`) when the recognizer is unsure of it (`rubySure` fails) or when its ink is no larger than a kana's (`small`: at most KANA_INK
+ * times the median ink of the column's kana, at least two of them) and no kanji beside it is read surely (a word of kanji: 魔力, its 力 is no カ). The cell is ambiguous when `kanaWins`: the kana reading is sure and, against a kanji
+ * the recognizer read surely, KANA_MARGIN surer. The reading is not replaced by the kana: a cell cannot say which is meant (吠 read げ at 0.96 in "もっと吠えてみろ", 口 read ロ in 口を離しも, both lines manga-ocr reads right), so the crop
+ * is `weak` (see `flagged`) and manga-ocr, which reads the whole line, decides. `skip`: cells that read as a shape (bar, dots, heart, bracket, wave) or sideways Latin.
+ * KANA_INK 1.2 and KANA_MARGIN 0.1: a kana's ink against a kanji's, and how much surer than the kanji's own reading the kana-only one must be to doubt a kanji read surely. Sweep (514 pages, PP-OCR only, 866 distinct kanji cells asked on 183 pages: 730 unsure, 136 kana-sized and sure): 49 unsure cells on 37 pages are ambiguous (入→へ ×4, 不→ふ ×3, 才→オ ×3, 卜→ト, 力→カ, 也→や, 促→に, 吠→げ, 口→ロ ×2 …;
+ of the lines checked by eye, 吠 and 口 are real kanji, the rest kana or junk). The surety cut is RUBY_MEAN's, a continuum: nearest ambiguous 0.804 (韓→は), nearest not 0.794 (品→る) and 0.782 (光→ぇ). Of the sure cells, the kana
+ reading beats the kanji's own in 3 or more by 0.01-0.034 (口→ロ 0.983 against 0.949, 工→エ, 下→で), none by KANA_MARGIN: nearest fail 0.034, 66% under the margin; the only pass is ja-689426 p21 (lockbox) 八→ハ, 0.946 against
+ 0.817: 0.129 over, 29% over the cut, THIN (one example, no ja-fix cell either way). A false doubt costs a manga-ocr re-read, no worse text (the crop is read whole).
+ * Tests: ocr-lookalike.test.ts "a kanji the recognizer is unsure of or of a kana's size is asked again as a kana", ocr.test.ts "a crop with a cell a kana reading contradicts is weak". */
+const KANA_INK = 1.2, KANA_MARGIN = 0.1;
+export const doubtedKanji = (cell: string[], per: Stat[], skip: (i: number) => boolean, small: (i: number) => boolean): number[] =>
+  cell.flatMap((t, i) => (!skip(i) && per[i]!.n === 1 && kanjiRead(t, "japanese") && (!rubySure(per[i]!) || small(i)) && ![i - 1, i + 1].some((j) => per[j] && kanjiRead(cell[j]!, "japanese") && rubySure(per[j]!)) ? [i] : []));
+export const kanaWins = (kana: Stat, own: Stat) => kana.n === 1 && rubySure(kana) && (!rubySure(own) || (kana.min ?? 0) - (own.min ?? 1) >= KANA_MARGIN);
+/** Whether cell `i`'s ink is a kana's: no more than KANA_INK times the median ink of the column's cells read as other than kanji (`inks`), of which there are at least two. */
+export const kanaSized = (inks: number[], cell: string[], i: number) => {
+  const ref = cell.flatMap((t, k) => (t && k !== i && !/\p{Script=Han}/u.test(t) && inks[k]! > 0 ? [inks[k]!] : [])).sort((a, b) => a - b);
+  return ref.length >= 2 && inks[i]! <= KANA_INK * ref[ref.length >> 1]!;
+};
 /** CTC drops a glyph now and then, depending on the exact strip width: a cell with ink from `ink` of the glyph area (cw x pitch) and no character is read again with the cells set these
  * `gaps` (pitches) apart, in turn, until it reads. Sweep: 1795 cells asked (704 columns); `ink` 1795 pass / 1002 fail, nearest 0.0803 and 0.0798 (96 within 10%, a continuum, ja-fix fail
  * 0.0765, -4%); the three retries fill 173 (0.5), 72 (0.65) and 119 (0.2) cells. Keeping only [0.5, 0.2] / [0.5, 0.65] / [0.5] changes 22 / 44 / 66 readings on 211 pages, about half of
@@ -1203,7 +1250,7 @@ export function createOcr(base: string) {
    * or per row of a few columns) form a block; a block much taller than wide is vertical text, and the ink splits it
    * into columns. Small kana immediately right of a main column are read separately and attached as ruby, never speech.
    * Each main column becomes a strip of upright glyph cells separated by blank gaps (CTC merges repeated glyphs that touch). */
-  async function verticalPass(img: Rgba, boxes: Row, lang: Lang, stat: Stat, force: boolean, valleys: boolean, keep: ReadonlySet<string> | undefined, seen: Seen[]): Promise<OcrResult | undefined> {
+  async function verticalPass(img: Rgba, boxes: Row, lang: Lang, stat: Stat, force: boolean, valleys: boolean, keep: ReadonlySet<string> | undefined, seen: Seen[], grid: Grid): Promise<OcrResult | undefined> {
     // the detector never boxes a heart: one stacked under a glyph is that glyph's column (っ♥♥ read as a single glyph of rows), so a crop not vertical by its boxes is asked again with its hearts as boxes
     const blocks = blocksOf(boxes, force) ?? (boxes.length ? blocksOf([...boxes, ...heartBoxes(img, median(boxes.map((b) => Math.min(boxW(b), boxH(b)))))], false) : undefined);
     if (!blocks) return undefined;
@@ -1288,8 +1335,16 @@ export function createOcr(base: string) {
       for (const p of r.pixels) rows[Math.floor(p / img.w) - r.y1]!++;
       return rubyBands(rows, r.y1, r.g).length >= 2;
     };
+    // a column of a block spans the rows of the whole block (its furigana column stands beside one glyph run of a taller neighbour, yet reaches as far down), so beside a base it is judged by the rows of its own kana (Spy p7's じにん beside 辞任, read '3…')
+    const inkRows = (r: (typeof cols)[number]) => {
+      const rows: number[] = [];
+      for (let y = r.y1; y < r.y2; y++) { let n = 0; for (let x = r.x1; x < r.x2; x++) if (!dead[y * img.w + x] && isInk(x, y, r.bg, r.sign)) n++; rows.push(n); }
+      const span = kanaSpan(rows, r.y1, r.g);
+      return span ? { ...r, y1: span[0], y2: span[1] } : r;
+    };
     if (lang === "japanese") for (const r of [...cols, ...slivers, ...cut]) {
-      const base = leaked(r) || ("pixels" in r && !kana(r as (typeof cut)[number])) ? undefined : cols.filter((b) => rubyBeside(r, b)).sort((a, b) => b.x2 - a.x2)[0];
+      const own = leaked(r) || ("pixels" in r && !kana(r as (typeof cut)[number])) ? undefined : cols.includes(r as (typeof cols)[number]) ? inkRows(r as (typeof cols)[number]) : r;
+      const base = own && cols.filter((b) => rubyBeside(own, b)).sort((a, b) => b.x2 - a.x2)[0];
       if (base) { ruby.add(r); const rs = rubies.get(base) ?? []; rs.push(r); rubies.set(base, rs); }
       if (base && "pixels" in r) for (const p of r.pixels as number[]) dead[p] = 0; // the flood took a furigana column the box cuts through: it is lettering
     }
@@ -1353,18 +1408,27 @@ export function createOcr(base: string) {
     }
     const main = infos.filter((c) => !ruby.has(c.source)), pending = infos.filter((c) => ruby.has(c.source));
     const accepted = new Set<(typeof cols)[number]>();
-    const boundaries = (P: number) => main.reduce((s, c) => s + Math.max(0, Math.floor((c.last - c.first) / P)), 0);
-    const cands: [number, number][] = [];
-    for (let P = Math.round(2 * PITCH.from * cw) / 2; P <= PITCH.to * cw; P += 0.5) cands.push([P, main.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
-    const lowest = Math.min(...cands.map((c) => c[1]));
-    const pitch = boundaries(cw) >= PITCH.boundaries ? cands.find((c) => c[1] <= lowest + PITCH.tol)![0] : cw, gap = Math.round(CELL.gap * pitch);
-    if (dipCut && pitch > SQUARE * cw) return vertical(img, boxes, lang, stat, force, false); // the dips were the gaps inside left-right glyphs: one column
+    // the glyph pitch of some columns, of glyph width `w`: the smallest grid of cell boundaries that falls on the least ink
+    const pitchFor = (cs: typeof main, w: number) => {
+      const boundaries = (P: number) => cs.reduce((s, c) => s + Math.max(0, Math.floor((c.last - c.first) / P)), 0);
+      const cands: [number, number][] = [];
+      for (let P = Math.round(2 * PITCH.from * w) / 2; P <= PITCH.to * w; P += 0.5) cands.push([P, cs.reduce((s, c) => s + fit(c, P)[2], 0) / Math.max(1, boundaries(P))]);
+      const lowest = Math.min(...cands.map((c) => c[1]));
+      return boundaries(w) >= PITCH.boundaries ? cands.find((c) => c[1] <= lowest + PITCH.tol)![0] : w;
+    };
+    // a column of lettering BIG_COLUMN times the width of the others' (a shout beside a paragraph) is read at its own size and pitch when `grid.own`: the common grid cut its glyphs into thirds (see `vertical`)
+    const big = main.length > 2 ? main.filter((c) => c.g >= BIG_COLUMN * median(main.filter((o) => o !== c).map((o) => o.g))) : [];
+    if (big.length) grid.found = true;
+    const bold = new Set(grid.own ? big : []);
+    const cw0 = bold.size ? Math.round(median(main.filter((c) => !bold.has(c)).map((c) => c.g))) : cw, pitch0 = pitchFor(main.filter((c) => !bold.has(c)), cw0);
+    if (dipCut && pitch0 > SQUARE * cw0) return vertical(img, boxes, lang, stat, force, false); // the dips were the gaps inside left-right glyphs: one column
     const out: string[] = Array(infos.length).fill("");
-    const cellW = Math.round(CELL.w * cw), cellH = Math.round(CELL.h * pitch);
     // A geometrically small full column may be ordinary narrow kana. It is left out only once accepted as ruby annotation
     // or when it reads too weakly to be text (below).
     for (const c of [...main, ...pending]) {
       if (accepted.has(c.source)) continue;
+      const cw = bold.has(c) ? Math.round(c.g) : cw0, pitch = bold.has(c) ? pitchFor([c], cw) : pitch0;
+      const gap = Math.round(CELL.gap * pitch), cellW = Math.round(CELL.w * cw), cellH = Math.round(CELL.h * pitch);
       const phase = fit(c, pitch)[0], cuts: number[] = [];
       for (let i = 0; i <= Math.ceil((c.last + 1 - phase) / pitch - PITCH.tail); i++) cuts.push(Math.round(phase + i * pitch));
       // cells are wider than a glyph: a column set tight against this one reaches into them with its own ink
@@ -1424,11 +1488,11 @@ export function createOcr(base: string) {
       // a bar the recognizer reads as a digit with confidence (BAR_DIGIT) is a real 1 (the prolonged-sound mark has no flag: it reads as a bar, ｌ or Ｉ)
       const digit = new Set<number>();
       // the cells side by side, `g` px apart, read as one strip; each character belongs to the cell its CTC timestep falls in. `per`: each cell's confidences
-      const decode = async (g: number, put = cells) => {
+      const decode = async (g: number, put = cells, only?: RegExp) => {
         const sw = n * (cellW + g) + g, strip = blank(sw, cellH, c.bg);
         for (const [i, cell] of put.entries()) for (let y = 0; y < cellH; y++) strip.d.set(cell.d.subarray(y * cellW * 4, (y + 1) * cellW * 4), (y * sw + g + i * (cellW + g)) * 4);
         const text = Array.from({ length: n }, () => ""), per: Stat[] = Array.from({ length: n }, () => ({ sum: 0, n: 0 })), dig = new Set<number>();
-        for (const [ch, x, v] of await recognize(strip, lang)) {
+        for (const [ch, x, v] of await recognize(strip, lang, undefined, only)) {
           const i = Math.max(0, Math.min(n - 1, Math.floor((x * sw - g / 2) / (cellW + g))));
           text[i] += ch;
           if (kinds[i] === "heart") continue; // a heart is read by its shape: what the recognizer makes of its cell (a rim, a neighbour's edge) is no glyph and no confidence
@@ -1469,6 +1533,13 @@ export function createOcr(base: string) {
           if (again.dig.has(i)) digit.add(i); else digit.delete(i);
         }
       }
+      // A kanji the recognizer reads in a cell that, with only kana allowed, reads as a kana as surely as furigana must (see `doubtedKanji`) is a glyph it cannot place: the crop is `weak` and manga-ocr, which reads the whole line, decides
+      const doubted = lang === "japanese" ? doubtedKanji(cell, per, (i) => !!kinds[i] || latin.has(i), (i) => kanaSized(inks, cell, i)) : [];
+      let ambiguous = 0;
+      if (doubted.length) {
+        const kana = await decode(gap, cells, KANA);
+        for (const i of doubted) if (kanaWins(kana.per[i]!, per[i]!)) ambiguous++; // the cell keeps its reading and its confidence: the kana-only share is no part of the flags
+      }
       // a flat, cell-wide glyph the recognizer is unsure of whose shape is a vertical bracket's is that bracket (see BRACKET): its cell's reading is no glyph and no confidence, as a heart's. Japanese only: the
       // sweep's Chinese readings gained a stray 〈 or 〉 more often than a real 「. An opening bracket never ends a column and a closing one never starts it (a line cannot break there): the sweep's へ, 。 and ！ read as one.
       // A column that reads nothing else is no bracket (strokes of art: 'SW' became '「' and lost its faint flag). Only a bracket with its partner in the reading stands (`keep`, from `vertical`'s first pass: see `pairedBrackets`).
@@ -1476,8 +1547,6 @@ export function createOcr(base: string) {
         const glyph = lang === "japanese" && !kinds[i] && !latin.has(i) && unsureCell(per[i]!.min) ? bracketOf(shape, sizes[i]![0], sizes[i]![1], cw) : undefined;
         if (glyph && bracketFits(glyph, i, n) && cell.some((t, j) => t && j !== i) && (!keep || keep.has(`${c.order}:${i}`))) { kinds[i] = glyph; cell[i] = ""; per[i] = { sum: 0, n: 0 }; }
       }
-      const own = per.reduce((s, p) => (absorb(s, p), s), { sum: 0, n: 0 } as Stat);
-      if (latin.size) absorb(own, latinStat);
       // CTC drops a glyph now and then, depending on the exact strip width ("てめぇ" read "てえ" at a gap of 0.35 pitch, "てめえ"
       // at 0.5, 0.6 and 0.2): a cell with real ink and no character is taken from another reading with different spacing
       const recovered = new Map<number, Stat>();
@@ -1488,6 +1557,11 @@ export function createOcr(base: string) {
         for (const i of lost) { cell[i] = again.text[i]!; if (cell[i]) recovered.set(i, again.per[i]!); }
         lost = lost.filter((i) => !cell[i]);
       }
+      // a Latin S in a cell shaped like a bar or dots, thin and as tall as the pitch, is a drawn tilde (see `waveCell`): its reading and confidence are no glyph's, as a heart's
+      for (const [i, t] of cell.entries()) if (lang === "japanese" && !kinds[i] && !latin.has(i) && waveCell(t, sizes[i]!, cw, pitch)) { kinds[i] = "wave"; cell[i] = ""; per[i] = { sum: 0, n: 0 }; recovered.delete(i); }
+      const own = per.reduce((s, p) => (absorb(s, p), s), { sum: 0, n: 0 } as Stat);
+      if (latin.size) absorb(own, latinStat);
+      own.ambiguous = ambiguous;
       // what `unsure` counts is what the column finally says: not a cell a shape replaced (a bar's guess 'l', dots), a cell recovered with its own reading
       const settled = settledStat(per, kinds, latin, recovered, digit);
       own.ul = settled.ul; own.doubts = settled.doubts;
@@ -1523,8 +1597,8 @@ export function createOcr(base: string) {
       if (stat) absorb(stat, own);
       const written: string[] = [], read = kanjiTwins(cell, sizes, cw);
       for (const [i, t] of read.entries()) {
-        const bar = kinds[i] === "bar" && !digit.has(i);
-        written.push(kinds[i] === "heart" ? "♥" : kinds[i] && BRACKETS.includes(kinds[i]!) ? kinds[i]! : bar ? (lang === "chinese" ? "—" : barGlyph(written.join("").replace(/\([^)]*\)$/, ""), read[i + 1] ?? "")) : kinds[i] === "dots" ? "…" : t);
+        const bar = kinds[i] === "bar" && !(digit.has(i) && digitBar(written.join(""), read[i + 1] ?? ""));
+        written.push(kinds[i] === "heart" ? "♥" : kinds[i] === "wave" ? "〜" : kinds[i] && BRACKETS.includes(kinds[i]!) ? kinds[i]! : bar ? (lang === "chinese" ? "—" : barGlyph(written.join("").replace(/\([^)]*\)$/, ""), read[i + 1] ?? "")) : kinds[i] === "dots" ? "…" : t);
       }
       const text = written.join("").trim();
       if (text) {
@@ -1533,19 +1607,31 @@ export function createOcr(base: string) {
       }
     }
     // a dash ― ending the text (see trailingDash)
-    const dash = trailingDash(img, main, cw, pitch);
+    const dash = trailingDash(img, main, cw0, pitch0);
     if (dash !== undefined && out[dash]) out[dash] += lang === "chinese" ? "—" : "―";
     return { text: out.filter(Boolean).join("\n"), ruby: rubyBoxes };
   }
 
   /** `verticalPass`, then again without the brackets drawn from a shape (see BRACKET) that have no partner in the reading (see `pairedBrackets`): the cell keeps the reading it had. */
-  async function vertical(img: Rgba, boxes: Row, lang: Lang, stat?: Stat, force = false, valleys = true): Promise<OcrResult | undefined> {
-    const first: Stat = { sum: 0, n: 0 }, seen: Seen[] = [], r = await verticalPass(img, boxes, lang, first, force, valleys, undefined, seen);
+  async function verticalBrackets(img: Rgba, boxes: Row, lang: Lang, stat: Stat | undefined, force: boolean, valleys: boolean, grid: Grid): Promise<OcrResult | undefined> {
+    const first: Stat = { sum: 0, n: 0 }, seen: Seen[] = [], r = await verticalPass(img, boxes, lang, first, force, valleys, undefined, seen, grid);
     seen.sort((p, q) => p.order - q.order || p.i - q.i);
     const paired = pairedBrackets(seen.map((b) => b.ch));
-    if (seen.some((b, k) => b.shaped && !paired[k])) return verticalPass(img, boxes, lang, stat ?? { sum: 0, n: 0 }, force, valleys, new Set(seen.flatMap((b, k) => (b.shaped && paired[k] ? [`${b.order}:${b.i}`] : []))), []);
+    if (seen.some((b, k) => b.shaped && !paired[k])) return verticalPass(img, boxes, lang, stat ?? { sum: 0, n: 0 }, force, valleys, new Set(seen.flatMap((b, k) => (b.shaped && paired[k] ? [`${b.order}:${b.i}`] : []))), [], grid);
     if (stat) { absorb(stat, first); if (first.sideways) stat.sideways = true; }
     return r;
+  }
+  /** The vertical reading of the crop. A crop with a column of lettering BIG_COLUMN times the width of the others' (a bold shout beside a paragraph: the glyph pitch of the crop is the paragraph's, and the bold glyphs, three times as tall, were cut into thirds)
+   * is read twice, the second time with that column on its own size and pitch, and the reading with more confidence mass and a higher mean confidence wins (as for a leaning column, `readLeaning`, but mass alone took in junk glyphs of a column beside a column of dots): where the common grid read the columns right the second reading has neither. */
+  async function vertical(img: Rgba, boxes: Row, lang: Lang, stat?: Stat, force = false, valleys = true): Promise<OcrResult | undefined> {
+    const grid: Grid = { own: false, found: false }, one: Stat = { sum: 0, n: 0 }, r = await verticalBrackets(img, boxes, lang, one, force, valleys, grid);
+    let won = r, kept = one;
+    if (grid.found) {
+      const two: Stat = { sum: 0, n: 0 }, alt = await verticalBrackets(img, boxes, lang, two, force, valleys, { own: true, found: true });
+      if (alt && two.sum > one.sum && two.sum / two.n > one.sum / one.n) { won = alt; kept = two; } // not tuned: the reading with more confidence mass and a higher mean wins (ratio 1, see TILT_GAIN)
+    }
+    if (stat) { absorb(stat, kept); if (kept.sideways) stat.sideways = true; }
+    return won;
   }
 
   /** Readings made on the rows path whose direction can still be questioned (see `readRows`): the retry, if it wins, replaces them. */

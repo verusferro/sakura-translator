@@ -9,19 +9,19 @@ import { measureStyle, type LetterStyle } from "./style";
 export type Interior = { y0: number; step: number; spans: [number, number][]; shape?: true; lobes?: { y0: number; step: number; spans: [number, number][] }[] };
 /** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it.
  * `bubble`: the balloon the lettering is in (its detector box, or the hull of the boxes of one balloon) and `columns`: every
- * lettering box in it, which seed its flood: both are decided once by the pipeline. */
-export type Job = { text: Box; free: boolean; ruby?: Box[]; bubble?: Box; columns?: Box[] };
+ * lettering box in it, which seed its flood: both are decided once by the pipeline. `keep`: text that stays as drawn, no part of this job's erase (never traced, flooded or painted). */
+export type Job = { text: Box; free: boolean; keep?: Box[]; ruby?: Box[]; bubble?: Box; columns?: Box[] };
 /**
  * `box`: the rectangle containing the validated erase patch. `bg`: the surface colour; `fg`: the lettering's.
- * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`.
- * `area`: a pixel-validated bounded rectangular caption interior, for layout only, never an expanded erase.
+ * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`. `flat`: the ring round the lettering is one flat surface (`FLAT_SURROUND`): the paper it stands on goes on round it.
+ * `area`: a pixel-validated bounded rectangular caption interior: where the English goes, and all of the unit's lettering (nothing outside it is traced or erased, the frame stays).
  * `rejected`: why no validated erase exists; nothing of the job was painted, so the caller keeps the original lettering
  * and draws no English for it (`erased` is false).
  */
-export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; style?: LetterStyle; rejected?: string };
+export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; style?: LetterStyle; rejected?: string; flat?: boolean };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 /** A job analysed, not yet painted (see `cleaner`). */
-export type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb; route?: Route };
+export type Plan = { out: Cleaned; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; snap?: Rgb; route?: Route; frame?: Box[] };
 
 /** Pixels a patch extends past what was painted, copied unchanged: the browser smooths the page image when it scales it,
  * which bleeds the hidden 253s under a patch edge into the visible pixels beside it as a faint outline of its rectangle; also the pad of a unit's `box` (`out.box`). A size, so no pass or fail:
@@ -209,25 +209,29 @@ export function snapToSurface(data: Page["data"], W: number, art: Mask, c: Rgb) 
  * Without `net`, lettering without a validated flat/smooth reconstruction is rejected before any painting.
  * `trace` receives every mask that gets painted (tests check that no pixel outside them changes).
  */
-export function cleaner(img: Page, { bubbles, ignore: stamps, net, log, trace }: { bubbles: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
+export function cleaner(img: Page, { bubbles, ignore: marks, net, log, trace }: { bubbles: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
   const { data, width: W, height: H } = img;
   let spent = 0;
   const analyse = (job: Job): Plan => {
-    const text = job.text;
+    const text = job.text, stamps = job.keep?.length ? [...marks, ...job.keep] : marks;
     // not tuned: the tracing box is the text box grown 8 px, geometry
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : job.bubble;
     const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], bubbles.filter((b) => b.x1 !== bubble.x1 || b.y1 !== bubble.y1 || b.x2 !== bubble.x2 || b.y2 !== bubble.y2));
     const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
+    // a free text in a validated caption container (a frame round it): the lettering is inside it, so everything outside, the frame included, is
+    // never traced, sampled as the surface nor erased (a white frame round white lettering is told by place, not by colour). The container's paper
+    // is the surface: its flood holds the interior within the paper tolerance, which is what `flat` asks of a ring (`RING_TOL` 40 over 35).
+    const caption = job.free ? flatCaption(data, W, H, text) : null;
     // never painted nor traced inside a bubble: watermark stamps, and the drawings that float in the paper between its lettering (a small head)
-    const ignore = interior && bubble ? [...stamps, ...drawings(data, W, interior.mask, interior.color, job.columns ?? [text], bubble)] : stamps;
+    const ignore = interior && bubble ? [...stamps, ...drawings(data, W, interior.mask, interior.color, job.columns ?? [text], bubble)] : caption ? [...stamps, ...caption.outside] : stamps;
     if (interior) interior.mask = exclude(interior.mask, ignore);
-    const surround = ringStats(data, W, H, text, ignore);
+    const surround = caption ? { bg: caption.color, flat: 1 } : ringStats(data, W, H, text, ignore);
     const bg = interior?.color ?? surround.bg;
     const g = traceLettering(data, W, H, text, padded, bg, ignore, surround.flat, !!interior, !!bubble);
     const light = luma(...bg) > LIGHT_LUMA;
-    const out: Cleaned = { box: padded, erased: false, bg, fg: g?.ink ?? inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]), glyphH: g?.lineH };
-    if (job.free) out.area = flatCaption(data, W, H, text) ?? undefined;
+    const out: Cleaned = { box: padded, erased: false, bg, fg: g?.ink ?? inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]), glyphH: g?.lineH, flat: surround.flat >= FLAT_SURROUND };
+    if (caption) out.area = caption.area;
     if (g) {
       out.style = measureStyle(data, W, g.mask, bg, g.ink, g.lineH);
       if (out.style) out.fg = out.style.fill;
@@ -311,7 +315,7 @@ export function cleaner(img: Page, { bubbles, ignore: stamps, net, log, trace }:
       out.box = { x1: Math.max(0, b.x1 - SEAM), y1: Math.max(0, b.y1 - SEAM), x2: Math.min(W, b.x2 + SEAM), y2: Math.min(H, b.y2 + SEAM) };
     }
     if (art) out.pending = true;
-    return { out, padded, fills, planes, art, snap, route: art ? { text, free: job.free, interior: !!interior, flat: surround.flat >= FLAT_SURROUND } : undefined };
+    return { out, padded, fills, planes, art, snap, route: art ? { text, free: job.free, interior: !!interior, flat: surround.flat >= FLAT_SURROUND } : undefined, frame: caption?.frame };
   };
   const plan = (job: Job): Plan => {
     const t = performance.now();
@@ -319,6 +323,14 @@ export function cleaner(img: Page, { bubbles, ignore: stamps, net, log, trace }:
   };
   const paintAll = (plans: Plan[]) => {
     const t = performance.now();
+    // a caption's frame is none of another unit's lettering, yet a neighbour's mask (its glow, its local contrast) may be planned over it: planned apart, it is cut here
+    for (const p of plans) {
+      const guard = plans.flatMap((q) => (q !== p && q.frame ? q.frame : []));
+      if (!guard.length) continue;
+      p.fills = p.fills.map(([m, c]) => [exclude(m, guard), c]);
+      p.planes = p.planes.map(([m, s]) => [exclude(m, guard), s]);
+      if (p.art) p.art = exclude(p.art, guard);
+    }
     for (const p of plans) for (const [m, c] of p.fills) paint(data, W, m, c);
     for (const p of plans) for (const [m, surface] of p.planes) paintPlane(data, W, m, surface);
     trace?.push(...plans.flatMap((p) => [...p.fills.map((f) => f[0]), ...p.planes.map((f) => f[0]), ...(p.art ? [p.art] : [])]));

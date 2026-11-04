@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { cachedModel, type ModelFile, type Store } from "../src/models";
-import { escalator, greedy, MANGA_DOUBT, MAX_TOKENS, pixels, restoreDigits, RUBY_PAD, SIZE, STOP, SURE_P, withMangaOcr } from "../src/manga-ocr";
+import { escalator, greedy, MANGA_DOUBT, MAX_TOKENS, pixels, restoreDigits, RUBY_PAD, SIZE, STOP, SURE_P, WINDOW_ASPECT, WINDOW_WIDTHS, windows, withMangaOcr } from "../src/manga-ocr";
 import { createPool, type PoolHost } from "../src/pool";
 import { asFetch } from "./fetch-mock";
 
@@ -165,13 +165,15 @@ test("withMangaOcr: a text manga-ocr is sure of is no scribble, a read it fails 
   const says = (minP: number) => async () => ({ text: "新", minP });
   expect(await withMangaOcr(base, says(1))(img(), "japanese")).toEqual({ text: "新", ruby: [] });
   expect(await withMangaOcr(base, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true });
-  // a scribble (garbled, or faint: see ocr.ts) is re-read only for a reading manga-ocr is sure of (SURE_P); a plain weak crop takes any reading
+  // a scribble (garbled, or faint: see ocr.ts) is re-read only for a reading manga-ocr is sure of (SURE_P)
   const faint = async () => ({ text: "旧", ruby: [], weak: true as const, faint: true as const }), plain = async () => ({ text: "旧", ruby: [], weak: true as const });
   for (const [name, pp, flag] of [["garbled", base, { garbled: true }], ["faint", faint, { faint: true }]] as const) {
     expect((await withMangaOcr(pp, says(SURE_P))(img(), "japanese")).text, name).toBe("新");
     expect(await withMangaOcr(pp, says(SURE_P - 0.01))(img(), "japanese"), name).toEqual({ text: "旧", ruby: [], ...flag });
   }
-  expect((await withMangaOcr(plain, says(0.01))(img(), "japanese")).text).toBe("新");
+  // a plain weak crop takes a reading from MANGA_DOUBT up (a fluent phrase at 0.02 for a three-column crop of mixed lettering was no reading)
+  expect((await withMangaOcr(plain, says(MANGA_DOUBT - 0.01))(img(), "japanese")).text).toBe("旧");
+  expect((await withMangaOcr(plain, says(MANGA_DOUBT))(img(), "japanese")).text).toBe("新");
   expect(await withMangaOcr(faint, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
 });
 
@@ -208,7 +210,9 @@ test("withMangaOcr: a short weak crop whose manga-ocr reading it doubts itself i
   expect(await withMangaOcr(short, says(0.099))(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true });
   expect(await withMangaOcr(short, says(0.099))(img(), "auto")).toEqual({ text: "旧", ruby: [], garbled: true });
   expect(await withMangaOcr(short, says(0.1))(img(), "japanese")).toEqual({ text: "新", ruby: [] });
-  expect(await withMangaOcr(long, says(0.01))(img(), "japanese")).toEqual({ text: "新", ruby: [] }); // PP-OCR's longer reading was no scribble evidence: unchanged
+  // PP-OCR's longer reading is no scribble evidence (not garbled), but a reading under the doubt replaces nothing either: PP-OCR's stands as read
+  expect(await withMangaOcr(long, says(0.099))(img(), "japanese")).toEqual({ text: "旧旧旧旧", ruby: [] });
+  expect(await withMangaOcr(long, says(0.1))(img(), "japanese")).toEqual({ text: "新", ruby: [] });
   expect(await withMangaOcr(short, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [] }); // a failed read is no doubt
   const faintShort = async () => ({ text: "旧", ruby: [], weak: true as const, short: true as const, faint: true as const });
   expect(await withMangaOcr(faintShort, says(0.05))(img(), "japanese")).toEqual({ text: "旧", ruby: [], garbled: true }); // one flag: garbled, not both
@@ -289,4 +293,69 @@ test("a digit run manga-ocr shortened is PP-OCR's run again, any other differenc
   const says = async () => ({ text: "もう残り100円に", minP: 0.65 });
   expect((await withMangaOcr(async (_i, l) => weak(l), says)(img(), "japanese")).text).toBe("もう残り1800円に");
   expect((await withMangaOcr(async (_i, l) => weak(l), says)(img(), "auto")).text).toBe("japanese\nもう残り1800円に");
+  // the same in a crop long enough to be read in windows (`windows`): the accepted windows' reading gets PP-OCR's digits back too
+  const long = { data: new Uint8ClampedArray(10 * 200 * 4).fill(255), width: 10, height: 200 };
+  let first = true;
+  const window = async () => { const text = first ? "もう残り100円に" : ""; first = false; return { text, minP: 0.65 }; };
+  expect((await withMangaOcr(async (_i, l) => weak(l), window)(long, "japanese")).text).toBe("もう残り1800円に");
+  // a window with lettering that was refused: PP-OCR's number may be that window's (a 2025年 header), so the taken window keeps its own digits
+  let n = 0;
+  const refused = async () => ({ text: n++ === 0 ? "もう残り" : n === 2 ? "100円に" : "", minP: n === 1 ? 0.2 : 0.65 });
+  expect((await withMangaOcr(async (_i, l) => weak(l), refused)(long, "japanese")).text).toBe("100円に");
+});
+
+// A windowed reading's erase is what its taken windows hold: a furigana box PP-OCR found in a refused window is no annotation of that reading.
+test("the ruby boxes of refused windows are not part of a windowed reading", async () => {
+  const long = { data: new Uint8ClampedArray(10 * 200 * 4).fill(255), width: 10, height: 200 };
+  const ruby = [{ x1: 0, y1: 5, x2: 4, y2: 20 }, { x1: 0, y1: 188, x2: 4, y2: 196 }];
+  let n = 0;
+  const lastSure = async () => { n++; return { text: n === windows(long).length ? "そもそも" : "", minP: 0.65 }; };
+  const r = await withMangaOcr(async () => ({ text: "そもそも", ruby, weak: true as const }), lastSure)(long, "japanese");
+  expect(r.span![0]).toBeGreaterThan(20);
+  expect(r.ruby).toEqual([ruby[1]!]);
+});
+
+// A crop WINDOW_ASPECT times longer than wide is squashed by manga-ocr into 224 x 224 and it writes a fluent line it invents (chainsaw-man p34's margin ad, 12:1: 今回の記事では、): it is read in windows of WINDOW_WIDTHS widths cut at blank rows,
+// and the windows manga-ocr is sure of are kept, the others dropped.
+const bars = (w: number, h: number, ink: (y: number) => boolean) => {
+  const data = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let y = 0; y < h; y++) if (ink(y)) for (let x = 0; x < w; x++) data.fill(0, (y * w + x) * 4, (y * w + x) * 4 + 3);
+  return { data, width: w, height: h };
+};
+test("windows: a crop under WINDOW_ASPECT is read whole, a longer one is cut at the blank rows nearest each window's end", () => {
+  const W = 10, ink = (y: number) => y % 40 < 30; // 30 rows of ink, 10 blank: blank rows at 30-39, 70-79, ...
+  expect(windows(bars(W, W * WINDOW_ASPECT - 1, ink))).toEqual([]);
+  const ws = windows(bars(W, 200, ink));
+  expect(ws.length).toBeGreaterThan(1);
+  expect(ws.reduce((n, w) => n + w.height, 0)).toBe(200); // the windows tile the crop
+  for (const w of ws.slice(0, -1)) { expect(w.width).toBe(W); expect(w.height).toBeGreaterThanOrEqual(WINDOW_WIDTHS * W - 6); expect(w.height).toBeLessThanOrEqual(WINDOW_WIDTHS * W + 6); }
+  const wide = windows({ data: new Uint8ClampedArray(200 * W * 4).fill(255), width: 200, height: W }); // a wide crop is cut across
+  expect(wide.length).toBeGreaterThan(1);
+  expect(wide.every((w) => w.height === W)).toBe(true);
+  expect(wide.reduce((n, w) => n + w.width, 0)).toBe(200);
+  // a nominal end that is already blank stays the cut: the nearest of equally blank rows, not the first in reach (an all-blank 200-row crop is cut every 30 rows)
+  expect(windows(bars(W, 200, () => false)).map((w) => w.height)).toEqual([30, 30, 30, 30, 30, 30, 20]);
+});
+test("withMangaOcr: a very long weak crop is read in windows, the sure windows are kept and the unsure ones dropped", async () => {
+  const crop = () => bars(10, 200, () => false);
+  const pp = async () => ({ text: "旧", ruby: [], weak: true as const });
+  let n = 0;
+  const read = async (i: { height: number }) => ({ text: `窓${n++}`, minP: i.height === crop().height ? 1 : n % 2 ? SURE_P : SURE_P - 0.01 }); // windows alternate: sure, unsure, sure…
+  const out = await withMangaOcr(pp, read)(crop(), "japanese");
+  expect(out.text.split("\n").length).toBeGreaterThan(0);
+  expect(out.text).not.toBe("旧");
+  expect(out.text.split("\n").length).toBeLessThan(n); // some windows were dropped
+  expect((await withMangaOcr(pp, async () => ({ text: "窓", minP: SURE_P - 0.01 })) (crop(), "japanese")).text).toBe("旧"); // no window is sure: PP-OCR's reading stands
+  expect((await withMangaOcr(pp, async () => ({ text: "新", minP: MANGA_DOUBT }))(bars(10, 79, () => false), "japanese")).text).toBe("新"); // under the aspect: one read, MANGA_DOUBT is enough
+});
+test("withMangaOcr: a crop read in windows reports the span from its first sure window to its last", async () => {
+  const pp = async () => ({ text: "旧", ruby: [], weak: true as const });
+  const sure = (which: number[]) => { let k = 0; return async () => ({ text: `窓${k}`, minP: which.includes(k++) ? SURE_P : 0 }); };
+  // the all-blank 200-row crop is cut at [30, 30, 30, 30, 30, 30, 20]: windows 2 and 4 sure -> rows 60 to 150
+  expect((await withMangaOcr(pp, sure([2, 4]))(bars(10, 200, () => false), "japanese")).span).toEqual([60, 150]);
+  expect((await withMangaOcr(pp, sure([6]))(bars(10, 200, () => false), "japanese")).span).toEqual([180, 200]);
+  // a wide crop is cut across: the span is along x
+  expect((await withMangaOcr(pp, sure([1]))({ data: new Uint8ClampedArray(200 * 10 * 4).fill(255), width: 200, height: 10 }, "japanese")).span).toEqual([30, 60]);
+  // a crop under the aspect is read whole: no span
+  expect((await withMangaOcr(pp, async () => ({ text: "新", minP: 1 }))(bars(10, 79, () => false), "japanese")).span).toBeUndefined();
 });

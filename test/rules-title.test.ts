@@ -13,10 +13,10 @@ const RED: [number, number, number] = [225, 4, 15];
 const box = (x1: number, y1: number, x2: number, y2: number): Box => ({ x1, y1, x2, y2 });
 const det = (b: Box, score: number, cls = 2) => ({ box: b, cls, score });
 
-/** A red column 80 wide from y 100 to 1500 made of glyphs 120 tall with 20 px between them. */
-const title = () => {
+/** A red column 80 wide from y 100 to `end` made of glyphs 120 tall with 20 px between them. */
+const title = (end = 1500) => {
   const img = blank(W, 1800);
-  for (let y = 100; y + 120 <= 1500; y += 140) rect(img, 10, y, 90, y + 120, RED);
+  for (let y = 100; y + 120 <= end; y += 140) rect(img, 10, y, 90, y + 120, RED);
   return img;
 };
 const pieces = (n: number, score = 0.2, x = [10, 90]) => Array.from({ length: n }, (_, i) => det(box(x[0]!, 100 + i * 280, x[1]!, 100 + i * 280 + 260), score));
@@ -44,6 +44,14 @@ test("weak boxes of other x extents or a page apart are not one column", () => {
   expect(weakColumns(title(), apart, [])).toEqual([]);
   const far = [det(box(10, 100, 90, 360), 0.2), det(box(10, 380, 90, 640), 0.2), det(box(10, 740, 90, 1000), 0.2)]; // 100 px gap: more than the 80 px width
   expect(weakColumns(title(), far, [])).toEqual([]);
+});
+
+test("a recovered column that holds two kept text boxes wider than furigana is no title: the detector found that text whole", () => {
+  const line = (y: number) => det(box(10, y, 90, y + 40), 0.8); // kept lines as wide as the column (a profile's text lines between weak pieces of the art around it)
+  expect(weakColumns(title(), pieces(3), [line(300)])).toHaveLength(1); // one text box of its own does not stop a title
+  expect(weakColumns(title(), pieces(3), [line(300), line(400)])).toEqual([]);
+  const ruby = (y: number) => det(box(10, y, 40, y + 40), 0.8); // 30 of 80 px: furigana
+  expect(weakColumns(title(), pieces(3), [ruby(300), ruby(400), ruby(500)])).toHaveLength(1);
 });
 
 // growColumn: COLUMN.gap, COLUMN.border, COLUMN.ink
@@ -82,9 +90,9 @@ const detecting = (boxes: { b: Box; score: number }[]): Env => {
   };
 };
 test("the furigana the detector found beside a recovered title is dropped, a text box as wide as the column is kept", async () => {
-  const img = title(), column = pieces(3).map((d) => ({ b: d.box, score: d.score }));
+  const img = title(920), column = pieces(3).map((d) => ({ b: d.box, score: d.score })); // a column that fills under half the page: one that filled more, 10 times as tall as wide, would be a margin strip (detection.test.ts)
   const ruby = { b: box(60, 300, 90, 360), score: 0.47 }; // 30 of the column's 80: 0.38
   const regions = async (extra: { b: Box; score: number }[]) => (await analyzeImage(detecting([...column, ...extra]), img)).regions.map((r) => r.box);
-  expect(await regions([ruby])).toEqual([box(10, 100, 90, 1480)]);
+  expect(await regions([ruby])).toEqual([box(10, 100, 90, 920)]);
   expect((await regions([{ b: box(10, 300, 90, 360), score: 0.47 }])).length).toBe(2); // as wide as the column: text of its own
 });

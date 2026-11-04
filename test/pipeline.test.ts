@@ -873,8 +873,8 @@ test("a free vertical CJK column keeps its own box instead of growing over the a
     const units = await (await analyzeImage(env, { data, width, height })).translate({ previous: [], glossary: {} });
     expect(units).toHaveLength(1);
     const { y1, y2 } = units[0]!.area;
-    expect(y1).toBeGreaterThan(110); // never above the art's bottom edge region: the box was not grown upward
-    expect(Math.abs((y1 + y2) / 2 - 300)).toBeLessThan(4); // centred on the column
+    expect(y1).toBeGreaterThan(190); // never over the art above (it ends at 190): the box was not grown upward, and the area stops short of the art
+    expect(y2).toBeGreaterThan(400); // the open side below the column keeps its growth
   } finally { globalThis.fetch = realFetch; }
 });
 

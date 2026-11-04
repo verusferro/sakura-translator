@@ -59,3 +59,30 @@ test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-cjk.on
   const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
   expect((await ocr(gu(), "japanese")).text).toBe("咕咕咕咕");
 }, 60_000);
+
+// A bold column among body columns (a shout beside a paragraph, one detector box round both): the crop's glyph pitch is the body's, and the bold glyphs, three times as wide, were cut into thirds and read as junk.
+// Each column is read at its own glyph size and pitch. Synthetic 日田王工 again: one column at 3x the size left of two columns of the usual one.
+const mixed = () => {
+  const w = 330, h = 420, mark = new Uint8Array(w * h);
+  const draw = (x: number, y: number, s: number, t: number, shape: number) => {
+    const rect = (rx: number, ry: number, rw: number, rh: number) => { for (let j = ry; j < ry + rh; j++) for (let i = rx; i < rx + rw; i++) mark[j * w + i] = 1; };
+    const frame = () => { rect(x, y, s, t); rect(x, y + s - t, s, t); rect(x, y, t, s); rect(x + s - t, y, t, s); };
+    const mid = () => rect(x, y + ((s - t) >> 1), s, t);
+    if (shape === 0) { frame(); mid(); }
+    else if (shape === 1) { frame(); mid(); rect(x + ((s - t) >> 1), y, t, s); }
+    else if (shape === 2) { rect(x, y, s, t); rect(x + ((s - t) >> 1), y, t, s); mid(); rect(x, y + s - t, s, t); }
+    else { rect(x, y, s, t); rect(x + ((s - t) >> 1), y, t, s); rect(x, y + s - t, s, t); }
+  };
+  for (let i = 0; i < 4; i++) {
+    draw(20, 20 + i * 100, 90, 15, i); // the bold column, left
+    draw(200, 20 + i * 44, 34, 5, 3 - i); // the body columns, right: 工王田日 on the right
+    draw(240, 20 + i * 44, 34, 5, i);
+  }
+  const s = { d: new Uint8ClampedArray(w * h * 4), w, h };
+  for (let p = 0; p < w * h; p++) s.d.set(mark[p] ? [0, 0, 0, 255] : [255, 255, 255, 255], p * 4);
+  return s;
+};
+test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-cjk.onnx`))("a column of lettering three times the body's size is read at its own pitch, not the body's", async () => {
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  expect((await ocr(mixed(), "japanese")).text).toBe("日田王工\n工王田日\n日田王工");
+}, 60_000);

@@ -84,47 +84,27 @@ test("each text of two or more columns is a request item of its own, aligned or 
   expect(await items(det([100, 100, 300, 520, 0], [120, 120, 280, 250, 1], [125, 125, 275, 245, 1]), two)).toHaveLength(1); // the same lines found twice
 });
 
-// What the old grouping joined (columns side by side, boxes of one bubble) is offered to the translator as a continuation: the second item carries "continues", and where the
-// translator links it ("same_as") the balloon is one part again, as before; where it does not, each text is a part of its own.
-test("a text the old grouping joined is a continuation the translator may link; linked it is one part, unlinked two", async () => {
+// Two texts of one balloon (the lobes) are two request items, never offered as a "continues" the translator may link away: a link puts the whole translation on the first item, which
+// once translated only its own text and lost the second lobe's (Chainsaw Man p19). A reply that links one is defective: retried with the defect named, then each text has its own English.
+test("a balloon's second text is no continuation: a reply linking it away is retried and both texts keep their English", async () => {
   const realFetch = globalThis.fetch, two = (img: Img) => (img.width < 60 ? "うふ\nふふ" : "そも\nそも");
   const d = det([100, 100, 260, 400, 0], [210, 90, 330, 260, 0], [120, 120, 200, 380, 1], [225, 110, 255, 250, 1]);
-  const run = async (link: boolean) => {
-    const seen: { items: { id: number; continues?: boolean }[] }[] = [];
-    globalThis.fetch = (async (_i: unknown, init?: RequestInit) => {
-      const body = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as (typeof seen)[number];
-      seen.push(body);
-      const items = body.items.map((i, k) => ({ id: i.id, kind: "speech", en: k && link ? "" : `line ${i.id}`, same_as: k && link ? body.items[0]!.id : null }));
-      return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items, glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
-    }) as typeof fetch;
-    try { const out = await units(env(d, two), page([[140, 140, 160, 360, 0], [238, 130, 250, 230, 0], [96, 86, 334, 89, 0], [96, 401, 334, 404, 0], [96, 86, 99, 404, 0], [331, 86, 334, 404, 0]])); return { seen, out }; } finally { globalThis.fetch = realFetch; }
-  };
-  const linked = await run(true), apart = await run(false);
-  expect(linked.seen[0]!.items.map((i) => i.continues === true)).toEqual([false, true]);
-  expect(linked.out).toHaveLength(1);
-  expect(linked.out[0]!.src.split("\n")).toHaveLength(4); // one part over both texts
-  expect(linked.out[0]!.parts).toBeUndefined();
-  expect(apart.out).toHaveLength(1);
-  expect(apart.out[0]!.en).toContain("line 1"); expect(apart.out[0]!.en).toContain("line 2"); // two parts of one balloon, each its own English
-});
-// Two continuations linked to one head (B and C to A) read in request order, A B C: the unit's source is what the next windows take as story context.
-test("several continuations linked to one head keep the request's order in the unit's source", async () => {
-  const realFetch = globalThis.fetch, seen: string[] = [];
-  const d = det([100, 100, 300, 700, 0], [120, 120, 280, 250, 1], [130, 290, 270, 440, 1], [140, 480, 260, 620, 1]);
+  const seen: { items: { id: number; continues?: boolean }[]; redo?: string[] }[] = [];
   globalThis.fetch = (async (_i: unknown, init?: RequestInit) => {
-    const body = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number; src: string }[] };
-    seen.push(...body.items.map((i) => i.src));
-    const items = body.items.map((i, k) => ({ id: i.id, kind: "speech", en: k ? "" : "All of it", same_as: k ? body.items[0]!.id : null }));
+    const body = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as (typeof seen)[number];
+    seen.push(body);
+    const link = !body.redo; // first reply: the join that drops the second text
+    const items = body.items.map((i, k) => ({ id: i.id, kind: "speech", en: k && link ? "" : `line ${i.id}`, same_as: k && link ? body.items[0]!.id : null }));
     return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items, glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   try {
-    const glyphs: Paint = [[190, 140, 210, 230, 0], [190, 310, 220, 420, 0], [190, 500, 230, 600, 0]], frame: Paint = [[96, 96, 304, 99, 0], [96, 701, 304, 704, 0], [96, 96, 99, 704, 0], [301, 96, 304, 704, 0]];
-    // each glyph column is wider than the one above, so the crop's ink count tells the three texts apart
-    const read = (img: Img) => { let n = 0; for (let i = 0; i < img.data.length; i += 4) if (img.data[i]! < 128) n++; return n < 2500 ? "そもそも" : n < 3500 ? "うふふふふ" : "あいうえお"; };
-    const out = await units(env(d, read), page([...frame, ...glyphs], 720, 800));
-    expect(seen.length).toBeGreaterThan(2);
+    const out = await units(env(d, two), page([[140, 140, 160, 360, 0], [238, 130, 250, 230, 0], [96, 86, 334, 89, 0], [96, 401, 334, 404, 0], [96, 86, 99, 404, 0], [331, 86, 334, 404, 0]]));
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.items).toHaveLength(2);
+    expect(seen[0]!.items.some((i) => i.continues)).toBe(false);
+    expect(seen[1]!.redo?.join()).toContain("same_as");
     expect(out).toHaveLength(1);
-    expect(out[0]!.src.split("\n")).toEqual(seen);
+    expect(out[0]!.en).toContain("line 1"); expect(out[0]!.en).toContain("line 2");
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -176,7 +156,7 @@ test("boxes that are neither tall nor wide (a title line of single characters) d
 // A margin strip (an ad or credit column down the page edge) overlaps the rows of panels it runs along: SPAN_ROWS (3) rows. It stands alone at its
 // top edge and does not chain those rows into one band (which would read all of them right to left across the rows).
 test("a margin strip down the page does not chain the rows of panels into one band", async () => {
-  const strip = [20, 105, 80, 705] as [number, number, number, number];
+  const strip = [20, 105, 80, 705] as [number, number, number, number]; // 60 x 600, 10 to 1: under MARGIN_STRIP's 12 (a 12 to 1 column is dropped before any reading, detection.test.ts)
   const row1 = [[540, 100, 600, 230], [350, 110, 450, 240]] as [number, number, number, number][], row2 = [[500, 330, 640, 460], [250, 340, 430, 470]] as [number, number, number, number][];
   const last = [300, 560, 380, 690] as [number, number, number, number];
   expect(await reads(...row1, strip, ...row2, last)).toBe("あいあうえい"); // row 1, the strip, row 2, the last box
@@ -241,10 +221,37 @@ test("free text on a flat page is lettered in an area wider and taller than its 
   expect((100 - area!.y1) / 60).toBeGreaterThan(0.25); expect((100 - area!.y1) / 60).toBeLessThan(0.45);
 });
 
+// The grown area is the room the paper leaves: a row beyond the lettering of which half or more is drawing (a band of art, a panel line, another text) ends it. The English was set up to the edge of such a band
+// (ja-689426 p26: lettering touching the art above it). A row with less drawing (a neighbour's line, a speck of screentone) is passed. A band that does not reach the sides is no case: the block growth takes it for more lettering.
+// The lettering keeps the air of a bubble's outline (`airFor`) off the art; the side the art does not reach keeps its growth.
+test("free text is lettered only on the paper above it: a row of art over half its width ends the grown area", async () => {
+  const area = async (to: number) => {
+    let a: Unit["area"] | undefined;
+    await replying(async () => { a = (await units(env(det([100, 100, 340, 160, 2]), () => "あいうえお", "japanese"), page([[110, 110, 330, 150, 0], [0, 0, to, 85, 0]])))[0]!.area; });
+    return [a!.y1, a!.y2];
+  };
+  expect(await area(720)).toEqual([91, 181]); // the area stops 6 px (`airFor`) short of the band's edge at 85, the open side keeps its growth: 79 to 181 without the band
+  expect(await area(250)).toEqual([91, 181]); // 64% of the lettering's width
+  expect(await area(225)).toEqual([91, 181]); // 52%
+  expect(await area(215)).toEqual([79, 181]); // 48%: not art, the area grows past it
+  expect(await area(200)).toEqual([79, 181]); // 41%
+});
+
+// The growth is for text on flat paper: where the ring round the text is not flat (a white caption box beside black ground, Spy x Family p11 unit 8: the English grew 35% past the paper onto the ground) the area is the erase box.
+test("free text whose surround is not flat is not lettered in a grown area", async () => {
+  let area: Unit["area"] | undefined;
+  const net = { maxSide: 512, run: async (j: { rgb: Uint8Array }) => new Uint8Array(j.rgb.length).fill(128) }; // the ring is not flat: only a net can rebuild it
+  await replying(async () => { area = (await units({ ...env(det([100, 100, 340, 160, 2]), () => "あいうえお", "japanese"), inpaint: net }, page([[110, 110, 330, 150, 0], [0, 160, 720, 600, 13]])))[0]!.area; });
+  expect((100 - area!.y1) / 60).toBeLessThan(0.2); // 35% would be 21 px
+  expect((100 - area!.x1) / 240).toBeLessThan(0.05); // 8% would be 19 px
+});
+
 // A glow's tail made the detector box and the block growth taller than the lettering, whose English was centred low (es-112 p8 '삐약': box 1185-1329 over a face at 1201-1245).
-test("the lettering area of a glow is moved to the middle row of the face, not resized or sideways, and stays on the page", () => {
-  expect(centreOn({ x1: 539, y1: 1135, x2: 682, y2: 1379 }, { x1: 565, y1: 1201, x2: 645, y2: 1245 }, 4000)).toEqual({ x1: 539, y1: 1101, x2: 682, y2: 1345 });
-  expect(centreOn({ x1: 0, y1: 5, x2: 100, y2: 105 }, { x1: 10, y1: 0, x2: 50, y2: 40 }, 4000)).toEqual({ x1: 0, y1: 0, x2: 100, y2: 100 }); // the top of the page stops the move
+test("the lettering area of a glow is moved to the middle row of the face, not resized or sideways, and stays on the page and off the art that ended it", () => {
+  expect(centreOn({ x1: 539, y1: 1135, x2: 682, y2: 1379 }, { x1: 565, y1: 1201, x2: 645, y2: 1245 }, 0, 4000)).toEqual({ x1: 539, y1: 1101, x2: 682, y2: 1345 });
+  expect(centreOn({ x1: 0, y1: 5, x2: 100, y2: 105 }, { x1: 10, y1: 0, x2: 50, y2: 40 }, 0, 4000)).toEqual({ x1: 0, y1: 0, x2: 100, y2: 100 }); // the top of the page stops the move
+  // a band of art ended the grown area at 100 (`paperRoom`): the face's middle (130) would move it up to 90, into the art
+  expect(centreOn({ x1: 0, y1: 100, x2: 100, y2: 181 }, { x1: 10, y1: 110, x2: 50, y2: 150 }, 100, 4000)).toEqual({ x1: 0, y1: 100, x2: 100, y2: 181 });
 });
 
 // A unit is a chat (left-aligned "name: message" lines) when the translator calls it chat and gives two lines, or calls it anything else and gives

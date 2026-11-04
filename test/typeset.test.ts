@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
+import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, tightest, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -291,6 +291,19 @@ test("a trailing run of 2+ hearts may leave its word, only where whole words don
   expect(layoutAt("my kitty♥♥", m, box, 16)?.lines).toEqual(["my", "kitty", "♥♥"]);
 });
 
+// ja-fix p81 'Without even knowing such pleasure…♥♥' (a tall caption, 150 px wide): the cheapest stack with the hearts dropped below their word held a dash ("such plea-/sure…♥♥" at 22 px), so `largest` took
+// the whole-word size at which the hearts stay glued (18.3 px on the page, 20.2 in this box), 14% under the 23.6 of the same words without the hearts, although a stack of whole words with the hearts on their own line fits at 23.
+// The widths are the page's (em: Without 4.339, even 2.566, knowing 4.618, such 2.703, pleasure… 6.333, ♥♥ 1.793; a space 0.42, a line 1.19).
+test("trailing hearts never set a smaller size where whole words with the hearts below their word fit", () => {
+  const em: Record<string, number> = { Without: 4.339, even: 2.566, knowing: 4.618, such: 2.703, "pleasure…": 6.333, "♥♥": 1.793 };
+  const p81 = { measure: (w: string) => em[w] ?? [...w.replace(/\u00ad/g, "")].reduce((a, c) => a + (c === "♥" ? 0.9 : c === "…" ? 1.17 : 0.55), 0), space: 0.42, lh: 1.19 };
+  const box = rectRegion(0, 0, 150, 240), size = (text: string) => largest((s) => layoutAt(englishBreaks(text), p81, box, s), 14, 102, true)!;
+  const plain = size("Without even knowing such pleasure…"), hearts = size("Without even knowing such pleasure…♥♥");
+  expect(hearts.cut).toBeFalsy();
+  expect(hearts.size).toBeGreaterThan(plain.size * 0.98);
+  expect(hearts.lines.at(-1)).toBe("♥♥");
+});
+
 test("the lobes of a balloon share a size, but a roomy lobe is not cut below 1.2x the tight one", () => {
   const same = (got: number[], want: number[]) => got.forEach((v, i) => expect(v).toBeCloseTo(want[i]!, 6));
   same(sharedSizes([17.5, 21.7]), [17.5, 21]); // 21.7 would be 1.24x the tight lobe's
@@ -298,6 +311,15 @@ test("the lobes of a balloon share a size, but a roomy lobe is not cut below 1.2
   same(sharedSizes([30, 12, 14]), [14.4, 12, 14]);
   same(sharedSizes([20]), [20]);
   same(sharedSizes([17.5, 21.7], 1), [17.5, 17.5]); // ratio 1: one size, the smallest's
+});
+
+test("a fragment far under its siblings does not hold them to its size, but a pair is never split", () => {
+  const same = (got: number[], want: number[]) => got.forEach((v, i) => expect(v).toBeCloseTo(want[i]!, 6));
+  same(sharedSizes([12.7, 28.6, 33.2]), [12.7, 28.6, 33.2]); // 12.7 is 0.44 of 28.6 (es-8 p7): the other two keep their own sizes
+  same(sharedSizes([26, 14.2, 18.1]), [17.04, 14.2, 17.04]); // 14.2 is 0.78 of 18.1 (ja-689426 p18): it holds the others
+  same(sharedSizes([12.7, 28.6]), [12.7, 15.24]); // two parts: which one is the fragment is not told
+  expect(tightest([33.2, 12.7, 28.6])).toBe(28.6);
+  expect(tightest([29.1, 20.2, 30.3])).toBe(20.2); // Chainsaw Man p37: 0.69
 });
 
 test("a long word joined to the next by a dash is hyphenated before the block shrinks to fit it whole", () => {
@@ -489,4 +511,14 @@ test("a word is hyphenated where whole words reach under WHOLE_FROM times the re
   const whole = largest(at, 14, 60, true)!; // 16.6 is 1.19 times it
   expect(whole.cut).toBeFalsy();
   expect(whole.size).toBeCloseTo(16.6, 0);
+});
+
+// The ring round lettering over art is the surface colour only where it contrasts with the fill (RING_CONTRAST 40 luma levels); under it the ring is the opposite of the fill.
+test("the ring of lettering over art is the surface colour only where it contrasts with the fill", async () => {
+  const { ringColour } = await import("../src/typeset");
+  expect(ringColour([13, 13, 13], [4, 4, 4])).toEqual([255, 255, 255]); // Spy x Family p11 unit 8: black lettering, ring from the black ground round its box (9 levels apart)
+  expect(ringColour([240, 240, 240], [250, 250, 250])).toEqual([0, 0, 0]); // light round light
+  expect(ringColour([255, 255, 255], [4, 4, 4])).toEqual([255, 255, 255]); // far apart: the surface colour stays
+  expect(ringColour([60, 60, 60], [100, 100, 100])).toEqual([60, 60, 60]); // exactly 40 levels apart: drawn
+  expect(ringColour([61, 61, 61], [100, 100, 100])).toEqual([255, 255, 255]); // 39 apart: not
 });

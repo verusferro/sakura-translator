@@ -174,6 +174,26 @@ test("the model is sent the last 40 earlier lines", async () => {
   } finally { globalThis.fetch = real; }
 });
 
+test("a long run of one character is sent cut to 12", async () => {
+  const sent: { previous: string[]; items: { src: string }[] }[] = [], real = globalThis.fetch;
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    sent.push(JSON.parse(JSON.parse(String(init?.body)).messages[1].content));
+    return Response.json({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "shout", en: "No!", same_as: null }], glossary_add: {} }) } }] } });
+  }) as typeof fetch;
+  const width = 720, height = 600, data = new Uint8ClampedArray(width * height * 4).fill(255);
+  for (let y = 110; y < 150; y++) for (let x = 110; x < 230; x++) { const i = (y * width + x) * 4; data[i] = data[i + 1] = data[i + 2] = 0; }
+  const env: Env = {
+    settings: { ...DEFAULTS, provider: "clinepass", fallback: false, providers: { ...DEFAULTS.providers, clinepass: { ...DEFAULTS.providers.clinepass, key: "k" } } },
+    detect: async () => ({ labels: [2], boxes: [100, 100, 240, 160], scores: [0.9] }), log() {},
+    ocr: async () => ({ text: `いや${"あ".repeat(61)}`, ruby: [] }), patch: async () => "AA==",
+  };
+  try {
+    await (await analyzeImage(env, { data, width, height })).translate({ previous: [`${"あ".repeat(30)}はい`, "あ".repeat(12)], glossary: {} });
+    expect(sent[0]!.items[0]!.src).toBe(`いや${"あ".repeat(12)}`);
+    expect(sent[0]!.previous).toEqual([`${"あ".repeat(12)}はい`, "あ".repeat(12)]); // a run of exactly 12 stays
+  } finally { globalThis.fetch = real; }
+});
+
 test("an edited glossary holds at most 300 entries, terms of 80 and English of 200 characters", () => {
   const row = (i: number, term = `t${i}`, en = "e") => ({ src: term, en });
   expect(cleanEntries(Array.from({ length: 300 }, (_, i) => row(i)))).toHaveProperty("entries");

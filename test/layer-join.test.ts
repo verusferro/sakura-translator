@@ -207,6 +207,22 @@ test("a balloon whose parts would letter far smaller than one block is one block
   expect(texts(layer)).toHaveLength(1);
 });
 
+// Three utterances in two touching balloons (a drawn sound effect on the edge of one, in a sliver of paper, and a long text in each balloon): the balloons are lettered as parts at their
+// own sizes, not held to the fragment's size (the parts of es-8 p7 were 12.7, 28.6 and 33.2 px on their own and 12.7, 15.2 and 15.2 shared), and not one block bigger than the fragment.
+test("a fragment in a sliver of paper does not hold the other parts of its balloon to its size", async () => {
+  const rooms = [
+    { en: "HAA Aah…", src: "あ", box: box(105, 212, 150, 232), room: half(strip(100, 156, 200, 800)!, 210, 234) },
+    { en: A, src: "あ", box: box(120, 300, 380, 500), room: half(strip(100, 400, 200, 800)!, 280, 520) },
+    { en: B, src: "あ", box: box(120, 560, 380, 760), room: half(strip(100, 400, 200, 800)!, 540, 800) },
+  ];
+  const u: Unit = { ...unit(250, 500, `HAA Aah… ${A} ${B}`, strip(100, 400, 200, 800)), text: box(105, 210, 380, 760), rooms };
+  const layer = hook.newLayer(img, [u]);
+  await hook.show(layer, ok(0));
+  const sizes = extents(layer).map((e) => e.size);
+  expect(sizes).toHaveLength(3);
+  expect(Math.min(...sizes.slice(1))).toBeGreaterThan(1.5 * sizes[0]!);
+});
+
 // The same two utterances ("No!" and a long one) in an open oval, side by side, and in two lobes joined by a neck: each in the room of its own half.
 const sphere = (cy: number, r: number) => (y: number) => Math.sqrt(Math.max(0, r * r - (y - cy) ** 2));
 const lobes = (half: (y: number) => number, neck?: [number, number]): NonNullable<Unit["interior"]> => ({ y0: 300, step: 4, spans: Array.from({ length: 125 }, (_, i): [number, number] => { const y = 300 + (i + 0.5) * 4, h = half(y); return neck && y > neck[0] && y < neck[1] ? [280, 320] : h > 0 ? [Math.round(300 - h), Math.round(300 + h)] : [0, 0]; }) });

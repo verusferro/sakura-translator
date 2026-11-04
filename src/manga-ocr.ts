@@ -104,8 +104,8 @@ export function escalator(pool: Pick<Pool, "run" | "stop">, log: (msg: string) =
  * Nearest pass 0.449 (+12%, ja-fix p16 "...", an ellipsis), nearest fail 0.398 (-0.5%, ja-fix p16 "っ...", ja-b1 p96 "んむ!?"), then 0.397 (あぁ、) and 0.357 (ぐっ......!!): THIN on the fail side, where three
  * readings within 1% look real. Not moved: no evidence on the scribble side to go lower (ja-fix p22's balloon of strokes reads いいよ at 0.074, p62 0.081), and the cut stays one number for every flag. */
 export const SURE_P = 0.4;
-/** A `short` crop (PP-OCR read fewer than GARBLED_LETTERS letters, which is no evidence of scribble by itself, see ocr.ts) is scribble when
- * manga-ocr's weakest token reads under this probability: neither reader finds text. A plain weak crop used to take any reading, so a fluent
+/** A plain weak crop takes manga-ocr's reading only when its weakest token reads at this probability or better; a `short` crop (PP-OCR read fewer than GARBLED_LETTERS letters, which is no evidence of scribble by itself, see ocr.ts)
+ * under it is scribble: neither reader finds text. A plain weak crop used to take any reading, so a fluent
  * phrase for strokes went to the translator as dialogue: ja-fix p22's jagged balloon (PP-OCR "正く", surest letter 0.64, so not `garbled`;
  * manga-ocr "じゃ、" at 0.072) was lettered "Well then,". The 512-page sweep with manga-ocr run on every weak crop: 72 distinct short ones, 10 read
  * under 0.1 and 62 over; 7 texts no longer reach the translator, the other refused crops were already dropped as faint and large: ja-fix p10 (strokes
@@ -116,8 +116,47 @@ export const SURE_P = 0.4;
  * Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/MANGA_DOUBT/):
  * MANGA_DOUBT: ja-fix pass 40% (p13 "ッ'" 0.140) / fail 13% (p36 0.087) from the cut, validation pass 8.6% (ja-b1 p97 "SW" 0.1086, a drawn じゅるる♥) / fail 15%
  * (ja-b1 p87 0.085): THIN on the pass side, a validation page, so the evidence to move it is missing and nothing was tuned on it; -10% / +10% change 0 / 1 texts
- * sent (the +10% one is p97), off: the 7 texts above are sent. */
+ * sent (the +10% one is p97), off: the 7 texts above are sent.
+ * The same cut now holds for the plain weak crops that are not short (PP-OCR read letters of its own, one under WEAK): a reading manga-ocr doubts this much replaced PP-OCR's with a fluent line it invented (a four-column crop of
+ * a shout, a paragraph and a fake-language greeting, lockbox ja-689426 p26, 2018年度の31年以上経験を見ると… at 0.022 for 征くぞ!火山へ!! beside three columns of another size). Of the 349 re-reads of the 178 sweep pages with a weak
+ * crop (fixtures/scratch/P9Margins/md*.jsonl; 213 plain, 47 short, 89 garbled, faint or rows) 14 plain ones read under 0.1 and none is better than PP-OCR's own (0.020 to 0.096: b2 p11 ああ、ああるんだよ for diagrams,
+ * zh-soshiki-2 margin ads of 5:1 to 11:1 read as other sentences, p31's 但是这个看起…嘲!! at 0.095, the nearest fail, 4.6% under the cut); from 0.109 up the readings are real or equally junk (0.145 この美術館には…, 0.180 これが全国内なカリスマホより:
+ * nearest pass 0.109 zh-soshiki-2 p26, +8.8%). THIN on both sides (0.0954, 0.0963 and 0.1088 are within 10%), a continuum; ja-fix has 5 of the plain crops, none under 0.1. */
 export const MANGA_DOUBT = 0.1;
+/** manga-ocr squashes the crop into 224 x 224 pixels, so a crop many times longer than wide (or wider than long) reaches it with its glyphs a fraction of their size, and what it reads is a fluent line it invents: a margin ad 92 x 1145 (a logo, a blurb and a
+ * release date, 12.4:1, chainsaw-man p34) was read 今回の記事では、 at 0.108, just over MANGA_DOUBT. A crop at least `WINDOW_ASPECT` times longer than wide is read in windows of `WINDOW_WIDTHS` widths (`windows`), each by itself, and only the windows manga-ocr is sure
+ * of (SURE_P) are taken, in order: the junk windows of a logo are dropped, the real ones kept. The 18 stretched pages (zh-soshiki-2's ad strips, chainsaw-man p1, p2, p34, spyxfamily p13) read as `fixtures/scratch/P9Margins/stretch2.jsonl`: p34 `旅の途中で出会った二人!!!その約束の|10日`
+ * (before: 今回の記事では、), p2 `ウィンター|新連|載第1` (PP-OCR `新利浦廷批戦竺市`), zh-soshiki-2 p5 `チュートリアルが始まる前に破滅させない為に…`, p25 `ただのコスプレイヤー|なので聖女は辞めてもい|…`, p34 `有象利路先生|におたよりをお|くろう!!!` (junk before), p20, p23 likewise; the weak ones: p26 loses its first line (`バーは加熱しろ|世話される、異ファンタジー!`), p24 keeps PP-OCR's reading, a word is split across two windows on p2 (`新連|載第1`).
+ * The aspects of the plain weak crops: whole readings that are right or better than PP-OCR's at 6.6, 7.6 (zh-soshiki-2 p29, MG 0.145), 8.0 (p31: PP-OCR is better than any manga reading there), 8.47 (chainsaw-man p1, 0.34, whole is right), windows win from 9.4 (chainsaw-man p2, whose whole reading 0.18 was real
+ * but cut) to 12.4. The cut sits in 8.47 to 9.4: nearest pass (windows) 9.4 (+4.4%), nearest fail (whole) 8.47 (-5.9%): THIN (the long crops of the corpus are zh-soshiki-2's ad strips and 4 Jump ad strips; no ja-fix crop is longer than 5:1, so the cut is validation evidence only). What a wrong side costs is a reading made the other way, not a lost
+ * reading (p1 reads right in windows too, `少年は|渇望`, minus its dots). */
+export const WINDOW_ASPECT = 9, WINDOW_WIDTHS = 3;
+const WINDOW_INK = 100, WINDOW_SLACK = 0.6; // not tuned: the ink test of `lineStrips` in pipeline.ts (a grey 100 from the crop's median), and how far from the nominal cut (in widths) a window may end to find a blank row
+/** The windows of a crop at least `WINDOW_ASPECT` times longer than wide (or wider than long): `WINDOW_WIDTHS` widths each, each cut at the blank row (the least ink) within `WINDOW_SLACK` widths of its nominal end, in reading order down or across. Nothing for a crop under it. */
+export function windows(img: Img): Img[] {
+  const W = img.width, H = img.height, tall = H >= W, side = tall ? W : H, length = tall ? H : W;
+  if (length < WINDOW_ASPECT * side) return [];
+  const grey = (a: number, c: number) => { const i = ((tall ? a : c) * W + (tall ? c : a)) * 4; return (img.data[i]! + img.data[i + 1]! + img.data[i + 2]!) / 3; };
+  const sample: number[] = [];
+  for (let a = 0; a < length; a += 2) for (let c = 0; c < side; c += 2) sample.push(grey(a, c));
+  sample.sort((p, q) => p - q);
+  const bg = sample[sample.length >> 1]!, ink = (a: number) => { let n = 0; for (let c = 0; c < side; c++) if (Math.abs(grey(a, c) - bg) > WINDOW_INK) n++; return n; };
+  const cuts = [0], span = WINDOW_WIDTHS * side;
+  while (length - cuts.at(-1)! > span * 1.25) {
+    const at = cuts.at(-1)! + span;
+    let best = at, least = Infinity;
+    for (let a = Math.round(at - WINDOW_SLACK * side); a <= Math.min(length - 1, Math.round(at + WINDOW_SLACK * side)); a++) { const n = ink(a); if (n < least || (n === least && Math.abs(a - at) < Math.abs(best - at))) { least = n; best = a; } } // the blankest row, the nearest of equally blank ones
+    cuts.push(best);
+  }
+  cuts.push(length);
+  return cuts.slice(1).map((end, k): Img => {
+    const from = cuts[k]!, n = end - from;
+    if (tall) return { data: img.data.slice(from * W * 4, end * W * 4), width: W, height: n };
+    const data = new Uint8ClampedArray(n * H * 4);
+    for (let y = 0; y < H; y++) data.set(img.data.subarray((y * W + from) * 4, (y * W + end) * 4), y * n * 4);
+    return { data, width: n, height: H };
+  });
+}
 const DIGITS = /[0-9０-９]+/g; // not tuned: ASCII and full-width digit runs
 /** manga-ocr gives up digits it cannot resolve: a run of four set sideways in one cell of a column read "100" for 1800 (Chainsaw Man p5, `1800円`), where PP-OCR, which reads a character at a time, had all four. A digit run of manga-ocr's reading that is
  * a part of PP-OCR's run in the same place (both readings have as many runs) is a dropped digit, and PP-OCR's run stands. Any other difference between the two readings' digits is manga-ocr's. No cut-off. Evidence is that one crop (a validation page): of the
@@ -165,7 +204,7 @@ async function withFurigana(r: OcrResult, columns: { base: string; img: Img }[],
 }
 /** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, a vertical glyph under 0.4, or any rows reading of a crop at least as tall as wide, see `flagged` in ocr.ts) with `read`. Wide
  * crops, other languages and a failed read keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
- * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes any reading, but a garbled, faint or `rows` one needs
+ * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes a reading from MANGA_DOUBT up (a crop WINDOW_ASPECT times longer than wide is read in windows, see `windows`: each window from SURE_P up), but a garbled, faint or `rows` one needs
  * manga-ocr's own weakest token at SURE_P too: it read the p69 scribble of ja-fix and the translation then used it, and a rows reading is often right (a horizontal sign in a tall crop). A `short` crop
  * whose manga-ocr reading is under MANGA_DOUBT is `garbled`: it took a plain weak crop's any reading, and a fluent phrase for
  * strokes ("じゃ、" for ja-fix p22's balloon) went to the translator as dialogue. The furigana PP-OCR left unread are then read (`RUBY_PAD`), in the reading that stands. */
@@ -177,12 +216,26 @@ export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     const columns = rubyCrops(r, copy); // before `read` takes the crop's pixels
     let out = r;
     if (r.weak) {
-      const m = await read(copy);
       const { weak: _, short, garbled, faint, rows, ...rest } = r;
-      if (m && m.minP >= (garbled || faint || rows ? SURE_P : short ? MANGA_DOUBT : 0)) {
-        const head = lang === "auto" ? r.text.slice(0, r.text.indexOf("\n") + 1) : "";
-        out = { ...rest, text: head + restoreDigits(r.text.slice(head.length), m.text) };
-      } else out = { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
+      const head = lang === "auto" ? r.text.slice(0, r.text.indexOf("\n") + 1) : "", sure = !!(garbled || faint || rows);
+      const parts = windows(copy); // a very long crop is read in windows, and each window judged by itself
+      if (parts.length) {
+        const texts: string[] = [], taken: [number, number][] = [], tall = copy.height >= copy.width;
+        let at = 0, refused = false;
+        for (const part of parts) {
+          const w = await read(part), n = tall ? part.height : part.width;
+          if (w && w.minP >= SURE_P && w.text.trim()) { texts.push(w.text); taken.push([at, at + n]); } else if (!w || w.text.trim()) refused = true;
+          at += n;
+        }
+        // `span`: the first taken window to the last (ponytail: a window read between them that was refused is inside it; one box cannot leave a hole). PP-OCR's digits go back only when no window
+        // with lettering was refused: PP-OCR read the whole crop, so a number of a refused window (a 2025年 header) would otherwise be written into a taken one's (25日 -> 2025日)
+        const [s0, s1] = [taken[0]?.[0] ?? 0, taken.at(-1)?.[1] ?? 0], body = texts.join("\n");
+        out = texts.length ? { ...rest, ruby: rest.ruby.filter((b) => (tall ? b.y2 > s0 && b.y1 < s1 : b.x2 > s0 && b.x1 < s1)), text: head + (refused ? body : restoreDigits(r.text.slice(head.length), body)), span: [s0, s1] } : { ...rest, ...(garbled ? { garbled: true as const } : faint ? { faint } : {}) };
+      } else {
+        const m = await read(copy);
+        if (m && m.minP >= (sure ? SURE_P : MANGA_DOUBT)) out = { ...rest, text: head + restoreDigits(r.text.slice(head.length), m.text) };
+        else out = { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
+      }
     }
     return columns.length ? withFurigana(out, columns, read, lang === "auto" ? out.text.slice(0, out.text.indexOf("\n") + 1) : "") : out;
   };

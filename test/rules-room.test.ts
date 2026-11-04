@@ -227,7 +227,7 @@ test("a caption whose tone steps by 30 levels is not one bounded rectangle: the 
   dump("CAPTION_LOOSE/fail-synthetic", soft, w, h, undefined, [text]);
   dump("CAPTION_LOOSE/pass-synthetic", hard, w, h, undefined, [text]);
   expect(flatCaption(soft, w, h, text)).toBeNull();
-  expect(flatCaption(hard, w, h, text)!.x2).toBeLessThanOrEqual(150);
+  expect(flatCaption(hard, w, h, text)!.area.x2).toBeLessThanOrEqual(150);
 });
 
 /** A grey caption (x 30-210, y 40-135) round `text`; `edge`: it runs on to the page edge, `jagged`: its left side is a sawtooth. */

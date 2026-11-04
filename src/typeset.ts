@@ -2,6 +2,7 @@
 // Pure geometry + dynamic programming, no DOM: the caller supplies text widths, so the content script and `bun test`
 // share it. All lengths are image pixels; text widths are per 1 px of font size (layout scales linearly).
 import { hyphenateSync } from "hyphen/en-us";
+import { luma } from "./pixels";
 
 // Every number here that decides something is a named constant with a doc comment, or carries `// not tuned: <reason>`. Reading the docs. "Mutation": fixtures/regress/layout-mutation.md (the phase-4 code, 50 suite pages: 21 ja-fix,
 // the tuning set, and 29 others, the validation set, never tuned on; each number x0.9 and x1.1, a count -1 and +1, `off` where the rule can be switched off); "A+B/C+D pages": A ja-fix and B validation pages changed, of the C ja-fix
@@ -326,14 +327,16 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
   return { ends, cost: prev[n]! };
 }
 
-/** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. Whole words first: a
- * discretionary dash (see `englishBreaks`), a cut inside a heart run (`heartParts`) or a run of marks dropped below its word (`markParts`) is used only where
- * no stack of whole words fits this size (`Layout.cut`, except for hearts). */
+/** Centred ("balanced") layout of `text` at one font size, or null if it doesn't fit the region. Whole words first: a run of hearts dropped below its word (`heartParts`: it splits no word) comes next,
+ * a discretionary dash (see `englishBreaks`) or a run of marks dropped below its word (`markParts`) only where neither fits this size (`Layout.cut`). Passes, not one cost: the cheapest stack of
+ * the last pass may hold a dash though one with whole words and the hearts below exists, and `largest` then takes the whole-word size as the layout's. */
 export function layoutAt(text: string, m: Metrics, r: Region, size: number): Layout | null {
-  return stack(text.replace(/\u00ad/g, ""), m, r, size, false) ?? (SOFT_BREAK.test(text) ? stack(text, m, r, size, true) : null);
+  const whole = text.replace(/\u00ad/g, "");
+  return stack(whole, m, r, size, 0) ?? (HEART_RUN.test(whole) ? stack(whole, m, r, size, 1) : null) ?? (SOFT_BREAK.test(text) ? stack(text, m, r, size, 2) : null);
 }
 
 const SYMBOLS = "♥♡❤❣♪☆★~～";
+const HEART_RUN = new RegExp(`[${SYMBOLS}]{2}`, "u");
 const TRAILING_RUN = new RegExp(`^(.*?)([${SYMBOLS}]{2,})$`, "su"); // not tuned: a run is two or more symbols, one heart is no run (mutation -1 / +1: 2 and 6 ja-fix pages)
 /** A word with a trailing run of 2+ hearts or similar symbols, as the word and the run's pieces: the run may break after
  * the word and between hearts, but never so that one heart stands alone (the last two stay together). */
@@ -359,13 +362,14 @@ const markParts = (word: string): string[] => { const m = MARKS.exec(word); retu
  * off 0+6 (7 parts). Weights, no pass or fail. Test: "a tall bubble's block is centred on its midline at the block's rows, near the middle of its height" fails at `band` -10%; none at ±10% of `lines` or `shape`.
  */
 const STACK = { band: 0.47, lines: 100, shape: 300 };
-function stack(text: string, m: Metrics, r: Region, size: number, soft: boolean): Layout | null {
+/** `breaks`: 0 whole words, 1 also a run of hearts below its word, 2 also dashes and marks dropped below their word (see `layoutAt`). */
+function stack(text: string, m: Metrics, r: Region, size: number, breaks: 0 | 1 | 2): Layout | null {
   const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash, 3: heart run (no mark), 4: run of marks dropped below its word (no mark)
   for (const word of text.trim().split(/\s+/).filter(Boolean)) {
     // Existing compound/name hyphens and dashes are safe breaks, but a stutter's one-letter prefix stays attached.
     const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").replace(/([—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/); // not tuned: a stutter's one-letter prefix stays attached, a compound has two letters each side (0 pages move at ±1; off 2+5)
     for (let i = 0; i < parts.length; i += 2) {
-      const hearts = soft ? heartParts(parts[i]!) : [parts[i]!], pieces = hearts.length === 1 && soft ? markParts(parts[i]!) : hearts; // a run of hearts breaks as it always did; only a word without one drops its marks
+      const hearts = breaks ? heartParts(parts[i]!) : [parts[i]!], pieces = hearts.length === 1 && breaks === 2 ? markParts(parts[i]!) : hearts; // a run of hearts breaks as it always did; only a word without one drops its marks
       pieces.forEach((piece, k) => { words.push(piece); joined.push(k ? (hearts.length > 1 ? 3 : 4) : i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); });
     }
   }
@@ -481,12 +485,26 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
  */
 const SHARED_RATIO = 1.2;
 /**
+ * A part this much smaller than the next smallest, among three parts or more, does not hold the others to its size (`tightest`): the others agree with each other and it is a fragment
+ * (a drawn sound effect on the edge of a balloon, a word in a sliver of paper), not a lobe. Of the 5 balloons of three parts or more on the suite, the lockbox and the Jump pages
+ * (lobes of the book's peanuts, the Chainsaw Man p37 balloon, the rooms of es-8 p7), smallest over second smallest is 0.98, 0.88, 0.78, 0.69 and 0.44 (es-8 p7 'HAA Aah…' beside 'Agh. Darn it.'
+ * and 'It's more than just the wound.': 12.7, 28.6 and 33.2 px, where the two big parts were held to 15.2 px, 53% and 46% of their own). Nearest pass 0.69 (Chainsaw Man p37, 25% above the cut-off), nearest fail 0.44
+ * (20% below): a gap of one balloon either side. The ratio over two parts cannot say which is the fragment (2.3 times and over is common among the lobes of two: 'Sorry, let me…' and '!!!'), so two parts are never split. Not tuned: no ja-fix page
+ * has three parts; validation (ja-689426, Chainsaw Man, es-8). Test: layer-join.test.ts "a fragment in a sliver of paper does not hold the other parts of its balloon to its size" and typeset.test.ts "sharedSizes".
+ */
+const APART = 0.55;
+/** The size the parts of a balloon are held to: the smallest, unless it stands `APART` of the next smallest or lower among three parts or more. */
+export const tightest = (own: number[]): number => {
+  const [low = 0, next = 0] = [...own].sort((a, b) => a - b);
+  return own.length >= 3 && low < APART * next ? next : low;
+};
+/**
  * One size for the lobes of a balloon so they read as one lettering, given what each lobe takes on its own. The shared size
- * is the smallest one's, but a lobe with room is never cut below `ratio` times it: a tight lobe (a long word, a narrow neck)
+ * is the tightest one's (`tightest`), but a lobe with room is never cut below `ratio` times it: a tight lobe (a long word, a narrow neck)
  * must not shrink its roomy sibling to a fraction of its own height. 1.2: the lobes of the book's peanut balloons fit at
  * 1.2 to 1.4 times each other, and at 1.2 they still read as one lettering, while the roomy lobe regains most of its size.
  */
-export const sharedSizes = (own: number[], ratio = SHARED_RATIO): number[] => own.map((s) => Math.min(s, ratio * Math.min(...own)));
+export const sharedSizes = (own: number[], ratio = SHARED_RATIO): number[] => own.map((s) => Math.min(s, ratio * tightest(own)));
 
 /**
  * The two numbers of `fillSize`: `FILL` the share of the largest size that fits that a filling unit takes, `FILL_SMALL` the share of it under which the source lettering keeps its whitespace instead. Their evidence is the doc of `fillSize`; the results:
@@ -524,6 +542,12 @@ const AIR = { max: 36, min: 6, narrow: 0.045 };
  */
 export const airFor = (share: number, smaller: number, widest: number, short = false): number =>
   Math.min(AIR.max, Math.max(short ? Math.min(AIR.min, AIR.narrow * widest) : AIR.min, share * smaller));
+/**
+ * Air off a measured bubble's outline (`regionOf`): the share of its smaller side, then clamped to 6..36 px by `airFor` (decides for bubbles 60 to 360 px across). Size, no pass or fail (0.3.0 cf26ace, no page recorded). Mutation (phase-4 code): -10% (0.09) changes
+ * 1+14/21+29 pages (69 parts), +10% (0.11) 2+15 (64 parts): mostly validation pages. User -10%: after 0+2, before 0+1 (es-120 p2 and es-121 p1 went the lower value's way, korean-116 p3 the current one's); +10%: before 0+1, both bad 2 (ja-fix p26, p39: bad for reasons
+ * outside the number: the list that should be rows, an unclear sfx; korean-116 p3 the current value). No test fails at ±10%. Not moved: the user's summary, no layout number loses on its own.
+ */
+export const AIR_DEFAULT = 0.1;
 
 /**
  * The size of the source's glyphs (px) from the OCR text box and its lines (one per column when the lettering is vertical):
@@ -625,3 +649,13 @@ export function balloonParts(room: Rows & { lobes?: Rows[] }, said: string[], rt
   const en = said.length === order.length ? said : splitWords(text, order.map(roomArea));
   return order.map((l, k) => ({ en: en[k]!, room: { y0: l.y0, step: l.step, spans: l.spans, ...(room.shape && { shape: true as const }) } }));
 }
+/**
+ * The ring round lettering set over rebuilt art is drawn in the surface's colour `bg` only where that contrasts with the fill `fg`: at least this many luma levels (0-255). Under it the surface colour is the ground round the box the lettering stands in, not what
+ * the English sits on (Spy x Family p11 unit 8: black lettering, ring (13,13,13) taken from the black ground round a white caption, so the English that overflowed onto the ground had no outline and its last word was lost), and the ring is the opposite of the fill.
+ * Over the 212 units with a hard-edged outline in the phase 8 records (suite, Jump, lockbox) the fill/ring luma differences run 5 (Spy p3 logo), 9 (Spy p11 unit 8), 22 (es-114 p5 'Read it before:'), then 63 (ja-689426 p12), 67, 68, 69...:
+ * nearest not drawn 22 (-45%), nearest drawn 63 (+58%). Tuned on none. Test: typeset.test.ts "the ring of lettering over art is the surface colour only where it contrasts with the fill".
+ */
+export const RING_CONTRAST = 40;
+const lum = (c: readonly number[]) => luma(c[0]!, c[1]!, c[2]!);
+/** The colour of the ring round `fg` lettering on a surface `bg`: `bg` where it contrasts (`RING_CONTRAST`), else white round dark lettering and black round light. */
+export const ringColour = (bg: readonly number[], fg: readonly number[]): number[] => Math.abs(lum(bg) - lum(fg)) >= RING_CONTRAST ? [...bg] : lum(fg) < 128 ? [255, 255, 255] : [0, 0, 0];

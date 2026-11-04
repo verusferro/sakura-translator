@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { barGlyph, baselineDrop, bulletAt, faint, flagged, kanjiRead, pickLang, scribble, settledStat, stray, tally, trimmed, type Reading, type Stat } from "../src/ocr";
+import { barGlyph, baselineDrop, bulletAt, digitBar, faint, flagged, kanjiRead, pickLang, scribble, settledStat, stray, tally, trimmed, waveCell, type Reading, type Stat } from "../src/ocr";
 import { unsure } from "../src/unsure";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
@@ -236,4 +236,33 @@ test("a small cell is read again only when Japanese and read as a kanji", () => 
   expect(kanjiRead("ッ", "japanese")).toBe(false);
   expect(kanjiRead("`", "japanese")).toBe(false);
   expect(kanjiRead("元", "chinese")).toBe(false);
+});
+
+// Japanese OCR faults of phase 8 (P9Japanese).
+// A tilde drawn down a vertical column is a thin wave as tall as a cell; the recognizer reads it as a Latin S ("あSSSSS♥", ja-689426 p17, p19, p21, p24).
+test("a Latin S in a thin, tall cell is a drawn tilde", () => {
+  expect(waveCell("S", [6, 19], 16, 19.5)).toBe(true);
+  expect(waveCell("s", [5, 18], 15, 19.5)).toBe(true);
+  expect(waveCell("S", [14, 19], 16, 19.5)).toBe(false); // a letter S is nearly as wide as the column
+  expect(waveCell("S", [6, 8], 16, 19.5)).toBe(false); // a short speck
+  expect(waveCell("L", [6, 19], 16, 19.5)).toBe(false); // another letter keeps its reading
+});
+
+// ハラ read 八ラ (Chainsaw Man p29): a cell the recognizer reads as a kanji and, kana-only, as a kana, makes the crop weak so manga-ocr reads the whole line; the cells themselves keep their reading.
+test("a crop with a cell a kana reading contradicts is weak", () => {
+  const read = (st: object) => flagged({ text: "八ラ空かして", ruby: [] }, { sum: 5.5, n: 6, min: 0.71, ...st }, "japanese", true);
+  expect(read({ ambiguous: 1 }).weak).toBe(true);
+  expect(read({ ambiguous: 1 }).text).toBe("八ラ空かして");
+  expect(read({}).weak).toBeUndefined();
+});
+
+// ん― in a bubble was read ん1: the bar is a digit only where a numeral can stand.
+test("a bar read as a 1 after kana ends the column as ー, a numeral stays at the start or before a counter", () => {
+  expect(digitBar("ん", "")).toBe(false);
+  expect(digitBar("ね(にゃ)", "")).toBe(false);
+  expect(digitBar("", "名")).toBe(true); // 1名の雌
+  expect(digitBar("ほ", "人")).toBe(true); // 1人
+  expect(digitBar("１０", "")).toBe(true); // after a digit
+  expect(digitBar("ん", "")).toBe(false);
+  expect(barGlyph("ん", "")).toBe("ー");
 });

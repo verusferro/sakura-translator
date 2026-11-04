@@ -1362,13 +1362,71 @@ export function glowMask(px: Pixels, w: number, h: number, s: Mask, lineH: numbe
  * tuned. Tests: `rules-pixels-b "a caption box is found when it ends within 64 px..."` and `"...within half the text's own width..."`.
  */
 const CAPTION_SEARCH = { min: 64, share: 0.5 } as const;
-/** A bounded flat rectangular caption's layout area, never an erase mask. Unbounded paper/art stays unconstrained. */
-export function flatCaption(px: Pixels, w: number, h: number, text: Box): Box | null {
+/**
+ * How far (px) beyond a caption container the frame is looked for (`flatCaption`'s `frame`): the longest stroke plus antialiasing a frame may have. A cap, not a pass/fail: the measured run
+ * stops at the paper beyond the frame (es-114 p1's 3 px white frame: 5 px from the flood's eroded edge). Never tuned; one page measured.
+ */
+const FRAME_REACH = 12;
+/**
+ * A bounded flat rectangular caption's layout `area` (a frame round the lettering, whatever its colour) and its paper `color`, never an erase mask. Unbounded paper/art stays unconstrained.
+ * The lettering is inside the container: `outside` is the rest of the page as boxes (the frame itself, its rounded corners included), which `clean.ts` keeps its trace and erase out of.
+ * `frame`: the part of `outside` within the frame's reach of the container (the frame itself, its corners): no other unit's erase may reach it. Not the container: a frame may hold several lettering boxes.
+ */
+export function flatCaption(px: Pixels, w: number, h: number, text: Box): { area: Box; color: Rgb; outside: Box[]; frame: Box[] } | null {
   // ponytail: search one text-sized margin; captions with more empty space keep the normal art layout.
   const mx = Math.max(CAPTION_SEARCH.min, (text.x2 - text.x1) * CAPTION_SEARCH.share), my = Math.max(CAPTION_SEARCH.min, (text.y2 - text.y1) * CAPTION_SEARCH.share);
   const search = { x1: Math.max(0, Math.floor(text.x1 - mx)), y1: Math.max(0, Math.floor(text.y1 - my)), x2: Math.min(w, Math.ceil(text.x2 + mx)), y2: Math.min(h, Math.ceil(text.y2 + my)) };
-  const interior = flatInterior(px, w, h, search, [text], [], PAPER, true);
-  return interior ? bounds(interior.mask) : null;
+  const interior = flatInterior(px, w, h, search, [text], [], PAPER, true), area = interior && bounds(interior.mask);
+  if (!interior || !area) return null;
+  const { x, y, w: mw, m } = interior.mask, outside: Box[] = [{ x1: 0, y1: 0, x2: w, y2: area.y1 }, { x1: 0, y1: area.y2, x2: w, y2: h }, { x1: 0, y1: area.y1, x2: area.x1, y2: area.y2 }, { x1: area.x2, y1: area.y1, x2: w, y2: area.y2 }];
+  // inside its bounds, each row's runs the container leaves out (the arcs of a rounded frame), equal runs of consecutive rows one box
+  let above = new Map<string, Box>();
+  for (let r = area.y1; r < area.y2; r++) {
+    const row = new Map<string, Box>();
+    for (let c = area.x1; c < area.x2; c++) {
+      if (m[(r - y) * mw + c - x]) continue;
+      let e = c;
+      while (e + 1 < area.x2 && !m[(r - y) * mw + e + 1 - x]) e++;
+      const key = `${c}:${e}`, box = above.get(key) ?? { x1: c, y1: r, x2: e + 1, y2: r };
+      if (!above.has(key)) outside.push(box);
+      box.y2 = r + 1;
+      row.set(key, box);
+      c = e;
+    }
+    above = row;
+  }
+  // the frame: outward from the middle of each side, the run of pixels unlike the paper (its stroke and antialiasing); the widest of the four sides
+  const mx2 = (area.x1 + area.x2) >> 1, my2 = (area.y1 + area.y2) >> 1;
+  let reach = 0;
+  for (const [u0, v0, du, dv] of [[area.x1 - 1, my2, -1, 0], [area.x2, my2, 1, 0], [mx2, area.y1 - 1, 0, -1], [mx2, area.y2, 0, 1]] as const) {
+    let run = 0;
+    for (let k = 0; k < FRAME_REACH; k++) {
+      const u = u0 + du * k, v = v0 + dv * k;
+      if (u < 0 || v < 0 || u >= w || v >= h) break;
+      if (dist(px, (v * w + u) * 4, interior.color) > PAPER) run = k + 1; else if (run) break;
+    }
+    reach = Math.max(reach, run);
+  }
+  const grown = { x1: area.x1 - reach, y1: area.y1 - reach, x2: area.x2 + reach, y2: area.y2 + reach };
+  const frame = outside.map((b) => ({ x1: Math.max(b.x1, grown.x1), y1: Math.max(b.y1, grown.y1), x2: Math.min(b.x2, grown.x2), y2: Math.min(b.y2, grown.y2) })).filter((b) => b.x2 > b.x1 && b.y2 > b.y1);
+  return { area, color: interior.color, outside, frame };
+}
+
+/**
+ * The free-text room `room` (the lettering's box grown by the pipeline, where its flat surround leaves room) cut back to the paper: the first row (column) beyond `text` of which at least `share` of the pixels over `text`'s extent
+ * are over `SOFT` from the paper colour `bg` is drawing (a band of art, a panel line, another text) and ends the room there on that side, `air` px short of it (never inside `text`).
+ */
+export function paperRoom(px: Pixels, w: number, h: number, box: Box, room: Box, bg: Rgb, share: number, air: number): Box {
+  const text = { x1: Math.floor(box.x1), y1: Math.floor(box.y1), x2: Math.ceil(box.x2), y2: Math.ceil(box.y2) };
+  const art = (at: (k: number) => number, n: number) => { let on = 0; for (let k = 0; k < n; k++) { const i = at(k); if (Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])) > SOFT) on++; } return on >= share * n; };
+  const nx = Math.max(0, Math.min(w, text.x2) - Math.max(0, text.x1)), ny = Math.max(0, Math.min(h, text.y2) - Math.max(0, text.y1)), x0 = Math.max(0, text.x1), y0 = Math.max(0, text.y1);
+  const row = (y: number) => art((k) => (y * w + x0 + k) * 4, nx), col = (x: number) => art((k) => ((y0 + k) * w + x) * 4, ny);
+  let { x1, y1, x2, y2 } = room;
+  for (let y = text.y1 - 1; y >= room.y1; y--) if (row(y)) { y1 = Math.min(text.y1, y + 1 + air); break; }
+  for (let y = text.y2; y < room.y2; y++) if (row(y)) { y2 = Math.max(text.y2, y - air); break; }
+  for (let x = text.x1 - 1; x >= room.x1; x--) if (col(x)) { x1 = Math.min(text.x1, x + 1 + air); break; }
+  for (let x = text.x2; x < room.x2; x++) if (col(x)) { x2 = Math.max(text.x2, x - air); break; }
+  return { x1, y1, x2, y2 };
 }
 
 /**
@@ -1733,7 +1791,7 @@ const BEYOND = 0.12;
  * one number: when the ink over `SOFT` (crisp: strokes, outlines, art) is over it, the interior is none (`null`, the glyphs are inpainted
  * and the English is set in the lettering's box); when only the tint between `PAPER` and `SOFT` takes it over (the glow of lettering: it
  * is no drawing, but the paper under it is not flat) the balloon is still where the English goes, so it comes back as the layout-only
- * `shape` and the lettering is erased as before. 549 decisions, 57 pages (537 bubbles, 12 caption rectangles, which stay none).
+ * `shape` and the lettering is erased as before. 549 decisions, 57 pages (537 bubbles, 12 caption rectangles: the tint reading no longer refuses a rectangle, which is laid out in and never painted; its crisp reading still does).
  * Crisp reading, bubbles: 1 over, 536 not; nearest over 21.6% (zh-b1 p7, 0.4255, a sound effect over art), nearest not over 13%
  * (zh-b1 p9, 0.3044), then 18% (ja-fix p039, 0.286) and 22% (ja-fix p030, 0.2728), ko-strip-116 p1's glowing lettering at most 0.2463
  * (30% under). Tint reading (crisp not over): 4 over, 532 not; nearest over 0.3% (ja-fix p039, 0.351, a jagged balloon with an inner
@@ -1911,6 +1969,10 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   // A piece of the interior with no flooded paper in it is a pocket, not the balloon: `detach` took specks of screentone for lettering where the
   // lettering box runs past the balloon over art. Lettering is always beside the paper the flood reached; nothing is painted or laid out there.
   for (const piece of components(inner, cw, ch, 1).comps) if (!piece.some((p) => reach[p])) for (const p of piece) inner[p] = 0;
+  // A rectangle (`flatCaption`) is laid out in, never painted: the flood within the paper tolerance (the interior is one paper to `PAPER` + `CAPTION_LOOSE` levels, shading beyond that is refused above)
+  // and the closed, filled rectangle above are its evidence. The paint-grade tests below (one constant colour to the ΔE budget, which halftone paper or a faint gradient fails; text-free samples, which lettering
+  // that fills the frame leaves none; the lettering's tint under `INK_SHARE`) say what may be painted over, not where the English may go, and refused a frame round textured paper or large lettering.
+  if (rectangle) return { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg };
   // text-free evidence only: lettering and its glow (pink/black halos pass the flood tolerance) are not the background
   const sample = erode(reach, 2), idx: number[] = [];
   const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - NEAR_TEXT && x < t.x2 + NEAR_TEXT && y >= t.y1 - NEAR_TEXT && y < t.y2 + NEAR_TEXT);
@@ -1922,7 +1984,7 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   const color = flatSurface(px, w, idx, bubble);
   // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise) or its ink is over `INK_SHARE` only
   // by its tint (the glow of lettering): nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
-  return color && !soft && !cross && inkPixels <= area * INK_SHARE ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : rectangle ? null : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
+  return color && !soft && !cross && inkPixels <= area * INK_SHARE ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
 /**
