@@ -157,6 +157,19 @@ test("the glyph trace reaches 24 px beyond the box: a bar to 3 px short of that 
   expect(hasInk(scene(bar(103)), 55, 55)).toBe(false);
 });
 
+test("with `split`, lettering joined to the outline by a line 2 px thick is traced, by one 3 px thick it is the outline's; without it both are dropped", () => {
+  // a 10 px block of lettering in the box and a line from it to the margin's edge (the ghost of a panel edge across a balloon): a 3×3 opening takes the 2 px line away, not the 3 px one
+  const link = (thick: number, split: boolean) => {
+    const w = 140, h = 110, px = page(w, h);
+    rect(px, w, 50, 50, 60, 60, 0); rect(px, w, 60, 54, 140, 54 + thick, 0);
+    return glyphMask(px, w, h, box, WHITE, [], undefined, undefined, false, split);
+  };
+  expect(hasInk(link(2, true), 55, 55)).toBe(true);
+  expect(hasInk(link(3, true), 55, 55)).toBe(false);
+  expect(hasInk(link(2, false), 55, 55)).toBe(false);
+  expect(hasInk(link(2, true), 100, 54)).toBe(false); // the line itself is no lettering
+});
+
 test("a fragment of the second pass lies at most 4 px outside the box: 4 px out is kept, 5 px is dropped", () => {
   // black lettering inside the box; a black bar from inside the box out of it over a grey band that runs to the margin's edge, so the first pass drops bar and band together
   const art = (out: number) => (px: Uint8ClampedArray, w: number) => { rect(px, w, 50, 45, 60, 65, 0); rect(px, w, 82, 0, 140, 110, 128); rect(px, w, 70, 54, 80 + out, 56, 0); };

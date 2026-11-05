@@ -484,8 +484,9 @@ const BG_UNLIKE = 2;
  * Two candidate masks: pixels far from `bg`, then pixels close to the found ink colour, for the part of a bubble drawn
  * over a panel edge (grey behind "TE?" of "¿LO VISTE?": the grey reached the panel border, so its glyphs stayed).
  * `pale`: skip the `BG_UNLIKE` gate and return the trace whose ink is barely unlike the surface too (`haloedGlyphs` adds the pieces of it that touch its retrace).
+ * `split`: a component that reaches the margin's outer edge keeps what a 3×3 opening leaves of it (see `unlinked`), for the retry of a unit nothing else traced.
  */
-export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = INK, margin = GLYPH_MARGIN, pale = false): Traced | null {
+export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ignore: Box[] = [], tol = INK, margin = GLYPH_MARGIN, pale = false, split = false): Traced | null {
   const ix1 = Math.max(0, b.x1), iy1 = Math.max(0, b.y1), ix2 = Math.min(w, b.x2), iy2 = Math.min(h, b.y2);
   if (ix2 <= ix1 || iy2 <= iy1) return null;
   const x1 = Math.max(0, ix1 - margin), y1 = Math.max(0, iy1 - margin), x2 = Math.min(w, ix2 + margin), y2 = Math.min(h, iy2 + margin);
@@ -504,9 +505,24 @@ export function glyphMask(px: Pixels, w: number, h: number, b: Box, bg: Rgb, ign
   const glyphs = (m: Uint8Array, within = false) => {
     const kept: number[][] = [], rest: number[][] = [];
     let gx1 = bw, gy1 = bh, gx2 = -1, gy2 = -1;
-    for (const comp of components(m, bw, bh, 2).comps) { // not tuned: reach 2 is the 5×5 neighbourhood that bridges 1 px JPEG gaps (geometry)
+    const atEdge = (c: { x1: number; y1: number; x2: number; y2: number }) => c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1;
+    // Lettering joined to the outline by a line up to 2 px thick (the faint ghost of a panel edge across a balloon, a tail's antialiasing) would be dropped whole with it: what a 3×3 opening
+    // leaves of such a component is traced instead (the thin link is gone; the outline itself is 3 px or more, stays one piece with the edge and is dropped below).
+    const unlinked = (comp: number[]) => {
+      const mine = new Uint8Array(m.length), open = new Uint8Array(m.length);
+      for (const p of comp) mine[p] = 1;
+      for (const p of comp) {
+        const x = p % bw, y = (p - x) / bw;
+        if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1) continue;
+        let solid = true;
+        for (let dy = -1; dy <= 1 && solid; dy++) for (let dx = -1; dx <= 1 && solid; dx++) solid = mine[p + dy * bw + dx] === 1;
+        if (solid) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) open[p + dy * bw + dx] = 1;
+      }
+      return components(open, bw, bh, 2).comps;
+    };
+    for (const comp of components(m, bw, bh, 2).comps.flatMap((w) => (split && atEdge(extent(w, bw)) ? unlinked(w) : [w]))) { // not tuned: reach 2 is the 5×5 neighbourhood that bridges 1 px JPEG gaps (geometry)
       const c = extent(comp, bw);
-      if (c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1) continue; // reaches the outer edge: an outline or art
+      if (atEdge(c)) continue; // reaches the outer edge: an outline or art
       if (!comp.some((p) => { const x = p % bw, y = (p / bw) | 0; return x >= lx && x < rx && y >= ly && y < ry; })) { rest.push(comp); continue; }
       if ((c.x1 < lx && c.x2 >= rx) || (c.y1 < ly && c.y2 >= ry) || (within && (c.x1 < lx - GLYPH_WITHIN || c.x2 >= rx + GLYPH_WITHIN || c.y1 < ly - GLYPH_WITHIN || c.y2 >= ry + GLYPH_WITHIN))) continue;
       kept.push(comp);

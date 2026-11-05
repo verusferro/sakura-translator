@@ -554,7 +554,8 @@ const EDGE = { left: 0.12, right: 0.88 };
 /** The widest a stamp may be, as a share of the page width: 0.4 at the edge, 0.25 elsewhere (`stampShape`; a wider box is dialogue or a banner, not a repeated stamp). Strips only. Edge: nearest pass 0.3996 (es-120 p3,
  * 0.1% below the cut-off), nearest fail 0.4010 (es-114 p16, 0.2% above); inner: nearest pass 0.2496 (es-112 p9, 0.2%), nearest fail 0.2521 (es-113 p15, 0.8%): THIN, 200 / 140 edge and 128 / 76 inner boxes within 10% on 116
  * strips. No ja-fix evidence (no strip). Mutation: edge 0.36 and 0.44 each change 1 page, no width limit changes 33+ of 519 pages (the vertical TEMPLESCANESP.NET stamp read as junk 'a' / '•': 2 worse examples), truth 0 of
- * 40; inner 0.225 changes 1 page, 0.275 none, no limit 5+ of 468. */
+ * 40; inner 0.225 changes 1 page, 0.275 none, no limit 5+ of 468.
+ * `inner` also bounds the stamps that make an edge column (`watermarks`): a wider stamp (0.35-0.36 W, the three credit lines of korean-117 p4, which made a column over the balloons x 15-307 of the whole strip) has only its own box. Real pages: that page is the one fail (0.35 W, +40%); no real page's column was measured between 0.04 and 0.35 W (synthetic test: 0.24 W keeps the column, 0.35 W drops it); all 184 phase-8 pages otherwise render unchanged. */
 const STAMP_W = { edge: 0.4, inner: 0.25 };
 /** Boxes of one signature (`sig`: position and height on a coarse grid) that make a stamp on a strip: three at the edge, four mid-page (to avoid mistaking similarly sized dialogue for credits), one for a tall line hugging the
  * edge (`STAMP_TALL`; the box counts itself, so that test cannot fail: a tall edge line needs no repeat). Strips only, no ja-fix evidence. Edge: nearest pass 3 repeats (ko-strip-116 p4, at the cut-off: 21 boxes pass, 9 of them at
@@ -591,7 +592,9 @@ export function watermarks(dets: Det[], W: number, H: number) {
   const wm = dets.filter(isWatermark).map((d) => d.box);
   const ignore: Box[] = wm.map(round);
   const texts = dets.filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
-  for (const side of [wm.filter((b) => b.x1 < W * EDGE.left), wm.filter((b) => b.x2 > W * EDGE.right)]) {
+  // the column is a narrow stamp's (what a chunk edge cut): a wider one, a credit line set across the page, is ignored by its own box and never widens a column over the art and balloons beside it
+  const narrow = wm.filter((b) => b.x2 - b.x1 < W * STAMP_W.inner);
+  for (const side of [narrow.filter((b) => b.x1 < W * EDGE.left), narrow.filter((b) => b.x2 > W * EDGE.right)]) {
     if (!side.length) continue;
     const x1 = Math.max(0, Math.round(Math.min(...side.map((b) => b.x1)) - CARVE_PAD)), x2 = Math.min(W, Math.round(Math.max(...side.map((b) => b.x2)) + CARVE_PAD));
     let y1 = 0;
@@ -1155,15 +1158,19 @@ function checkReply(parts: Part[], items: TlItem[], run: Record<number, number>)
   }
   return { byId, issues, merges, shifted };
 }
-/** The reply's kinds and English onto the parts. Returns the junk parts (romanized sounds and blank kinds), which a run never fills. */
+/** The English as the lettering faces draw it, or "" when it is no English. Letters of a CJK script are no translation: none of the faces draws them, so they came out in a
+ * fallback font among the English (Spy x Family p51's drawn scribble read ち烈前, answered 'Ch—烈前'); such a part stays as drawn. The brackets CJK text quotes with
+ * (〈〉《》「」『』【】) and its wave dash (〜 ～) are not in the faces either: Spy p15's 'Operation 〈Owl〉' showed two empty boxes. They become curly quotes and a tilde. */
+export const drawable = (en: string) => CJK.test(en) ? "" : en.replace(/[〈《「『【]/gu, "“").replace(/[〉》」』】]/gu, "”").replace(/[〜～]/gu, "~");
+/** The reply's kinds and English onto the parts. Returns the junk parts (romanized sounds, blank kinds and English with CJK letters), which a run never fills. */
 function applyReply(parts: Part[], byId: Record<number, TlItem>) {
   const junk = new Set<Part>();
   for (const p of parts) {
     const t = byId[p.id], kind = t?.kind ?? p.kind;
     p.kind = kind === "sfx" ? "shout" : kind;
-    const roman = !!t && p.free && romanized(p.src, t.en);
-    p.en = blank(kind, p.free) || roman ? "" : cutOffDash(p.src, t?.en ?? "");
-    if (roman || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);
+    const roman = !!t && p.free && romanized(p.src, t.en), foreign = !!t && CJK.test(t.en);
+    p.en = blank(kind, p.free) || roman ? "" : drawable(cutOffDash(p.src, t?.en ?? ""));
+    if (roman || foreign || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);
   }
   return junk;
 }
@@ -1290,7 +1297,8 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
   cleaner.paint(plans);
   const cleaned = plans.map((p) => p.out), finished = cleaner.finish(plans);
   env.trace?.push(...painted);
-  // A job the cleaner rejected keeps its original lettering and gets no unit; `finished` still indexes every job.
+  // A job the cleaner rejected keeps its original lettering and gets no unit; `finished` still indexes every job. Only these final refusals are logged (the harness reports them as text left untranslated).
+  for (const [i, ps] of groups.entries()) if (cleaned[i]!.rejected) { const t = round(ps.map((p) => p.text).reduce(union)); env.log(`clean: kept original lettering at ${t.x1},${t.y1}-${t.x2},${t.y2} (${ps[0]!.free ? "free" : "bubble"}): ${cleaned[i]!.rejected}`); }
   const kept = groups.flatMap((_, i) => cleaned[i]!.rejected ? [] : [i]), cs = kept.map((i) => cleaned[i]!);
   const units: Unit[] = [], lettering: Lettering[] = [];
   for (const [k, i] of kept.entries()) {

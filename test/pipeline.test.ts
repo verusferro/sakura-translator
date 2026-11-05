@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { accessToken, login, logout, models, status } from "../src/chatgpt";
-import { analyzeImage, cutOffDash, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, cutOffDash, drawable, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
 import { series } from "../src/series";
 import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
@@ -908,6 +908,15 @@ test("cutOffDash turns the trailing ellipsis of a ッ/っ cut-off into a dash an
     ["んふううッ\nおおおおお\nおおおッッ", "Nnghh…", "Nnghh…"],
   ];
   for (const [src, en, out] of cases) expect(cutOffDash(src, en)).toBe(out);
+});
+
+test("English is lettered only in glyphs the faces draw: CJK quote brackets become curly quotes, the wave dash a tilde, and English with CJK letters is none", () => {
+  expect(drawable("Operation 〈Owl〉")).toBe("Operation “Owl”");
+  expect(drawable("『Spy Wars』 is on!")).toBe("“Spy Wars” is on!");
+  expect(drawable("Aaaah〜〜♥ Hey～")).toBe("Aaaah~~♥ Hey~");
+  expect(drawable("Ch—烈前")).toBe("");
+  expect(drawable("Ehehe… ん♥")).toBe("");
+  expect(drawable("Hello! ♥… “quoted” — fine~")).toBe("Hello! ♥… “quoted” — fine~");
 });
 
 test("a unit moved down takes the text boxes of its parts and rooms with it", () => {

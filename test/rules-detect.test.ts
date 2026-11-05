@@ -151,6 +151,13 @@ test("a text row is carved out of the stamp column when its box is more than 20 
   expect(pieces(67)).toBe(1); // 19 px: the column stays ignored from top to bottom
 });
 
+test("a wide edge stamp is ignored by its own box, not by a full-height column that would cover the balloons beside it", () => {
+  const column = (w: number) => watermarks(stampedAt([10], w, 3), W, 4000).ignore.some((b) => b.y2 - b.y1 > 3000);
+  expect(column(40)).toBe(true); // a narrow stamp: its column runs the page
+  expect(column(0.24 * W)).toBe(true);
+  expect(column(0.35 * W)).toBe(false); // a credit line 0.35 of the width, repeated: only its own three boxes
+});
+
 test("a bubble the detector found with no lettering box in it is read over its middle 80%", async () => {
   expect(await detected([one(0, [100, 100, 500, 300])])).toEqual([box(140, 120, 460, 280)]);
 });

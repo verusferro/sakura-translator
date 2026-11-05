@@ -174,6 +174,9 @@ export function traceLettering(data: Page["data"], W: number, H: number, text: B
     g = { ...g, mask: { ...g.mask, m }, traced: g.mask };
   } else if (g) g = { ...g, traced: g.mask };
   else if (local && (!inBubble || count(local.mask.m) < LOCAL_SHARE * (text.x2 - text.x1) * (text.y2 - text.y1))) g = local;
+  // Nothing traced in a bubble without a validated interior (the unit would be kept as drawn): lettering joined to the outline by a thin faint line (the ghost of a panel edge across the balloon)
+  // is dropped whole with it, so trace once more with the lines up to 2 px thick cut (`glyphMask` `split`).
+  if (!g && inBubble && !interior) { const cut = glyphMask(data, W, H, padded, bg, ignore, undefined, undefined, false, true); if (cut) g = { ...cut, traced: cut.mask }; }
   return g;
 }
 /** The surface is light above this luma (pass = light): when nothing of the lettering was traced and none of its ink was found (`inkOf`), a unit is lettered in black on a light surface and white on a dark one. A midpoint of the 0-255 luma range, so either colour is a guess at it: 272 decisions on 49 pages, 267 light, 5 dark; nearest pass luma 167 (+30.5%, ja-b1 p120 [1006,131,1141,469], validation;
@@ -237,11 +240,8 @@ export function cleaner(img: Page, { bubbles, ignore: marks, net, log, trace }: 
       if (out.style) out.fg = out.style.fill;
     }
     // A job without a validated erase is rejected alone: nothing of it is painted (its fills and masks are dropped with the
-    // plan) and the caller keeps its original lettering and draws no English for it.
-    const reject = (why: string): Plan => {
-      log(`clean: kept original lettering at ${text.x1},${text.y1}-${text.x2},${text.y2} (${job.free ? "free" : "bubble"}): ${why}`);
-      return { out: { ...out, erased: false, rejected: why, interior: undefined, stroke: undefined }, padded, fills: [], planes: [] };
-    };
+    // plan) and the caller keeps its original lettering and draws no English for it (`unitsOf` logs the refusals it keeps: a plan made only to be replaced or measured is no refusal).
+    const reject = (why: string): Plan => ({ out: { ...out, erased: false, rejected: why, interior: undefined, stroke: undefined }, padded, fills: [], planes: [] });
     const fills: [Mask, Rgb][] = [], planes: [Mask, Plane][] = [];
     let art: Mask | undefined, snap: Rgb | undefined, painted: Box | null = null, rest = g?.mask;
     if (shape) {

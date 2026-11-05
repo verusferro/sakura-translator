@@ -164,6 +164,21 @@ test("the faces-and-outline trace replaces the plain trace only when it finds mo
   expect(faceTaken(5, 8, 0.84)).toBe(false);
 });
 
+test("a bubble's lettering joined to the outline by a 2 px line is traced when nothing else traced it, a 3 px link keeps it as drawn", () => {
+  // a comb of 3 px strokes every 6 px (its local contrast takes over 45% of the text box, so `artMask` refuses it) and a line through it to past the trace's margin: the ghost of a panel edge across the balloon
+  const w = 300, h = 160, text = { x1: 60, y1: 40, x2: 160, y2: 90 }, padded = { x1: 52, y1: 32, x2: 168, y2: 98 };
+  const trace = (link: number) => {
+    const data = new Uint8ClampedArray(w * h * 4).fill(255);
+    const fill = (x1: number, y1: number, x2: number, y2: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = 0; };
+    for (let x = 68; x < 152; x += 6) fill(x, 46, x + 3, 84);
+    fill(68, 64, 300, 64 + link);
+    return traceLettering(data, w, h, text, padded, WHITE, [], 1, false, true);
+  };
+  const t = trace(2);
+  expect(t && t.mask.m[(50 - t.mask.y) * t.mask.w + 69 - t.mask.x]).toBe(1); // a stroke is lettering
+  expect(trace(3)).toBeNull(); // joined by the outline's own thickness: kept as drawn
+});
+
 test("pixels a net returns within 3 levels of a flat surround go back to it, others stay", () => {
   // the net returns 255 as 252-254; 4 or more levels off in any channel is repainted art
   const px = (...v: number[]) => Uint8ClampedArray.from(v.flatMap((a) => [a, a, a, 255]));

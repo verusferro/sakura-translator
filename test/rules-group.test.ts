@@ -22,8 +22,8 @@ const env = (d: Det, text: (img: Img, lang: string) => string, lang?: Env["lang"
   detect: async () => d,
   ocr: async (img, l) => { const t = text(img, l); return { text: l === "auto" ? `${lang ?? "japanese"}\n${t}` : t, ruby: [] }; },
 });
-/** Runs `fn` with the translator answering every item with `say(src)` (kind `kind`); returns what the requests carried. */
-const replying = async (fn: () => Promise<void>, kind = "speech", say = (src: string) => `line of ${src}`) => {
+/** Runs `fn` with the translator answering every item with `say(src)` (kind `kind`; English with CJK letters is no English, so the default spells each glyph's code point); returns what the requests carried. */
+const replying = async (fn: () => Promise<void>, kind = "speech", say = (src: string) => `line of ${[...src].map((c) => c.codePointAt(0)).join(".")}`) => {
   const realFetch = globalThis.fetch, seen: { items: { id: number; src: string; run?: number; continues?: boolean }[] }[] = [];
   globalThis.fetch = (async (_i: unknown, init?: RequestInit) => {
     const body = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as (typeof seen)[number];
