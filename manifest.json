@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Sakura Translator",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Translates manhwa/manga images in place: on-device text detection and OCR, translation with your ChatGPT plan, Claude, OpenRouter, ClinePass, RunInfra or Google Gemini.",
   "browser_specific_settings": {
     "gecko": {
