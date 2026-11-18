@@ -84,6 +84,11 @@ test("two utterances of one balloon are one block in its room, shown with the ba
   expect(patches(layer)).toEqual([...OTHERS, BALLOON]);
 });
 
+// Firefox's page translation ("Translated from Spanish to English") rewrote the lettering after layout: "LET'S AND HURRY GET THERE."
+test("the overlay is marked as not to be translated by the browser", () => {
+  expect((hook.newLayer(img, page()) as El & { translate?: boolean }).translate).toBe(false);
+});
+
 // A list (`Unit.chat`: rows, left-aligned) in a balloon with a narrow tip and tail: its rows are lettered in the width the band of rows they take has, not the narrowest row of the whole balloon
 // (zero there, so no row layout fitted at any size and `plan` read the size of nothing: the whole page's overlay failed).
 test("a list in a balloon with a narrow tip and tail is lettered one item per row", async () => {

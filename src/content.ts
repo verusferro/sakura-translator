@@ -77,6 +77,8 @@ const glossary = glossaryUi((saved) => {
   renames.push(...saved);
   if (saved.length) for (const layer of layers.values()) if (respell(layerUnits.get(layer)!.units)) lettering(layer);
 });
+// Ours, already English: the browser's own page translation (Firefox "Translated from Spanish") must leave the bar and the name list alone, like the lettering (see newLayer).
+bar.translate = glossary.panel.translate = false;
 bar.append(glossary.button, origBtn, autoBtn);
 function paint() {
   if (!auto || paused || document.hidden) stopReader();
@@ -684,6 +686,10 @@ function newLayer(img: PageEl, units: Unit[]): HTMLDivElement {
   layers.get(img)?.remove();
   const layer = document.createElement("div"), W = widthOf(img), H = heightOf(img);
   layer.className = `tl-layer${auto && !paused && !original ? "" : " tl-hidden"}`;
+  // The lettering is DOM text in the page: a browser translating the page from the comic's language rewrote the English word by word after it was laid out
+  // ("Let's hurry once we get there." became "LET'S AND HURRY GET THERE."). translate="no" keeps page translators off it.
+  layer.translate = false;
+  layer.lang = "en";
   styleFont(layer);
   layerUnits.set(layer, { units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map() });
   img.after(layer);
