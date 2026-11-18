@@ -234,3 +234,7 @@ export const modelTag = (s: Settings) => JSON.stringify([
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.
 export const siteKey = (url: string) => `site:${new URL(url).hostname.replace(/^www\./, '')}`;
+/** The site's reading direction: right to left or left to right, absent = inferred ("Auto"). Stored in `dirKey(url)`; the options page writes it, the background reads it for each translation. */
+export type Dir = "rtl" | "ltr";
+export const dirKey = (url: string) => `dir:${siteKey(url)}`;
+export const dirOf = (stored: unknown): Dir | undefined => (stored === "rtl" || stored === "ltr" ? stored : undefined);

@@ -112,16 +112,20 @@ export function readingOrder<T>(pages: Page<T>[]): Page<T>[] {
   const dir = readingDirection(pages.map((p) => p.box));
   return pages.toSorted((a, b) => dir === "rtl" ? b.box.left - a.box.left : dir === "ltr" ? a.box.left - b.box.left : a.box.top - b.box.top);
 }
-/** How far ahead (in viewport widths or heights) a page still counts as "ahead": a page needs 6-17 s to translate (content.ts), and 8 screens keeps the translation in front of normal reading without chasing the far end of a long strip. A guess of 0.3.9 (PLAN §2.7), unmeasured; test/rules-behaviour.test.ts "a page is ahead only within 8 viewports of the reader" (7.9 screens passes, 8.0 fails). Tuning and validation pages: none. */
+/** How far ahead (in viewport widths or heights) a page after the nearest one still counts as "ahead": a page needs 6-17 s to translate (content.ts), and 8 screens keeps the translation in front of normal reading without chasing the far end of a long strip. A guess of 0.3.9 (PLAN §2.7), unmeasured; test/rules-behaviour.test.ts "a page is ahead within 8 viewports of the reader, and the next page always" (7.9 screens passes, 8.0 fails; the nearest page passes at any distance). Tuning and validation pages: none. */
 const AHEAD_SCREENS = 8;
 /**
  * Pages the reader has not reached yet: wholly beyond the viewport in the reading direction (below, or to the left in a right-to-left
- * viewer), within `screens` viewport sizes of it, nearest first, at most `limit`. Pages behind the reader are never ahead.
+ * viewer), nearest first, at most `limit`. The nearest of them is always ahead, however far it starts (a webtoon page is a strip of ~10 screens, so
+ * the next one starts further away than `screens` until the reader is two screens into the current one); the others only within `screens` viewport sizes.
+ * Pages behind the reader are never ahead.
  */
 export function pagesAhead<T>(pages: Page<T>[], view: { width: number; height: number }, limit: number, screens = AHEAD_SCREENS): T[] {
   const dir = readingDirection(pages.map((p) => p.box));
-  const beyond = ({ left, top, right }: Box) => dir === "rtl" ? right <= 0 && -right < view.width * screens : dir === "ltr" ? left >= view.width && left < view.width * screens : top >= view.height && top < view.height * screens;
-  return readingOrder(pages).filter((p) => beyond(p.box)).slice(0, limit).map((p) => p.el);
+  const beyond = ({ left, top, right }: Box) => dir === "rtl" ? right <= 0 : dir === "ltr" ? left >= view.width : top >= view.height;
+  const near = ({ left, top, right }: Box) => dir === "rtl" ? -right < view.width * screens : dir === "ltr" ? left < view.width * screens : top < view.height * screens;
+  const [next, ...rest] = readingOrder(pages).filter((p) => beyond(p.box));
+  return (next ? [next, ...rest.filter((p) => near(p.box))] : []).slice(0, limit).map((p) => p.el);
 }
 /** The pill's look-ahead part: `(ready)` pages ahead already have a translation reply; no page ahead (target 0), no bracket. */
 export const aheadLabel = (ready: number, target: number) => (target ? `(${ready})` : "");

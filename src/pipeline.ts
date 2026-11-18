@@ -9,7 +9,7 @@ import { components, dilate, growBlock, growColumn, median, paperRoom, ringStats
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
 import { complete } from "./providers";
-import type { Settings } from "./settings";
+import type { Dir, Settings } from "./settings";
 import type { Lang, OcrResult } from "./ocr";
 import { unsure } from "./unsure";
 import { mergeGlossary, SENT_LINES, type Pins } from "./glossary";
@@ -64,6 +64,8 @@ export interface Env {
   settings: Settings;
   /** sampling temperature of this page's translation request (absent: 0); "translate again" asks with a higher one */
   temperature?: number;
+  /** the user's reading direction for this site (absent: inferred, see `lobesRtl` and `readingOrder`): where lettering is read right to left or left to right */
+  dir?: Dir;
   log(msg: string): void;
 }
 
@@ -168,6 +170,13 @@ function json(s: string) {
     try { return JSON.parse(t.slice(start, end + 1)); } catch { /* try a shorter prefix */ }
   }
   throw new Error(`no JSON object in: ${s.slice(0, 80)}`);
+}
+/** The translator's reply envelope. Checked here, inside the provider layer's parser, so a reply whose `items` is not a list (or whose `glossary_add` is not an object) is asked for once more like any other unusable reply. */
+function reply(s: string): { items: TlItem[]; glossary_add: Record<string, string> } {
+  const out = json(s);
+  if (!Array.isArray(out.items)) throw new Error(`reply has no items list: ${s.slice(0, 80)}`);
+  if (out.glossary_add != null && (typeof out.glossary_add !== "object" || Array.isArray(out.glossary_add))) throw new Error(`reply glossary_add is not an object: ${s.slice(0, 80)}`);
+  return { items: out.items, glossary_add: out.glossary_add ?? {} };
 }
 // A credit/site stamp, never plain dialogue: a URL, a whole-line single-case domain ("Mira.To", "basta.Me voy" are
 // speech), a "read first at"/"visit" marker, or a credits label followed by a handle, domain, group word or name.
@@ -535,8 +544,7 @@ Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],
   const run = runsOf(parts);
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-SENT_LINES).map(cutRuns), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src: cutRuns(src), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
-  const out = await complete(env.settings, system, user, json, env.log, env.temperature);
-  return { items: (out.items ?? []) as TlItem[], glossary_add: (out.glossary_add ?? {}) as Record<string, string> };
+  return complete(env.settings, system, user, reply, env.log, env.temperature);
 }
 
 /** The page cut into full-width chunks at gutters (or quiet rows), so a chunk never slices a bubble. */
@@ -751,14 +759,19 @@ const SHORT_READING = 2;
  * a one-word page): the language of the previous pages (`env.lang`), else Korean first: Latin when what it read has no Hangul, Korean when it has `VOTE_LETTERS` Hangul letters, and none when
  * it has fewer (`lang` undefined, read as Korean: a lone stray glyph says nothing of the language, and a reading of it that was `faint` is dropped as scribble at any crop size). A text box in a bubble that reads as fragments, or Korean of one or two syllables ("…아니" read as "아"), is read again as the
  * whole bubble interior (and `regions` then holds that box), kept if that finds more letters. A probed region whose script the page language's recognizer cannot read (`READS`: a Korean title on a Spanish page) keeps its probe's
- * reading when the page-language read of it holds fewer letters; so does a region nobody probed that read nothing, if it asks and answers as another language. `ruby`: furigana boxes by region box;
+ * reading when the page-language read of it holds fewer letters; so does a region nobody probed that read nothing, if it asks and answers as another language. A Chinese probe has no reading of its own ("auto" answers the bare id): such a region
+ * is read as Chinese, and kept on the same terms. A crop whose OCR fails reads as nothing (a failed probe casts no vote); the page fails only when every crop of it failed. `ruby`: furigana boxes by region box;
  * `garbled`: the region boxes read as scribble.
  */
 async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>(), shown = new Map<string, Box>();
+  // A crop whose OCR fails (worker error, deadline) reads as nothing: the region stays as drawn and the rest of the page is read; a failed probe says nothing, so it casts no vote.
+  // Only when no crop of the page was read at all does the page fail (an engine that is down must not give an empty page, cached as one).
+  let calls = 0, failures = 0, firstError: unknown;
   const read1 = async (d: Det, lang: Lang | "auto") => {
     const [crop1, ox, oy] = crop(img, d.box, regions.flatMap((rs) => rs.map((o) => o.box)));
-    const r = await env.ocr(crop1, lang).catch((e) => { env.log(`ocr failed: ${e}`); throw e; });
+    calls++;
+    const r = await env.ocr(crop1, lang).catch((e): OcrResult => { env.log(`ocr failed: ${e}`); if (!failures++) firstError = e; return { text: "", ruby: [] }; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     if (r.faint) faint.add(key(d.box)); else faint.delete(key(d.box));
@@ -789,8 +802,11 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)), shown: shown.get(key(d.box)) });
   const own = new Map<Det, ReturnType<typeof snap>>();
   for (const [i, [l, ...text]] of probes.entries()) {
-    if (l === lang && text.length) probed.set(big[i]!, text.join("\n"));
-    else if (lang && LANGS.includes(l!) && !READS[lang].includes(l as Lang) && letters(text.join("")) >= VOTE_LETTERS) own.set(big[i]!, snap(big[i]!, text.join("\n")));
+    const d = big[i]!;
+    if (l === lang && text.length) probed.set(d, text.join("\n"));
+    else if (lang && LANGS.includes(l!) && !READS[lang].includes(l as Lang) && (auto.get(key(d.box))?.letters ?? letters(text.join(""))) >= VOTE_LETTERS) {
+      own.set(d, snap(d, l === "chinese" ? await ocr(d, "chinese") : text.join("\n"))); // Chinese comes back from "auto" as its bare id (ocr.ts `script`): its reading is the Chinese read, not the probe's text
+    }
   }
   let read = await readAll(lang ?? "korean");
   if (!lang) { // read as Korean: Latin when it holds no Hangul, Korean when it holds VOTE_LETTERS Hangul letters; fewer says nothing of the language
@@ -810,7 +826,8 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     let a = own.get(d);
     if (!a && !read[k]![i]!.trim()) {
       const [l, ...text] = (await ocr(d, "auto")).split("\n");
-      if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
+      if (l === "chinese") { if (!READS[final].includes("chinese") && auto.get(key(d.box))?.letters) a = snap(d, await ocr(d, "chinese")); } // a CJK page's recognizer has read it already; a bare id is all "auto" says of Chinese
+      else if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
     }
     if (a && (!read[k]![i]!.trim() || letters(a.text) > letters(read[k]![i]!))) {
       read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby);
@@ -824,11 +841,13 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   // `unsure` (ocr.ts) is judged on the text that stands: its letters, and the weakest letter any part of it was read with
   const doubtful = new Set<string>();
   for (const [k, rs] of regions.entries()) for (const [i, d] of rs.entries()) if (unsure(letters(read[k]![i]!), doubt.get(key(d.box)))) doubtful.add(key(d.box));
+  // ponytail: a page with some failed crops is cached like any other, its unread regions as drawn (PLAN §9); "translate again" reads it afresh. Carry a flag to the page cache if such failures turn out to be common.
+  if (failures && failures === calls) throw firstError;
   return { lang, final, read, ruby, garbled, unsure: doubtful, shown };
 }
 
 /** `frames`: the page's panels, found on first use and shared by every chunk (a long strip has many chunks, `panelFrames` reads the whole image). */
-type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; shown: Map<string, Box>; ignore: Box[]; texts: Box[]; frames: () => Box[] };
+type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; shown: Map<string, Box>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
 
 const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
@@ -972,15 +991,15 @@ const spansRows = (box: Box, others: Box[]) => {
   return rows >= SPAN_ROWS;
 };
 type Ordered = readonly [Det, number];
-/** `items` (top edge first) in bands: boxes of overlapping heights are one band, read right to left; bands read top to bottom. */
-const bandOrder = (items: Ordered[]) => {
+/** `items` (top edge first) in bands: boxes of overlapping heights are one band, read right to left (left to right when `!rtl`); bands read top to bottom. */
+const bandOrder = (items: Ordered[], rtl: boolean) => {
   const bands: Ordered[][] = [];
   let open: Ordered[] | undefined;
   for (const r of items) {
     if (spansRows(r[0].box, items.filter((o) => o !== r).map(([d]) => d.box))) { bands.push([r]); continue; }
     if (open && r[0].box.y1 < Math.max(...open.map(([d]) => d.box.y2)) - BAND_OVERLAP * (r[0].box.y2 - r[0].box.y1)) open.push(r); else bands.push(open = [r]);
   }
-  return bands.flatMap((band) => band.sort((a, b) => b[0].box.x1 - a[0].box.x1));
+  return bands.flatMap((band) => band.sort((a, b) => (b[0].box.x1 - a[0].box.x1) * (rtl ? 1 : -1)));
 };
 /** The panel (`panelFrames`) a box overlaps most, -1 when it overlaps none. */
 const panelOf = (box: Box, frames: Box[]) => {
@@ -991,18 +1010,18 @@ const panelOf = (box: Box, frames: Box[]) => {
   });
   return best;
 };
-const readingOrder = (regions: Det[], final: Lang, panels: () => Box[]) => {
+const readingOrder = (regions: Det[], final: Lang, panels: () => Box[], rtl: boolean) => {
   const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
   const columns = order.filter(([d]) => tall(d.box)).length, rows = order.filter(([d]) => wide(d.box)).length;
   if (!cjk(final) || columns <= VERTICAL_PAGE * (columns + rows)) return order;
   const frames = panels();
-  if (!frames.length) return bandOrder(order);
+  if (!frames.length) return bandOrder(order, rtl);
   // panels in reading order, each read in bands; a box in no panel (a margin strip, a masthead) stands at its top edge among the panels
   const inside = frames.map(() => [] as Ordered[]), loose: Ordered[] = [], out: Ordered[] = [];
   for (const r of order) { const k = panelOf(r[0].box, frames); (k < 0 ? loose : inside[k]!).push(r); }
   frames.forEach((f, k) => {
     while (loose.length && loose[0]![0].box.y1 <= f.y1) out.push(loose.shift()!);
-    out.push(...bandOrder(inside[k]!));
+    out.push(...bandOrder(inside[k]!, rtl));
   });
   return [...out, ...loose];
 };
@@ -1117,7 +1136,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
-  for (const [d, i] of readingOrder(regions, final, pg.frames)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? [], pg.shown.get(key(d.box)));
+  for (const [d, i] of readingOrder(regions, final, pg.frames, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? [], pg.shown.get(key(d.box)));
   mergeBlocks(parts);
   // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
@@ -1211,6 +1230,8 @@ async function settle(env: Env, parts: Part[], ctx: Context) {
   }
 }
 
+/** Whether a balloon's lettering is read right to left (its first words go in the right lobe): the site's `dir` when the user set one, else Japanese (the source has kana; a Chinese or all-kanji line, or a webtoon, is not told apart from script alone). */
+export const lobesRtl = (dir: Dir | undefined, src: string) => dir ? dir === "rtl" : /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(src);
 /** `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own (see `unitsOf`). */
 export type Lettering = { said: string[]; seeds: [number, number][]; texts: Box[]; srcs: string[]; floods?: (Interior | undefined)[]; bubble: boolean; rtl: boolean };
 /** What each balloon holds once erased: the flood of one balloon can run through a neck into its neighbour's box, so rooms that share pixels
@@ -1321,7 +1342,7 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
     const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
     const text = round(ps.map((q) => q.text).reduce(union));
     units.push({ box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style });
-    lettering.push({ said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods: floods[i], bubble: !p.free && !chat, rtl: /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(p.src) });
+    lettering.push({ said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods: floods[i], bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src) });
   }
   letterRooms(units, lettering, cs);
   // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's
@@ -1353,7 +1374,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const regions = dets.map((ds) => regionsOf(ds, isWatermark));
   const { lang, final, read, ruby, garbled, unsure, shown } = await readPage(env, img, dets, regions);
   let framed: Box[] | undefined;
-  const pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, shown, ignore, texts, frames: () => (framed ??= panelFrames(img.data, img.width, img.height)) };
+  const rtl = env.dir !== "ltr", pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, shown, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flatMap((b) => b.parts), bubbles = built.flatMap((b) => b.bubbles);

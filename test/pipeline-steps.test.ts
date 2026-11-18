@@ -1,6 +1,6 @@
 // The steps of analyzeImage that stand alone: language vote, watermark columns, the paper test of one balloon, the one "same box" rule, the rooms of a balloon's utterances. Synthetic images only.
 import { expect, test } from "bun:test";
-import { analyzeImage, languageVote, letterRooms, lineStrips, sharePaper, watermarks, type Env, type Img, type Lettering, type Unit } from "../src/pipeline";
+import { analyzeImage, languageVote, letterRooms, lobesRtl, lineStrips, sharePaper, watermarks, type Env, type Img, type Lettering, type Unit } from "../src/pipeline";
 import { mergeGlossary } from "../src/glossary";
 import { DEFAULTS, PROVIDER_IDS, PROVIDERS, type Settings } from "../src/settings";
 
@@ -147,6 +147,24 @@ test("each text of a peanut balloon is lettered in the lobe it sits in, in whate
   const lettered = (said: string[], seeds: [number, number][]) => { const v = { ...u }; letterRooms([v], [lettering(said, seeds)], [{ interior: { ...rows(100, 400), lobes } }]); return v.parts!.map((p) => [p.en, p.room.spans[0]![0]]); };
   expect(lettered(["right", "left"], [[350, 500], [150, 500]])).toEqual([["right", 280], ["left", 100]]); // read right first: as the lobes are taken
   expect(lettered(["left", "right"], [[150, 500], [350, 500]])).toEqual([["right", 280], ["left", 100]]); // read left first
+});
+
+// One utterance across the two lobes of a peanut: its English is cut and the first part goes in the right lobe when the lettering reads right to left. Auto
+// takes that from kana alone, so a Chinese or all-kanji balloon fills the left lobe first; the site's direction decides when set.
+test("the first words of a balloon go in the lobe its reading direction starts in: the site's direction, else kana means right first", () => {
+  const lobes = [rows(100, 220), rows(280, 400)]; // left, right
+  const firstLobe = (dir: Parameters<typeof lobesRtl>[0], src: string) => {
+    const u: Unit = { box: cell(0), area: cell(0), bg: [255, 255, 255], fg: [0, 0, 0], en: "", src, kind: "speech", chat: false, interior: rows(100, 400) };
+    letterRooms([u], [{ said: ["one two three four five six"], seeds: [[250, 500]], texts: [cell(250)], srcs: [src], bubble: true, rtl: lobesRtl(dir, src) }], [{ interior: { ...rows(100, 400), lobes } }]);
+    expect(u.parts!.map((p) => p.en).join(" ")).toBe("one two three four five six");
+    return u.parts![0]!.room.spans[0]![0] === 280 ? "right" : "left";
+  };
+  expect(firstLobe(undefined, "こんにちは")).toBe("right"); // Auto, kana: unchanged
+  expect(firstLobe(undefined, "你好吗")).toBe("left"); // Auto, Chinese: the guess is left first
+  expect(firstLobe(undefined, "漢字")).toBe("left"); // Auto, all-kanji Japanese
+  expect(firstLobe("rtl", "你好吗")).toBe("right");
+  expect(firstLobe("rtl", "漢字")).toBe("right");
+  expect(firstLobe("ltr", "こんにちは")).toBe("left");
 });
 
 // A text the translator leaves as drawn (a credit) is no neighbouring erase's to take: the erase of a line just below it traced its glyphs, which lie in the 8 px the trace grows past the text box.

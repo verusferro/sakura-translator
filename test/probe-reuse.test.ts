@@ -106,6 +106,51 @@ test("an OCR failure rejects analysis instead of being cached as an empty readin
   await expect(analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).rejects.toThrow("recognizer unavailable");
 });
 
+// "auto" answers a Chinese crop with the bare id and its letter count only: the recognizer that read it is the Japanese-settings one, so its text is not the Chinese reading (ocr.ts `script`).
+test("a Chinese sign on a Latin page is read as Chinese when its probe is sure and the Chinese read holds more letters than the page-language read", async () => {
+  const run = async (letters: number, latin: string, chinese = "你好吗") => (await analyzeImage({
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2, 2, 2], boxes: [100, 100, 400, 300, 100, 350, 400, 540, 100, 560, 300, 590], scores: [0.9, 0.9, 0.9] }),
+    ocr: async (img, lang) => (img.height < 60 ? { text: lang === "auto" ? "chinese" : lang === "chinese" ? chinese : latin, mass: 3, letters, ruby: [] } : { text: lang === "auto" ? "latin\nBUENOS DIAS" : "BUENOS DIAS", mass: 40, ruby: [] }),
+  }, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).regions.map((r) => r.src);
+  expect(await run(4, "i")).toContain("你好吗");
+  expect(await run(4, "QUE DICES")).not.toContain("你好吗"); // the page-language read holds more letters
+  expect(await run(2, "i")).not.toContain("你好吗"); // two glyphs are too weak (VOTE_LETTERS)
+});
+test("an unprobed region that read nothing on a Latin page is read as Chinese when it asks and answers Chinese", async () => {
+  const asked: string[] = [];
+  const srcs = (await analyzeImage({
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
+    ocr: async (img, lang) => {
+      if (img.width !== 112) return { text: lang === "auto" ? "latin\nGood morning" : "Good morning", ruby: [], mass: 20 };
+      asked.push(lang);
+      return { text: lang === "auto" ? "chinese" : lang === "chinese" ? "你好吗" : "", ruby: [], ...(lang === "auto" && { mass: 3, letters: 3 }) };
+    },
+  }, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 })).regions.map((r) => r.src);
+  expect(srcs.at(-1)).toBe("你好吗");
+  expect(asked).toContain("chinese");
+});
+
+// One crop's worker error or deadline leaves that region as drawn; the page is still read, and a failed probe casts no vote.
+test("a crop whose OCR fails is left unread and the rest of the page is read; a failed probe casts no vote; all crops failing fails the page", async () => {
+  const logs: string[] = [];
+  const run = async (fails: (img: { width: number; height: number }, lang: string) => boolean) => {
+    const env: Env = {
+      settings: DEFAULTS, log: (m) => logs.push(m), patch: async () => "AA==",
+      detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
+      ocr: async (img, lang) => { if (fails(img, lang)) throw new Error("worker deadline"); return { text: lang === "auto" ? "japanese\n何を" : "何を", ruby: [] }; },
+    };
+    return analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 });
+  };
+  const small = await run((img, lang) => img.width === 112 && lang !== "auto"); // the unprobed fourth region
+  expect(small.lang).toBe("japanese");
+  expect(small.regions.map((r) => r.src)).toEqual(["何を", "何を", "何を", ""]);
+  expect(logs.some((m) => m.includes("ocr failed"))).toBe(true);
+  expect((await run((img, lang) => lang === "auto" && img.width > 200)).lang).toBe("japanese"); // the other probes still vote
+  await expect(run(() => true)).rejects.toThrow("worker deadline");
+});
+
 // 720×1000 is two detector tiles (tops 0 and 280): their seams are y=280 and y=720. Each tile reports its own view
 // (page y = tile y + top) of the same tall box, cut at the seam, so the two halves overlap in y.
 test("halves of one box cut by a tile seam become one region; neighbouring columns stay separate", async () => {

@@ -14,37 +14,54 @@
       --accent: #fdb8ca; --on-accent: #4a1026; --accent-ink: #fdb8ca; --danger: #ff8f86; --ok: #72d28f;
     }
   }
+  /* The page's own face (not a lettering font): the system font differs per device and its weights with it. Latin only, variable 400 to 800, 39 KB; other glyphs fall back. */
+  @font-face { font-family: "Nunito"; src: url("fonts/Nunito-Latin.woff2") format("woff2"); font-weight: 400 800; font-display: swap; }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.45 "Nunito", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-text-size-adjust: 100%; }
+  /* Three levels of type (PLAN, 0.5.3 entry): what you came for is biggest (this site, 21 px), then section names and controls (19/17 px), then labels, hints and device info (15 px, muted). */
   main { max-width: 520px; margin: 0 auto; padding: 14px 12px 28px; }
-  header { display: flex; align-items: center; gap: 10px; margin: 2px 2px 12px; }
+  header { display: flex; align-items: center; gap: 10px; margin: 2px 4px 14px; }
   #logo { flex: none; width: 28px; height: 28px; }
-  h1 { flex: 1; min-width: 0; margin: 0; font-size: 19px; }
-  #saved { font-size: 13px; color: var(--ok); visibility: hidden; }
+  h1 { flex: 1; min-width: 0; margin: 0; font-size: 23px; }
+  #saved { font-size: 15px; color: var(--ok); visibility: hidden; }
   #saved.on { visibility: visible; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-  h2 { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
-  .field { display: block; margin: 12px 0 5px; font-weight: 600; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+  h2 { margin: 0 0 12px; font-size: 19px; font-weight: 700; }
+  /* The site switch is the page's one main action. */
+  .hero { background: color-mix(in srgb, var(--accent) 16%, var(--card)); border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
+  .hero #site { font-size: 21px; font-weight: 700; line-height: 1.25; }
+  .hero #enabled { transform: scale(1.2); transform-origin: right center; }
+  /* Device info and help: read once, changed never. No card, small type. */
+  .minor { background: none; border: 0; padding: 0 16px; }
+  .minor h2 { margin-bottom: 6px; font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+  .minor .stat { font-size: 15px; color: var(--muted); }
+  .field { display: block; margin: 14px 0 4px; font-size: 15px; font-weight: 500; color: var(--muted); }
   .field:first-child, h2 + .field { margin-top: 0; }
+  /* A short choice beside its name. */
+  .line { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .line > .field { margin: 0; color: var(--text); font-size: 16px; }
+  .line > select { width: auto; min-height: 40px; padding: 6px 8px; font-size: 16px; }
   input[type="text"], input[type="password"], select {
-    width: 100%; min-height: 40px; padding: 8px 10px; font: inherit; color: inherit; background: var(--field);
+    width: 100%; min-height: 44px; padding: 8px 10px; font: inherit; color: inherit; background: var(--field);
     border: 1px solid var(--line); border-radius: 8px;
   }
   input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
-  button { min-height: 40px; padding: 8px 14px; font: inherit; font-weight: 600; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); background: color-mix(in srgb, var(--danger) 8%, var(--card)); }
+  button { min-height: 40px; padding: 6px 14px; font: inherit; font-size: 16px; font-weight: 500; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  button.primary { min-height: 48px; padding: 8px 18px; font-size: 17px; font-weight: 600; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.danger { color: var(--danger); background: none; font-size: 15px; }
   button:disabled { opacity: 0.5; cursor: default; }
   .row { display: flex; align-items: center; gap: 8px; }
+  .between { justify-content: space-between; }
+  .between > .field { margin: 0; }
   .row > input { flex: 1; min-width: 0; }
   .wrap { flex-wrap: wrap; }
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
   .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; cursor: pointer; }
   .switch + .switch, .sep { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
   .switch > span { min-width: 0; }
-  .switch b, .title { display: block; font-weight: 600; }
-  small, .hint { color: var(--muted); font-size: 13px; }
+  .switch b, .title { display: block; font-weight: 500; }
+  small, .hint { color: var(--muted); font-size: 15px; }
   small { display: block; }
   .hint { margin: 6px 0 0; overflow-wrap: anywhere; }
   .hint a, small a, details a { color: var(--accent-ink); }
@@ -62,12 +79,12 @@
   #error { margin: 10px 0 0; padding: 8px 10px; border-radius: 8px; color: var(--danger); overflow-wrap: anywhere;
     background: color-mix(in srgb, var(--danger) 12%, transparent); }
   #site { overflow-wrap: anywhere; }
-  .panel { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--field) 55%, var(--card)); }
+  .panel { margin-top: 12px; }
   .panel > :first-child { margin-top: 0; }
   #who { margin: 0 0 10px; }
   #who::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 7px; border-radius: 50%; background: var(--line); }
   #who.in::before { background: var(--ok); }
-  .result { flex: 1; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+  .result { flex: 1; min-width: 0; font-size: 16px; overflow-wrap: anywhere; }
   .result.ok { color: var(--ok); }
   .result.bad, .hint.bad, .stat.bad { color: var(--danger); }
   #fonts { display: grid; gap: 8px; }
@@ -75,12 +92,12 @@
   .font:has(input:checked) { border-color: var(--accent-ink); box-shadow: inset 0 0 0 1px var(--accent-ink); background: color-mix(in srgb, var(--accent) 30%, var(--card)); }
   .font:has(input:focus-visible) { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
   .font input { position: absolute; opacity: 0; pointer-events: none; }
-  .font b { display: block; font-weight: 600; font-size: 14px; }
-  .font .sample { display: block; margin-top: 2px; font-size: 20px; line-height: 1.15; overflow-wrap: anywhere; }
+  .font b { display: block; font-weight: 500; font-size: 14px; color: var(--muted); }
+  .font .sample { display: block; margin-top: 2px; font-size: 21px; line-height: 1.15; overflow-wrap: anywhere; }
   .font .remove { position: absolute; top: 4px; right: 4px; min-width: 40px; padding: 0; }
   .font:has(.remove) { padding-right: 52px; }
-  #ahead { flex: 1; min-width: 0; min-height: 40px; accent-color: var(--accent-ink); }
-  #ahead-value { flex: none; min-width: 1.6em; text-align: right; font-weight: 600; }
+  #ahead { display: block; width: 100%; min-height: 36px; margin: 0; accent-color: var(--accent-ink); }
+  #ahead-value { flex: none; font-weight: 600; }
   #path p { margin: 6px 0 0; }
   #path .bad { color: var(--danger); }
   #path ol { list-style: none; margin: 8px 0 0; padding: 0; }
@@ -91,15 +108,17 @@
   #path .name small { display: block; }
   #path li button { flex: none; min-width: 40px; padding: 8px 0; }
   details { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
-  details.plain { margin-top: 0; padding-top: 0; border-top: 0; }
-  summary { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; cursor: pointer; list-style: none; }
+  details.plain, .card > details:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+  summary { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 500; cursor: pointer; list-style: none; }
+  /* An explanation, not a setting: quieter than the rows around it. */
+  details.plain > summary { min-height: 36px; justify-content: flex-start; font-weight: 400; font-size: 15px; color: var(--accent-ink); }
   summary::-webkit-details-marker { display: none; }
   summary::after { content: "▾"; color: var(--muted); }
   details[open] > summary::after { content: "▴"; }
   details > .hint { margin-top: 2px; }
   .other { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
   .other:first-of-type { margin-top: 4px; padding-top: 0; border-top: 0; }
-  .other h3 { margin: 0 0 6px; font-size: 14px; }
+  .other h3 { margin: 0 0 6px; font-size: 16px; }
   .other input[type="text"], .other select { margin-top: 6px; }
   .stat { margin: 0; }
   .stat + .stat { margin-top: 4px; }
@@ -107,9 +126,9 @@
 <main>
   <header><img id="logo" src="icons/icon-96.png" alt="" width="28" height="28" /><h1>Sakura Translator</h1><span id="saved" role="status" aria-live="polite">Saved ✓</span></header>
 
-  <section class="card">
-    <h2>This site</h2>
+  <section class="card hero">
     <label class="switch"><span><b id="site">No page open</b><small id="site-hint">Open a web page to translate it.</small></span><input id="enabled" type="checkbox" role="switch" disabled /></label>
+    <div class="line"><label class="field" for="dir">Reading direction</label><select id="dir" disabled><option value="">Auto</option><option value="rtl">Right to left</option><option value="ltr">Left to right</option></select></div>
     <p id="error" role="alert" hidden></p>
   </section>
 
@@ -141,7 +160,7 @@
       <div class="row" style="margin-top: 12px"><button id="test">Test</button><span id="result" class="result" role="status"></span></div>
     </div>
 
-    <label class="switch sep"><span><b>Fall back to other providers</b><small>Tries the next provider if one fails.</small></span><input id="fallback" type="checkbox" role="switch" /></label>
+    <label class="switch sep"><span><b>Fall back to other providers</b></span><input id="fallback" type="checkbox" role="switch" /></label>
     <div class="hint" id="path" aria-live="polite"></div>
 
     <details id="others"><summary>Other providers' keys and models</summary><div id="others-list"></div></details>
@@ -149,19 +168,18 @@
 
   <section class="card">
     <h2>Reading</h2>
-    <label class="field" for="ahead">Translate ahead</label>
-    <div class="row"><input id="ahead" type="range" min="0" max="10" step="1" value="3" aria-describedby="ahead-hint" /><output id="ahead-value" for="ahead">3</output></div>
-    <p class="hint" id="ahead-hint">Pages translated before you reach them.</p>
+    <div class="row between"><label class="field" for="ahead">Pages translated ahead</label><output id="ahead-value" for="ahead">3</output></div>
+    <input id="ahead" type="range" min="0" max="10" step="1" value="3" />
     <details class="plain"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. More pages use more of your provider's quota and device memory.</p></details>
     <span class="field sep" id="fonts-label">Lettering font</span>
     <div id="fonts" role="radiogroup" aria-labelledby="fonts-label"></div>
     <div class="row" style="margin-top: 8px"><button id="font-import" type="button">Import font</button><input id="font-file" type="file" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>
     <p class="hint">A .ttf, .otf, .woff or .woff2 file, or the .zip a font comes in. Stays on this device.</p>
-    <label class="switch sep"><span><b>ALL CAPS</b><small>Sets the lettering in capitals, whatever the font.</small></span><input id="all-caps" type="checkbox" role="switch" /></label>
+    <label class="switch sep"><span><b>ALL CAPS lettering</b></span><input id="all-caps" type="checkbox" role="switch" /></label>
     <label class="switch sep"><span><b>Edit glossary on pages</b><small>Adds a book button to translated pages.</small></span><input id="glossary-edit" type="checkbox" role="switch" /></label>
   </section>
 
-  <section class="card">
+  <section class="card minor">
     <h2>Quality</h2>
     <p class="stat" id="jocr-status" role="status">Japanese OCR model: starting…</p>
     <p class="stat" id="erase-status" role="status">Erase model: starting…</p>
@@ -170,22 +188,21 @@
     </details>
   </section>
 
-  <section class="card">
+  <section class="card minor">
     <h2>Storage</h2>
     <p class="stat" id="pages-size">Translated pages: …</p>
     <p class="stat" id="glossary-size">Glossaries: …</p>
     <p class="stat" id="models-size">Downloaded models: …</p>
     <div class="pair"><button id="clear-pages" class="danger" type="button">Clear pages</button><button id="clear-glossaries" class="danger" type="button">Clear glossaries</button></div>
-    <p class="hint" id="clear-hint">Cleared pages translate again when opened.</p>
     <details class="plain"><summary>What clearing does</summary><p class="hint">Clearing pages deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them; pages already open keep their translation until you reload them. Glossaries (the names of each series, including the ones you fixed) stay when you clear pages. The downloaded models are never deleted. The pages size is an estimate from a sample of the saved pages.</p></details>
   </section>
 
-  <section class="card">
-    <details class="plain"><summary>What the TL button shows</summary>
+  <section class="card minor">
+    <details><summary>What the TL button shows</summary>
       <p class="hint" id="pill-hint">TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone.</p>
     </details>
     <details><summary>Credits and licences</summary>
-      <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Erase model notice</a>. Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>.</p>
+      <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Erase model notice</a>. Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>, <a href="licenses/Nunito-OFL.txt" target="_blank" rel="noopener noreferrer">Nunito</a> (this page).</p>
     </details>
   </section>
 </main>

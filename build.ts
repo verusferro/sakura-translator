@@ -77,7 +77,8 @@ for (const { file } of Object.values(FACES)) {
   await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 }
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
-for (const f of ["AOT-MODIFIED-MIT.txt", "LAMA-CTD-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
+for (const f of ["AOT-MODIFIED-MIT.txt", "LAMA-CTD-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("src/options.html", `${out}/options.html`);
 await cp("icons", `${out}/icons`, { recursive: true });

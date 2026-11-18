@@ -3,11 +3,11 @@ import { expect, test } from "bun:test";
 import { panelFrames } from "../src/panels";
 
 type Paint = [number, number, number, number, number][]; // x1, y1, x2, y2, grey level
-const page = (paint: Paint, background = 255, width = 720, height = 720) => {
+const page = (paint: Paint, background = 255, width = 720, height = 720, rtl = true) => {
   const data = new Uint8ClampedArray(width * height * 4).fill(background);
   for (let i = 3; i < data.length; i += 4) data[i] = 255;
   for (const [x1, y1, x2, y2, v] of paint) for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) data.fill(v, (y * width + x) * 4, (y * width + x) * 4 + 3);
-  return panelFrames(data, width, height);
+  return panelFrames(data, width, height, rtl);
 };
 /** A panel: a block of ink with a lighter hole, so that its inside is not one flat colour. */
 const panel = (x1: number, y1: number, x2: number, y2: number, v = 0): Paint => [[x1, y1, x2, y2, v], [x1 + 20, y1 + 20, x2 - 20, y2 - 20, 128]];
@@ -17,6 +17,13 @@ const centre = (b: { x1: number; y1: number; x2: number; y2: number }) => [(b.x1
 test("the panels of a page are ordered rows first, each row right to left", () => {
   const frames = page([...panel(380, 20, 700, 340), ...panel(20, 20, 340, 340), ...panel(380, 380, 700, 700), ...panel(20, 380, 340, 700)]);
   expect(frames.map(centre)).toEqual([[540, 180], [180, 180], [540, 540], [180, 540]]);
+});
+// A page read left to right (the site's reading direction): the same rows, each row left to right, nested layouts by the same rule.
+test("with rtl off the panels of a row are read left to right, rows still top to bottom", () => {
+  const two = [...panel(380, 20, 700, 340), ...panel(20, 20, 340, 340), ...panel(380, 380, 700, 700), ...panel(20, 380, 340, 700)];
+  expect(page(two, 255, 720, 720, false).map(centre)).toEqual([[180, 180], [540, 180], [180, 540], [540, 540]]);
+  const tall = [...panel(380, 20, 700, 700), ...panel(20, 20, 340, 340), ...panel(20, 380, 340, 700)];
+  expect(page(tall, 255, 720, 720, false).map(centre)).toEqual([[180, 180], [180, 540], [540, 360]]);
 });
 // A tall panel on the right beside two stacked ones on the left has no full-width gutter, so the page is cut into columns first: the tall one, then the stack top to bottom.
 test("a tall panel beside two stacked ones is read first, the stack after it", () => {

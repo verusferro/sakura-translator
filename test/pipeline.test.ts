@@ -337,6 +337,38 @@ test("ChatGPT tokens live in IndexedDB, refresh safely across logout, and guard 
   });
 });
 
+// A sign-out that lands while a refresh is still reading the stored credentials (before it holds a generation) was missed: the refresh then committed the old session over it.
+test("a sign-out is not undone by a refresh that was reading the credentials, or that started during the sign-out", async () => {
+  let gate: Promise<void> | undefined;
+  await withNetwork({
+    "auth.openai.com": async (c) => {
+      if (c.path.endsWith("/revoke")) return new Response("", { status: 200 });
+      await gate;
+      return response({ access_token: "fresh", refresh_token: "r-fresh", expires_in: 3600 });
+    },
+  }, async () => {
+    const signedOut = { hostId: "urn:uuid:x", clientId: "oaiapp_x" };
+    await authDb({ ...signedOut, access: "old", refresh: "r1", expiresAt: Date.now() - 1 });
+    const reading = accessToken(true).catch((e: Error) => e.message); // started, still reading the credentials
+    await logout();
+    expect(await reading).toContain("session changed");
+    expect((await status()).signedIn).toBe(false);
+    expect(await authDb()).toEqual(signedOut);
+
+    // a refresh that starts while the sign-out is under way reads the old tokens, and its reply comes after the sign-out was stored
+    await authDb({ ...signedOut, access: "old", refresh: "r1", expiresAt: Date.now() - 1 });
+    const release = Promise.withResolvers<void>();
+    gate = release.promise;
+    const out = logout();
+    const during = accessToken(true).catch((e: Error) => e.message);
+    await out;
+    release.resolve();
+    expect(await during).toContain("session changed");
+    expect((await status()).signedIn).toBe(false);
+    expect(await authDb()).toEqual(signedOut);
+  });
+});
+
 test("OAuth uses token grants, accepts optional callback scope and preserves credentials on failed login", async () => {
   let scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct", tokenError = false;
   let hold: Promise<void> | undefined, exchanged = Promise.withResolvers<void>();
@@ -881,6 +913,16 @@ test("a free vertical CJK column keeps its own box instead of growing over the a
 test("series() keeps a `p` query that identifies the work, and still ignores page-number params", () => {
   expect(series("https://s.example/read/?p=10")).not.toBe(series("https://s.example/read/?p=11")); // a post/work id: two works must not share a glossary or previous lines
   expect(series("https://reader.test/viewer?book=7&page=1")).toBe(series("https://reader.test/viewer?page=8&book=7"));
+});
+
+test("series(): chapter segments in other languages and encodings share the work's key; a volume or a bare route word stays", () => {
+  const base = "https://s.example/en/comics/some-work/chapter", work = series(base);
+  for (const chapter of ["capitulo-120", "capitulo-121", "cap-7", "cap_7", "cap%C3%ADtulo-8", "capítulo-9", "Capitulo-10", "chap-11", "episodio-12", "13"])
+    expect(series(`${base}/${chapter}`)).toBe(work);
+  expect(series(`${base}/capitulo-120?page=3`)).toBe(work);
+  expect(series("https://s.example/en/comics/other-work/chapter/capitulo-120")).not.toBe(work); // another work stays apart
+  expect(series("https://s.example/comics/some-work/vol-3")).not.toBe(series("https://s.example/comics/some-work")); // a volume is not a chapter
+  expect(series("https://s.example/comics/capitulo-120")).toContain("capitulo-120"); // two segments: the work itself, never stripped away
 });
 
 test("cutOffDash turns the trailing ellipsis of a ッ/っ cut-off into a dash and leaves everything else alone", () => {

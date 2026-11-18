@@ -61,6 +61,24 @@ test('a reply with no usable items retries once and fails explicitly before any 
     expect(calls).toBe(2); expect(patches).toHaveLength(0);
   } finally { globalThis.fetch = realFetch; }
 });
+test('a reply whose items is not a list is unusable: asked once more, and a good second reply is used', async () => {
+  for (const bad of ['{"items":{}}', '{"glossary_add":{}}', '{"items":[],"glossary_add":"x"}']) { // each retry waits the provider layer's real 4 s backoff
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) return new Response(JSON.stringify({ data: { choices: [{ message: { content: bad } }] } }));
+      const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
+      return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((p, i) => ({ id: p.id, kind: 'speech', en: i ? '' : 'Yes', same_as: i ? items[0]!.id : null })) }) } }] } }));
+    }) as typeof fetch;
+    try {
+      const { env, img } = fixture();
+      const units = await (await analyzeImage(env, img)).translate({ previous: [], glossary: {} });
+      expect(units.map((u) => u.en)).toEqual(Array(4).fill('Yes'));
+      expect(calls).toBe(2);
+    } finally { globalThis.fetch = realFetch; }
+  }
+}, 30_000);
 test('one omitted ID and one invalid merge never discard the other translations', async () => {
   const realFetch = globalThis.fetch, logs: string[] = [];
   let calls = 0;

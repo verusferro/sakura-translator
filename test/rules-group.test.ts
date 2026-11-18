@@ -171,6 +171,18 @@ test("two panels side by side are read one panel after the other, not band by ba
   expect(await readsOn([...framed(380, 700), ...framed(20, 340)])).toBe("あいうえ"); // right panel, then left panel
   expect(await readsOn([])).toBe("あういえ"); // no panels found: the bands, right panel's い after the left panel's う
 });
+// The site's reading direction (`Env.dir`) decides the left/right order of vertical pages: bands and the panels of a row. "rtl" is what an unset direction already does here.
+test("a site read left to right reads the bands and the panels of a vertical page left to right; right to left changes nothing", async () => {
+  const band1: [number, number, number, number][] = [[540, 20, 600, 300], [350, 40, 450, 320]], band2: [number, number, number, number][] = [[460, 380, 600, 680], [220, 400, 400, 700]];
+  const on = async (dir: Env["dir"], boxes: [number, number, number, number][], paint: Paint = []) => (await analyzeImage({ ...env(det(...boxes.map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), dir }, page(paint, 720, 720))).sources.join("");
+  expect(await on(undefined, [...band1, ...band2])).toBe("あいうえ");
+  expect(await on("rtl", [...band1, ...band2])).toBe("あいうえ");
+  expect(await on("ltr", [...band1, ...band2])).toBe("いあえう"); // each band left to right, bands still top to bottom
+  const right = [[600, 40, 660, 200], [450, 330, 550, 500]] as [number, number, number, number][], left = [[180, 100, 320, 330], [60, 380, 240, 680]] as [number, number, number, number][];
+  const panels = [...framed(380, 700), ...framed(20, 340)];
+  expect(await on(undefined, [...right, ...left], panels)).toBe("あいうえ");
+  expect(await on("ltr", [...right, ...left], panels)).toBe("うえあい"); // the left panel first
+});
 test("a box joins a band only when it overlaps the band by more than a quarter of its own height", async () => {
   const left = [350, 20, 450, 340] as [number, number, number, number];
   expect(await reads(left, [540, 260, 600, 660])).toBe("いあ"); // 80 of 400 px: a new band, read after the first

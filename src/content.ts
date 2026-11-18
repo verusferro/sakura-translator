@@ -1,6 +1,7 @@
 // Content script: translate reading-sized images near the viewport on enabled sites.
 import "./ext";
-import type { PatchReply, TranslateReply } from "./ext";
+import type { MoreReply, PatchReply, TranslateReply } from "./ext";
+import { series } from "./series";
 import type { Unit } from "./pipeline";
 import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, tightest, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
@@ -56,7 +57,11 @@ style.textContent = `
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 .tl-bar button.tl-on{background:#fdb8ca;color:#4a1026}
-${glossaryCss}`;
+${glossaryCss}
+.tl-bar,.tl-bar button,.tl-gl,.tl-gl input,.tl-gl button{font-family:"TL UI",sans-serif}`;
+// The bar's and the name list's face, the options page's own (Nunito): sent to the page as data like the lettering faces (see `faces`), once the bar is up. The system font shows until then, and if it fails.
+let uiFace: Promise<unknown> | undefined;
+const loadUiFace = () => uiFace ??= fetch(browser.runtime.getURL("fonts/Nunito-Latin.woff2")).then((r) => r.arrayBuffer()).then((b) => new FontFace("TL UI", b, { weight: "400 800" }).load()).then((f) => document.fonts.add(f)).catch(() => undefined);
 
 // Shown only after the popup enables this site. TL pauses this tab; Original hides existing overlays.
 const bar = document.createElement("div");
@@ -64,7 +69,7 @@ bar.className = "tl-bar";
 const autoBtn = document.createElement("button"), origBtn = document.createElement("button");
 autoBtn.type = origBtn.type = "button";
 origBtn.textContent = "Original";
-// Spelling fixes saved from the glossary panel during this visit: applied at once to the text on screen (whole words, then every page is lettered afresh)
+// Spelling fixes saved from the glossary panel for the series on screen (dropped when the page moves to another series, see `tick`): applied at once to the text on screen (whole words, then every page is lettered afresh)
 // and to pages that arrive later. Pages cached earlier keep their old spelling in storage until they are translated again.
 const renames: Rename[] = [];
 const englishOf = (u: Unit) => [u.en, ...(u.parts ?? []).map((p) => p.en), ...(u.rooms ?? []).map((p) => p.en)].join("\n");
@@ -82,7 +87,7 @@ bar.translate = glossary.panel.translate = false;
 bar.append(glossary.button, origBtn, autoBtn);
 function paint() {
   if (!auto || paused || document.hidden) stopReader();
-  if (!auto) { bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) document.documentElement.append(style, bar, glossary.panel);
+  if (!auto) { bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) { document.documentElement.append(style, bar, glossary.panel); void loadUiFace(); }
   autoBtn.className = auto && !paused ? "tl-on" : "";
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
@@ -662,6 +667,12 @@ function lettering(layer: HTMLDivElement) {
   s.placed = layOut(s.units, s.W, s.H, font);
   reveal(layer, s, s.placed.keys());
 }
+/** The next part of a tall strip: its units join the layer's (in page order), and the page is lettered afresh from all of them, as for a font change. Units already up keep their erase and are not taken down. */
+function addUnits(layer: HTMLDivElement, more: Unit[]) {
+  const s = layerUnits.get(layer)!;
+  s.units = [...s.units, ...more];
+  lettering(layer);
+}
 // Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
 // it, a header collapsed) leaves its layer behind. Every layer is checked against its image on each document or image resize
 // and each tick: all reads before any write, and unmoved layers are not written, so many layers cost one layout.
@@ -712,9 +723,9 @@ async function show(layer: HTMLDivElement, units: [index: number, patch: string 
   reveal(layer, s, units.flatMap(([i, url]) => (url ? [i] : [])));
   return units.some(([, url]) => !url);
 }
-/** Pending lettering follows the same erase-before-English rule as the initial batch. */
-async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string): Promise<boolean> {
-  const { patches } = (await browser.runtime.sendMessage({ type: "patches", key })) as PatchReply;
+/** Pending lettering follows the same erase-before-English rule as the initial batch. `part`: which part of a tall page (strip `job`) they belong to (its patches come before the others'). */
+async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string, part?: number, job?: number): Promise<boolean> {
+  const { patches } = (await browser.runtime.sendMessage({ type: "patches", key, ...(part !== undefined && { part, job }) })) as PatchReply;
   if (currentPage !== activePage) return false;
   return show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
 }
@@ -843,7 +854,7 @@ function readAhead() {
   void sendUpcoming();
 }
 /**
- * Look-ahead shown in the pill. Ahead = a long strip's reading-sized images below the screen within the 8 screens translated ahead (ready = overlay present;
+ * Look-ahead shown in the pill. Ahead = a long strip's reading-sized images below the screen (the next one, and those within the 8 screens translated ahead; ready = done: every part of a tall strip is up;
  * unreadable ones are not counted); else a linked reader's next pages, up to `lookahead` (ready = the background has the reply); else a single-page reader's
  * `hiddenAhead` pages (same). A failed page is not ready. Where nothing is ahead the target is 0 and the pill shows no count.
  */
@@ -854,7 +865,7 @@ async function refreshAhead() {
     let target = 0, ready = 0, srcs: string[] = [];
     if (active()) {
       const below = readingAhead();
-      if (below.length) { target = below.length; ready = below.filter((el) => layers.has(el)).length; }
+      if (below.length) { target = below.length; ready = below.filter((el) => state.get(el) === "done").length; }
       else if (nextReader(document, currentPage)) { srcs = chain.slice(0, lookahead); target = Math.min(chainTarget, lookahead); }
       else { const shown = shownReader(); if (shown) { const pages = hiddenAhead(shown, document.images, lookahead); target = pages.length; srcs = pages.map(srcOf).filter(Boolean); } }
       const key = srcs.join("\n");
@@ -910,7 +921,7 @@ function pageSized(el: PageEl) {
 }
 const onScreen = ({ left, top, right, bottom }: Box) => right > 0 && left < document.documentElement.clientWidth && bottom > 0 && top < innerHeight;
 const pagesOnPage = () => [...document.querySelectorAll<PageEl>("img, canvas")].filter(pageSized).map((el) => ({ el, box: el.getBoundingClientRect() }));
-/** The pages not yet reached: below the screen, or past its side in the reading direction (left, in a right-to-left viewer; see pagesAhead), within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
+/** The pages not yet reached: below the screen, or past its side in the reading direction (left, in a right-to-left viewer; see pagesAhead): the next one however far it starts (a webtoon page is a strip of ~10 screens), the others within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
 function readingAhead(pages = pagesOnPage()) {
   return pagesAhead(pages.filter((p) => state.get(p.el) !== "error"), { width: document.documentElement.clientWidth, height: innerHeight }, lookahead);
 }
@@ -923,6 +934,7 @@ function abandon(img: PageEl) {
   const flight = working.get(img);
   if (!flight) return;
   working.delete(img);
+  if (!img.isConnected) { state.delete(img); sources.delete(img); } // put back later with the same source, the node is a new page to translate (`candidates` skips what has a state for its source)
   void browser.runtime.sendMessage({ type: "abandon", src: flight.src }).catch(() => undefined);
   paint();
 }
@@ -963,11 +975,31 @@ async function work(img: PageEl, again = false) {
     }
     await ready;
     if (stale()) return;
-    // Text over art waits for its inpainting (a unit is never up without its erase); the rest is up now.
-    respell(r.units); // spellings fixed in the glossary panel this visit also reach pages that were translated or cached before
-    const layer = newLayer(img, r.units), now: [number, string | undefined][] = [], pending: number[] = [];
-    for (const [i, u] of r.units.entries()) if (u.pending) pending.push(i); else now.push([i, u.patch]);
-    const failed = await show(layer, now);
+    // The overlay starts with the first part's units. The later parts of a tall strip (`more`) are asked for one at a time and join it: the page is lettered afresh from all units so far,
+    // each unit shows with its erase as ever, and the page is done (counted, `layer.dataset.done`) only after the last part. Text over art waits for its inpainting (a unit is never up without its erase); the rest is up now.
+    let layer!: HTMLDivElement, failed = false, held = 0;
+    const inpainting: Promise<boolean>[] = []; // one per part with text over art: true = something could not be erased safely
+    for (let part = 0, units = r.units, more = r.more === true; ; part++) {
+      respell(units); // spellings fixed in the glossary panel this visit also reach pages that were translated or cached before
+      if (part) addUnits(layer, units); else layer = newLayer(img, units);
+      const now: [number, string | undefined][] = [], pending: number[] = [];
+      for (const [i, u] of units.entries()) if (u.pending) pending.push(held + i); else now.push([held + i, u.patch]);
+      failed = (await show(layer, now)) || failed;
+      if (pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, r.more ? part : undefined, r.job).catch((e) => { console.error("[translator] inpainting failed:", e); return true; }));
+      held += units.length;
+      if (!more) break;
+      const next = (await browser.runtime.sendMessage({ type: "units", key: r.key, job: r.job!, part: part + 1, from: held, page })) as MoreReply;
+      if (stale() || layers.get(img) !== layer) return; // swapped or abandoned between parts: nothing more is asked for
+      if ("error" in next) { // a later window failed: what is up stays, the page is reported like any failed translation (a tap asks again)
+        layer.dataset.error = "1";
+        state.set(img, "error");
+        lastError = next.error;
+        await browser.storage.local.set({ [activeErrorKey]: next.error });
+        return;
+      }
+      units = next.units;
+      more = next.more === true;
+    }
     const finish = async (unsafe: boolean) => {
       if (currentPage !== activePage || layers.get(img) !== layer) return endRedo(false);
       // A bubble that could not be erased safely keeps its original lettering. That is local to this image: later pages
@@ -980,10 +1012,8 @@ async function work(img: PageEl, again = false) {
       tick();
       if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
     };
-    later = pending.length > 0;
-    if (pending.length) void showInpainted(activePage, layer, pending, r.key)
-      .catch((e) => { console.error("[translator] inpainting failed:", e); return true; })
-      .then((unsafe) => finish(failed || unsafe)).catch(console.error);
+    later = inpainting.length > 0;
+    if (later) void Promise.all(inpainting).then((unsafe) => finish(failed || unsafe.includes(true))).catch(console.error);
     else await finish(failed);
   } catch (e) {
     if (stale()) return;
@@ -1007,14 +1037,19 @@ const dropLayer = (img: PageEl) => { resized.unobserve(img); layers.get(img)!.re
  *  background is cancelled instead of delaying the new page. A swap to a known small placeholder keeps the job: the same src may come back. */
 function sync() {
   for (const [img, { src }] of working) if (!img.isConnected || (src !== srcOf(img) && !small.has(srcOf(img)))) abandon(img);
-  for (const img of layers.keys()) if (sources.get(img) !== srcOf(img) || !img.isConnected) dropLayer(img);
+  for (const img of layers.keys()) if (sources.get(img) !== srcOf(img) || !img.isConnected) {
+    dropLayer(img);
+    if (!img.isConnected) { state.delete(img); sources.delete(img); }
+  }
 }
 function tick() {
   const page = location.href.split("#")[0]!;
   if (page !== currentPage) {
     stopReader();
     for (const img of working.keys()) abandon(img);
+    const otherSeries = series(currentPage) !== series(page);
     currentPage = page;
+    if (otherSeries) { renames.length = 0; glossary.hide(); } // another work: its panel rows and spelling fixes belong to the one left
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
     lastError = ""; paused = pausedFor(key); original = false; done = 0; redo = "";

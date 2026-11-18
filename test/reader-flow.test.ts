@@ -1,7 +1,8 @@
 import { beforeAll, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
-import type { Msg, TranslateReply } from "../src/ext";
+import type { Msg, MoreReply, PatchReply, TranslateReply } from "../src/ext";
 import { mergeGlossary, type Pins } from "../src/glossary";
+import { dirKey } from "../src/settings";
 
 let code: string;
 beforeAll(async () => {
@@ -26,30 +27,33 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   const analysisFailures = new Set<number>(), fetched: string[] = [];
   const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
   const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string | undefined> = {};
-  const glossSeen: Record<number, Record<string, string>> = {}, temps: Record<number, (number | undefined)[]> = {}, replyEn: Record<number, string> = {};
+  const glossSeen: Record<number, Record<string, string>> = {}, temps: Record<number, (number | undefined)[]> = {}, replyEn: Record<number, string> = {}, dirs: (string | undefined)[] = [];
   const removals: number[] = [], sleeps: number[] = []; // rows per storage `remove`; every wait under 20 s (image retries), run at once
+  const stalls: Record<string, ("headers" | "body")[]> = {}, timeouts: { ms: number; fn: () => void; handle: Timer }[] = []; // stalls[url]: how each next fetch of it hangs until its signal aborts; timeouts: the pending waits of 20 s or more (the image download limit), run out by hand
   const tall: Record<number, { height: number; units: (top: number, height: number) => number[] }> = {}; // tall[id]: a strip of that height; units(): centre row (window coordinates) of each unit a window of it returns
   let listener: (m: Msg, sender: { tab?: { url?: string } }) => Promise<unknown>;
-  const wait = async (stage: string, id: number) => { await gates.get(`${stage}:${id}`)?.promise; };
+  const failuresAt = new Set<string>(), writes: string[] = []; // a provider failure of one window (`id@top`); the keys of every storage write
+  const wait = async (stage: string, id: number | string) => { await gates.get(`${stage}:${id}`)?.promise; }; // `id@top`: the window of a strip starting at `top`
   const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } }; temperature?: number }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
-    const id = img.id, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 }; // `data` holds one byte of the id: too few for a thousand pages
+    const id = img.id, at = `${id}@${img.top ?? 0}`, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 }; // `data` holds one byte of the id: too few for a thousand pages
     count.ocr++;
     const ys = tall[id]?.units(img.top ?? 0, img.height ?? 0) ?? [undefined];
     (temps[id] ??= []).push(env.temperature);
+    dirs.push((env as { dir?: string }).dir);
     if (analysisFailures.delete(id)) throw new Error("ocr worker died");
-    await wait("analysis", id);
+    await wait("analysis", id); await wait("analysis", at);
     return { lang: id in langs ? langs[id] : "spanish", sources: [`source ${id}`],
       translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }) => {
         count.provider++; previous[id] = ctx.previous;
-        await wait("provider", id);
-        if (failures.delete(id)) throw new Error("controlled provider failure");
+        await wait("provider", id); await wait("provider", at);
+        if (failures.delete(id) || failuresAt.delete(at)) throw new Error("controlled provider failure");
         mergeGlossary(ctx, glossaryAdds[id] ?? {}); // the pipeline's own rule
         glossSeen[id] = { ...ctx.glossary };
         return ys.map((y) => ({ box: { x1: 0, y1: (y ?? 5) - 5, x2: 10, y2: (y ?? 5) + 5 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.chatgpt.model, pending: true }));
       },
       patches: async () => {
         count.inpaint++;
-        await wait("patch", id);
+        await wait("patch", id); await wait("patch", at);
         const failed = patchFailures.delete(id);
         return Object.fromEntries(ys.map((_, i) => [i, failed ? null : "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3Cpath fill='white' d='M0 0h1v1H0z'/%3E%3C/svg%3E"]));
       },
@@ -62,10 +66,19 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   }
   runInNewContext(code, {
     fixture, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
-    OffscreenCanvas: Canvas, WebAssembly, URL, clearTimeout, crypto, // crypto is a real background-page global (chatgpt.ts reads it at load)
-    setTimeout: (fn: () => void, ms = 0) => { if (ms > 0 && ms < 20_000) { sleeps.push(ms); return setTimeout(fn, 0); } return setTimeout(fn, ms); },
-    fetch: async (url: string) => {
+    OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global (chatgpt.ts reads it at load)
+    clearTimeout: (handle: Timer) => { const i = timeouts.findIndex((t) => t.handle === handle); if (i >= 0) timeouts.splice(i, 1); clearTimeout(handle); },
+    setTimeout: (fn: () => void, ms = 0) => {
+      if (ms > 0 && ms < 20_000) { sleeps.push(ms); return setImmediate(fn) as never; } // a wait is over by the next turn of the test's own flush()
+      const handle = setTimeout(fn, ms);
+      if (ms >= 20_000) timeouts.push({ ms, fn, handle });
+      return handle;
+    },
+    fetch: async (url: string, init?: { signal: AbortSignal }) => {
       if (!url.startsWith("asset:")) fetched.push(url);
+      const stall = stalls[url]?.shift(), aborted = () => { const hang = Promise.withResolvers<never>(); init!.signal.addEventListener("abort", () => hang.reject(new Error("aborted"))); return hang.promise; };
+      if (stall === "headers") return aborted();
+      if (stall === "body") return { ok: true, blob: aborted };
       const r = replies[url]?.(fetched.filter((u) => u === url).length), blob = async () => ({ id: Number(url.split("/").pop()) });
       if (r) return { ok: r.status < 300, status: r.status, url: r.url, headers: { get: (h: string) => (h === "Retry-After" ? r.retryAfter ?? null : null) }, blob };
       if (!url.startsWith("https://images.test/")) throw new Error("No workers in controlled replay");
@@ -80,19 +93,39 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
       storage: { local: {
         get: async (keys: string | string[] | null) => keys === null ? structuredClone(data) : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((key) => [key, structuredClone(data[key])])),
         ...(keysApi ? { getKeys: async () => Object.keys(data) } : {}),
-        set: async (values: Record<string, unknown>) => { Object.assign(data, structuredClone(values)); },
+        set: async (values: Record<string, unknown>) => { writes.push(...Object.keys(values)); Object.assign(data, structuredClone(values)); },
         remove: async (keys: string | string[]) => { removals.push([keys].flat().length); for (const k of [keys].flat()) delete data[k]; },
       }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } }, tabs: { onUpdated: { addListener() {} } },
     },
   });
   const send = (m: Msg, url?: string) => listener(m, url ? { tab: { url } } : {});
-  return { data, counts, previous, glossSeen, temps, replyEn, failures, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall,
+  const expire = () => { const t = timeouts.pop()!; clearTimeout(t.handle); t.fn(); }; // the newest pending long wait runs out
+  /** The `units` message for part `part` of image `id` (the asker holds `from` units), and the patch indexes of a part of a page. */
+  const page = (id: number) => `https://reader.test/g/123/${id}`;
+  const jobs = new Map<string, number>(); // the strip job each page key's latest `translate` reply named
+  const reply = async (r: Promise<TranslateReply>) => { const got = await r; if ("units" in got && got.job !== undefined) jobs.set(got.key, got.job); return got; };
+  const more = (id: number, key: string, part: number, from: number, job = jobs.get(key)!) => send({ type: "units", key, job, part, from, page: page(id) }) as Promise<MoreReply>;
+  const patchKeys = async (key: string, part: number, job = jobs.get(key)!) => Object.keys(((await send({ type: "patches", key, part, job })) as PatchReply).patches).map(Number);
+  /** A page whole: the reply to `translate` and every later part, in order. */
+  const strip = async (id: number) => {
+    const first = await reply(send({ type: "translate", src: `https://images.test/${id}`, page: page(id) }) as Promise<TranslateReply>);
+    if (!("units" in first)) throw new Error(first.error);
+    const units = [...first.units];
+    for (let part = 1, hasMore = first.more; hasMore; part++) {
+      const next = await more(id, first.key, part, units.length);
+      if ("error" in next) throw new Error(next.error);
+      units.push(...next.units);
+      hasMore = next.more;
+    }
+    return { key: first.key, units };
+  };
+  return { data, counts, previous, glossSeen, temps, dirs, replyEn, failures, failuresAt, writes, strip, more, patchKeys, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall, stalls, timeouts, expire,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
-    translate: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>,
-    again: (id: number) => send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>,
+    translate: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>),
+    again: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>),
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
-    hold: (stage: string, id: number) => { gates.set(`${stage}:${id}`, Promise.withResolvers<void>()); },
-    release: (stage: string, id: number) => { gates.get(`${stage}:${id}`)!.resolve(); },
+    hold: (stage: string, id: number, top?: number) => { gates.set(`${stage}:${top === undefined ? id : `${id}@${top}`}`, Promise.withResolvers<void>()); },
+    release: (stage: string, id: number, top?: number) => { gates.get(`${stage}:${top === undefined ? id : `${id}@${top}`}`)!.resolve(); },
   };
 }
 async function flush() {
@@ -477,22 +510,23 @@ test("the glossary lives in its own row: it survives another model and 'Clear tr
 test("glossary editing: checked in the background, the series comes from the tab, edits are pinned and the model cannot undo them", async () => {
   const b = background({ settings: { rev: 2, editGlossary: true }, [SERIES]: { glossary: { 田: "Ta Na; female", X: "Ex" }, pinned: {} } });
   const page = "https://reader.test/g/123/7", get = (url?: string) => b.send({ type: "glossary-get" }, url);
+  const save = (entries: unknown, url?: string) => b.send({ type: "glossary-save", entries: entries as never, series: "https://reader.test/g/123" }, url); // the series the get reply named
   expect(await get()).toEqual({ error: expect.stringContaining("No web page") });
   expect(await get("about:blank")).toEqual({ error: expect.stringContaining("No web page") });
-  expect(await get(page)).toEqual({ entries: [["田", "Ta Na; female"], ["X", "Ex"]] });
-  expect(await get("https://reader.test/other/1/2")).toEqual({ entries: [] }); // another series: its own (empty) glossary
+  expect(await get(page)).toEqual({ entries: [["田", "Ta Na; female"], ["X", "Ex"]], series: "https://reader.test/g/123" });
+  expect(await get("https://reader.test/other/1/2")).toEqual({ entries: [], series: "https://reader.test/other/1" }); // another series: its own (empty) glossary
   for (const entries of [undefined, "x", [{ src: "a" }], [{ src: "", en: "b" }], [{ src: "a", en: "x".repeat(201) }], [{ src: "a", en: "b" }, { src: "a", en: "c" }]])
-    expect(await b.send({ type: "glossary-save", entries: entries as never }, page)).toEqual({ error: expect.any(String) });
-  expect(await b.send({ type: "glossary-save", entries: [{ src: "a", en: "b" }] })).toEqual({ error: expect.stringContaining("No web page") });
+    expect(await save(entries, page)).toEqual({ error: expect.any(String) });
+  expect(await save([{ src: "a", en: "b" }])).toEqual({ error: expect.stringContaining("No web page") });
   expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Ta Na; female", X: "Ex" }); // nothing invalid was saved
-  expect(await b.send({ type: "glossary-save", entries: [{ src: "田", en: "Tana; female" }, { src: "新", en: "Shin" }] }, page)).toEqual({ renames: [["Ta Na", "Tana"], ["新", "Shin"]] });
+  expect(await save([{ src: "田", en: "Tana; female" }, { src: "新", en: "Shin" }], page)).toEqual({ renames: [["Ta Na", "Tana"], ["新", "Shin"]] });
   expect(b.data[SERIES]).toEqual({ glossary: { 田: "Tana; female", 新: "Shin" }, pinned: { 田: "Tana; female", 新: "Shin", X: null } });
   b.glossaryAdds[1] = { 田: "Wrong", X: "Back", 山: "Yama" };
   await b.translate(1);
   expect(b.glossSeen[1]).toEqual({ 田: "Tana; female", 新: "Shin", 山: "Yama" }); // the fix stays, the deleted name stays gone, a new name is still learned
   expect((b.data[SERIES] as Row).glossary).toEqual({ 田: "Tana; female", 新: "Shin", 山: "Yama" });
   // a pinned wrong English spelling also fixes the English of fresh and cached replies, while the cached row keeps what the model wrote
-  expect(await b.send({ type: "glossary-save", entries: [{ src: "vegunaria", en: "vignaria" }] }, page)).toEqual({ renames: [["vegunaria", "vignaria"]] });
+  expect(await save([{ src: "vegunaria", en: "vignaria" }], page)).toEqual({ renames: [["vegunaria", "vignaria"]] });
   b.replyEn[2] = "Vegunaria met vegunaria";
   const en = (r: TranslateReply) => "units" in r && r.units[0]!.en, row = () => Object.entries(b.data).find(([k]) => /^tl\d+:/.test(k) && k.endsWith("/2"))?.[1] as { en: string }[] | undefined;
   expect(en(await b.translate(2))).toBe("Vignaria met vignaria");
@@ -502,7 +536,44 @@ test("glossary editing: checked in the background, the series comes from the tab
   expect(b.counts[2]!.provider).toBe(1);
   b.data.settings = { rev: 2 };
   expect(await get(page)).toEqual({ error: expect.stringContaining("off") });
-  expect(await b.send({ type: "glossary-save", entries: [] }, page)).toEqual({ error: expect.stringContaining("off") });
+  expect(await save([], page)).toEqual({ error: expect.stringContaining("off") });
+});
+
+// The panel read series A's glossary; the page then moved on in place (no reload, the tab's URL is now series B) and Save was pressed: A's rows replaced B's glossary.
+test("a glossary save is refused when the tab is on another series than the one the panel read, and writes nothing", async () => {
+  const b = background({ settings: { rev: 2, editGlossary: true }, "gloss:https://reader.test/g/123": { glossary: { A: "Alpha" }, pinned: {} }, "gloss:https://reader.test/g/456": { glossary: { B: "Beta" }, pinned: {} } });
+  const a = "https://reader.test/g/123/1", other = "https://reader.test/g/456/1";
+  const opened = (await b.send({ type: "glossary-get" }, a)) as { entries: [string, string][]; series: string };
+  expect(opened.entries).toEqual([["A", "Alpha"]]);
+  const refused = await b.send({ type: "glossary-save", entries: [{ src: "A", en: "Alpha2" }], series: opened.series }, other); // the tab is on series 456 now
+  expect(refused).toEqual({ error: expect.stringContaining("open the glossary again") });
+  expect((b.data["gloss:https://reader.test/g/456"] as Row).glossary).toEqual({ B: "Beta" });
+  expect((b.data["gloss:https://reader.test/g/123"] as Row).glossary).toEqual({ A: "Alpha" });
+  expect(await b.send({ type: "glossary-save", entries: [{ src: "A", en: "Alpha2" }] } as never, a)).toEqual({ error: expect.stringContaining("open the glossary again") }); // no series named: refused too
+  expect(await b.send({ type: "glossary-save", entries: [{ src: "A", en: "Alpha2" }], series: opened.series }, "https://reader.test/g/123/9")).toEqual({ renames: [["Alpha", "Alpha2"]] }); // another page of the same series is fine
+  expect((b.data["gloss:https://reader.test/g/123"] as Row).glossary).toEqual({ A: "Alpha2" });
+});
+
+test("an image download that hangs, in its headers or in its body, is aborted after the limit and retried like a network error", async () => {
+  const b = background();
+  const url = (id: number) => `https://images.test/${id}`, count = (id: number) => b.fetched.filter((u) => u === url(id)).length;
+  const base = b.timeouts.length;
+  b.stalls[url(21)] = ["headers", "body"];
+  const reply = b.translate(21);
+  for (const n of [1, 2]) {
+    await until(() => count(21) === n && b.timeouts.length > base);
+    expect(b.timeouts.at(-1)!.ms).toBe(30_000); // IMAGE_TIMEOUT, unmeasured
+    b.expire();
+  }
+  expect("units" in await reply).toBe(true); // the third try is a normal download
+  expect(count(21)).toBe(3);
+  expect(b.sleeps).toHaveLength(2); // each timeout waited the usual backoff before the next try
+  expect(b.timeouts).toHaveLength(base); // no timer outlives its download
+  b.stalls[url(22)] = Array(6).fill("headers"); // every try hangs: the image fails after IMAGE_TRIES, saying why
+  const failed = b.translate(22);
+  for (let n = 1; n <= 6; n++) {  await until(() => count(22) === n && b.timeouts.length > base); b.expire(); }
+  expect(await failed).toEqual({ error: expect.stringContaining("took longer than 30 s"), image: true });
+  expect(count(22)).toBe(6);
 });
 
 test("translate again skips the cached reply, asks with temperature 0.7 for that one request, redoes the analysis and replaces the cached row; other pages are untouched", async () => {
@@ -559,21 +630,178 @@ test("the series context keeps the last 1000 lines", async () => {
   expect(b.previous[1002]![0]).toBe("source 2"); // 1001 earlier pages: the oldest is dropped
 });
 
+// A 14000 px strip (a webtoon page): windows of 4096 px starting every 3584 (512 px overlap) at 0, 3584, 7168 and 10752, the last one 3248 px high. A unit belongs to the window holding its
+// centre outside the 256 px each side of a cut. A window gives one part of the reply: its units in order; the indexes of the page never change once a part is out.
+const strip14000 = (): { height: number; units: (top: number) => number[] } => ({ height: 14000, units: (top) => (top === 0 ? [100, 3700, 3900] : [100, 328, 3000]) });
+const centres = (units: { box: { y1: number; y2: number } }[]) => units.map((u) => (u.box.y1 + u.box.y2) / 2);
+const quiet = async () => { for (let i = 0; i < 10; i++) await flush(); };
+const cacheWrites = (b: { writes: string[] }) => b.writes.filter((k) => /^tl\d+:/.test(k));
+
 test("a strip taller than one window is cut in overlapping windows and each unit is kept once", async () => {
   const b = background();
-  // 20000 px: windows [0, 16384) and [15872, 20000). A unit belongs to the window holding its centre, 256 px from each cut inside the 512 px overlap.
-  b.tall[20] = { height: 20000, units: (top) => (top === 0 ? [100, 15972, 16200] : [100, 328, 4000]) };
-  const reply = await b.translate(20);
-  if (!("units" in reply)) throw new Error(reply.error);
-  expect(b.counts[20]!.ocr).toBe(2);
-  // window 0 keeps centres below 16384 - 256, window 1 those from 256 on: 15972 is seen twice (window 1: 100) and kept once
-  expect(reply.units.map((u) => (u.box.y1 + u.box.y2) / 2)).toEqual([100, 15972, 328, 4000]);
-  b.tall[21] = { height: 16384, units: () => [] }; // one window holds exactly 16384 px
+  b.tall[20] = strip14000();
+  const { units } = await b.strip(20);
+  expect(b.counts[20]!.ocr).toBe(4);
+  // window 0 keeps centres below 4096 - 256 (3900 is dropped), the other windows those from 256 on (each one's 100 is dropped); the last window's end is the image's own
+  expect(centres(units)).toEqual([100, 3700, 328, 3000, 328, 3000, 328, 3000]);
+  b.tall[21] = { height: 4096, units: () => [] }; // one window holds exactly 4096 px
   await b.translate(21);
   expect(b.counts[21]!.ocr).toBe(1);
-  b.tall[22] = { height: 16385, units: () => [] };
+  b.tall[22] = { height: 4097, units: () => [] };
   await b.translate(22);
   expect(b.counts[22]!.ocr).toBe(2);
+});
+
+test("an image no taller than one window is one reply without `more`, cached once", async () => {
+  const b = background();
+  b.tall[23] = { height: 4096, units: () => [100, 2000] };
+  const reply = await b.translate(23);
+  if (!("units" in reply)) throw new Error(reply.error);
+  expect(Object.keys(reply).sort()).toEqual(["key", "units"]);
+  expect(reply.units).toHaveLength(2);
+  expect(reply.key.endsWith(":https://images.test/23")).toBe(true);
+  expect(b.counts[23]).toEqual({ ocr: 1, provider: 1, inpaint: 1 });
+  await until(() => cacheWrites(b).length > 0);
+  await quiet();
+  expect(cacheWrites(b)).toEqual([reply.key]);
+});
+
+test("the first part of a strip arrives before its later windows are analysed, the rest in order with stable indexes", async () => {
+  const b = background();
+  b.tall[40] = strip14000();
+  b.hold("analysis", 40, 3584); // the second window's analysis is not done
+  b.hold("patch", 40, 10752); // the job stays alive (it is dropped once the page is cached), so the parts come from it
+  const first = await b.translate(40); // arrives without it
+  if (!("units" in first)) throw new Error(first.error);
+  expect(first.more).toBe(true);
+  expect(centres(first.units)).toEqual([100, 3700]);
+  expect(b.counts[40]).toMatchObject({ ocr: 2, provider: 1 }); // the second window has started and waits; the third and fourth have not
+  let second: MoreReply | undefined;
+  void b.more(40, first.key, 1, 2).then((r) => { second = r; });
+  await quiet();
+  expect(second).toBeUndefined(); // part 1 is out only when its window is
+  b.release("analysis", 40, 3584);
+  await until(() => second !== undefined);
+  if (!second || "error" in second) throw new Error("part 1 failed");
+  expect(second.more).toBe(true);
+  expect(centres(second.units)).toEqual([328, 3000]);
+  const third = await b.more(40, first.key, 2, 4), fourth = await b.more(40, first.key, 3, 6);
+  expect(third).toMatchObject({ more: true });
+  expect("more" in fourth).toBe(false); // the last part says nothing more follows
+  // each part's patches carry the indexes of the whole page
+  expect([await b.patchKeys(first.key, 0), await b.patchKeys(first.key, 1), await b.patchKeys(first.key, 2)]).toEqual([[0, 1], [2, 3], [4, 5]]);
+  b.release("patch", 40, 10752);
+  expect(await b.patchKeys(first.key, 3)).toEqual([6, 7]);
+});
+
+test("a part's erase patches do not wait for the later windows' inpainting; the page is cached once, whole, after the last, and replayed whole", async () => {
+  const b = background();
+  b.tall[47] = strip14000();
+  b.hold("patch", 47, 3584);
+  const first = await b.translate(47);
+  if (!("units" in first)) throw new Error(first.error);
+  expect(await b.patchKeys(first.key, 0)).toEqual([0, 1]); // resolves while window 1's inpainting is held
+  for (const part of [1, 2, 3]) await b.more(47, first.key, part, 2 * part);
+  await quiet();
+  expect(cacheWrites(b)).toEqual([]); // nothing cached while a window is still being inpainted
+  b.release("patch", 47, 3584);
+  await until(() => cacheWrites(b).length > 0);
+  await quiet();
+  expect(cacheWrites(b)).toEqual([first.key]); // once
+  expect(b.data[first.key]).toHaveLength(8); // whole page, today's format
+  const replay = await b.translate(47);
+  if (!("units" in replay)) throw new Error(replay.error);
+  expect(replay.units).toHaveLength(8);
+  expect("more" in replay).toBe(false); // a cache hit is one reply
+  expect(b.counts[47]!.ocr).toBe(4);
+  const late = await b.more(47, first.key, 2, 4); // a slow asker whose job is gone gets the rest of the cached page
+  if ("error" in late) throw new Error(late.error);
+  expect(late.units).toHaveLength(4);
+  expect("more" in late).toBe(false);
+});
+
+test("a second requester of a running strip gets the first part and every later one, also those finished before it joined", async () => {
+  const b = background();
+  b.tall[42] = strip14000();
+  b.hold("provider", 42, 10752); // the last window's translation is not done
+  const one = await b.translate(42);
+  await until(() => b.counts[42]?.provider === 4);
+  const two = await b.translate(42); // joins the running job: windows 0 to 2 are translated already
+  expect(two).toEqual(one);
+  if (!("key" in two)) throw new Error(two.error);
+  const parts = [1, 2, 3].map((part) => b.more(42, two.key, part, 2 * part));
+  expect(await parts[0]).toMatchObject({ more: true });
+  expect(await parts[1]).toMatchObject({ more: true });
+  b.release("provider", 42, 10752);
+  expect("more" in (await parts[2]!)).toBe(false);
+  expect(b.counts[42]).toMatchObject({ ocr: 4, provider: 4 }); // one pipeline for both
+});
+
+test("a strip abandoned while a window is queued stops analysing the rest, before its first reply and after it", async () => {
+  const b = background(), src = (id: number) => `https://images.test/${id}`;
+  b.tall[43] = strip14000();
+  b.hold("analysis", 43, 0);
+  const never = b.translate(43);
+  await until(() => b.counts[43]?.ocr === 1);
+  await b.send({ type: "abandon", src: src(43) });
+  b.release("analysis", 43, 0);
+  expect(await never).toEqual({ error: "Prefetch cancelled" });
+  await quiet();
+  expect(b.counts[43]).toMatchObject({ ocr: 1, provider: 0 }); // the running analysis finished; no later window started, nothing went to the provider
+  b.tall[44] = strip14000(); // after the first part: the window running then finishes, the ones behind it never start
+  b.hold("analysis", 44, 3584);
+  const first = await b.translate(44);
+  if (!("units" in first)) throw new Error(first.error);
+  await until(() => b.counts[44]?.ocr === 2);
+  await b.send({ type: "abandon", src: src(44) });
+  b.release("analysis", 44, 3584);
+  expect("error" in await b.more(44, first.key, 1, 2)).toBe(true);
+  await quiet();
+  expect(b.counts[44]).toMatchObject({ ocr: 2, provider: 1 });
+  expect(cacheWrites(b)).toEqual([]);
+  expect((await b.strip(44)).units).toHaveLength(8); // asked again later, the strip is translated afresh
+  expect(b.counts[44]!.ocr).toBe(2 + 4);
+});
+
+test("a window that fails keeps the parts already out and fails the later ones; nothing is cached; the pill sees pending, then failed", async () => {
+  const b = background(), url = (id: number) => `https://images.test/${id}`;
+  b.tall[45] = strip14000();
+  b.failuresAt.add("45@3584");
+  b.hold("provider", 45, 3584); // the failing window's call is still out while the first part is used
+  const first = await b.translate(45);
+  if (!("units" in first)) throw new Error(first.error);
+  expect(first.more).toBe(true);
+  expect(await b.send({ type: "ready", srcs: [url(45)] })).toEqual(["pending"]);
+  expect(await b.patchKeys(first.key, 0)).toEqual([0, 1]); // what is up gets its erase
+  b.release("provider", 45, 3584);
+  expect(await b.more(45, first.key, 1, 2)).toEqual({ error: expect.stringContaining("controlled provider failure") });
+  expect("error" in await b.more(45, first.key, 2, 4)).toBe(true); // the windows behind a failed one fail with it
+  await quiet();
+  expect(await b.send({ type: "ready", srcs: [url(45)] })).toEqual(["failed"]);
+  expect(cacheWrites(b)).toEqual([]);
+});
+
+test("the pill's ready means the whole strip is translated", async () => {
+  const b = background(), src = "https://images.test/46";
+  b.tall[46] = strip14000();
+  b.hold("analysis", 46, 10752);
+  const first = await b.translate(46);
+  if (!("units" in first)) throw new Error(first.error);
+  expect(await b.send({ type: "ready", srcs: [src] })).toEqual(["pending"]);
+  b.release("analysis", 46, 10752);
+  for (const part of [1, 2, 3]) await b.more(46, first.key, part, 2 * part);
+  await until(() => cacheWrites(b).length > 0);
+  expect(await b.send({ type: "ready", srcs: [src] })).toEqual(["ready"]);
+});
+
+test("every window's text is the story the next page sees, and each window gets the earlier windows' text as context", async () => {
+  const b = background();
+  b.tall[50] = strip14000();
+  b.tall[51] = { height: 1000, units: () => [100] };
+  await b.strip(50);
+  expect(b.previous[50]).toEqual(["source 50", "source 50", "source 50"]); // the fourth window's context: the three before it
+  await b.translate(51);
+  expect(b.previous[51]).toEqual(Array(4).fill("source 50"));
 });
 
 test("clearing rows removes at most 100 at a time", async () => {
@@ -585,14 +813,95 @@ test("clearing rows removes at most 100 at a time", async () => {
 
 test("a strip's windows are translated four at a time", async () => {
   const b = background();
-  b.tall[30] = { height: 5 * 15872 + 600, units: () => [] }; // six windows
+  b.tall[30] = { height: 5 * 3584 + 600, units: () => [] }; // six windows
   b.hold("provider", 30);
-  const reply = b.translate(30);
+  const reply = b.strip(30);
   await until(() => b.counts[30]?.provider === 4);
   for (let i = 0; i < 10; i++) await flush();
   expect(b.counts[30]!.ocr).toBe(6);
   expect(b.counts[30]!.provider).toBe(4); // the other two wait for a free call
   b.release("provider", 30);
-  expect("units" in await reply).toBe(true);
+  expect((await reply).units).toEqual([]);
   expect(b.counts[30]!.provider).toBe(6);
+});
+
+// The reading direction a user sets for a site (`dir:site:<host>`, absent = Auto) is read by the background for the page's site on every translation: it reaches the pipeline,
+// is part of the page's cache row only when set (Auto keeps the row it always had), and a change applies to the next page without a reload.
+test("a site's reading direction reaches the pipeline and the cache key only when set, applies to the next page, and leaves other sites alone", async () => {
+  const b = background();
+  const auto = (await b.translate(1)) as { key: string };
+  expect(b.dirs).toEqual([undefined]);
+  expect(auto.key).toMatch(/^tl\d+:.*\]:https:\/\/images\.test\/1$/); // today's key: no direction in it
+  b.data[dirKey("https://reader.test/g/123/1")] = "rtl"; // what the options page stores; no reload, no message
+  const rtl = (await b.translate(1)) as { key: string };
+  expect(b.dirs).toEqual([undefined, "rtl"]); // analysed again: the units differ
+  expect(rtl.key).toBe(auto.key.replace(/:https:/, ":rtl:https:"));
+  expect(await b.send({ type: "ready", srcs: ["https://images.test/1"] }, "https://www.reader.test/g/123/2")).toEqual(["ready"]); // www and the bare host are one site
+  b.data[dirKey("https://reader.test/")] = "ltr";
+  expect(((await b.translate(1)) as { key: string }).key).toBe(auto.key.replace(/:https:/, ":ltr:https:"));
+  expect(b.dirs).toEqual([undefined, "rtl", "ltr"]);
+  await b.send({ type: "translate", src: "https://images.test/2", page: "https://other.test/g/123/2" }); // another site: Auto
+  expect(b.dirs).toEqual([undefined, "rtl", "ltr", undefined]);
+  b.data[dirKey("https://reader.test/")] = "sideways"; // not a direction: Auto
+  expect(((await b.translate(1)) as { key: string }).key).toBe(auto.key);
+  expect(b.counts[1]!.ocr).toBe(3); // the Auto row of 1 was still there: found, not analysed again
+});
+
+// ---- continuations of a tall page (reviewer's findings): a part is the job's own, a joiner gets the page's text, "translate again" does not deadlock
+test("a slow asker whose strip is cached gets no units, not an error, when the last windows held no text", async () => {
+  const b = background();
+  b.tall[60] = { height: 14000, units: (top) => (top === 0 ? [100] : []) };
+  const first = await b.translate(60);
+  if (!("units" in first)) throw new Error(first.error);
+  await until(() => cacheWrites(b).length > 0); // the job is gone: the cached row (one unit) answers
+  await quiet();
+  expect(await b.more(60, first.key, 3, 1)).toEqual({ units: [] });
+});
+
+test("translate again while a speculative strip still has windows queued is not a deadlock", async () => {
+  const b = background();
+  b.tall[61] = strip14000();
+  b.hold("analysis", 61, 3584); // window 1 is being analysed, windows 2 and 3 wait behind it (and behind the foreground, for a speculative job)
+  expect(await b.prefetch(61)).toBe(true);
+  await until(() => b.counts[61]?.ocr === 2);
+  let again: Awaited<ReturnType<typeof b.again>> | undefined;
+  void b.again(61).then((r) => { again = r; });
+  await quiet();
+  b.release("analysis", 61, 3584);
+  await until(() => again !== undefined);
+  expect(again).toMatchObject({ more: true });
+  expect(b.counts[61]!.ocr).toBeGreaterThanOrEqual(6); // the old job's windows were read, then the new job's
+});
+
+test("a slow asker keeps the parts of the translation it was given, also after translate again started another one", async () => {
+  const b = background();
+  b.tall[62] = strip14000();
+  const first = await b.translate(62), oldJob = (first as { job: number }).job;
+  if (!("units" in first)) throw new Error(first.error);
+  await until(() => cacheWrites(b).length > 0);
+  await quiet();
+  b.replyEn[62] = "second wording";
+  b.hold("patch", 62, 10752); // the new job stays unfinished: its row is not written
+  const next = await b.again(62);
+  if (!("units" in next)) throw new Error(next.error);
+  expect(next.units[0]!.en).toBe("second wording");
+  const late = await b.more(62, first.key, 1, 2, oldJob);
+  if ("error" in late) throw new Error(late.error);
+  expect(late.units.length).toBeGreaterThan(0);
+  expect(late.units.map((u) => u.en)).not.toContain("second wording"); // the first translation's rest, not the new job's part 1
+  b.release("patch", 62, 10752);
+});
+
+test("a foreground requester joining a prefetched strip still adopts the text of every window into the series story", async () => {
+  const b = background();
+  b.tall[63] = strip14000();
+  b.hold("analysis", 63, 3584); // the first part is out while later windows are unread
+  expect(await b.prefetch(63)).toBe(true);
+  await until(() => b.counts[63]?.ocr === 2);
+  const joined = await b.translate(63);
+  expect(joined).toMatchObject({ more: true });
+  b.release("analysis", 63, 3584);
+  await until(() => b.counts[63]?.ocr === 4);
+  const story = () => (Object.entries(b.data).find(([k, v]) => k.startsWith("ctx") && v && typeof v === "object" && "previous" in v)?.[1] as { previous: string[] } | undefined)?.previous ?? [];
+  await until(() => story().includes("source 63"));
 });

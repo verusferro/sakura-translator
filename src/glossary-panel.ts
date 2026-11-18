@@ -24,7 +24,7 @@ export const glossaryCss = `
 `;
 
 type Row = { term: string; el: HTMLElement; input: HTMLInputElement };
-type Reply = { entries?: [string, string][]; renames?: Rename[]; error?: string };
+type Reply = { entries?: [string, string][]; series?: string; renames?: Rename[]; error?: string };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> & { class?: string } = {}, ...kids: (Node | string)[]) {
   const e = document.createElement(tag);
@@ -69,7 +69,7 @@ export function glossaryUi(onSaved: (renames: Rename[]) => void) {
   // the page's own key and click handlers (reader hotkeys, tap to turn the page) must not see typing or taps in the panel
   for (const type of ["click", "keydown", "keyup", "keypress", "pointerdown", "mousedown", "touchstart"]) panel.addEventListener(type, (e) => e.stopPropagation());
 
-  let rows: Row[] = [];
+  let rows: Row[] = [], opened = ""; // opened: the series the rows were read from (the background compares it with the tab's page on save)
   const say = (text: string, bad = false) => { msg.textContent = text; msg.style.color = bad ? "#ff8a80" : "#fff"; };
   function addRow(name: string, value: string) {
     const known = rows.find((r) => r.term === name);
@@ -101,10 +101,11 @@ export function glossaryUi(onSaved: (renames: Rename[]) => void) {
   async function open() {
     panel.hidden = false;
     button.setAttribute("aria-expanded", "true");
-    rows = []; list.replaceChildren(); say("Loading…");
+    rows = []; opened = ""; list.replaceChildren(); say("Loading…"); // a failed read leaves no series: a save is then refused, never written over the real glossary
     try {
       const r = (await browser.runtime.sendMessage({ type: "glossary-get" })) as Reply;
       if (r.error) return say(r.error, true);
+      opened = r.series ?? "";
       for (const [name, value] of r.entries ?? []) addRow(name, value);
       say(rows.length ? "" : "No names yet. They appear as pages are translated; you can also add one below.");
       panel.focus();
@@ -116,7 +117,7 @@ export function glossaryUi(onSaved: (renames: Rename[]) => void) {
     save.disabled = true;
     say("Saving…");
     try {
-      const r = (await browser.runtime.sendMessage({ type: "glossary-save", entries: rows.map((row) => ({ src: row.term, en: row.input.value })) })) as Reply;
+      const r = (await browser.runtime.sendMessage({ type: "glossary-save", entries: rows.map((row) => ({ src: row.term, en: row.input.value })), series: opened })) as Reply;
       if (r.error) return say(r.error, true);
       onSaved(r.renames ?? []);
       hide();

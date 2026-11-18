@@ -25,14 +25,16 @@ class El {
   toDataURL() { return ""; }
 }
 let changed: (c: Record<string, { newValue?: unknown }>, area: string) => void;
-type Hook = { newLayer(img: object, units: Unit[]): El; show(layer: El, units: [number, string | undefined][]): Promise<boolean>; lettering(layer: El): void };
+/** `work`, `candidates`: the script's own (the pages and the background's replies are the test's: `site.els`, `site.reply`). */
+type Hook = { newLayer(img: object, units: Unit[]): El; addUnits(layer: El, units: Unit[]): void; show(layer: El, units: [number, string | undefined][]): Promise<boolean>; lettering(layer: El): void; work(img: object): Promise<void>; candidates(): object[]; state(): WeakMap<object, string> };
 let hook: Hook;
+const site: { els: object[]; reply: (m: Record<string, unknown>) => Promise<unknown> } = { els: [], reply: async () => ({}) };
 beforeAll(async () => {
   const file = new URL("../src/content.ts", import.meta.url).pathname;
   const built = await Bun.build({
     entrypoints: [file], target: "browser", format: "iife",
     plugins: [{ name: "expose-layer", setup(b) {
-      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__layer = { newLayer, show, lettering };` }));
+      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__layer = { newLayer, addUnits, show, lettering, work, candidates, state: () => state };` }));
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
@@ -44,8 +46,8 @@ beforeAll(async () => {
     console, Promise, URL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     location: { href: "https://reader.test/1" }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
-    document: { createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: () => [], images: [] },
-    browser: { runtime: { getURL: (p: string) => p, sendMessage: async () => ({}) }, storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener: (fn: typeof changed) => { changed = fn; } } } },
+    document: { createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: () => site.els, images: [] },
+    browser: { runtime: { getURL: (p: string) => p, sendMessage: (m: Record<string, unknown>) => site.reply(m) }, storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener: (fn: typeof changed) => { changed = fn; } } } },
   };
   sandbox.globalThis = sandbox.self = sandbox; // the hyphenator looks for Promise on `self`
   runInNewContext(await built.outputs[0]!.text(), sandbox);
@@ -53,7 +55,8 @@ beforeAll(async () => {
 });
 
 const W = 800, H = 1200;
-const img = { naturalWidth: W, naturalHeight: H, offsetLeft: 0, offsetTop: 0, offsetWidth: W, offsetHeight: H, after() {} };
+// what the script reads of an image it was given (`sync` goes through every layer's image on each tick)
+const img = { naturalWidth: W, naturalHeight: H, offsetLeft: 0, offsetTop: 0, offsetWidth: W, offsetHeight: H, after() {}, dataset: {}, src: "", currentSrc: "", srcset: "", parentElement: null, isConnected: true };
 const disc = (cx: number, cy: number, r: number, step = 4): Unit["interior"] => ({ y0: cy - r, step, spans: Array.from({ length: (2 * r) / step }, (_, i): [number, number] => { const h = Math.sqrt(Math.max(0, r * r - (r - (i + 0.5) * step) ** 2)); return [Math.round(cx - h), Math.round(cx + h)]; }) });
 const unit = (cx: number, cy: number, en: string, interior?: Unit["interior"]): Unit => ({
   box: { x1: cx - 50, y1: cy - 50, x2: cx + 50, y2: cy + 50 }, area: { x1: cx - 100, y1: cy - 100, x2: cx + 100, y2: cy + 100 }, bg: [255, 255, 255], fg: [0, 0, 0],
@@ -453,4 +456,115 @@ test("a block widened for a narrow column keeps its centre when a neighbour hold
   expect(alone.size).toBeGreaterThan(held.size); // the neighbour holds the widening
   expect(centre(held)).toBeCloseTo(centre(alone), 6); // and the free left side does not take the room: the block stays centred
   expect(held.x2).toBeLessThanOrEqual(458 + 1e-6);
+});
+
+// ---- a tall strip arrives part by part (`TranslateReply.more`, the `units` message): `work` adds each part to the one overlay
+const settle = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) { const next = Promise.withResolvers<void>(); setImmediate(next.resolve); await next.promise; } expect(done()).toBe(true); };
+/** A page element the script can work on: `layer` is the overlay it was given, `top`/`height` its place in the viewport (800 px high). */
+const pageEl = (src: string, top = 0, height = H) => Object.assign(new El("img"), {
+  src, currentSrc: src, srcset: "", complete: true, naturalWidth: W, naturalHeight: H, clientWidth: W, parentElement: null, isConnected: true, offsetLeft: 0, offsetTop: 0, offsetWidth: W, offsetHeight: height, layer: undefined as El | undefined,
+  after(n: El) { this.layer = n; }, getBoundingClientRect: () => ({ left: 0, top, right: W, bottom: top + height }),
+});
+const shown = (u: Unit, patch: string): Unit => ({ ...u, patch });
+const U0 = shown(unit(200, 200, "Hello there friend"), "ok:0"), U1 = shown(unit(600, 300, "Come over here now"), "ok:1");
+const U2: Unit = { ...unit(200, 700, "Nice to see you again"), pending: true }, U3 = shown(unit(600, 900, "See you soon"), "ok:3");
+const KEY = "tl67:fixture:https://images.test/strip", JOB = 7; // the strip job its `translate` reply names: every later message carries it
+/** The background's answers: `first` for `translate`, `later[n]` (a promise: the part is out when it settles) for part n, `patches` for the inpainting of a part; every message is kept. */
+function background(first: object, later: Promise<object>[], patches: Record<number, Record<number, string>> = {}) {
+  const sent: Record<string, unknown>[] = [];
+  site.reply = async (m) => {
+    sent.push(m);
+    if (m.type === "translate") return first;
+    if (m.type === "units") return later[(m.part as number) - 1];
+    if (m.type === "patches") return { patches: patches[m.part as number] ?? {} };
+    return {};
+  };
+  return { sent, asked: (type: string) => sent.filter((m) => m.type === type) };
+}
+
+test("a later part adds its units to the overlay without taking down what is shown", async () => {
+  const layer = hook.newLayer(img, [U0, U1]);
+  await hook.show(layer, ok(0, 1));
+  const patchEls = layer.querySelectorAll(".tl-patch"), before = texts(layer).sort();
+  hook.addUnits(layer, [unit(200, 700, "Nice to see you again")]);
+  expect(layer.querySelectorAll(".tl-patch").every((p, i) => p === patchEls[i])).toBe(true); // the erase patches stay the same elements
+  expect(layer.querySelectorAll(".tl-patch")).toHaveLength(2);
+  expect(texts(layer).sort()).toEqual(before); // the new unit is not up without its erase
+  await hook.show(layer, ok(2));
+  expect(texts(layer)).toHaveLength(3);
+  expect(patches(layer)).toEqual([0, 1, 2]);
+  const order = layer.children.map((c) => c.withClass("tl-patch"));
+  expect(order.lastIndexOf(true)).toBeLessThan(order.indexOf(false)); // every patch below every text
+});
+
+test("a strip's later parts join the overlay in order; the page is done, counted and marked only after the last part", async () => {
+  const el = pageEl("https://images.test/strip"), part1 = Promise.withResolvers<object>(), part2 = Promise.withResolvers<object>();
+  const bg = background({ units: [U0, U1], key: KEY, more: true, job: JOB }, [part1.promise, part2.promise], { 1: { 2: "ok:2" } });
+  const working = hook.work(el);
+  await settle(() => bg.asked("units").length === 1);
+  expect(bg.asked("units")[0]).toMatchObject({ key: KEY, job: JOB, part: 1, from: 2 }); // asked once the first part is up, holding two units
+  expect(patches(el.layer!)).toEqual([0, 1]);
+  expect(el.layer!.dataset.done).toBeUndefined();
+  expect(hook.state().get(el)).toBe("working");
+  part1.resolve({ units: [U2], more: true });
+  await settle(() => bg.asked("units").length === 2);
+  expect(bg.asked("units")[1]).toMatchObject({ job: JOB, part: 2, from: 3 });
+  expect(bg.asked("patches")).toEqual([{ type: "patches", key: KEY, part: 1, job: JOB }]); // the inpainting of the part with text over art, by its part
+  await settle(() => patches(el.layer!).length === 3); // U2 is up with its erase
+  expect(patches(el.layer!)).toEqual([0, 1, 2]);
+  expect(el.layer!.dataset.done).toBeUndefined(); // one part is still to come
+  part2.resolve({ units: [U3] });
+  await working;
+  await settle(() => el.layer!.dataset.done === "1");
+  expect(hook.state().get(el)).toBe("done");
+  expect(texts(el.layer!)).toHaveLength(4);
+  expect(patches(el.layer!)).toEqual([0, 1, 2, 3]);
+  expect(bg.asked("units")).toHaveLength(2); // nothing asked after the last part
+});
+
+test("a page swapped between two parts asks for no more and stays unfinished", async () => {
+  const el = pageEl("https://images.test/strip"), part1 = Promise.withResolvers<object>();
+  const bg = background({ units: [U0, U1], key: KEY, more: true, job: JOB }, [part1.promise]);
+  const working = hook.work(el);
+  await settle(() => bg.asked("units").length === 1);
+  el.src = el.currentSrc = "https://images.test/another"; // the reader showed another page in this <img>
+  part1.resolve({ units: [U3], more: true });
+  await working;
+  expect(bg.asked("units")).toHaveLength(1);
+  expect(el.layer!.dataset.done).toBeUndefined();
+  expect(patches(el.layer!)).toEqual([0, 1]); // the late part is not added
+});
+
+test("a window that failed after the first part leaves the parts shown, marks the page failed and finishes nothing", async () => {
+  const el = pageEl("https://images.test/strip");
+  const bg = background({ units: [U0, U1], key: KEY, more: true, job: JOB }, [Promise.resolve({ error: "provider down" })]);
+  await hook.work(el);
+  expect(bg.asked("units")).toHaveLength(1);
+  expect(el.layer!.dataset.error).toBe("1");
+  expect(el.layer!.dataset.done).toBeUndefined();
+  expect(hook.state().get(el)).toBe("error");
+  expect(patches(el.layer!)).toEqual([0, 1]);
+});
+
+test("a page of one part is done at once: no later part is asked for", async () => {
+  const el = pageEl("https://images.test/book");
+  const bg = background({ units: [U0, U1], key: KEY }, []);
+  await hook.work(el);
+  expect(bg.asked("units")).toEqual([]);
+  expect(el.layer!.dataset.done).toBe("1");
+  expect(hook.state().get(el)).toBe("done");
+});
+
+// ---- the pages of a webtoon are strips of ten screens: the next one is picked up as soon as its source is ready (a canvas has none until its PNG is encoded)
+test("the next strip is a candidate however far down it starts, once it has a source; the one after it waits", () => {
+  const strip = (src: string, top: number) => pageEl(src, top, 8000);
+  const first = strip("https://images.test/1", 0), second = strip("https://images.test/2", 8000), third = strip("https://images.test/3", 16000);
+  site.els = [first, second, third];
+  expect(hook.candidates()).toEqual([first, second]); // 10 screens down is not "within 8", it is the next page
+  second.src = second.currentSrc = ""; // its canvas is not encoded yet: no source, no page
+  site.els = [first, second];
+  expect(hook.candidates()).toEqual([first]);
+  second.src = second.currentSrc = "https://images.test/2"; // encoded: the next tick takes it
+  expect(hook.candidates()).toEqual([first, second]);
+  site.els = [];
 });

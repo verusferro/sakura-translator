@@ -41,8 +41,8 @@ const MIN_PANEL = 0.015;
 /** A region of the grid, cells [x1, x2) × [y1, y2). */
 type Region = { x1: number; y1: number; x2: number; y2: number };
 
-/** The panels of a page (RGBA `px`, `w` × `h`) in vertical-manga reading order: rows top to bottom, within a row right to left, nested layouts by the same rule. */
-export function panelFrames(px: Uint8Array | Uint8ClampedArray, w: number, h: number): Box[] {
+/** The panels of a page (RGBA `px`, `w` × `h`) in vertical-manga reading order: rows top to bottom, within a row right to left (left to right when `!rtl`), nested layouts by the same rule. */
+export function panelFrames(px: Uint8Array | Uint8ClampedArray, w: number, h: number, rtl = true): Box[] {
   const s = Math.max(1, Math.floor(w / PANEL_GRID), Math.floor(h / (3 * PANEL_GRID))), nx = Math.floor(w / s), ny = Math.floor(h / s), k = Math.min(s, CELL_SAMPLES);
   const lo = new Uint8Array(nx * ny).fill(255), hi = new Uint8Array(nx * ny); // each cell's darkest and lightest sample
   for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
@@ -82,7 +82,7 @@ export function panelFrames(px: Uint8Array | Uint8ClampedArray, w: number, h: nu
         const pieces = () => { const e = [0, ...cuts.flat(), g.length]; return Array.from({ length: cuts.length + 1 }, (_, p) => [e[2 * p]!, e[2 * p + 1]!] as const); };
         for (let small = -1; cuts.length && (small = pieces().findIndex(([a, b]) => b - a < min)) >= 0;) cuts.splice(Math.min(small, cuts.length - 1), 1); // a piece too small joins its neighbour
         if (!cuts.length) continue;
-        for (const [a, b] of rows ? pieces() : pieces().reverse()) cut(rows ? { ...r, y1: base + a, y2: base + b } : { ...r, x1: base + a, x2: base + b });
+        for (const [a, b] of rows || !rtl ? pieces() : pieces().reverse()) cut(rows ? { ...r, y1: base + a, y2: base + b } : { ...r, x1: base + a, x2: base + b });
         return;
       }
       leaves.push(r);

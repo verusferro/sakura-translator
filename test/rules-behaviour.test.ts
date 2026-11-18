@@ -63,11 +63,16 @@ test("pages differing by 2 px are one size, 3 px are not", () => {
   expect(readingDirection(sideways([538, 538, 538], [765, 768, 765]))).toBe("down");
 });
 
-test("a page is ahead only within 8 viewports of the reader", () => {
+test("a page is ahead within 8 viewports of the reader, and the next page always", () => {
   const view = { width: 1280, height: 900 };
   const strip = (tops: number[]): Page<number>[] => tops.map((top, el) => ({ el, box: box(0, 538, 765, top) }));
   expect(pagesAhead(strip([0, 1000, 7110]), view, 10)).toEqual([1, 2]); // 7.9 screens
-  expect(pagesAhead(strip([0, 1000, 7200]), view, 10)).toEqual([1]); // exactly 8
+  expect(pagesAhead(strip([0, 1000, 7200]), view, 10)).toEqual([1]); // exactly 8: the page after the next is too far
+  // tall strips (a webtoon page is ~10 screens): the next one starts 10 screens down and is ahead anyway, the one after it is not
+  expect(pagesAhead(strip([0, 9000, 18000]), view, 10)).toEqual([1]);
+  expect(pagesAhead(strip([0, 9000, 18000]), view, 0)).toEqual([]); // the user's look-ahead of 0 still means none
+  expect(pagesAhead(strip([-8000, 1000]), view, 10)).toEqual([1]); // two screens into a strip: the next page, as before
+  expect(pagesAhead(strip([-12000, -1000]), view, 10)).toEqual([]); // nothing beyond the screen: pages behind are never ahead
 });
 
 // ---- providers.ts
