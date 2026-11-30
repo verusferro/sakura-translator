@@ -1721,6 +1721,58 @@ export function drawings(px: Pixels, w: number, s: Mask, bg: Rgb, letters: Box[]
 }
 
 /**
+ * How far from a text box `growGlyphs` looks for the glyphs it cuts: a share of the box's longer side, on every side. A size, not a pass/fail value (a piece that runs on to its edge is outline or art). The detector's box can stop a whole stroke short
+ * of a big or stylised glyph (ja-b3 p1: a 110 px て ends 37 px above its 357 px box). The window has to hold the farthest tip: that one lies at 0.10 of the longer side, so 0.2 leaves it room. Mutation: not run (no corpus page has a tip this far).
+ */
+const CUT_REACH = 0.2;
+/**
+ * A glyph tip lies further than this from the box (px) for `growGlyphs` to grow the box over it. The erase's trace reaches this far past a box already (`clean.ts` pads the text box by 8 px, `GLYPH_MARGIN` adds 24): a glyph cut by less is traced whole, one cut by
+ * more touches the edge of the trace and goes for outline, so it stays on the page; the OCR crop (a 15% margin) cuts it too, and `detach` calls a thick stroke running out of the lettering boxes art, so it is not erased with the balloon's fill. Of the 68 pieces of ink
+ * on the 90 ja-fix pages that half lie in a detector box, poke out of it and stop short of the window (`CUT_REACH`), 67 poke by 28 px or less (nearest fail 28, 12% below the cut-off: p80, a whole shout; the rest 24 or less, most 1 to 10) and one by 47 (ja-fix p61: the first glyph of a shout, its
+ * tip lies above the box); held out: ja-b3 p1 has one at 37 (16% above the cut-off, the nearest pass) and ja-b2 p17 one at 90 (the foot of the け of 見つけた). THIN: the nearest pass is a held-out page. Mutation: not run.
+ */
+const CUT_MIN = 32;
+/**
+ * `growGlyphs` takes a piece only when it holds at least this share of the box's ink (pass = a main part of the lettering): a big glyph is, a stray stroke of art that half lies in the box and runs out of it is not. The pieces that poke further than `CUT_MIN` (of the 512 OCR-sweep pages only ja-b2 p17 and ja-fix p61 grow a box with it; zh-b1 p9 grew one before this share existed): ja-b3 p1's て 0.181, ja-b2 p17's け 0.166,
+ * ja-fix p61's shout glyph 0.032 (+60%: the nearest pass), and zh-b1 p9's hair line past a white balloon, 0.004 (80% below: the only fail; it grew the box over the face beside it and the lettering 18%). No ja-fix piece fails (p61 passes). THIN: four pieces. Mutation: not run.
+ */
+const CUT_SHARE = 0.02;
+/**
+ * `b` (a text box in a bubble) grown over the big glyphs it cuts. A piece of ink (8-connected, `components` reach 2, ink against the paper: the box's median colour, as the flood of `bubbleInterior` takes it) with at least `LETTERING_SHARE` of its pixels in
+ * the box is lettering the box cut (`drawings` tells lettering from drawings by the same share: lettering pokes out of its box, art and outline lie beside it); it counts when it pokes further than `CUT_MIN` from the box and holds `CUT_SHARE` of the box's ink,
+ * and the box grows to hold it whole. A piece that reaches the edge of the window (`CUT_REACH`) runs on past anything lettering would reach (the outline, art), however much of it lies in the box. The box returned is `b` itself when nothing grows. A box that is mostly
+ * ink has no paper to measure against: left as it is.
+ */
+export function growGlyphs(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = []): Box {
+  const bx1 = Math.max(0, Math.round(b.x1)), by1 = Math.max(0, Math.round(b.y1)), bx2 = Math.min(w, Math.round(b.x2)), by2 = Math.min(h, Math.round(b.y2));
+  if (bx2 <= bx1 || by2 <= by1) return b;
+  const idx: number[] = [];
+  for (let y = by1; y < by2; y += 2) for (let x = bx1; x < bx2; x += 2) if (!inAny(x, y, ignore)) idx.push((y * w + x) * 4); // not tuned: every second pixel is enough for a median
+  if (!idx.length) return b;
+  const paper = medianRgb(px, idx);
+  if (idx.filter((i) => dist(px, i, paper) > INK).length > idx.length * MOSTLY_INK) return b;
+  const reach = Math.round(CUT_REACH * Math.max(bx2 - bx1, by2 - by1)), x1 = Math.max(0, bx1 - reach), y1 = Math.max(0, by1 - reach), x2 = Math.min(w, bx2 + reach), y2 = Math.min(h, by2 + reach), ww = x2 - x1, wh = y2 - y1;
+  const ink = new Uint8Array(ww * wh);
+  for (let p = 0; p < ink.length; p++) {
+    const x = x1 + (p % ww), y = y1 + ((p / ww) | 0);
+    if (!inAny(x, y, ignore) && dist(px, (y * w + x) * 4, paper) > INK) ink[p] = 1;
+  }
+  let boxInk = 0;
+  for (let y = by1; y < by2; y++) for (let x = bx1; x < bx2; x++) boxInk += ink[(y - y1) * ww + x - x1]!;
+  let grown = { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }, changed = false; // a side that does not grow keeps the detector's own (fractional) edge
+  for (const comp of components(ink, ww, wh, 2).comps) { // not tuned: reach 2 is the 5×5 neighbourhood of `glyphMask` (bridges 1 px gaps)
+    const e = extent(comp, ww), piece = { x1: x1 + e.x1, y1: y1 + e.y1, x2: x1 + e.x2 + 1, y2: y1 + e.y2 + 1 };
+    if (e.x1 === 0 || e.y1 === 0 || e.x2 === ww - 1 || e.y2 === wh - 1) continue; // reaches the window's edge: outline or art
+    if (Math.max(bx1 - piece.x1, by1 - piece.y1, piece.x2 - bx2, piece.y2 - by2) <= CUT_MIN) continue; // within what the trace reaches
+    const inside = comp.filter((p) => { const x = x1 + (p % ww), y = y1 + ((p / ww) | 0); return x >= bx1 && x < bx2 && y >= by1 && y < by2; }).length;
+    if (inside < LETTERING_SHARE * comp.length || inside < CUT_SHARE * boxInk) continue;
+    grown = { x1: Math.min(grown.x1, piece.x1), y1: Math.min(grown.y1, piece.y1), x2: Math.max(grown.x2, piece.x2), y2: Math.max(grown.y2, piece.y2) };
+    changed = true;
+  }
+  return changed ? grown : b;
+}
+
+/**
  * How far past the detector box the flood's crop reaches, in px per side (`flatInterior`): the outline of a bubble that the detector
  * box cut short must still lie inside it, and what lies beyond is not the bubble's. A crop size, no pass/fail values; mutation (49
  * pages): 21.6 and 26.4 each change 15 units on three validation pages (zh-soshiki-2 p6 8 units, p39 4, kuaikan-853722 p3 3: [box,
@@ -2196,13 +2248,14 @@ export function interiorSpans(s: Mask, clip: Box, cx: number, step = 4): (SpanRo
  */
 const REPAIR_GAIN = 2;
 
-/** `interiorSpans` of the repaired room (`layoutRoom`) when some row gains more than `REPAIR_GAIN` bridges, else of the flooded interior as it is. */
+/** `interiorSpans` of the repaired room (`layoutRoom`) when some row gains more than `REPAIR_GAIN` bridges, or when the repair closes the notch of a peanut (the flood's two lobes were the gap the lettering stood in:
+ * a two-column balloon of ink-wide holes was lettered as two lobes), else of the flooded interior as it is. */
 export function roomSpans(px: Pixels, w: number, s: Mask, ink: Mask | undefined, bg: Rgb, area: Box, clip: Box, cx: number): Spans | null {
   const plain = interiorSpans(s, clip, cx), repaired = interiorSpans(layoutRoom(px, w, s, ink, bg, area), clip, cx);
   if (!plain || !repaired) return plain ?? repaired;
   const width = (r: SpanRows, y: number) => { const v = r.spans[Math.floor((y - r.y0) / r.step)]; return v ? v[1] - v[0] : 0; };
   const gain = repaired.spans.some((_, i) => width(repaired, repaired.y0 + i * repaired.step) - width(plain, repaired.y0 + i * repaired.step) > REPAIR_GAIN * BRIDGE);
-  return gain ? repaired : plain;
+  return gain || (plain.lobes && !repaired.lobes) ? repaired : plain;
 }
 
 /**

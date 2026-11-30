@@ -1,7 +1,7 @@
 // Behaviour tests of the lettering-room rules of pixels.ts that the suite pages, test/clean.test.ts and test/pixels.test.ts do not pin: each fails when its rule is switched off.
 // ROOM_CROPS=<dir> bun test ./test/rules-room.test.ts also writes the synthetic scenes as PNGs (fixtures/regress/rules/<NAME>/ pass-synthetic / fail-synthetic).
 import { expect, test } from "bun:test";
-import { bubbleInterior, flatCaption, interiorSpans, type Box, type Interior, type Mask } from "../src/pixels";
+import { bubbleInterior, flatCaption, interiorSpans, roomSpans, type Box, type Interior, type Mask } from "../src/pixels";
 
 const rgba = (w: number, h: number, v = 255) => new Uint8ClampedArray(w * h * 4).fill(v);
 function rect(d: Uint8ClampedArray, w: number, x1: number, y1: number, x2: number, y2: number, v: number) {
@@ -74,6 +74,16 @@ test("the notch rows agree on one x: a notch that wanders over a third of the ro
   const notch = either(between(0, 9), between(12, 29)), right = (n: number) => (i: number) => (i < n ? 20 : 0); // the first n notch rows sit 20 px right
   expect(lobesOf(room(30, notch, { shift: right(3) }), 60, "NOTCH_AGREE/pass-synthetic")).toHaveLength(2); // 3 of 28 rows
   expect(lobesOf(room(30, notch, { shift: right(9) }), 60, "NOTCH_AGREE/fail-synthetic")).toBeUndefined(); // 9 of 28 rows
+});
+
+test("a notch the lettering stood in is no waist: the repair that fills it takes the room as one balloon, a notch of paper stays two lobes", () => {
+  const r = room(30, either(between(0, 9), between(12, 29))), { w, h } = r.mask, px = rgba(w, h);
+  const ink: Mask = { x: 0, y: 0, w, h, m: new Uint8Array(w * h) }; // the lettering's trace: the notch's columns
+  for (let y = 0; y < h; y++) for (let x = 55; x < 65; x++) ink.m[y * w + x] = 1;
+  const area = { x1: 0, y1: 0, x2: w, y2: h };
+  expect(interiorSpans(r.mask, r.clip, 60)!.lobes).toHaveLength(2); // the flood alone has the notch
+  expect(roomSpans(px, w, r.mask, ink, [255, 255, 255], area, r.clip, 60)!.lobes).toBeUndefined(); // ink fills it: one room
+  expect(roomSpans(px, w, r.mask, undefined, [255, 255, 255], area, r.clip, 60)!.lobes).toHaveLength(2); // no lettering there: paper's own notch
 });
 
 test("a notch counts only between runs of 12 px or more: a stub beside it is no lobe", () => {

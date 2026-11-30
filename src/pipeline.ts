@@ -5,7 +5,7 @@ import { gutterRows, planCuts, quietRow } from "./strip";
 import { cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Plan } from "./clean";
 import { AIR_DEFAULT, airFor, apart, balloonParts, without, type Rows } from "./typeset";
 import { panelFrames } from "./panels";
-import { components, dilate, growBlock, growColumn, median, paperRoom, ringStats, type Box, type Mask, type Rgb } from "./pixels";
+import { components, dilate, growBlock, growColumn, growGlyphs, median, paperRoom, ringStats, type Box, type Mask, type Rgb } from "./pixels";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
 import { complete } from "./providers";
@@ -69,7 +69,8 @@ export interface Env {
   log(msg: string): void;
 }
 
-type Det = { box: Box; cls: number; score: number }; // cls 0 bubble, 1 text_bubble, 2 text_free
+/** `cut`: the detector's own box, kept when `growGlyphs` grew `box` (the OCR crop's margin is measured on it). */
+type Det = { box: Box; cls: number; score: number; cut?: Box }; // cls 0 bubble, 1 text_bubble, 2 text_free
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
 type Part = { id: number; kind: string; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true };
 /** A drawn balloon, decided once per page: the detector bubbles that are one balloon, each with its box and every lettering box in it.
@@ -625,12 +626,16 @@ const bubbleOf = (t: Box, bs: Det[]) =>
  * sites. A size, not a pass/fail, so there is no nearest pass or fail. Inherited, not tuned. Mutation: 0.09 changes crops on 147+ of 259 pages in band (3 worse examples: outline or junk read, 3 neutral, the 2 on ja-fix neutral), 0.11 the same
  * pages (truth 0 of 40 each), no inset 147+ (truth 1 of 40). Test: rules-detect.test.ts "a bubble the detector found with no lettering box in it is read over its middle 80%". */
 const BUBBLE_INSET = 0.1;
-/** A chunk's text boxes in reading order, plus a detected bubble with no text box in it read whole (inset past its outline): the detector
+/** A chunk's text boxes in reading order, each in a bubble grown over the glyphs it cuts (`growGlyphs`), plus a detected bubble with no text box in it read whole (inset past its outline): the detector
  * missed the lettering of short shouts in jagged bubbles ("¡KYAAT...!"), which then stayed untranslated. */
-const regionsOf = (ds: Det[], isWatermark: (d: Det) => boolean) => {
+const regionsOf = (img: Img, ds: Det[], isWatermark: (d: Det) => boolean, ignore: Box[]) => {
   const texts = ds.filter((d) => d.cls !== 0 && !isWatermark(d)), bubbles = ds.filter((d) => d.cls === 0);
   const empty = bubbles.filter((d) => !texts.some((t) => bubbleOf(t.box, bubbles) === d)).map((d): Det => ({ box: inset(d.box, BUBBLE_INSET), cls: 1, score: d.score }));
-  return [...texts, ...empty].sort((a, b) => a.box.y1 - b.box.y1 || a.box.x1 - b.box.x1);
+  const whole = texts.map((d): Det => {
+    const box = bubbleOf(d.box, bubbles) ? growGlyphs(img.data, img.width, img.height, d.box, ignore) : d.box;
+    return box === d.box ? d : { ...d, box, cut: d.box };
+  });
+  return [...whole, ...empty].sort((a, b) => a.box.y1 - b.box.y1 || a.box.x1 - b.box.x1);
 };
 
 /** The OCR crop's margin: `CROP_MARGIN` of the box's short side, at least `CROP_PAD_MIN` px. The detector's box can stop a few px short of the lettering and OCR takes ink touching the crop's edge for outline (a fixed 6 px read two clean
@@ -647,11 +652,12 @@ const CROP_NEIGHBOUR = 0.78;
 /** The pixels of `b` plus a margin, for OCR, and the margin's origin. The detector's box can stop a few px short of the lettering, and the
  * OCR takes ink touching the crop's edge for outline: the margin is 15% of the box's short side (a fixed 6 px read two clean vertical
  * bubbles as 2-3 stray glyphs). In the margin, a text box of `others` that it takes in (`CROP_NEIGHBOUR`) is painted over with the crop's border colour: a big logo's 34 px took in the banner above and the tagline below, which
- * were read with it and lettered as one text. */
-const crop = (img: Img, b: Box, others: Box[] = []): [Img, number, number] => {
-  const W = img.width, H = img.height, pad = Math.max(CROP_PAD_MIN, Math.round(CROP_MARGIN * Math.min(b.x2 - b.x1, b.y2 - b.y1)));
-  const x1 = Math.max(0, Math.round(b.x1) - pad), y1 = Math.max(0, Math.round(b.y1) - pad);
-  const x2 = Math.min(W, Math.round(b.x2) + pad), y2 = Math.min(H, Math.round(b.y2) + pad), w = x2 - x1, h = y2 - y1;
+ * were read with it and lettered as one text. `cut`: the detector's box of a `b` that `growGlyphs` grew over glyphs: the margin is measured on it, and a side the box grew on has the floor `CROP_PAD_MIN` only, since the box ends at the glyph's ink there (a 15% margin of a
+ * big lettering box took in the top of the lettering below it: ja-b2 p17 read 'E|2|e' for 見つけ). */
+const crop = (img: Img, b: Box, others: Box[] = [], cut: Box = b): [Img, number, number] => {
+  const W = img.width, H = img.height, pad = Math.max(CROP_PAD_MIN, Math.round(CROP_MARGIN * Math.min(cut.x2 - cut.x1, cut.y2 - cut.y1))), side = (grown: boolean) => (grown ? CROP_PAD_MIN : pad);
+  const x1 = Math.max(0, Math.round(b.x1) - side(b.x1 < cut.x1)), y1 = Math.max(0, Math.round(b.y1) - side(b.y1 < cut.y1));
+  const x2 = Math.min(W, Math.round(b.x2) + side(b.x2 > cut.x2)), y2 = Math.min(H, Math.round(b.y2) + side(b.y2 > cut.y2)), w = x2 - x1, h = y2 - y1;
   const data = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) data.set(img.data.subarray(((y1 + y) * W + x1) * 4, ((y1 + y) * W + x2) * 4), y * w * 4);
   const padded: Box = { x1, y1, x2, y2 };
@@ -769,7 +775,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   // Only when no crop of the page was read at all does the page fail (an engine that is down must not give an empty page, cached as one).
   let calls = 0, failures = 0, firstError: unknown;
   const read1 = async (d: Det, lang: Lang | "auto") => {
-    const [crop1, ox, oy] = crop(img, d.box, regions.flatMap((rs) => rs.map((o) => o.box)));
+    const [crop1, ox, oy] = crop(img, d.box, regions.flatMap((rs) => rs.map((o) => o.box)), d.cut);
     calls++;
     const r = await env.ocr(crop1, lang).catch((e): OcrResult => { env.log(`ocr failed: ${e}`); if (!failures++) firstError = e; return { text: "", ruby: [] }; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
@@ -1179,15 +1185,27 @@ function checkReply(parts: Part[], items: TlItem[], run: Record<number, number>)
 }
 /** The English as the lettering faces draw it, or "" when it is no English. Letters of a CJK script are no translation: none of the faces draws them, so they came out in a
  * fallback font among the English (Spy x Family p51's drawn scribble read ち烈前, answered 'Ch—烈前'); such a part stays as drawn. The brackets CJK text quotes with
- * (〈〉《》「」『』【】) and its wave dash (〜 ～) are not in the faces either: Spy p15's 'Operation 〈Owl〉' showed two empty boxes. They become curly quotes and a tilde. */
-export const drawable = (en: string) => CJK.test(en) ? "" : en.replace(/[〈《「『【]/gu, "“").replace(/[〉》」』】]/gu, "”").replace(/[〜～]/gu, "~");
+ * (〈〉《》「」『』【】) and its wave dash (〜 ～) are not in the faces either: Spy p15's 'Operation 〈Owl〉' showed two empty boxes. They become curly quotes and a tilde.
+ * Emoji (ja-b3 p1's 'Ehehe🎶') are not in the faces either and drew a box where no emoji font is installed: they are dropped, with the space before them.
+ * A double quote with no partner is dropped (`paired`): ja-b3 p1's shout "てぇぇぇ!!" was read 'えええ“' (the "!!" as a quote mark) and came back 'Eeeeeh"'. */
+export const drawable = (en: string) => CJK.test(en) ? "" : paired(en.replace(/[〈《「『【]/gu, "“").replace(/[〉》」』】]/gu, "”").replace(/[〜～]/gu, "~").replace(/ ?\p{Emoji_Presentation}[\p{Emoji_Presentation}\u200d\ufe0f]*/gu, ""));
+/** `s` without the double quote that no partner opens or closes. A straight quote opens at the start or after a space or an opening bracket, else it closes. */
+function paired(s: string): string {
+  const open: number[] = [], drop = new Set<number>(), cs = [...s];
+  cs.forEach((c, i) => {
+    const opens = c === "“" || (c === '"' && (i === 0 || /[\s([{“]/u.test(cs[i - 1]!)));
+    if (opens) open.push(i); else if (c === "”" || c === '"') { if (open.length) open.pop(); else drop.add(i); }
+  });
+  for (const i of open) drop.add(i);
+  return drop.size ? cs.filter((_, i) => !drop.has(i)).join("") : s;
+}
 /** The reply's kinds and English onto the parts. Returns the junk parts (romanized sounds, blank kinds and English with CJK letters), which a run never fills. */
 function applyReply(parts: Part[], byId: Record<number, TlItem>) {
   const junk = new Set<Part>();
   for (const p of parts) {
     const t = byId[p.id], kind = t?.kind ?? p.kind;
     p.kind = kind === "sfx" ? "shout" : kind;
-    const roman = !!t && p.free && romanized(p.src, t.en), foreign = !!t && CJK.test(t.en);
+    const roman = !!t && p.free && romanized(p.src, t.en), foreign = !!t?.en.trim() && !drawable(t.en).trim();
     p.en = blank(kind, p.free) || roman ? "" : drawable(cutOffDash(p.src, t?.en ?? ""));
     if (roman || foreign || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);
   }
@@ -1371,7 +1389,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   // a logo is kept as drawn, not forgotten: its boxes are no erase's to take (the stamps' `ignore`), and stamps repeat over every detection, so dropping a coloured one leaves its group a stamp
   const logos = raw.flat().filter((d) => d.cls !== 0 && !dets.some((ds) => ds.includes(d))).map((d) => d.box);
   const wm = watermarks(raw.flat(), img.width, img.height), { isWatermark } = wm, ignore = [...wm.ignore, ...logos.map(round)], texts = wm.texts.filter((t) => !logos.includes(t));
-  const regions = dets.map((ds) => regionsOf(ds, isWatermark));
+  const regions = dets.map((ds) => regionsOf(img, ds, isWatermark, ignore));
   const { lang, final, read, ruby, garbled, unsure, shown } = await readPage(env, img, dets, regions);
   let framed: Box[] | undefined;
   const rtl = env.dir !== "ltr", pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, shown, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };

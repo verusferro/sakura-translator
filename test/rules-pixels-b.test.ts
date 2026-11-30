@@ -2,7 +2,7 @@
 // flatCaption, growBlock). Each straddles its cut-off: the value one step inside passes, the value one step outside does not, so a
 // constant moved by 10% (or by one) or a rule switched off fails the test. The doc of every constant names its test.
 import { expect, test } from "bun:test";
-import { drawings, flatCaption, growBlock, maskRing, rubyInk, smoothSurface, type Box, type Mask } from "../src/pixels";
+import { drawings, flatCaption, growBlock, growGlyphs, maskRing, rubyInk, smoothSurface, type Box, type Mask } from "../src/pixels";
 
 type Px = Uint8ClampedArray;
 type C = number | [number, number, number];
@@ -304,4 +304,52 @@ test("ink outside the balloon's own box is not looked at", () => {
   rect(px, w, 80, 60, 120, 100, 0);
   const mask: Mask = { x: 0, y: 0, w, h, m: new Uint8Array(w * h).fill(1) };
   expect(drawings(px, w, mask, [255, 255, 255], [{ x1: 10, y1: 0, x2: 190, y2: 35 }], { x1: 0, y1: 0, x2: w, y2: 50 })).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// growGlyphs: CUT_REACH, CUT_MIN, CUT_SHARE, and LETTERING_SHARE at its second site
+// ---------------------------------------------------------------------------------------------------------------------------
+const PINK: [number, number, number] = [255, 175, 186];
+const frame = { x1: 100, y1: 250, x2: 300, y2: 450 }; // a 200 × 200 text box on pink paper: a window of 40 px (0.2 of 200) on every side
+/** A black glyph x `left`-`right` from row `top` to row `bottom` across the box's top edge. */
+const cut = (top: number, bottom: number, left = 120, right = 180) => {
+  const w = 500, h = 600, px = page(w, h);
+  rect(px, w, 0, 0, w, h, PINK);
+  rect(px, w, left, top, right, bottom, 0);
+  return growGlyphs(px, w, h, frame);
+};
+
+test("a text box grows over a glyph it cuts: a piece with half of its pixels in the box is lettering (39 of 78 rows is, 38 of 77 is not)", () => {
+  expect(cut(211, 289)).toEqual({ x1: 100, y1: 211, x2: 300, y2: 450 });
+  expect(cut(211, 288)).toBe(frame);
+});
+
+test("a glyph's tip must lie further than the trace's reach (32 px) from the box: 33 px does, 32 does not", () => {
+  expect(cut(217, 330)).toEqual({ x1: 100, y1: 217, x2: 300, y2: 450 });
+  expect(cut(218, 330)).toBe(frame);
+});
+
+test("a glyph's tip may lie up to the window's edge (0.2 of the longer side: 40 px) from the box; a piece that reaches the window's edge is outline or art", () => {
+  expect(cut(211, 330)).toEqual({ x1: 100, y1: 211, x2: 300, y2: 450 });
+  expect(cut(210, 330)).toBe(frame);
+});
+
+test("a piece counts when it holds 2% of the box's ink: a stray line with 288 of 14288 pixels does, 285 of 14285 does not", () => {
+  const stray = (bottom: number) => {
+    const w = 500, h = 600, px = page(w, h);
+    rect(px, w, 0, 0, w, h, PINK);
+    rect(px, w, 150, 300, 290, 400, 0); // the lettering: 14000 pixels in the box
+    rect(px, w, 110, 215, 113, bottom, 0); // a 3 px line across the top edge, 96 rows in the box
+    return growGlyphs(px, w, h, frame);
+  };
+  expect(stray(346)).toEqual({ x1: 100, y1: 215, x2: 300, y2: 450 });
+  expect(stray(345)).toBe(frame);
+});
+
+test("a box with nothing cut, and a box that is mostly ink, stay as they are (the same object)", () => {
+  const w = 500, h = 600, px = page(w, h);
+  rect(px, w, 0, 0, w, h, PINK);
+  expect(growGlyphs(px, w, h, frame)).toBe(frame);
+  rect(px, w, 90, 240, 310, 460, 0); // the box lies in black: no paper to measure against
+  expect(growGlyphs(px, w, h, frame)).toBe(frame);
 });

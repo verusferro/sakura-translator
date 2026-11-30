@@ -1171,11 +1171,23 @@ const ROW_OVERLAP = 0.5;
 /** The recognizer's input strip: `height` px high (the models' input) and as wide as the crop's aspect ratio makes it, within `minWidth` and `maxWidth` px (a bound on the allocation and the
  * time of a very long strip). Model input, not tuned. */
 const REC_STRIP = { height: 48, minWidth: 16, maxWidth: 3200 } as const;
+/** Which recognizer outputs are emoji (index = output id, 0 the blank): 1 for a character that draws as a picture by default (🎶 🙌 ❗), 0 for the text symbols (♥ ☆ ‼ ♪) and every letter. The
+ * multilingual PP-OCR dictionaries hold ~750 of them, and a drawn glyph the recognizer has no letter for (ja-b3 p1's bold "!?" pair set side by side in one cell) is read as the nearest, 🎶🙌, at 0.64 and 0.67
+ * with every real character under 0.03: a confident guess that went to the translator as text and came back as 'Ehehe🎶'. Manga and webtoon lettering is never emoji, so none is ever read. */
+export const emojiMask = (chars: string[], C: number) => Uint8Array.from({ length: C }, (_, c) => (c > 0 && /\p{Emoji_Presentation}/u.test(chars[c - 1] ?? " ") ? 1 : 0));
+/** The output the CTC decode takes at the step whose probabilities start at `p[off]`: the likeliest of the blank (0) and the `allowed` characters that are not `banned`. A banned output keeps its probability out of the
+ * reading (not renormalized into the others), so a step only emoji claimed reads as the blank or as a character with a low confidence, and the crop is weak (`flagged`): manga-ocr, which reads the whole line, decides. */
+export function bestStep(p: Float32Array, off: number, C: number, allowed: Uint8Array | undefined, banned: Uint8Array): number {
+  let best = 0;
+  for (let c = 1; c < C; c++) if ((!allowed || allowed[c]) && !banned[c] && p[off + c]! > p[off + best]!) best = c;
+  return best;
+}
 /** `base`: URL of the ocr/ dir holding det.onnx, rec-<model>.onnx and dict-<model>.txt (model: korean, latin, cjk). */
 export function createOcr(base: string) {
   const session = (f: string) => fetch(base + f).then((r) => r.arrayBuffer()).then((b) => ort.InferenceSession.create(new Uint8Array(b), { executionProviders: ["wasm"] }));
   let det: Promise<ort.InferenceSession> | undefined;
   const rec: Record<string, Promise<[ort.InferenceSession, string[]]>> = {};
+  const emoji = new WeakMap<string[], Uint8Array>();
   const recOf = (lang: Lang) => {
     const model = cjk(lang) ? "cjk" : lang;
     return (rec[model] ??= Promise.all([session(`rec-${model}.onnx`), fetch(`${base}dict-${model}.txt`).then((r) => r.text()).then((t) => t.replace(/\n$/, "").split("\n"))]));
@@ -1209,14 +1221,13 @@ export function createOcr(base: string) {
     const W = Math.min(REC_STRIP.maxWidth, Math.max(REC_STRIP.minWidth, Math.round((REC_STRIP.height * img.w) / img.h)));
     const out = await exclusive(() => s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, REC_STRIP.height), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) }));
     const o = out[s.outputNames[0]!]!, [, T, C] = o.dims as number[], p = o.data as Float32Array;
+    const noEmoji = emoji.get(chars) ?? emoji.set(chars, emojiMask(chars, C!)).get(chars)!;
     const allowed = only && Uint8Array.from({ length: C! }, (_, c) => (c > 0 && only.test(chars[c - 1] ?? " ") ? 1 : 0));
     // CTC greedy decode: index 0 is blank, the last extra index is a space
     const text: [string, number, number][] = [];
     let last = 0;
     for (let t = 0; t < T!; t++) {
-      let best = 0, v = 0;
-      for (let c = 1; c < C!; c++) if ((!allowed || allowed[c]) && p[t * C! + c]! > p[t * C! + best]!) best = c;
-      v = p[t * C! + best]!;
+      let best = bestStep(p, t * C!, C!, allowed, noEmoji), v = p[t * C! + best]!;
       if (allowed && best) { let z = 0; for (let c = 1; c < C!; c++) if (allowed[c]) z += p[t * C! + c]!; v /= z; }
       if (!best && !text.length && !allowed && cjk(lang) && t * W < REC_STRIP.height * T!) [best, v] = bulletAt(p.subarray(t * C!, (t + 1) * C!), chars);
       if (best && best !== last) {

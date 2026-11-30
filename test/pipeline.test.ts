@@ -961,6 +961,24 @@ test("English is lettered only in glyphs the faces draw: CJK quote brackets beco
   expect(drawable("Hello! ♥… “quoted” — fine~")).toBe("Hello! ♥… “quoted” — fine~");
 });
 
+// An emoji is in no face and drew a box (ja-b3 p1: 'Ehehe🎶' lettered "EHEHE□"): it is dropped with the space before it, the text symbols the page's fallback font draws stay.
+test("emoji in the English are dropped, text symbols stay", () => {
+  expect(drawable("Ehehe🎶")).toBe("Ehehe");
+  expect(drawable("Hi 🎶 there 🙌🏽!")).toBe("Hi there!");
+  expect(drawable("Ngh♥ ‼ ☆ ♪")).toBe("Ngh♥ ‼ ☆ ♪");
+  expect(drawable("🎶")).toBe("");
+});
+
+// ja-b3 p1: the shout's "!!" was read as “ and the reply kept it ('Eeeeeh"'): a double quote with no partner is no lettering.
+test("a double quote with no partner is dropped, paired quotes stay", () => {
+  expect(drawable("Eeeeeh”")).toBe("Eeeeeh");
+  expect(drawable('Eeeeeh"')).toBe("Eeeeeh");
+  expect(drawable("“Wait")).toBe("Wait");
+  expect(drawable("He said “no” and “yes”")).toBe("He said “no” and “yes”");
+  expect(drawable('He said "no"')).toBe('He said "no"');
+  expect(drawable("Operation 〈Owl〉")).toBe("Operation “Owl”");
+});
+
 test("a unit moved down takes the text boxes of its parts and rooms with it", () => {
   const box = { x1: 10, y1: 20, x2: 50, y2: 90 };
   const rows = { y0: 20, step: 4, spans: [[10, 50]] as [number, number][] };

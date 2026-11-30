@@ -271,3 +271,28 @@ test("a probe reading restored over the page-language read keeps the windows it 
     expect(column.text!.y2).toBeLessThanOrEqual(294);
   } finally { globalThis.fetch = realFetch; }
 });
+
+// The detector's box can stop a whole stroke short of a big glyph (ja-b3 p1: a 110 px て ends 37 px above its box, past the OCR crop's margin and the erase's glyph margin).
+// Ink that reaches the edge of a crop or of the trace is taken for outline, and thick ink running on out of the lettering boxes is taken for art, so the recognizers never saw
+// the glyph's top and the erase left it whole.
+test("a text box in a bubble is grown over a big glyph it cuts: the crop holds the glyph whole and the erase takes it", async () => {
+  const img = page(), width = img.width;
+  const rect = (x1: number, y1: number, x2: number, y2: number, c: [number, number, number]) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) img.data.set([...c, 255], (y * width + x) * 4); };
+  const dark = (x1: number, y1: number, x2: number, y2: number) => { let n = 0; for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) if (img.data[(y * width + x) * 4]! < 100) n++; return n; };
+  rect(60, 20, 340, 580, [0, 0, 0]); rect(63, 23, 337, 577, [255, 175, 186]); // the balloon: a black outline round pink paper
+  rect(100, 100, 335, 200, [0, 0, 0]); // the big glyph, 100 rows, its tip 2 px from the outline; the box starts 40 rows below its top
+  for (const y of [240, 300, 360]) rect(180, y, 220, y + 30, [0, 0, 0]); // the small glyphs under it
+  const topRow: number[] = [], sizes = new Set<string>();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, _init?: RequestInit) => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Eeh!", same_as: null }], glossary_add: {} }) } }] } }))) as typeof fetch;
+  try {
+    const e = env({ labels: [0, 1], boxes: [60, 20, 340, 580, 70, 140, 330, 420], scores: [0.9, 0.9] }, (crop) => { sizes.add(`${crop.width}x${crop.height}`); topRow.push([...Array(crop.width).keys()].filter((x) => crop.data[x * 4]! < 100).length); return "えええ"; });
+    const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
+    expect(units).toHaveLength(1);
+    expect(topRow.length).toBeGreaterThan(0);
+    expect([...sizes]).toEqual(["310x365"]); // the margin (15% of the detector's 260 px: 39) stays where the box did not grow; on the sides it grew on (top, right) it is the 6 px floor
+    expect(Math.max(...topRow)).toBeLessThan(20); // only the balloon's outline lies in the top row of a crop: none is cut through the glyph
+    expect(units[0]!.text!.y1).toBeLessThanOrEqual(100);
+    expect(dark(100, 100, 335, 200)).toBe(0); // …and the erase took all of it
+  } finally { globalThis.fetch = realFetch; }
+});
