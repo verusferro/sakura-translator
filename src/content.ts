@@ -723,11 +723,11 @@ async function show(layer: HTMLDivElement, units: [index: number, patch: string 
   reveal(layer, s, units.flatMap(([i, url]) => (url ? [i] : [])));
   return units.some(([, url]) => !url);
 }
-/** Pending lettering follows the same erase-before-English rule as the initial batch. `part`: which part of a tall page (strip `job`) they belong to (its patches come before the others'). */
-async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string, part?: number, job?: number): Promise<boolean> {
+/** Pending lettering follows the same erase-before-English rule as the initial batch. `part`: which part of a tall page (strip `job`) they belong to (its patches come before the others'). `with_`: units ready before, shown together with these. */
+async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string, part?: number, job?: number, with_: [number, string | undefined][] = []): Promise<boolean> {
   const { patches } = (await browser.runtime.sendMessage({ type: "patches", key, ...(part !== undefined && { part, job }) })) as PatchReply;
   if (currentPage !== activePage) return false;
-  return show(layer, pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined]));
+  return show(layer, [...with_, ...pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined])]);
 }
 
 // --- pixel sources: a <canvas>, or an <img> showing a blob:/data: URL. The background has nothing to fetch for them: the page is encoded to a PNG here and
@@ -976,7 +976,8 @@ async function work(img: PageEl, again = false) {
     await ready;
     if (stale()) return;
     // The overlay starts with the first part's units. The later parts of a tall strip (`more`) are asked for one at a time and join it: the page is lettered afresh from all units so far,
-    // each unit shows with its erase as ever, and the page is done (counted, `layer.dataset.done`) only after the last part. Text over art waits for its inpainting (a unit is never up without its erase); the rest is up now.
+    // each part shows as it comes, and the page is done (counted, `layer.dataset.done`) only after the last part. A unit is never up without its erase. A page of one part appears whole:
+    // text over art waits for its inpainting and the rest waits with it (bubbles appearing one batch at a time read as slow).
     let layer!: HTMLDivElement, failed = false, held = 0;
     const inpainting: Promise<boolean>[] = []; // one per part with text over art: true = something could not be erased safely
     for (let part = 0, units = r.units, more = r.more === true; ; part++) {
@@ -984,8 +985,11 @@ async function work(img: PageEl, again = false) {
       if (part) addUnits(layer, units); else layer = newLayer(img, units);
       const now: [number, string | undefined][] = [], pending: number[] = [];
       for (const [i, u] of units.entries()) if (u.pending) pending.push(held + i); else now.push([held + i, u.patch]);
-      failed = (await show(layer, now)) || failed;
-      if (pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, r.more ? part : undefined, r.job).catch((e) => { console.error("[translator] inpainting failed:", e); return true; }));
+      if (!part && !more && pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, undefined, undefined, now).catch(async (e) => { console.error("[translator] inpainting failed:", e); await show(layer, now); return true; }));
+      else {
+        failed = (await show(layer, now)) || failed;
+        if (pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, r.more ? part : undefined, r.job).catch((e) => { console.error("[translator] inpainting failed:", e); return true; }));
+      }
       held += units.length;
       if (!more) break;
       const next = (await browser.runtime.sendMessage({ type: "units", key: r.key, job: r.job!, part: part + 1, from: held, page })) as MoreReply;

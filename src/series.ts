@@ -8,7 +8,10 @@ export function series(page: string): string {
   const chapter = (s: string) => { try { s = decodeURIComponent(s); } catch { /* keep the raw segment */ } return /^(?:chapter|chap|chapitre|ch|cap(?:[ií]tulo|itolo)?|kapitel|episode|episodio|ep)[-_]?\d+/i.test(s); };
   if (segments.length >= 3 && chapter(segments.at(-1)!)) segments.pop();
   // `p` is also a post/work id (`?p=10`): keep it. Sharing context across one chapter's pages is a convenience, mixing two works' glossaries is a bug.
-  for (const k of [...u.searchParams.keys()]) if (/^(?:page|pg|page_no|pageNumber)$/i.test(k)) u.searchParams.delete(k);
+  // forEach, not keys(): the content script calls this too, and Firefox's content-script Xrays give a keys() result that is not iterable (every page turn threw).
+  const pageKeys: string[] = [];
+  u.searchParams.forEach((_value, k) => { if (/^(?:page|pg|page_no|pageNumber)$/i.test(k)) pageKeys.push(k); });
+  for (const k of pageKeys) u.searchParams.delete(k);
   u.searchParams.sort();
   return u.origin + "/" + segments.join("/") + (u.searchParams.size ? "?" + u.searchParams : "");
 }

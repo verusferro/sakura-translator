@@ -24,7 +24,8 @@ class El {
 }
 type Hook = { tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El } };
 let hook: Hook;
-const sent: { type: string; src?: string }[] = [], held: PromiseWithResolvers<void>[] = [], world = { page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false };
+const sent: { type: string; src?: string }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
+const world = { page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined };
 type Img = ReturnType<typeof image>;
 const image = (src: string) => ({
   localName: "img", naturalWidth: 800, naturalHeight: 1200, clientWidth: 800, offsetLeft: 0, offsetTop: 0, offsetWidth: 800, offsetHeight: 1200, complete: true,
@@ -45,17 +46,20 @@ beforeAll(async () => {
   const nothing = () => {};
   class Observer { observe() {} unobserve() {} }
   class Picture { src = ""; decode() { return Promise.resolve(); } }
+  // Firefox content scripts see the page's URL through Xrays: searchParams.keys() there returns an iterator that is not iterable (spreading it throws).
+  class XrayURL extends URL { constructor(url: string | URL, base?: string | URL) { super(url, base); const sp = this.searchParams, keys = sp.keys.bind(sp); Object.defineProperty(sp, "keys", { value: () => { const it = keys(); return { next: () => it.next() }; } }); } }
   const sandbox: Record<string, unknown> = {
-    console, Promise, URL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
+    console, Promise, URL: XrayURL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image: Picture, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     get location() { return { href: world.page }; }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
-    document: { createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: () => world.images.filter((i) => i.isConnected), images: [] },
+    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: () => world.images.filter((i) => i.isConnected), images: [] },
     browser: {
       runtime: { getURL: (p: string) => p, sendMessage: async (m: { type: string; src?: string }) => {
         sent.push(m);
+        if (m.type === "patches") { await world.patchGate; return { patches: Object.fromEntries((world.units ?? []).flatMap((u, i) => u.pending ? [[i, "data:image/png;base64,AA"]] : [])) }; }
         if (m.type !== "translate") return {};
         if (world.holdReplies) { const gate = Promise.withResolvers<void>(); held.push(gate); await gate.promise; }
-        return { units: [structuredClone(unit)], key: "tl:k" };
+        return { units: structuredClone(world.units ?? [unit]), key: "tl:k" };
       } },
       storage: { local: { get: async (keys: string | string[]) => Object.fromEntries([keys].flat().map((k) => [k, k.startsWith("site:") || k === "editGlossary" ? true : undefined])), set: async () => {} }, onChanged: { addListener: nothing } },
     },
@@ -117,4 +121,22 @@ test("spelling fixes and the glossary panel belong to the series on screen: kept
   expect(english()).toBe("Vegunaria");
   expect(hook.renames).toHaveLength(0);
   expect(hook.glossary.panel.hidden).toBe(true); // the rows it shows are the old series' and a save would be refused
+});
+
+test("a page of one part appears whole: its bubbles on plain ground wait until its text over art is erased", async () => {
+  const gate = Promise.withResolvers<void>();
+  world.units = [{ ...unit, patch: "data:image/png;base64,AA" }, { ...unit, box: { x1: 300, y1: 600, x2: 400, y2: 700 }, area: { x1: 250, y1: 550, x2: 450, y2: 750 }, pending: true }];
+  world.patchGate = gate.promise;
+  const lettered = () => created.filter((e) => e.className.split(" ").includes("tl-text") && e.parent).length;
+  world.page = "https://reader.test/g/3/1";
+  world.images = [image("https://img.test/whole.jpg")];
+  hook.tick(); // the new page
+  hook.tick();
+  await flush(50);
+  expect(translations("https://img.test/whole.jpg")).toBe(1);
+  expect(lettered()).toBe(0); // the plain bubble is ready but waits for the other's erase
+  gate.resolve();
+  await flush(50);
+  expect(lettered()).toBeGreaterThanOrEqual(2);
+  world.units = world.patchGate = undefined;
 });
