@@ -1321,7 +1321,10 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
   const balloons = new Set(todo.flatMap((p) => p.balloon ?? [])), keeps = parts.filter((p) => !todo.includes(p) && !p.merged && !(p.balloon && balloons.has(p.balloon))).map((p) => round(p.text));
   const jobOf = (ps: Part[]): Job => {
     const balloon = ps[0]!.balloon, members = balloon && [...new Set(ps.flatMap((p) => [...p.members!]))].map((i) => balloon.members.get(i)!), text = round(ps.map((p) => p.text).reduce(union));
-    return { text, keep: keeps.flatMap((k) => outside(k, text)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble: round(members.map((m) => m.box).reduce(union)), columns: members.flatMap((m) => m.owned).map(round) }) };
+    // `bubble` is the balloon's box: its detector boxes and its lettering (a tall balloon the detector boxed only in part has lettering, grown over the glyphs the box cut, in the rest, and
+    // its room is flooded over all of it); `detected` is the detector's boxes alone, where the flood is seeded
+    const detected = members && round(members.map((m) => m.box).reduce(union));
+    return { text, keep: keeps.flatMap((k) => outside(k, text)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble: round(union(detected!, text)), detected, columns: members.flatMap((m) => m.owned).map(round) }) };
   };
   // `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own: the
   // flood from its own lettering inside its own detector box, measured before anything is painted (the neighbours' erase changes the pixels).

@@ -202,6 +202,10 @@ async function withFurigana(r: OcrResult, columns: { base: string; img: Img }[],
   }
   return { ...r, text: head + notes.sort((p, q) => q[0] - p[0]).reduce((t, [at, note]) => t.slice(0, at) + note + t.slice(at), body) };
 }
+/** manga-ocr answers a dot run ("......") for lettering it cannot read: a tall shout of huge outlined katakana, which PP-OCR read as ウッ, came back as "......" at 0.251, over MANGA_DOUBT, and the dots, longer than the
+ * letters, were what reached the translator (lettered as a lone "…"). A reading with no letter or digit in it replaces PP-OCR's like a scribble's: only from SURE_P up (an ellipsis it is sure of, ja-fix p16 "..." at 0.449, still
+ * does). Not a cut-off of its own: the test is a character class, the number is SURE_P's. */
+const LETTERED = /[\p{L}\p{N}]/u; // not tuned: a character class
 /** `ocr` that re-reads the Japanese crops it reports `weak` (Japanese, a vertical glyph under 0.4, or any rows reading of a crop at least as tall as wide, see `flagged` in ocr.ts) with `read`. Wide
  * crops, other languages and a failed read keep PP-OCR's result as it is, `garbled` (scribble, see ocr.ts) included: a reading
  * manga-ocr is sure of is text, whatever PP-OCR made of it. A plain weak crop takes a reading from MANGA_DOUBT up (a crop WINDOW_ASPECT times longer than wide is read in windows, see `windows`: each window from SURE_P up), but a garbled, faint or `rows` one needs
@@ -233,7 +237,7 @@ export function withMangaOcr(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
         out = texts.length ? { ...rest, ruby: rest.ruby.filter((b) => (tall ? b.y2 > s0 && b.y1 < s1 : b.x2 > s0 && b.x1 < s1)), text: head + (refused ? body : restoreDigits(r.text.slice(head.length), body)), span: [s0, s1] } : { ...rest, ...(garbled ? { garbled: true as const } : faint ? { faint } : {}) };
       } else {
         const m = await read(copy);
-        if (m && m.minP >= (sure ? SURE_P : MANGA_DOUBT)) out = { ...rest, text: head + restoreDigits(r.text.slice(head.length), m.text) };
+        if (m && m.minP >= (sure || !LETTERED.test(m.text) ? SURE_P : MANGA_DOUBT)) out = { ...rest, text: head + restoreDigits(r.text.slice(head.length), m.text) };
         else out = { ...rest, ...(garbled || (short && m && m.minP < MANGA_DOUBT) ? { garbled: true as const } : faint ? { faint } : {}) };
       }
     }

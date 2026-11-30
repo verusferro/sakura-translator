@@ -10,7 +10,7 @@ export type Interior = { y0: number; step: number; spans: [number, number][]; sh
 /** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it.
  * `bubble`: the balloon the lettering is in (its detector box, or the hull of the boxes of one balloon) and `columns`: every
  * lettering box in it, which seed its flood: both are decided once by the pipeline. `keep`: text that stays as drawn, no part of this job's erase (never traced, flooded or painted). */
-export type Job = { text: Box; free: boolean; keep?: Box[]; ruby?: Box[]; bubble?: Box; columns?: Box[] };
+export type Job = { text: Box; free: boolean; keep?: Box[]; ruby?: Box[]; bubble?: Box; detected?: Box; columns?: Box[] };
 /**
  * `box`: the rectangle containing the validated erase patch. `bg`: the surface colour; `fg`: the lettering's.
  * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`. `flat`: the ring round the lettering is one flat surface (`FLAT_SURROUND`): the paper it stands on goes on round it.
@@ -220,7 +220,7 @@ export function cleaner(img: Page, { bubbles, ignore: marks, net, log, trace }: 
     // not tuned: the tracing box is the text box grown 8 px, geometry
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : job.bubble;
-    const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], bubbles.filter((b) => b.x1 !== bubble.x1 || b.y1 !== bubble.y1 || b.x2 !== bubble.x2 || b.y2 !== bubble.y2));
+    const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], bubbles.filter((b) => [bubble, job.detected].every((o) => !o || b.x1 !== o.x1 || b.y1 !== o.y1 || b.x2 !== o.x2 || b.y2 !== o.y2)), undefined, job.detected);
     const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
     // a free text in a validated caption container (a frame round it): the lettering is inside it, so everything outside, the frame included, is
     // never traced, sampled as the surface nor erased (a white frame round white lettering is told by place, not by colour). The container's paper

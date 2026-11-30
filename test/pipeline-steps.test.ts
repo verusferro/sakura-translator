@@ -187,3 +187,22 @@ test("an erase never takes the glyphs of a kept neighbour, only its own", async 
     expect(same(120)).toBe(false); // the line's own are gone
   } finally { globalThis.fetch = realFetch; }
 });
+
+// A tall balloon the detector boxed only in its lower part (the glyphs it cuts are what the lettering box grew over): the balloon is wherever its lettering is, so
+// the room is flooded over the whole lettering box, not clipped to the detector's box.
+test("the room of a balloon reaches the whole of its lettering, even where the detector's box stops short", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((i) => ({ id: i.id, kind: "speech", en: "Nngh", same_as: null })), glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const strokes = Array.from({ length: 6 }, (_, i): [number, number, number, number, number] => [300 + (i % 3) * 40, 130 + i * 70, 306 + (i % 3) * 40, 180 + i * 70, 0]);
+    const img = page(720, 700, [[250, 80, 450, 660, 0], [254, 84, 446, 656, 255], ...strokes]); // an outlined balloon 200 wide and 580 tall, six strokes down it
+    const e: Env = { settings, lang: "latin", log() {}, patch: async () => "AA==", detect: async () => ({ labels: [0, 1], boxes: [250, 300, 450, 660, 290, 120, 410, 560], scores: [0.9, 0.9] }), ocr: async () => ({ text: "UGH", ruby: [] }) };
+    const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
+    const [unit] = units;
+    expect(unit!.interior!.y0).toBeLessThan(140); // the detector's box starts at 300
+    expect(unit!.interior!.spans.length * unit!.interior!.step).toBeGreaterThan(500);
+  } finally { globalThis.fetch = realFetch; }
+});

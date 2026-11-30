@@ -629,14 +629,15 @@ test("a bubble with a soft outline is kept as a layout-only shape: the loose flo
 // paper, set at (OX, OY) of a larger page so that page, interior mask and lettering mask all have different origins. `at` shifts scene
 // coordinates onto the page.
 const OX = 37, OY = 53;
-type Scene = { shade?: boolean; line?: [number, number, number, number]; delta?: number; strokes?: number[]; strokeEnd?: number; text?: Box };
-function ghostScene({ shade = false, line = [33, 98, 130, 101], delta = 29, strokes = [60, 80, 100, 120, 140], strokeEnd = 105, text = { x1: 50, y1: 60, x2: 170, y2: 110 } }: Scene = {}) {
+type Scene = { shade?: boolean; line?: [number, number, number, number]; delta?: number; strokes?: number[]; strokeEnd?: number; text?: Box; below?: { from: number; delta: number } };
+function ghostScene({ shade = false, line = [33, 98, 130, 101], delta = 29, strokes = [60, 80, 100, 120, 140], strokeEnd = 105, text = { x1: 50, y1: 60, x2: 170, y2: 110 }, below }: Scene = {}) {
   const w = 300, h = 280, data = new Uint8ClampedArray(w * h * 4).fill(255), paper = (y: number) => (shade ? 253 - Math.floor((y - 23) / 7) : 255);
   const rect = (x1: number, y1: number, x2: number, y2: number, v: number | ((y: number) => number)) => {
     for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[((y + OY) * w + x + OX) * 4 + c] = typeof v === "number" ? v : v(y);
   };
   rect(30, 20, 190, 180, 0);
   rect(33, 23, 187, 177, paper);
+  if (below) rect(33, below.from, 187, 177, (y) => paper(y) - below.delta); // the paper under the line is another shade of it
   rect(line[0], line[1], line[2], line[3], (y) => paper(y) - delta);
   for (const x of strokes) rect(x, 70, x + 5, strokeEnd, 0);
   const at = (b: Box): Box => ({ x1: b.x1 + OX, y1: b.y1 + OY, x2: b.x2 + OX, y2: b.y2 + OY });
@@ -659,7 +660,7 @@ test.each([["validated-flat", false], ["layout-only (shape)", true]] as const)("
   for (const y of [80, 90, 99]) expect(width(interior!, y)).toBeGreaterThan(140); // whole rows: the cleaner took the repaired room on both paths
 });
 
-test("the repair leaves out a crisp break, a thick one, and a pocket outside the lettering's box", async () => {
+test("the repair leaves out a crisp break, a thick one, and a ghost line outside the lettering's box", async () => {
   const wide = (s: ReturnType<typeof ghostScene>) => cleanScene(s).then((r) => r.cleaned[0]!.interior!);
   // a line far over SOFT (a panel line, or art) is a wall, and one thicker than `reach` is not a pocket: the row at the line stays cut at its end
   // (the strokes stop above the line, so it joins no lettering)
@@ -670,6 +671,17 @@ test("the repair leaves out a crisp break, a thick one, and a pocket outside the
   const narrow = await wide(ghostScene({ text: { x1: 90, y1: 60, x2: 170, y2: 110 } }));
   expect(rowAt(narrow, 99)[0]).toBeGreaterThanOrEqual(82 + OX); // padded box x1
   expect(width(narrow, 99)).toBeGreaterThan(90); // but inside it the row is whole
+});
+
+test("a band the flood's tolerance cut off, of the same paper as the shade under it, is paper whatever its thickness; a line of another colour is not", async () => {
+  // a 12 px band (over BRIDGE) 30 levels off the paper above it, across the whole balloon, over paper 10 levels off it (the flood takes it: within PAPER; the band is 20 off that paper, the same one)
+  const band = { line: [33, 94, 187, 106] as [number, number, number, number], delta: 30, strokeEnd: 90, text: { x1: 50, y1: 60, x2: 170, y2: 125 } };
+  const s = ghostScene({ ...band, below: { from: 106, delta: 10 } });
+  const found = bubbleInterior(s.data, s.w, s.h, s.bubble, [s.text])!;
+  expect(width(interiorSpans(found.mask, s.clip, (s.text.x1 + s.text.x2) / 2)!, 100)).toBeLessThan(130); // the flood alone: the lettering's box, no more, at the band
+  expect(width((await cleanScene(s)).cleaned[0]!.interior!, 100)).toBeGreaterThan(140);
+  // the same band over the paper (nothing under it is its shade): a thick ghost line, still a break
+  expect(width((await cleanScene(ghostScene({ ...band, below: { from: 106, delta: 0 } }))).cleaned[0]!.interior!, 100)).toBeLessThan(130);
 });
 
 test("a repair that gives no row more than REPAIR_GAIN bridges keeps the flooded rows; without a lettering trace the pockets are still closed", () => {
@@ -693,6 +705,47 @@ test("a single unset pixel across the interior is the flood's staircase and stay
   expect(grown.m[10 * s.w + 7]).toBe(1);
   expect(grown.m[11 * s.w + 7]).toBe(1);
   expect({ x: grown.x, y: grown.y }).toEqual({ x: 12, y: 9 });
+});
+
+test("a one-row crack between rows the lettering trace filled is no staircase of the flood: it is paper", () => {
+  const w = 60, h = 40, px = new Uint8ClampedArray(w * h * 4).fill(255), s: Mask = { x: 12, y: 9, w: 30, h: 20, m: new Uint8Array(30 * 20).fill(1) };
+  const ink: Mask = { x: 12, y: 9, w: 30, h: 20, m: new Uint8Array(30 * 20) };
+  for (let y = 5; y < 13; y++) for (let x = 10; x < 20; x++) { s.m[y * s.w + x] = 0; if (y !== 8) ink.m[y * s.w + x] = 1; } // a pocket of the flood, lettering all through it but one row
+  const grown = layoutRoom(px, w, s, ink, [255, 255, 255], { x1: 0, y1: 0, x2: w, y2: h });
+  expect(grown.m[8 * s.w + 15]).toBe(1);
+  expect(grown.m[6 * s.w + 15]).toBe(1);
+});
+
+test("the flood's ring along an outline is no shade band: a long run beside the flood stays out, a band away from it is paper", () => {
+  const w = 60, h = 60, px = new Uint8ClampedArray(w * h * 4).fill(255), s: Mask = { x: 3, y: 4, w: 40, h: 40, m: new Uint8Array(40 * 40).fill(1) };
+  for (let y = 5; y < 30; y++) s.m[y * s.w] = 0; // the outline's side: column 0 unset for 25 rows (over `BRIDGE`), the flood a pixel from it
+  for (let y = 12; y < 30; y++) for (let x = 10; x < 30; x++) s.m[y * s.w + x] = 0; // a band of the flood's cut, 18 rows deep, between flooded rows, far from the flood's side
+  const grown = layoutRoom(px, w, s, undefined, [255, 255, 255], { x1: 0, y1: 0, x2: 1, y2: 1 });
+  expect(grown.m[20 * s.w]).toBe(0); // beside the flood: the ring
+  expect(grown.m[20 * s.w + 20]).toBe(1); // the band
+});
+
+test("a shade band is judged against the flood's paper, never against ink the lettering trace added at its end", () => {
+  const w = 60, h = 60, px = new Uint8ClampedArray(w * h * 4).fill(255), s: Mask = { x: 3, y: 4, w: 40, h: 40, m: new Uint8Array(40 * 40).fill(1) };
+  const ink: Mask = { x: 3, y: 4, w: 40, h: 40, m: new Uint8Array(40 * 40) };
+  const paint = (y: number, v: number) => { for (let x = 3 + 10; x < 3 + 30; x++) px.fill(v, ((4 + y) * w + x) * 4, ((4 + y) * w + x) * 4 + 3); };
+  for (let y = 5; y < 31; y++) for (let x = 10; x < 30; x++) { s.m[y * s.w + x] = 0; if (y < 9 || y > 26) { ink.m[y * s.w + x] = 1; paint(y, 185); } else paint(y, 205); } // a pocket: ink rows (185) at both ends of a 18 row band at 205, 50 off the paper (255)
+  const grown = layoutRoom(px, w, s, ink, [255, 255, 255], { x1: 0, y1: 0, x2: w, y2: h });
+  expect(grown.m[18 * s.w + 20]).toBe(0); // the band is no shade of the ink beside it
+  expect(grown.m[6 * s.w + 20]).toBe(1); // the ink itself is the room's
+});
+
+test("lettering that pokes out of a closed balloon seeds no panel, whatever box the balloon's room is clipped to", async () => {
+  // a 3 px outline balloon (30,20)-(170,180) on white; its lettering box runs out to x 240 over the panel; the balloon's room may reach the whole lettering (`bubble`), the flood is seeded inside the detector's box (`detected`)
+  const w = 300, h = 220, data = new Uint8ClampedArray(w * h * 4).fill(255), rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) data.fill(v, (y * w + x) * 4, (y * w + x) * 4 + 3); };
+  rect(30, 20, 170, 180, 0); rect(33, 23, 167, 177, 255);
+  for (const x of [60, 90, 120]) rect(x, 60, x + 5, 130, 0);
+  const text = { x1: 30, y1: 40, x2: 240, y2: 150 }, detected = { x1: 30, y1: 20, x2: 170, y2: 180 }, bubble = { x1: 30, y1: 20, x2: 240, y2: 180 };
+  const run = (job: { detected?: Box }) => clean({ data, width: w, height: h }, [{ text, free: false, bubble, ...job }], { bubbles: [], ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
+  const { cleaned } = await run({ detected });
+  expect(cleaned[0]!.rejected).toBeUndefined();
+  expect(cleaned[0]!.interior).toBeDefined();
+  expect(Math.max(...cleaned[0]!.interior!.spans.map(([, r]) => r))).toBeLessThanOrEqual(170); // inside the outline
 });
 
 // Guard that never fired on the 50-page suite, kept for free text with no glyph trace whose local-contrast mask takes about half its box.

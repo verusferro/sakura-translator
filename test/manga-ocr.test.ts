@@ -177,6 +177,15 @@ test("withMangaOcr: a text manga-ocr is sure of is no scribble, a read it fails 
   expect(await withMangaOcr(faint, async () => undefined)(img(), "japanese")).toEqual({ text: "旧", ruby: [], faint: true });
 });
 
+test("withMangaOcr: a reading with no letter (a dot run for a shout it cannot read) replaces PP-OCR's only from SURE_P up, whatever the crop's flags", async () => {
+  const pp = async () => ({ text: "ウッ", ruby: [], weak: true as const, short: true as const });
+  const says = (text: string, minP: number) => async () => ({ text, minP });
+  expect(await withMangaOcr(pp, says("......", MANGA_DOUBT + 0.15))(img(), "japanese")).toEqual({ text: "ウッ", ruby: [] }); // 0.25: over MANGA_DOUBT, under SURE_P
+  expect((await withMangaOcr(pp, says("......", SURE_P))(img(), "japanese")).text).toBe("......"); // an ellipsis it is sure of stands
+  expect((await withMangaOcr(pp, says("1800", MANGA_DOUBT + 0.15))(img(), "japanese")).text).toBe("1800"); // digits are a reading
+  expect((await withMangaOcr(pp, says("あ......", MANGA_DOUBT + 0.15))(img(), "japanese")).text).toBe("あ......");
+});
+
 test("withMangaOcr writes a furigana column PP-OCR left unread after its kanji: once in the text, kana only, surely read; the reader gets the column's own pixels", async () => {
   const W = 40, data = new Uint8ClampedArray(W * 40 * 4);
   for (let p = 0; p < W * 40; p++) data.set([p % W, Math.floor(p / W), 0, 255], p * 4); // every pixel tells where it is

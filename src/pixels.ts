@@ -1471,19 +1471,23 @@ export function paperRoom(px: Pixels, w: number, h: number, box: Box, room: Box,
 export const SOFT = 70;
 
 /**
- * Unset pixels in a column of the flooded interior that are the flood's own staircase, not a break: `layoutRoom` leaves a run this
- * long or shorter alone (the 1 px erosion, `erode(shut, 1)`, the flood leaves round every speck and glyph can only make a run of
- * one). Whole-pixel run lengths: of 9.87M runs seen (46 pages) 1,665 are longer than 1 and a candidate for the repair; nearest
+ * The flood's own staircase, in px: the 1 px erosion (`erode(shut, 1)`) the flood leaves round every speck, glyph and outline. Two sites in `layoutRoom`:
+ * (1) unset pixels in a column between two pixels of the flooded interior: a run this long or shorter is left alone (a run beside lettering the trace filled
+ * is no such staircase: it is a crack of the lettering's own gaps, paper like any other); (2) a pixel of a shade band within this many px of the flood in
+ * its row is the ring along an outline, not part of a band, and stays out. Whole-pixel run lengths (1): of 9.87M runs seen (46 pages) 1,665 are longer than 1 and a candidate for the repair; nearest
  * over: 2 (zh-b1 p13) and 3 on the tuning set (ja-fix p007); nearest at or under: 1 (zh-b1 p13), 0 on ja-fix p004. The
  * margin is one pixel by construction (no 10% below 10). Mutation: 0 changes 1 unit of zh-b1 p13 [interior], 2 changes 1 unit of
- * ko-strip-116 p3 [interior], off (always repair) the same unit of p13; none on ja-fix. Test: test/clean.test.ts "a single unset
- * pixel across the interior is the flood's staircase..." fails at 0 and at 2.
+ * ko-strip-116 p3 [interior], off (always repair) the same unit of p13; none on ja-fix. Site 2: a distance of 1 to 3 px changes none of ja-fix p8 / p68, zh-b1 p9
+ * (their shade band fills along the outline, 1 to 2 px each way, which flips a wrap: with the guard off 'mostly in' becomes 'mostly / in', 'No, me!!' two lines) and
+ * moves the ja-b3 p2 lobe 22, 21 and 19.5 px (the guard off: 21.5). Tests: test/clean.test.ts "a single unset
+ * pixel across the interior is the flood's staircase..." fails at 0 and at 2; "a one-row crack between rows the lettering trace filled..." fails when the run beside the trace is left alone;
+ * "the flood's ring along an outline is no shade band..." fails with site 2 off.
  */
 const STAIRCASE = 1;
 
 /**
  * The widest run of unset pixels, in px, that still counts as paper when English is laid out in a balloon: `layoutRoom` fills a
- * run of up to this many between interior pixels of a column, `interiorSpans` joins runs of a row split by a gap of up to this
+ * run of up to this many between interior pixels of a column (a longer one only where it is a shade of the paper, see there), `interiorSpans` joins runs of a row split by a gap of up to this
  * many (a speck of ringing, a glyph's antialiasing the flood left out), and `REPAIR_GAIN` counts the repair in multiples of it.
  * It was two separate defaults of 8 (`reach`, `bridge`); there is no evidence for either alone, so they are one number. Whole
  * pixels: 345,243 gaps seen (46 pages), 284,094 within and 61,149 over; nearest within 8 and over 9 (12.5%, ja-fix p004 and
@@ -1499,6 +1503,9 @@ const BRIDGE = 8;
  * The largest per-channel difference (levels) from a flat colour that is still the same paper: JPEG noise and a gradient's slope, not an
  * outline or lettering. Sites (mutation id `PAPER`, one id with four ops): the strict flood of `flatInterior` (`<=`) and the caption
  * flood of `flatCaption`, the `dark` ink of `detach` and the `inkPixels` of `INK_SHARE` (`>`), and `soak`'s faint halo (`>`, slice B).
+ * Fifth site, `layoutRoom`'s shade (`PAPER.shade`, `<=`): a run of unset pixels in a column is the same paper as the interior pixel at its end when none is over this from it.
+ * Decisions on the one page that has it (ja-b3 p2, the lower lobe; 65 long runs between interior pixels, 29 of them the flood's ring): of the 36 away from the flood 24 pass and 12 fail; nearest pass 25 levels (0%, 13 runs),
+ * nearest fail 26 (+4%, 9 runs): THIN, one page, a continuum like the flood's own cut. Corpus (60 pages, zero LLM): no other unit changes. Test: test/clean.test.ts "a band the flood's tolerance cut off, of the same paper as the shade under it..." fails with the shade off.
  * `soak` and the flood were 24 and 25, two values for one question; they are one number now. Per-pixel decisions in whole levels over
  * 49 pages (93.9M, 59.0M over / 35.0M within; 1.09M within 10%): nearest 24 and 26 on the tuning set (4.0%, ja-fix p004), 25 on both
  * sides on validation (0.0%, kuaikan-855123 p4, a caption). A continuum, no gap; no page decides it by itself. Mutation -10% (22) and
@@ -1553,21 +1560,21 @@ const LEAK_CLOSE = 4;
  * paper between its strokes off, so that no flat interior is found (`COVER`): the last try floods again through the lettering's own boxes
  * (`cross`, see `flatInterior`), every other check as before, and what it finds is only ever a `shape` (the strokes in the boxes are no paper to paint).
  */
-export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = PAPER): Interior | null {
+export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = PAPER, detected: Box = bubble): Interior | null {
   // An outline with gaps (dotted, sketchy, a broken corner) lets the flood out into the panel. When the flood leaked, try
   // again with the outline thickened by 1-3 more px (closing gaps up to 2×gap px wide); every check still has to pass.
   const leak = { leaked: false };
   const crossed = () => {
     for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
       leak.leaked = false;
-      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, false, false, true);
+      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, false, false, true, detected);
       if (found || !leak.leaked) return found;
     }
     return null;
   };
   for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
     leak.leaked = false;
-    const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak);
+    const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, false, false, false, detected);
     if (found) return found;
     if (!leak.leaked) return crossed();
   }
@@ -1575,7 +1582,7 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
   // strict flood in (`glow`).
   for (const [soft, glow] of [[true, false], [false, true]] as const)
     for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
-      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, soft, glow);
+      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, soft, glow, false, detected);
       if (found) return found;
     }
   return crossed();
@@ -1918,7 +1925,7 @@ const NEAR_TEXT = 6;
  */
 const SAMPLE_MIN = 32;
 
-function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false, glow = false, cross = false): Interior | null {
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false, glow = false, cross = false, detected: Box = bubble): Interior | null {
   const x1 = Math.max(0, bubble.x1 - CROP), y1 = Math.max(0, bubble.y1 - CROP), x2 = Math.min(w, bubble.x2 + CROP), y2 = Math.min(h, bubble.y2 + CROP);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   // the crop side must reach `MIN_CROP` (an isolated mark on a thin page is no bubble)
@@ -1927,7 +1934,9 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   for (let y = 0; y < ch; y++)
     for (let x = 0; x < cw; x++) { const i = ((y1 + y) * w + x1 + x) * 4, o = (y * cw + x) * 3; rgb[o] = px[i]!; rgb[o + 1] = px[i + 1]!; rgb[o + 2] = px[i + 2]!; }
   const inCrop = (b: Box): Box => ({ x1: Math.max(0, b.x1 - x1), y1: Math.max(0, b.y1 - y1), x2: Math.min(cw, b.x2 - x1), y2: Math.min(ch, b.y2 - y1) });
-  const ts = texts.map(inCrop).filter((t) => t.x2 > t.x1 && t.y2 > t.y1);
+  // the lettering the flood is seeded from is cut at the crop of the detector's box (`detected`): the crop itself may be larger (a balloon the detector boxed in part), but lettering poking out of a closed balloon seeds no panel
+  const seedFrom = { x1: detected.x1 - CROP, y1: detected.y1 - CROP, x2: detected.x2 + CROP, y2: detected.y2 + CROP };
+  const ts = texts.map((t) => inCrop({ x1: Math.max(t.x1, seedFrom.x1), y1: Math.max(t.y1, seedFrom.y1), x2: Math.min(t.x2, seedFrom.x2), y2: Math.min(t.y2, seedFrom.y2) })).filter((t) => t.x2 > t.x1 && t.y2 > t.y1);
   if (!ts.length) return null;
   const buckets = new Map<number, number[]>();
   for (const t of ts)
@@ -2056,15 +2065,19 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
 }
 
 /**
- * The room English has in a balloon, for `interiorSpans`: the flooded interior `s` plus what the flood left out that is not art, but
- * only inside `area`, the lettering's box (elsewhere the flood is taken as it is: an outline's dents are not the lettering's doing).
+ * The room English has in a balloon, for `interiorSpans`: the flooded interior `s` plus what the flood left out that is not art.
  * Lettering joined to the outline or to a faint
  * line across the paper (the ghost of a panel edge under the balloon) is no hole of the flood, and the gaps it leaves cut a row into
  * slivers between glyphs: `ink`, the trace of the lettering, fills them wherever it lies between the first and last interior pixel
- * of its row or of its column (lettering poking out through the outline makes no room).
+ * of its row or of its column (lettering poking out through the outline makes no room), but only inside `area`, the lettering's box (elsewhere
+ * the flood is taken as it is: an outline's dents are not the lettering's doing).
  * The flood also stops at such a line, for a pixel or two round it, and in the pockets it walls in against lettering: a run of
- * over `STAIRCASE` to `BRIDGE` unset pixels between interior pixels of a column with nothing crisp (over `SOFT` from the paper colour
- * `bg`) in it is paper too. A thicker or crisper break stays out: a panel line, art over the balloon. Rows are bridged across gaps by `interiorSpans` itself.
+ * over `STAIRCASE` (see there) unset pixels between interior pixels of a column with nothing crisp (over `SOFT` from the paper colour
+ * `bg`) in it is paper too when it is up to `BRIDGE` long and inside `area`. A run of any length, anywhere in the balloon, is paper when
+ * every pixel of it is the same paper (within `PAPER`) as the interior pixel at one of its ends and none lies within `STAIRCASE` px of the flood in its row: a balloon
+ * over a panel shows the panel's edge through it as a band, and the paper beneath is a shade of the paper above whose first rows are over the flood's tolerance
+ * from the paper at the lettering (English is wider than the Japanese box, so the band cuts the room beyond it as well). The ring is the flood's own,
+ * 1 px of its erosion along an outline, not a band; a break of another colour or a crisp one stays out. Rows are bridged across gaps by `interiorSpans` itself.
  */
 export function layoutRoom(px: Pixels, w: number, s: Mask, ink: Mask | undefined, bg: Rgb, area: Box): Mask {
   const m = s.m.slice(), rowLo = new Int32Array(s.h).fill(s.w), rowHi = new Int32Array(s.h).fill(-1), colLo = new Int32Array(s.w).fill(s.h), colHi = new Int32Array(s.w).fill(-1);
@@ -2082,15 +2095,34 @@ export function layoutRoom(px: Pixels, w: number, s: Mask, ink: Mask | undefined
     const x = ink.x + (p % ink.w) - s.x, y = ink.y + ((p / ink.w) | 0) - s.y;
     if (inArea(x, y) && x >= 0 && x < s.w && y >= 0 && y < s.h && ((x >= rowLo[y]! && x <= rowHi[y]!) || (y >= colLo[x]! && y <= colHi[x]!))) m[y * s.w + x] = 1;
   }
+  const at = (x: number, y: number) => ((s.y + y) * w + s.x + x) * 4;
   const crisp = (x: number, y: number) => {
-    const i = ((s.y + y) * w + s.x + x) * 4;
+    const i = at(x, y);
     return Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])) > SOFT;
+  };
+  // the pixels of column x from row `a` to `b` (exclusive) are all the same paper as the flooded pixel at row `e`: within `PAPER` of it in every channel
+  const shade = (x: number, a: number, b: number, e: number) => {
+    if (!s.m[e * s.w + x]) return false; // the reference is the flood's own paper: a row of `m` the lettering trace added is ink, not paper
+    const j = at(x, e);
+    for (let k = a; k < b; k++) {
+      const i = at(x, k);
+      if (Math.max(Math.abs(px[i]! - px[j]!), Math.abs(px[i + 1]! - px[j + 1]!), Math.abs(px[i + 2]! - px[j + 2]!)) > PAPER) return false;
+    }
+    return true;
+  };
+  // some pixel of column x from row `a` to `b` (exclusive) lies within `STAIRCASE` px of the flood in its row: the ring the flood leaves along an outline
+  const ring = (x: number, a: number, b: number) => {
+    for (let k = a; k < b; k++) for (let d = Math.max(-x, -STAIRCASE); d <= STAIRCASE && x + d < s.w; d++) if (s.m[k * s.w + x + d]) return true;
+    return false;
   };
   for (let x = 0; x < s.w; x++) {
     let above = -1, clean = true;
     for (let y = 0; y < s.h; y++) {
       if (m[y * s.w + x]) {
-        if (above >= 0 && clean && y - above - 1 > STAIRCASE && y - above - 1 <= BRIDGE && inArea(x, above + 1) && inArea(x, y - 1)) for (let k = above + 1; k < y; k++) m[k * s.w + x] = 1;
+        const run = y - above - 1;
+        // a run of `STAIRCASE` between flood pixels is the flood's own; one beside lettering the trace filled is not
+        const staircase = run <= STAIRCASE && s.m[above * s.w + x] && s.m[y * s.w + x];
+        if (above >= 0 && clean && run > 0 && !staircase && ((!ring(x, above + 1, y) && (shade(x, above + 1, y, above) || shade(x, above + 1, y, y))) || (run <= BRIDGE && inArea(x, above + 1) && inArea(x, y - 1)))) for (let k = above + 1; k < y; k++) m[k * s.w + x] = 1;
         above = y;
         clean = true;
       } else if (crisp(x, y)) clean = false;
