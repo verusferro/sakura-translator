@@ -2,7 +2,7 @@ import { afterEach, beforeAll, expect, test } from "bun:test";
 import "fake-indexeddb/auto";
 import { logout } from "../src/chatgpt";
 import { complete, FIRST_TEXT, ping, provider, STREAM_GAP, usable, type Kind, type ProviderError } from "../src/providers";
-import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
+import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
 import { asFetch } from "./fetch-mock";
 
 // No live request was made (no key available): the bodies below follow the shapes in the Messages API streaming and errors docs.
@@ -74,8 +74,6 @@ test("Claude defaults: Haiku 5.5 then Sonnet 5.5, empty key, ordered before pay-
   expect(normalize(s)).toEqual(s);
   expect(normalize({ providers: { claude: { key: "k" } } }).providers.claude.model).toBe("claude-haiku-5-5");
   expect(await usable(s)).toEqual(["claude"]);
-  expect(modelTag(s)).toContain("claude-sonnet-5-5");
-  expect(modelTag(s)).not.toContain("sk-ant-x");
 });
 
 test("Claude request: Messages API url and headers, top-level system, streaming, thinking off, no sampling parameters", async () => {

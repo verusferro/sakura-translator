@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } } });
 import "fake-indexeddb/auto"; // chatgpt.ts reads its sign-in state from IndexedDB
 import { usable } from "../src/providers";
-import { DEFAULTS, fallbackList, modelLabel, modelTag, normalize, OPENROUTER_FREE, PROVIDER_IDS, tryOrder } from "../src/settings";
+import { DEFAULTS, fallbackList, modelLabel, normalize, OPENROUTER_FREE, PROVIDER_IDS, tryOrder } from "../src/settings";
 
 const set = (provider: string, fallback: boolean, keys: Record<string, string>, extra: object = {}, models: Record<string, string> = {}) =>
   normalize({ provider, fallback, providers: Object.fromEntries(Object.entries(keys).map(([id, key]) => [id, { key, model: models[id] }])), ...extra });
@@ -27,20 +27,6 @@ test("tryOrder/usable: default first, then the enabled set-up ones in the user's
   expect(await usable(s)).toEqual(["openrouter", "gemini", "claude"]);
   expect(tryOrder(set("runinfra", false, { gemini: "g" }), true)).toEqual([]); // an unset default runs nothing
   expect(tryOrder(set("runinfra", true, { gemini: "g" }), false)).toEqual(["gemini"]); // the next one takes over
-});
-
-test("modelTag follows the effective list: order and switches change it, a switched-off provider's model and keys do not", () => {
-  const keys = { openrouter: "o", claude: "c", gemini: "g" };
-  const base = set("openrouter", true, keys, { fallbackOrder: ["gemini", "claude"] });
-  expect(modelTag(base)).toBe(modelTag(set("openrouter", true, { ...keys, gemini: "other-key" }, { fallbackOrder: ["gemini", "claude"] })));
-  expect(modelTag(base)).not.toBe(modelTag(set("openrouter", true, keys, { fallbackOrder: ["claude", "gemini"] })));
-  const off = set("openrouter", true, keys, { fallbackOrder: ["gemini", "claude"], fallbackOff: ["gemini"] });
-  expect(modelTag(off)).not.toBe(modelTag(base));
-  expect(modelTag(off)).toBe(modelTag(set("openrouter", true, { ...keys, gemini: "g" }, { fallbackOrder: ["gemini", "claude"], fallbackOff: ["gemini"] }, { gemini: "other-model" })));
-  expect(modelTag({ ...off, fallback: false })).toBe(JSON.stringify(["openrouter", off.providers.openrouter.model, false])); // no fallback: no list in the key
-  // the shipped default order keeps the cache key of settings saved before the list existed
-  const legacy = normalize({ provider: "openrouter", fallback: true, providers: {} });
-  expect(modelTag(legacy)).toBe(JSON.stringify(["openrouter", legacy.providers.openrouter.model, true, ...PROVIDER_IDS.filter((id) => id !== "openrouter").map((id) => [id, legacy.providers[id].model])]));
 });
 
 test("modelLabel: the menu label without its note, a custom id as typed, OpenRouter Free as 3 models", () => {

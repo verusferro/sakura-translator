@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { AHEAD_MAX, aheadOf, DEFAULTS, modelTag, normalize } from "../src/settings";
+import { AHEAD_MAX, aheadOf, DEFAULTS, normalize } from "../src/settings";
 
 test("'Pre-translate ahead' is a whole number 0..10, 3 by default, and anything unreadable becomes the default", () => {
   expect(DEFAULTS.ahead).toBe(3);
@@ -13,11 +13,10 @@ test("'Pre-translate ahead' is a whole number 0..10, 3 by default, and anything 
 });
 
 // Better Japanese OCR, Best Japanese OCR and Better erase were once switches; the quality features are always on now.
-test("saved switches of the removed quality modes are ignored: not kept, not in the cache tag", () => {
+test("saved switches of the removed quality modes are ignored: not kept", () => {
   const old = Object.fromEntries([...["better", "best"].map((m) => `${m}JapaneseOcr`), "better" + "Erase"].map((k) => [k, true]));
   const s = normalize({ ...old, ahead: 5 });
   expect(s).toEqual({ ...normalize({ ahead: 5 }) });
   for (const k of Object.keys(old)) expect(k in s).toBe(false);
-  expect(modelTag(s)).toBe(modelTag(normalize(undefined)));
   expect(Object.keys(DEFAULTS).some((k) => k in old)).toBe(false);
 });

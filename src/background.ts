@@ -1,11 +1,11 @@
 // Persistent background: fetch and translate images, cache results by model, and keep per-series context.
 import "./ext";
 import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
-import { analyzeImage, shifted, type Context, type Env, type Img, type Unit } from "./pipeline";
+import { analyzeImage, PROMPT_ID, shifted, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
 import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, respellUnit, type Glossary, type Rename } from "./glossary";
 import { login, logout, models, status } from "./chatgpt";
 import { ping, usable } from "./providers";
-import { dirKey, dirOf, modelTag, normalize, PROVIDERS, siteKey, type Dir } from "./settings";
+import { dirKey, dirOf, normalize, PROVIDERS, siteKey, type Dir } from "./settings";
 import { pageKeys } from "./pagecache";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
@@ -303,13 +303,17 @@ const prefetchOwners = new Map<string, PrefetchOwner>();
 
 const loadSettings = async () => normalize((await browser.storage.local.get("settings")).settings);
 
-// The model tag `ready` queries answer for: read once, dropped when the settings change (the pill asks every second while pages are still translating).
-let readyTag: Promise<string> | undefined;
-browser.storage.onChanged.addListener((changes, area) => { if (area === "local" && changes.settings) readyTag = undefined; });
 /** The page's reading direction the user set for its site (absent: inferred), read from storage on every translation, so a change applies to the next page without a reload. */
 const siteDir = async (url: string | undefined): Promise<Dir | undefined> => { if (!url) return undefined; const key = dirKey(url); return dirOf((await browser.storage.local.get(key))[key]); };
-/** A page's cache row. A forced direction changes the units, so it is part of the key; Auto keeps the key it always had. */
-const pageKey = (tag: string, dir: Dir | undefined, src: string) => `tl${CACHE_VERSION}:${tag}${dir ? `:${dir}` : ""}:${src}`;
+/** A page's cache row: its units as rendered by this CACHE_VERSION. Not keyed by the model: another model keeps the pages read so far ("translate again" asks
+ * the new one). A forced direction changes the units, so it is part of the key; Auto has none. */
+const pageKey = (dir: Dir | undefined, src: string) => `tl${CACHE_VERSION}:${dir ? `${dir}:` : ""}${src}`;
+/** A page's provider replies (pipeline.ts `replyKey`), `rp:<prompt>:<image>:<items>`: kept across CACHE_VERSIONs, so a page rendered again by an update reuses its
+ * English; scoped to the page, so another page with the same text asks with its own context, and "translate again" changes this page only. */
+const repliesOf = (src: string): Env["replies"] => {
+  const at = (k: string) => `rp:${PROMPT_ID}:${src}:${k}`;
+  return { get: async (k) => (await browser.storage.local.get(at(k)))[at(k)] as Reply | undefined, set: (k, r) => browser.storage.local.set({ [at(k)]: r }) };
+};
 const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
 /** The parts of each tall page being translated, by the job id its `translate` reply named (`job`), until its cache row is written or it failed. */
 const strips = { last: 0, parts: new Map<number, Promise<Part>[]>() };
@@ -339,8 +343,8 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
   try {
     const settings = await loadSettings();
     if (owner?.cancelled) return { error: "Prefetch cancelled" };
-    const tag = modelTag(settings), dir = await siteDir(page);
-    const key = pageKey(tag, dir, src), ctxKey = `ctx${CACHE_VERSION}:${tag}:${series(page)}`, storyKey = `story${CACHE_VERSION}:${tag}:${src}`, gKey = glossaryKey(series(page));
+    const dir = await siteDir(page);
+    const key = pageKey(dir, src), ctxKey = `ctx:${series(page)}`, storyKey = `story${CACHE_VERSION}:${src}`, gKey = glossaryKey(series(page));
     if (again) {
       // An earlier job still writing its inpainted row must not land after the new one. A speculative strip has windows still queued behind the foreground (this request): it is waited for as foreground work, or neither would move.
       const running = translations.get(key);
@@ -434,7 +438,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         return { error: settings.provider === "chatgpt" ? (await status()).signedIn
           ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
           : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
-      const env: Env = { detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, dir, temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const parts = await translateUrl(src, env, context, entry, pixels), first = await parts[0]!, tall = parts.length > 1;
@@ -572,11 +576,26 @@ browser.tabs.onUpdated.addListener((_id, info, tab) => {
   void browser.storage.local.get(key).then((s) => { if (s[key] === true) void detectors.start().catch(() => undefined); });
 });
 
-// Rows of an older CACHE_VERSION are never read again (each holds base64 patches) and `error:` rows describe pages long gone: drop both at start.
+// Rows of an older CACHE_VERSION are never read again (each holds base64 patches), nor are the versioned context rows (`ctx<n>:`, now `ctx:`), replies to
+// another prompt, or `error:` rows of pages long gone: drop them at start. Rows 0.5.6 keyed by the model (`tl<n>:[...]:…`) move to the model-free keys first.
 // ponytail: current-version rows are kept forever (no size-based eviction); evict least-recently-read rows if storage use ever matters.
+/** The model tag of a 0.5.6 row (a JSON array ending at the first `]:`), and the key the row has without it. */
+const untagged = (k: string) => { const m = /^(tl|story|ctx)(\d+):\[.*?\]:(.*)$/s.exec(k); return m && (m[1] === "ctx" ? `ctx:${m[3]}` : `${m[1]}${m[2]}:${m[3]}`); };
+/** Rows moved per storage read: a page row holds its patches, so all of them at once could exhaust a phone's memory. Unmeasured. */
+const MOVE_BATCH = 20;
 void (async () => {
-  const keys = await allKeys();
-  const old = keys.filter((k) => { const m = /^(?:tl|ctx|story)(\d*):/.exec(k); return m ? m[1] !== String(CACHE_VERSION) : k.startsWith("error:"); });
+  const tagged = (await allKeys()).filter((k) => untagged(k) && (!/^(?:tl|story)/.test(k) || k.startsWith(`tl${CACHE_VERSION}:`) || k.startsWith(`story${CACHE_VERSION}:`)));
+  for (let i = 0; i < tagged.length; i += MOVE_BATCH) {
+    const batch = tagged.slice(i, i + MOVE_BATCH), rows = await browser.storage.local.get(batch), have = await browser.storage.local.get(batch.map((k) => untagged(k)!));
+    const moved: Record<string, unknown> = {};
+    for (const k of batch) { const to = untagged(k)!; if (have[to] === undefined && !(to in moved)) moved[to] = rows[k]; } // another model's row of the same page: the first one stays
+    await browser.storage.local.set(moved);
+    await browser.storage.local.remove(batch);
+  }
+  const old = (await allKeys()).filter((k) => {
+    const m = /^(tl|ctx|story)(\d*):/.exec(k), r = /^rp:([^:]*):/.exec(k);
+    return m ? (m[1] === "ctx" ? m[2] !== "" : m[2] !== String(CACHE_VERSION)) : r ? r[1] !== PROMPT_ID : k.startsWith("error:");
+  });
   await removeRows(old);
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
 
@@ -588,7 +607,7 @@ browser.runtime.onMessage.addListener((msg: Msg, sender) => {
   if (msg.type === "glossary-get") return getGlossary(sender);
   if (msg.type === "glossary-save") return saveGlossary(sender, msg.entries, msg.series);
   if (msg.type === "clear-glossaries") return clearGlossaries();
-  if (msg.type === "ready") return Promise.all([readyTag ??= loadSettings().then(modelTag), siteDir(sender.tab?.url)]).then(([tag, dir]) => msg.srcs.map((src): ReadyState => replied.has(pageKey(tag, dir, src)) ? "ready" : inFlight.has(src) ? "pending" : "failed"));
+  if (msg.type === "ready") return siteDir(sender.tab?.url).then((dir) => msg.srcs.map((src): ReadyState => replied.has(pageKey(dir, src)) ? "ready" : inFlight.has(src) ? "pending" : "failed"));
   if (msg.type === "prefetch") {
     // Three speculative pipelines overlap network waits; local analyses remain serial and foreground-first.
     if (prefetching >= PREFETCH_CAP) return Promise.resolve(false);

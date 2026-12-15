@@ -103,8 +103,8 @@ export type Settings = {
 };
 
 /**
- * OpenRouter's "Free" menu entry: stored as this one model value, sent as the FREE_MODELS fallback list (providers.ts), and expanded in
- * `modelTag`, so changing the list changes the cache key. Primary first, then the two automatic fallbacks; every entry MUST be `:free`
+ * OpenRouter's "Free" menu entry: stored as this one model value, sent as the FREE_MODELS fallback list (providers.ts) and shown
+ * as "Free (n models)" (`modelLabel`). Primary first, then the two automatic fallbacks; every entry MUST be `:free`
  * (OpenRouter bills a fallback to a paid model at its own price). Chosen from the 15 free models tried on 2026-10-25 (PLAN.md §3.5).
  */
 export const OPENROUTER_FREE = "free";
@@ -233,13 +233,6 @@ export const fallbackEnabled = (s: Settings): ProviderId[] => fallbackList(s).fi
 export const isSetUp = (s: Settings, id: ProviderId, planUsage: boolean): boolean => (id === "chatgpt" ? planUsage : s.providers[id].key !== "");
 /** The providers a translation tries, in order: the default, then with fallback on the enabled list, each only if set up. `usable()` and the options page both read this, so the page shows what runs. */
 export const tryOrder = (s: Settings, planUsage: boolean): ProviderId[] => [s.provider, ...(s.fallback ? fallbackEnabled(s) : [])].filter((id) => isSetUp(s, id, planUsage));
-
-/** Cache identity includes every enabled fallback model in order, never credentials. The OpenRouter Free entry stands for its whole model list. */
-const tagged = (id: ProviderId, s: Settings): string => (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE ? FREE_MODELS.join("+") : s.providers[id].model);
-export const modelTag = (s: Settings) => JSON.stringify([
-  s.provider, tagged(s.provider, s), s.fallback,
-  ...(s.fallback ? fallbackEnabled(s).map((id) => [id, tagged(id, s)]) : []),
-]);
 
 // Permission is per host, not per chapter URL. Treat www and the bare host as the same site.
 export const siteKey = (url: string) => `site:${new URL(url).hostname.replace(/^www\./, '')}`;

@@ -4,7 +4,7 @@ import { accessToken, login, logout, models, status } from "../src/chatgpt";
 import { analyzeImage, cutOffDash, drawable, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
 import { series } from "../src/series";
-import { DEFAULTS, modelTag, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
+import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
 /** Settings with only the given providers set up (keys); the others have no key. */
 const config = (provider: ProviderId, keys: Partial<Record<ProviderId, string>>, fallback = false): Settings => ({
@@ -583,7 +583,7 @@ test("refusal-only or empty completions fail instead of caching an empty transla
   });
 });
 
-test("the cache tag follows provider and model, and a replaced default model moves to the current one once", () => {
+test("saved settings normalize: a replaced default model moves to the current one once, removed providers and fonts fall back", () => {
   const old = normalize(config("clinepass", { clinepass: "cl", openrouter: "or" }, true));
   expect(normalize(old)).toEqual(old); // the stored shape is stable
   // the old ClinePass default (DeepSeek, which thinks for 7-25 s) moves to the new one once; DeepSeek chosen since (the rev is stored) or any other model stays
@@ -617,14 +617,6 @@ test("the cache tag follows provider and model, and a replaced default model mov
   expect(dropped.provider).toBe(DEFAULTS.provider);
   expect(Object.keys(dropped.providers)).toEqual([...PROVIDER_IDS]);
   expect(dropped.providers.openrouter).toEqual({ key: "or", model: PROVIDERS.openrouter.model });
-  const withFallback = config("chatgpt", { openrouter: "secret-a" }, true);
-  const renamedFallback = { ...withFallback, providers: { ...withFallback.providers, openrouter: { key: "secret-a", model: "google/gemini-3.5-flash-lite" } } };
-  const rekeyedFallback = { ...withFallback, providers: { ...withFallback.providers, openrouter: { key: "secret-b", model: withFallback.providers.openrouter.model } } };
-  expect(modelTag(withFallback)).not.toBe(modelTag(renamedFallback)); // fallback model participates in cache identity
-  expect(modelTag(withFallback)).toBe(modelTag(rekeyedFallback)); // API keys never enter cache keys
-  expect(modelTag(withFallback)).not.toContain("secret");
-  const tags = [old, config("openrouter", {}), { ...old, providers: { ...old.providers, clinepass: { key: "cl", model: "cline-pass/other" } } }].map(modelTag);
-  expect(new Set(tags).size).toBe(3);
 });
 
 
@@ -993,4 +985,31 @@ test("a unit moved down takes the text boxes of its parts and rooms with it", ()
   expect(u.rooms![0]!.box.y1).toBe(20); // the original is untouched
   expect(down.style!.ink).toEqual({ x1: 12, y1: 1030, x2: 48, y2: 1060 }); // the face box a glow unit is centred on moves too
   expect(u.style!.ink!.y1).toBe(30);
+});
+
+test("a stored reply is reused for the same prompt and OCR text, whatever the model; changed OCR text or 'translate again' asks the provider", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)), { items } = JSON.parse(body.messages[1].content) as { items: { id: number; src: string }[] };
+    asked.push(`${body.model}:${items[0]!.src}`);
+    return response({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((i) => ({ id: i.id, kind: "speech", en: `${body.model} says hi`, same_as: null })), glossary_add: {} }) } }] } });
+  }) as typeof fetch;
+  const store = new Map<string, unknown>();
+  const replies: Env["replies"] = { get: async (k) => store.get(k) as never, set: async (k, r) => { store.set(k, r); } };
+  const run = async (model: string, text: string, temperature?: number) => {
+    const s = { ...settings, providers: { ...settings.providers, clinepass: { key: "test", model } } };
+    const units = await (await analyzeImage({ settings: s, detect: inBubble, ocr: async () => ({ text, ruby: [] }), patch: async () => "AA==", log() {}, replies, temperature }, image())).translate({ previous: [], glossary: {} });
+    return units[0]!.en;
+  };
+  try {
+    expect(await run("model-a", "こんにちは")).toBe("model-a says hi");
+    expect(await run("model-b", "こんにちは")).toBe("model-a says hi"); // another model keeps the English: no call
+    expect(asked).toEqual(["model-a:こんにちは"]);
+    expect(await run("model-b", "さようなら")).toBe("model-b says hi"); // another reading is another request
+    expect(await run("model-b", "こんにちは", 0.7)).toBe("model-b says hi"); // translate again asks and replaces the stored reply
+    expect(await run("model-a", "こんにちは")).toBe("model-b says hi");
+    expect(asked).toEqual(["model-a:こんにちは", "model-b:さようなら", "model-b:こんにちは"]);
+    expect([...store.keys()].every((k) => /^[0-9a-f]{64}$/.test(k))).toBe(true); // the items hash: the store adds page and prompt
+  } finally { globalThis.fetch = realFetch; }
 });

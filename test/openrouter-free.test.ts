@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { complete, ping, provider, ProviderError } from "../src/providers";
-import { DEFAULTS, FREE_MODELS, modelTag, normalize, OPENROUTER_FREE, PROVIDERS, type Settings } from "../src/settings";
+import { DEFAULTS, FREE_MODELS, normalize, OPENROUTER_FREE, PROVIDERS, type Settings } from "../src/settings";
 
 const free = (extra: Partial<Settings> = {}): Settings => normalize({ provider: "openrouter", fallback: false, providers: { openrouter: { key: "fixture-or", model: OPENROUTER_FREE } }, ...extra });
 const REPLY = JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Whoa. That was close." }], glossary_add: {} });
@@ -20,17 +20,6 @@ test("the Free menu entry is one stored value; it survives normalize and every l
   expect(FREE_MODELS).toHaveLength(3);
   for (const m of FREE_MODELS) expect(m.endsWith(":free")).toBe(true); // OpenRouter bills a fallback to a paid model at its own price
   expect(new Set(FREE_MODELS).size).toBe(3);
-});
-
-test("the cache key expands Free to its model list, so editing the list changes it, and leaves other models' keys alone", () => {
-  const tag = modelTag(free());
-  for (const m of FREE_MODELS) expect(tag).toContain(m);
-  expect(tag).not.toContain(`"${OPENROUTER_FREE}"`);
-  expect(tag).not.toContain("fixture-or");
-  expect(modelTag(free({ fallback: true }))).toContain(FREE_MODELS[0]);
-  const paid = normalize({ provider: "openrouter", fallback: false, providers: { openrouter: { key: "k" } } });
-  expect(modelTag(paid)).toBe(JSON.stringify(["openrouter", PROVIDERS.openrouter.model, false])); // unchanged format: no cache invalidated
-  expect(modelTag(paid)).not.toBe(tag);
 });
 
 test("Free sends one request: the fallback list, the primary as model, reasoning off, no provider pin, streamed", async () => {

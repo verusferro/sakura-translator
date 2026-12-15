@@ -66,6 +66,8 @@ export interface Env {
   temperature?: number;
   /** the user's reading direction for this site (absent: inferred, see `lobesRtl` and `readingOrder`): where lettering is read right to left or left to right */
   dir?: Dir;
+  /** This page's stored provider replies by `replyKey` (absent: every page asks the provider) */
+  replies?: { get(key: string): Promise<Reply | undefined>; set(key: string, reply: Reply): Promise<void> };
   log(msg: string): void;
 }
 
@@ -132,6 +134,8 @@ const RUN_END = /[。．.!?！？…‥」』"”~～♥♡]\s*$/u, COLUMN_END =
  * test: rules-group.test.ts "free text on a flat surface is a caption…" (fails at 0 and at 1.1). Inherited (8772888). */
 const CAPTION_FLAT = 0.85;
 type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
+/** A provider's parsed reply. */
+export type Reply = { items: TlItem[]; glossary_add: Record<string, string> };
 
 const overlap = (a: Box, b: Box) => Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
 const area = (a: Box) => (a.x2 - a.x1) * (a.y2 - a.y1);
@@ -173,7 +177,7 @@ function json(s: string) {
   throw new Error(`no JSON object in: ${s.slice(0, 80)}`);
 }
 /** The translator's reply envelope. Checked here, inside the provider layer's parser, so a reply whose `items` is not a list (or whose `glossary_add` is not an object) is asked for once more like any other unusable reply. */
-function reply(s: string): { items: TlItem[]; glossary_add: Record<string, string> } {
+function reply(s: string): Reply {
   const out = json(s);
   if (!Array.isArray(out.items)) throw new Error(`reply has no items list: ${s.slice(0, 80)}`);
   if (out.glossary_add != null && (typeof out.glossary_add !== "object" || Array.isArray(out.glossary_add))) throw new Error(`reply glossary_add is not an object: ${s.slice(0, 80)}`);
@@ -513,8 +517,8 @@ const attested = (key: string, previous: string[], parts: Part[]) => {
 export const MAX_RUN = 12;
 const cutRuns = (s: string) => s.replace(new RegExp(`(.)\\1{${MAX_RUN},}`, "gsu"), (m, c: string) => c.repeat(MAX_RUN));
 
-async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = []): Promise<{ items: TlItem[]; glossary_add: Record<string, string> }> {
-  const system = `You translate manga and webtoon text (Korean, Japanese, Chinese including simplified/traditional, or Spanish) into natural, concise English, like a good scanlation.
+/** The translation prompt. Editing it asks the provider again (`PROMPT_ID`). */
+const SYSTEM = `You translate manga and webtoon text (Korean, Japanese, Chinese including simplified/traditional, or Spanish) into natural, concise English, like a good scanlation.
 - Sentence case, never ALL CAPS (interjections excepted). Preserve names and address terms, including unnie/eonni, hyung/hyeong, noona/nuna, oppa, sunbae, senpai and honorific suffixes (-ssi, -san, -kun, -chan, -sama). Never replace an uncertain address term with a guessed name, referent or exclamation. Keep its source spelling when the story does not establish a referent; genuine exclamations still translate normally.
 - Japanese manga/book dialogue: preserve each speaker's register (rough, teasing, hesitant, formal) consistently. Sentence-final particles express attitude, not extra literal words; avoid stiff literal syntax and invented subjects. Translate meaningful onomatopoeia spoken inside bubbles naturally; drawn sound effects outside bubbles remain sfx. Read vertical columns top-to-bottom, right-to-left (OCR has already ordered them).
 - Sexual and body terms keep the vulgarity of the source word, in any language: never soften, censor or upgrade. Clinical words stay clinical (肛門 → "anus", 性器 → "genitals"), crude slang stays crude (ちんぽ → "cock", ケツの穴 in dirty talk → "asshole"), filthy coinages stay filthy (ケツマンコ → "ass-pussy").
@@ -542,10 +546,18 @@ async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] =
 - A src word followed by (kana) carries that word's furigana reading: use it to read names and unusual words, never copy the brackets or kana into the English.
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
-  const run = runsOf(parts);
-  const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-SENT_LINES).map(cutRuns), items: parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src: cutRuns(src), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })), ...(redo.length ? { redo } : {}) });
+
+/** The request's items: what the provider is asked to translate. */
+const itemsOf = (parts: Part[]) => { const run = runsOf(parts); return parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src: cutRuns(src), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })); };
+/** Which prompt a stored reply answered (FNV-1a of `SYSTEM`): a prompt edit asks the provider again, and the stores drop replies of other prompts. */
+export const PROMPT_ID = [...SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
+/** The key of a window's stored reply within its page (sha256 of the request items, the OCR text): never the model, the context or the extension version, so a new
+ * model, a re-render or an update keeps the English and a changed reading asks again. */
+const replyKey = async (parts: Part[]) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(itemsOf(parts)))))].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = []): Promise<Reply> {
+  const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-SENT_LINES).map(cutRuns), items: itemsOf(parts), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
-  return complete(env.settings, system, user, reply, env.log, env.temperature);
+  return complete(env.settings, SYSTEM, user, reply, env.log, env.temperature);
 }
 
 /** The page cut into full-width chunks at gutters (or quiet rows), so a chunk never slices a bubble. */
@@ -1226,10 +1238,13 @@ function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, m
  * fails the window instead: its ids no longer say which balloon a line belongs to. */
 async function settle(env: Env, parts: Part[], ctx: Context) {
   let redo: string[] = [];
-  const run = runsOf(parts);
+  const run = runsOf(parts), key = env.replies && parts.length ? await replyKey(parts) : undefined;
   for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
-    const tl = await translate(env, parts, ctx, redo);
+    // "translate again" (a temperature) skips the stored reply and replaces it
+    const stored = attempt === 0 && key && env.temperature === undefined ? await env.replies!.get(key) : undefined;
+    const tl = stored ?? await translate(env, parts, ctx, redo);
     const { byId, issues, merges, shifted } = checkReply(parts, tl.items, run);
+    if (key && !stored && !issues.length) await env.replies!.set(key, tl); // only a clean reply is kept: a defective one is asked again next time
     if (issues.length) {
       if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; continue; }
       // a shifted reply's items are not "valid": lettering them would put each balloon's neighbour's line in it, so the window fails explicitly, as an empty reply does

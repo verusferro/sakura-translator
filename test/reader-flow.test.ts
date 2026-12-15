@@ -9,7 +9,7 @@ beforeAll(async () => {
   const built = await Bun.build({
     entrypoints: [new URL("../src/background.ts", import.meta.url).pathname], target: "browser", format: "iife",
     plugins: [{ name: "controlled-reader-replies", setup(b) {
-      b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);export const shifted=(u)=>u;" }));
+      b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);export const shifted=(u)=>u;export const PROMPT_ID=\"p1\";" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const usable=async()=>['fixture'];export const ping=async()=>({});" }));
       b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();" })); // the downloaded models are stored: no IndexedDB here
     } }],
@@ -145,7 +145,7 @@ test("the background start checks both downloaded models and reports them under 
   expect(b.data.erase).toEqual({ state: "ready", text: { state: "ready" } });
 });
 
-test("three future pages overlap providers, retain chronological context, and reuse running/final image and patch jobs by model", async () => {
+test("three future pages overlap providers, retain chronological context, and reuse running/final image and patch jobs whatever the model", async () => {
   const b = background();
   expect("units" in await b.translate(1)).toBe(true);
   for (const id of [2, 3, 4]) { b.hold("provider", id); b.hold("patch", id); expect(await b.prefetch(id)).toBe(true); }
@@ -167,16 +167,16 @@ test("three future pages overlap providers, retain chronological context, and re
   expect(Object.keys(b.data).some((k) => /^tl\d+:/.test(k) && k.endsWith("/2"))).toBe(false);
   b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "different-model" } } };
   const different = await b.translate(2);
-  expect("units" in different && different.key !== first.key).toBe(true);
-  expect(b.counts[2]?.provider).toBe(2);
+  expect("units" in different && different.key === first.key).toBe(true); // another model keeps the page: same row, no new call
+  expect(b.counts[2]?.provider).toBe(1);
   b.release("patch", 2);
   await b.send({ type: "patches", key: first.key });
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k) && k.endsWith("/2")).length === 2);
+  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k) && k.endsWith("/2")).length === 1);
   delete b.data.settings;
   await b.translate(2);
-  expect(b.counts[2]).toEqual({ ocr: 2, provider: 2, inpaint: 2 }); // finished cache replay adds no work
+  expect(b.counts[2]).toEqual({ ocr: 1, provider: 1, inpaint: 1 }); // finished cache replay adds no work
   for (const id of [3, 4]) { b.release("provider", id); b.release("patch", id); }
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 5);
+  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 4);
 });
 
 // The model is sent the last 40 lines (pipeline.ts); the context keeps many more so a name seen again 20 pages later is attested (pipeline.ts `attested`).
@@ -216,7 +216,7 @@ test("an undecodable image fails only itself, a provider failure still fails the
   expect("units" in await b.translate(8)).toBe(true); // the page itself still translates
 });
 
-test("ready: a page counts once its translation returned units, for the current settings only; a failed page never does", async () => {
+test("ready: a page counts once its translation returned units, whatever the model; a failed page never does", async () => {
   const b = background();
   const ready = (...ids: number[]) => b.send({ type: "ready", srcs: ids.map((id) => `https://images.test/${id}`) }) as Promise<string[]>;
   b.hold("provider", 2); b.failures.add(3);
@@ -229,8 +229,8 @@ test("ready: a page counts once its translation returned units, for the current 
   for (let i = 0; i < 100 && states[0] !== "ready"; i++) { await flush(); states = await ready(2, 3, 4); }
   expect(states).toEqual(["ready", "failed", "ready"]);
   b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "other-model" } } };
-  b.changed("settings"); // the cached model tag is dropped only by the storage change
-  expect(await ready(2, 4)).toEqual(["failed", "failed"]); // replies belong to the old model and nothing runs for the new one
+  b.changed("settings");
+  expect(await ready(2, 4)).toEqual(["ready", "ready"]); // another model keeps the pages translated so far
 });
 
 test("clear-pages drops every cached page row and the memory of replies, but keeps settings, series context and running jobs", async () => {
@@ -332,7 +332,7 @@ test("running prefetch adoption imports only that page's glossary and language, 
   await flush();
   b.release("provider", 2);
   await navigation;
-  const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  const ctx = Object.entries(b.data).find(([k]) => /^ctx:/.test(k))![1] as { lang: string };
   expect((b.data["gloss:https://reader.test/g/123"] as { glossary: Record<string, string> }).glossary).toEqual({ "世田時": "Setaji" });
   expect(ctx.lang).toBe("japanese");
 });
@@ -346,7 +346,7 @@ test("completed cache adoption restores the page-local glossary and language aft
   await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 3);
   const restarted = background(b.data);
   await restarted.translate(2);
-  const ctx = Object.entries(restarted.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  const ctx = Object.entries(restarted.data).find(([k]) => /^ctx:/.test(k))![1] as { lang: string };
   expect((restarted.data["gloss:https://reader.test/g/123"] as { glossary: Record<string, string> }).glossary).toEqual({ "世田時": "Setaji" });
   expect(ctx.lang).toBe("japanese");
   expect(restarted.counts).toEqual({});
@@ -364,7 +364,7 @@ test("an older provider reply cannot overwrite the language of a later page alre
   await b.translate(3);
   b.release("provider", 2);
   await older;
-  const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  const ctx = Object.entries(b.data).find(([k]) => /^ctx:/.test(k))![1] as { lang: string };
   expect(ctx.lang).toBe("korean");
 });
 
@@ -373,7 +373,7 @@ test("a page that read nothing and knew no language leaves the series language a
   await b.translate(1);
   b.langs[2] = undefined;
   await b.translate(2);
-  const ctx = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { lang: string };
+  const ctx = Object.entries(b.data).find(([k]) => /^ctx:/.test(k))![1] as { lang: string };
   expect(ctx.lang).toBe("spanish");
 });
 
@@ -425,15 +425,29 @@ test("page-controlled image URLs on private, loopback, link-local or .local host
   expect("units" in await b.translate(1)).toBe(true);
 });
 
-test("startup drops cache rows of other CACHE_VERSIONs and stale error rows, keeps current ones", async () => {
+test("startup drops cache rows of other CACHE_VERSIONs, versioned context rows, replies to another prompt and stale error rows; keeps current rows, context and this prompt's replies", async () => {
   const v = Number(/CACHE_VERSION = (\d+)/.exec(code)![1]);
-  const keep = { [`tl${v}:m:https://images.test/1`]: [], [`ctx${v}:m:https://reader.test/g/1`]: {}, [`story${v}:m:x`]: {}, settings: {}, "site:reader.test": true, lang: "korean" };
-  const stale = { [`tl${v - 1}:m:https://images.test/1`]: [], [`ctx${v - 1}:m:s`]: {}, [`story${v - 1}:m:x`]: {}, "tl:m:unversioned": [], [`tl${v + 1}:m:other`]: [], "error:https://reader.test/g/1": "boom" };
+  const keep = { [`tl${v}:https://images.test/1`]: [], "ctx:https://reader.test/g/1": {}, [`story${v}:x`]: {}, "rp:p1:https://images.test/1:0a1b": { items: [], glossary_add: {} }, settings: {}, "site:reader.test": true, lang: "korean" };
+  const stale = { [`tl${v - 1}:m:https://images.test/1`]: [], [`ctx${v - 1}:m:s`]: {}, [`ctx${v}:s`]: {}, "rp:p0:https://images.test/1:0a1b": {}, [`story${v - 1}:m:x`]: {}, "tl:m:unversioned": [], [`tl${v + 1}:m:other`]: [], "error:https://reader.test/g/1": "boom" };
   for (const keysApi of [true, false]) { // getKeys() (Firefox 143+) or the get(null) fallback
     const b = background({ ...keep, ...stale }, keysApi);
     await until(() => Object.keys(stale).every((k) => !(k in b.data)));
     expect(Object.keys(keep).filter((k) => !(k in b.data))).toEqual([]); // every current row survives (other startup writes may add rows of their own)
   }
+});
+
+// 0.5.6 keyed page, story and context rows by the model; the update moves them to the model-free keys, so a page read before is not paid for again.
+test("startup moves rows keyed by a model to the model-free keys: the page is a cache hit, one model's row per page", async () => {
+  const v = Number(/CACHE_VERSION = (\d+)/.exec(code)![1]), tag = '["chatgpt","gpt-6-luna",true,["openrouter","x"]]';
+  const unit = (en: string) => [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: "source 1", en, style: {} }];
+  const b = background({ [`tl${v}:${tag}:https://images.test/1`]: unit("kept"), [`tl${v}:["claude","h",false]:https://images.test/1`]: unit("other model"), [`tl${v}:${tag}:rtl:https://images.test/2`]: unit("rtl"),
+    [`story${v}:${tag}:https://images.test/1`]: { glossary: {} }, [`ctx${v}:${tag}:https://reader.test/g/123`]: { previous: ["old line"], lang: "japanese" }, [`tl${v - 1}:${tag}:https://images.test/3`]: [] });
+  await until(() => !Object.keys(b.data).some((k) => k.includes("[")));
+  expect(Object.keys(b.data).filter((k) => /^(?:tl|story|ctx)/.test(k)).sort()).toEqual([`ctx:https://reader.test/g/123`, `story${v}:https://images.test/1`, `tl${v}:https://images.test/1`, `tl${v}:rtl:https://images.test/2`]);
+  expect(["kept", "other model"]).toContain((b.data[`tl${v}:https://images.test/1`] as { en: string }[])[0]!.en);
+  const hit = await b.translate(1);
+  expect("units" in hit).toBe(true);
+  expect(b.counts[1]).toBeUndefined(); // no analysis, no provider call
 });
 
 test("a page whose OCR fails is reported and not cached as translated; the next attempt works", async () => {
@@ -596,7 +610,7 @@ test("translate again skips the cached reply, asks with temperature 0.7 for that
   await b.translate(1);
   expect(b.counts[1]).toEqual({ ocr: 2, provider: 2, inpaint: 2 }); // later reloads read the new row
   expect(b.temps[2]).toEqual([undefined]);
-  const story = Object.entries(b.data).find(([k]) => /^ctx\d+:/.test(k))![1] as { previous: string[] };
+  const story = Object.entries(b.data).find(([k]) => /^ctx:/.test(k))![1] as { previous: string[] };
   expect(story.previous.filter((l) => l === "source 1")).toHaveLength(1); // not added twice
 });
 
@@ -831,7 +845,7 @@ test("a site's reading direction reaches the pipeline and the cache key only whe
   const b = background();
   const auto = (await b.translate(1)) as { key: string };
   expect(b.dirs).toEqual([undefined]);
-  expect(auto.key).toMatch(/^tl\d+:.*\]:https:\/\/images\.test\/1$/); // today's key: no direction in it
+  expect(auto.key).toMatch(/^tl\d+:https:\/\/images\.test\/1$/); // no direction and no model in it
   b.data[dirKey("https://reader.test/g/123/1")] = "rtl"; // what the options page stores; no reload, no message
   const rtl = (await b.translate(1)) as { key: string };
   expect(b.dirs).toEqual([undefined, "rtl"]); // analysed again: the units differ
