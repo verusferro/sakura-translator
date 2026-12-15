@@ -8,9 +8,9 @@ const wildWords = typeof __WILD_WORDS__ !== "undefined" && __WILD_WORDS__;
 /** Whether this build bundles Anime Ace (PERSONAL_BUILD=1 with your own copy): the "Official look" font is Bubblegum Sans without it. */
 export const ANIME_ACE = typeof __ANIME_ACE__ !== "undefined" && __ANIME_ACE__;
 
-/** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. `claude` sits after clinepass:
+/** Listed in the options order, which is also the order `fallback` tries them: plan/free first, pay-per-token last. `claude` sits after clinepass and opencode:
  * a Max plan's monthly API credits are already paid for (spent by any key of the linked Console organization), so they are used before pay-per-token OpenRouter/RunInfra. */
-export const PROVIDER_IDS = ["chatgpt", "clinepass", "claude", "openrouter", "runinfra", "gemini"] as const;
+export const PROVIDER_IDS = ["chatgpt", "clinepass", "opencode", "claude", "openrouter", "runinfra", "gemini"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 /** @font-face names → file under fonts/. AnimeAce and WildWords are commercial: only a PERSONAL_BUILD=1 build with your own copy has them (see build.ts). */
 // Bubblegum Sans draws "~" as a hyphen-like dash, so its range stops short of it and "~" comes from the next face in the stack.
@@ -122,6 +122,14 @@ export const PROVIDERS: Record<ProviderId, Info> = {
     ["cline-pass/qwen3.7-plus", "Qwen 3.7 Plus (default, fast)"],
     ["cline-pass/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (slow: hidden reasoning)"],
   ] },
+  // OpenCode Go ($10/month plan) through its OpenAI chat-completions endpoint, which serves every Go text model (providers.ts). Live 2026-12-16 (tiny probes):
+  // both DeepSeek ids accept reasoning_effort "none" (0 reasoning tokens); a short line took 1.2 s plain, 0.6 s Fast. Plain is the default: Go's monthly
+  // allowance covers $100 of it against $20 of Fast (https://opencode.ai/inference/go/v1/models, `go.monthly_usage`).
+  opencode: { label: "OpenCode Go", model: "deepseek-v4.1-flash", keyUrl: "https://opencode.ai/console",
+    note: "Needs a Go subscription and a personal API key (oc_sk_…) from the OpenCode Console. OpenCode says Go is meant for coding agents and watches traffic for abuse, so heavy translation use may be flagged.", models: [
+    ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash (default)"],
+    ["deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast (about 2x faster, uses about 10x more of the Go allowance)"],
+  ] },
   // Verified against the docs 2026-10-25 (no live request): Haiku 5.5 is `claude-haiku-5-5` at $0.10/$0.50 per MTok, Sonnet 5.5 `claude-sonnet-5-5` at $2/$10.
   // https://platform.claude.com/docs/en/models/overview. Max 5x/20x include $100/$200 of API credits a month, spent by any key of the linked Console organization.
   claude: { label: "Claude (API key; Max plans include monthly API credits)", model: "claude-haiku-5-5", keyUrl: "https://platform.claude.com/settings/keys",
@@ -160,6 +168,7 @@ export const DEFAULTS: Settings = {
   providers: {
     chatgpt: { key: "", model: model("chatgpt") },
     clinepass: { key: baked.clineKey, model: model("clinepass") },
+    opencode: { key: "", model: model("opencode") },
     claude: { key: "", model: model("claude") },
     openrouter: { key: baked.orKey, model: model("openrouter") },
     runinfra: { key: "", model: model("runinfra") },

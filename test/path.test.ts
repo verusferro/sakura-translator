@@ -13,7 +13,7 @@ test("normalize: settings saved before the list existed get PROVIDER_IDS order, 
   expect(old.fallbackOff).toEqual([]);
   expect(normalize(old)).toEqual(old);
   const odd = normalize({ provider: "claude", fallbackOrder: ["gemini", "nope", "claude", "gemini", "chatgpt"], fallbackOff: ["runinfra", "nope"] });
-  expect(odd.fallbackOrder).toEqual(["gemini", "chatgpt", "clinepass", "openrouter", "runinfra"]); // the default is out of the list, the missing ones follow
+  expect(odd.fallbackOrder).toEqual(["gemini", "chatgpt", "clinepass", "opencode", "openrouter", "runinfra"]); // the default is out of the list, the missing ones follow
   expect(odd.fallbackOff).toEqual(["runinfra"]);
   expect(fallbackList({ ...DEFAULTS, provider: "gemini" })).not.toContain("gemini"); // a list saved for another default is made whole on read
 });

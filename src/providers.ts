@@ -78,8 +78,8 @@ function chunks(label: string, onText: () => void): (e: unknown) => string | und
 }
 
 /** OpenAI-style chat completions (ClinePass, OpenRouter). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). */
-async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts): Promise<string> {
-  const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}) },
+async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts, headers: Record<string, string> = {}): Promise<string> {
+  const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}), ...headers },
     // temperature 0: the same OCR text must give the same English on every reload, not a fresh sample
     { model: c.model, temperature: o.temperature ?? 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
   if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
@@ -218,12 +218,17 @@ const openrouterFree: Chat = (c, system, user, o) => {
     });
 };
 
+/** OpenCode Go asks a client to name itself in its user agent and send one stable `x-opencode-session` (routing, prompt cache): one per background run. */
+const OPENCODE_HEADERS = { "User-Agent": "sakura-translator/1", "x-opencode-session": `ses_${crypto.randomUUID().replaceAll("-", "")}` };
 type Chat = (c: ProviderConfig, system: string, user: string, o: Opts) => Promise<string>;
 const CHAT: Record<ProviderId, Chat> = {
   // `reasoning.enabled:false` only hides the thinking text on deepseek-v4.1-flash (751 of 931 output tokens were reasoning, 7 s before the first
   // text); qwen3.7-plus accepts it and does not reason at all. Kept for models that honour it.
   clinepass: (c, system, user, o) => completions("ClinePass", "https://api.cline.bot/api/v1/chat/completions", c, system, user, { reasoning: { enabled: false } }, o),
   claude,
+  // Reasoning as low as the model allows: "none", else "low" (DeepSeek's lowest on Go), else the model's default.
+  opencode: (c, system, user, o) => lenient(`opencode:${c.model}`, [{ reasoning_effort: "none" }, { reasoning_effort: "low" }, {}],
+    (x) => completions("OpenCode Go", "https://opencode.ai/inference/go/openai/v1/chat/completions", c, system, user, x, o, OPENCODE_HEADERS)),
   runinfra: (c, system, user, o) => completions("RunInfra", "https://api.runinfra.ai/v1/chat/completions", c, system, user, { reasoning_effort: "none", ...(o.onText ? { stream_options: { include_usage: true } } : {}) }, o),
   // Gemini 3 cannot turn thinking off; "minimal" is its lowest level. A model that refuses the field steps down to none.
   gemini: (c, system, user, o) => lenient(`gemini:${c.model}`, [{ reasoning_effort: "minimal" }, {}],

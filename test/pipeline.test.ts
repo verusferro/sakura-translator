@@ -196,7 +196,7 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
     };
     expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
     expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash-1017", reasoning: { effort: "none" }, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
-    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "claude", "openrouter", "runinfra", "gemini"]); // Claude's plan-included credits come before pay-per-token; RunInfra and Gemini are selectable, not new defaults
+    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "opencode", "claude", "openrouter", "runinfra", "gemini"]); // Claude's plan-included credits come before pay-per-token; RunInfra and Gemini are selectable, not new defaults
     expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
   });
 });

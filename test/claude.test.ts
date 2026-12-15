@@ -63,7 +63,6 @@ const openrouterOk = () => new Response(JSON.stringify({ choices: [{ message: { 
 const failed = async (s: Settings, id: ProviderId = "claude") => provider(id, s.providers[id]).chat("s", "u", { onText() {} }).then(() => undefined, (e: ProviderError) => e);
 
 test("Claude defaults: Haiku 5.5 then Sonnet 5.5, empty key, ordered before pay-per-token providers, saved key and model survive normalize", async () => {
-  expect(PROVIDER_IDS.indexOf("claude")).toBe(PROVIDER_IDS.indexOf("clinepass") + 1);
   expect(PROVIDER_IDS.indexOf("claude")).toBeLessThan(PROVIDER_IDS.indexOf("openrouter"));
   expect(PROVIDERS.claude).toMatchObject({ label: "Claude (API key; Max plans include monthly API credits)", model: "claude-haiku-5-5", keyUrl: "https://platform.claude.com/settings/keys" });
   expect(PROVIDERS.claude.models.map(([id]) => id)).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5"]);
