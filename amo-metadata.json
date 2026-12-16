@@ -1,0 +1,27 @@
+{
+  "categories": {
+    "firefox": [
+      "language-support"
+    ],
+    "android": [
+      "language-support"
+    ]
+  },
+  "summary": {
+    "en-US": "In-place manga, manhwa, and manhua translator with on-device OCR, cleaning, and English typesetting; only extracted text is sent to your own AI or local model."
+  },
+  "homepage": {
+    "en-US": "https://github.com/verusferro/sakura-translator"
+  },
+  "support_url": {
+    "en-US": "https://github.com/verusferro/sakura-translator/issues"
+  },
+  "requires_payment": false,
+  "version": {
+    "license": "GPL-3.0-only",
+    "approval_notes": "Build (Linux, Bun 1.3, Python 3 with onnx and numpy, network access for model downloads):\n1. bun install\n2. Download https://huggingface.co/ogkalu/aot-inpainting/resolve/main/aot.onnx and run: python3 tools/aot-fp16.py aot.onnx models/inpaint/aot_f16w.onnx (the build checks its SHA-256).\n3. bun build.ts  -> dist/ is the submitted package. build.ts downloads the text detector and the PP-OCRv5 models from Hugging Face and checks each against a pinned SHA-256.\nBundled third-party code: onnxruntime-web (npm, its wasm files copied unchanged), hyphen (npm). The manga-ocr and LaMa models are data files downloaded at runtime from Hugging Face and checked against pinned SHA-256 hashes; no remote code is loaded.\nNetwork use: page images are fetched only to translate them on the device; recognised text is sent only to the AI provider the user configures with their own key or server address.\nweb-ext lint reports 4 UNSAFE_VAR_ASSIGNMENT warnings: the dynamic import() in onnxruntime-web's loader, used by the workers, loads only ort/ort-wasm-simd-threaded.mjs from the package itself."
+  },
+  "description": {
+    "en-US": "Translates manga, manhwa and manhua into English on the page. Reads Japanese, Korean, Chinese and Spanish.\n\nText detection, OCR, erasing the original lettering and setting the English all run on your device. Only the recognised text goes to the AI provider you choose: OpenCode Go, ClinePass, Claude, OpenRouter (it has free models), Google Gemini, or any OpenAI-compatible server, including a model you run yourself (Ollama, LM Studio, llama.cpp).\n\n- Long webtoon strips and paged readers, including right to left\n- Pages ahead are translated before you reach them\n- Hold the TL button to translate a page again; the Original button shows the untouched page\n- Per-series names and context, with an optional glossary\n- Four free comic fonts, or import your own\n\nThe extension runs only on sites you switch on. Source code: https://github.com/verusferro/sakura-translator"
+  }
+}

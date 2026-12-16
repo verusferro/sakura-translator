@@ -58,3 +58,4 @@ fixtures/
 # internal notes (agent rules, handbook, plans): local only
 *.md
 !README.md
+!PRIVACY.md

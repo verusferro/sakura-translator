@@ -8,5 +8,5 @@ LaMa-manga inpainting (int8)
 
 comic-text-detector (text segmentation head)
   https://huggingface.co/mayocream/comic-text-detector-onnx  (comic-text-detector.onnx, SHA-256 1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f, listed there as Apache-2.0)
-  Original: https://github.com/dmMaze/comic-text-detector (GPL-3.0 in the upstream repository: check that this use is compatible before publishing).
+  Original: https://github.com/dmMaze/comic-text-detector (GPL-3.0). Sakura Translator is GPL-3.0 as well.
   The extension keeps only the nodes that compute the `seg` output, in memory; the weights are not changed.

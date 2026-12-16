@@ -1,9 +1,10 @@
 {
-  "name": "translator",
+  "name": "sakura-translator",
+  "license": "GPL-3.0-only",
   "type": "module",
   "private": true,
   "scripts": {
-    "sign": "bun build.ts && set -a && . ./.env && set +a && npm exec -y -- web-ext@8 sign --source-dir dist --channel unlisted --artifacts-dir signed --api-key \"$JWT_issuer\" --api-secret \"$JWT_secret\""
+    "sign": "bun build.ts && set -a && . ./.env && set +a && mkdir -p signed && git archive --format=zip -o signed/source.zip HEAD && npm exec -y -- web-ext@8 sign --source-dir dist --channel listed --amo-metadata amo-metadata.json --upload-source-code signed/source.zip --artifacts-dir signed --api-key \"$JWT_issuer\" --api-secret \"$JWT_secret\""
   },
   "devDependencies": {
     "@types/bun": "latest",
