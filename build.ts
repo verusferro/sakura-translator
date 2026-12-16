@@ -22,9 +22,9 @@ for (const r of [bg, rest]) if (!r.success) { for (const l of r.logs) console.er
 const model = "models/detector.onnx";
 if (!(await exists(model))) {
   await mkdir("models", { recursive: true });
-  const r = await fetch("https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector-v4-s_int8.onnx");
+  const r = await fetch("https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector-v4-s_int8.onnx", { signal: AbortSignal.timeout(120_000) });
   if (!r.ok) throw new Error(`model download: HTTP ${r.status}`);
-  await Bun.write(model, r);
+  await Bun.write(model, await r.arrayBuffer());
 }
 await cp(model, `${out}/models/detector.onnx`, { recursive: true });
 
@@ -45,9 +45,9 @@ await mkdir(`${out}/ocr`, { recursive: true });
 for (const [name, path, sha] of ocrFiles) {
   const local = `models/ocr/${name}`;
   if (!(await exists(local))) {
-    const r = await fetch(`${OCR}/${path}`);
+    const r = await fetch(`${OCR}/${path}`, { signal: AbortSignal.timeout(120_000) }); // a stalled download fails instead of hanging the build
     if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-    await Bun.write(local, r);
+    await Bun.write(local, await r.arrayBuffer()); // read whole first: writing the Response stream straight to disk stalled at times
   }
   const got = new Bun.CryptoHasher("sha256").update(await Bun.file(local).arrayBuffer()).digest("hex");
   if (got !== sha) throw new Error(`${local}: sha256 ${got}, expected ${sha} (delete it to re-download)`);
