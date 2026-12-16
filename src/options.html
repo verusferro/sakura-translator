@@ -120,6 +120,18 @@
   #endpoint:not([hidden]) + div > .field { margin-top: 14px; }
   .stat { margin: 0; }
   .stat + .stat { margin-top: 4px; }
+  /* Desktop: two columns, the provider and its fallbacks on the left, reading and device info on the right. */
+  @media (min-width: 960px) {
+    body:not(.popup) main { max-width: 1060px; display: grid; grid-template-columns: 1fr 1fr; column-gap: 16px; align-items: start; }
+    body:not(.popup) :is(header, .hero) { grid-column: 1 / -1; }
+    body:not(.popup) #translation { grid-column: 1; grid-row: 3 / span 4; }
+    body:not(.popup) main > section:not(.hero, #translation) { grid-column: 2; }
+  }
+  /* The desktop toolbar popup (popup.html): this site, its reading direction and the pages ahead, then a button to the full page. */
+  #all-settings { display: none; }
+  .popup main { width: 380px; padding-bottom: 14px; }
+  .popup .full { display: none !important; }
+  .popup #all-settings { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; }
 </style>
 <main>
   <header><img id="logo" src="icons/icon-96.png" alt="" width="28" height="28" /><h1>Sakura Translator</h1><span id="saved" role="status" aria-live="polite">Saved ✓</span></header>
@@ -130,7 +142,7 @@
     <p id="error" role="alert" hidden></p>
   </section>
 
-  <section class="card">
+  <section class="card full" id="translation">
     <h2>Translation</h2>
     <label class="field" for="provider">Provider</label>
     <select id="provider"></select>
@@ -166,16 +178,16 @@
     <h2>Reading</h2>
     <div class="row between"><label class="field" for="ahead">Pages translated ahead</label><output id="ahead-value" for="ahead">3</output></div>
     <input id="ahead" type="range" min="0" max="10" step="1" value="3" />
-    <details class="plain"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. More pages use more of your provider's quota and device memory.</p></details>
-    <span class="field sep" id="fonts-label">Lettering font</span>
-    <div id="fonts" role="radiogroup" aria-labelledby="fonts-label"></div>
-    <div class="row" style="margin-top: 8px"><button id="font-import" type="button">Import font</button><input id="font-file" type="file" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>
-    <p class="hint">A .ttf, .otf, .woff or .woff2 file, or the .zip a font comes in. Stays on this device.</p>
-    <label class="switch sep"><span><b>ALL CAPS lettering</b></span><input id="all-caps" type="checkbox" role="switch" /></label>
-    <label class="switch sep"><span><b>Edit glossary on pages</b><small>Adds a book button to translated pages.</small></span><input id="glossary-edit" type="checkbox" role="switch" /></label>
+    <details class="plain full"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. More pages use more of your provider's quota and device memory.</p></details>
+    <span class="field sep full" id="fonts-label">Lettering font</span>
+    <div id="fonts" class="full" role="radiogroup" aria-labelledby="fonts-label"></div>
+    <div class="row full" style="margin-top: 8px"><button id="font-import" type="button">Import font</button><input id="font-file" type="file" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>
+    <p class="hint full">A .ttf, .otf, .woff or .woff2 file, or the .zip a font comes in. Stays on this device.</p>
+    <label class="switch sep full"><span><b>ALL CAPS lettering</b></span><input id="all-caps" type="checkbox" role="switch" /></label>
+    <label class="switch sep full"><span><b>Edit glossary on pages</b><small>Adds a book button to translated pages.</small></span><input id="glossary-edit" type="checkbox" role="switch" /></label>
   </section>
 
-  <section class="card minor">
+  <section class="card minor full">
     <h2>Quality</h2>
     <p class="stat" id="jocr-status" role="status">Japanese OCR model: starting…</p>
     <p class="stat" id="erase-status" role="status">Erase model: starting…</p>
@@ -184,7 +196,7 @@
     </details>
   </section>
 
-  <section class="card minor">
+  <section class="card minor full">
     <h2>Storage</h2>
     <p class="stat" id="pages-size">Translated pages: …</p>
     <p class="stat" id="glossary-size">Glossaries: …</p>
@@ -193,7 +205,7 @@
     <details class="plain"><summary>What clearing does</summary><p class="hint">Clearing pages deletes every saved page translation and its erased-text patches, so those pages are translated again when you open them; pages already open keep their translation until you reload them. Glossaries (the names of each series, including the ones you fixed) stay when you clear pages. The downloaded models are never deleted. The pages size is an estimate from a sample of the saved pages.</p></details>
   </section>
 
-  <section class="card minor">
+  <section class="card minor full">
     <details><summary>What the TL button shows</summary>
       <p class="hint" id="pill-hint">TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone.</p>
     </details>
@@ -202,5 +214,6 @@
       <p class="hint">Uses models provided by <a href="https://github.com/zyddnys/manga-image-translator" target="_blank" rel="noopener noreferrer">zyddnys</a>. <a href="licenses/AOT-MODIFIED-MIT.txt" target="_blank" rel="noopener noreferrer">Model license and provenance</a>. <a href="licenses/LAMA-CTD-NOTICE.txt" target="_blank" rel="noopener noreferrer">Erase model notice</a>. Japanese OCR downloads <a href="https://huggingface.co/kha-white/manga-ocr-base" target="_blank" rel="noopener noreferrer">manga-ocr</a> by kha-white (Apache-2.0) in kimchireader's <a href="https://huggingface.co/kimchireader/manga-ocr-onnx-q8" target="_blank" rel="noopener noreferrer">8-bit ONNX conversion</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>, <a href="licenses/Nunito-OFL.txt" target="_blank" rel="noopener noreferrer">Nunito</a> (this page).</p>
     </details>
   </section>
+  <button id="all-settings" class="primary" type="button"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><mask id="gear-hole"><rect width="24" height="24" fill="#fff" /><circle cx="12.00" cy="3.80" r="3" fill="#fff" /><circle cx="19.10" cy="7.90" r="3" fill="#fff" /><circle cx="19.10" cy="16.10" r="3" fill="#fff" /><circle cx="12.00" cy="20.20" r="3" fill="#fff" /><circle cx="4.90" cy="16.10" r="3" fill="#fff" /><circle cx="4.90" cy="7.90" r="3" fill="#fff" /><circle cx="12" cy="12" r="3.2" fill="#000" /></mask><g fill="currentColor" mask="url(#gear-hole)"><circle cx="12" cy="12" r="7.6" /><circle cx="12.00" cy="3.80" r="3" /><circle cx="19.10" cy="7.90" r="3" /><circle cx="19.10" cy="16.10" r="3" /><circle cx="12.00" cy="20.20" r="3" /><circle cx="4.90" cy="16.10" r="3" /><circle cx="4.90" cy="7.90" r="3" /></g></svg>All settings</button>
 </main>
 <script src="options.js"></script>

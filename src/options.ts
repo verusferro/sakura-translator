@@ -1,4 +1,5 @@
-// Options page and (on Android) the browser-action popup. Every change saves itself; the background page makes the Test call.
+// Options page and the browser-action popup (popup.html, the same page: on desktop it shows only the quick settings, Android opens it whole).
+// Every change saves itself; the background page makes the Test call.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
 import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
@@ -11,6 +12,8 @@ import { estimatePageBytes } from "./pagecache";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
 const provider = $<HTMLSelectElement>("provider"), key = $("key"), url = $("url"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
+if (location.pathname.endsWith("/popup.html") && !navigator.userAgent.includes("Android")) document.body.classList.add("popup");
+$("all-settings").onclick = () => { void browser.runtime.openOptionsPage(); window.close(); };
 const ask = (msg: Msg) => browser.runtime.sendMessage(msg) as Promise<OptionsReply>;
 const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error ? e.message : e) });
 

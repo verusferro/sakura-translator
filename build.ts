@@ -75,6 +75,7 @@ for (const f of ["AOT-MODIFIED-MIT.txt", "LAMA-CTD-NOTICE.txt", "BubblegumSans-O
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("LICENSE", `${out}/LICENSE`);
 await cp("src/options.html", `${out}/options.html`);
+await cp("src/options.html", `${out}/popup.html`); // the toolbar popup: the same page, options.ts shows only the quick settings there
 await cp("icons", `${out}/icons`, { recursive: true });
 
 // .xpi is a plain zip with manifest.json at the root (python's zipfile: no `zip` binary here)
