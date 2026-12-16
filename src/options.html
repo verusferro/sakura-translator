@@ -120,6 +120,15 @@
   #endpoint:not([hidden]) + div > .field { margin-top: 14px; }
   .stat { margin: 0; }
   .stat + .stat { margin-top: 4px; }
+  /* The on-page buttons, drawn as they look on the page, each beside what it means. */
+  .keys { display: grid; grid-template-columns: 6.8em 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 12px; }
+  .keys dt { justify-self: start; font-size: 15px; font-weight: 600; white-space: nowrap; }
+  .keys dd { margin: 0; font-size: 15px; color: var(--muted); }
+  .keys .pill { padding: 4px 10px; border-radius: 14px; background: #222c; color: #fff; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .keys .pill.on { background: var(--accent); color: var(--on-accent); }
+  .keys .pill:not(.on) { box-shadow: 0 0 0 1px var(--line); } /* the on-page grey, outlined so it shows on the dark page too */
+  .keys .pill.round { display: flex; width: 28px; height: 28px; padding: 0; align-items: center; justify-content: center; }
+  .keys .pill svg { width: 16px; height: 16px; }
   /* Desktop: two columns, the provider and its fallbacks on the left, reading and device info on the right. */
   @media (min-width: 960px) {
     body:not(.popup) main { max-width: 1060px; display: grid; grid-template-columns: 1fr 1fr; column-gap: 16px; align-items: start; }
@@ -208,8 +217,20 @@
   </section>
 
   <section class="card minor full">
-    <details><summary>What the TL button shows</summary>
-      <p class="hint" id="pill-hint">TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone. Drag any of the buttons to move them to the other side of the screen or another height; each site keeps its own place.</p>
+    <details><summary>The buttons on the page</summary>
+      <dl class="keys">
+        <dt class="pill on">TL ✓ 12(3)</dt><dd>Done for now: 12 pages translated on this address, 3 pages ahead ready.</dd>
+        <dt class="pill on">TL … 12</dt><dd>Translating.</dd>
+        <dt class="pill on">TL ⚠</dt><dd>An error. Tap to read it and try again.</dd>
+        <dt class="pill">TL off</dt><dd>Paused. Tap to resume.</dd>
+      </dl>
+      <dl class="keys">
+        <dt>Tap TL</dt><dd>Pause or resume this tab.</dd>
+        <dt>Hold TL</dt><dd>Translate the page on screen again with other wording. Pages ahead stay as they are.</dd>
+        <dt class="pill">Original</dt><dd>Show the untouched page.</dd>
+        <dt class="pill round"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h13a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a2 2 0 0 1-2-2z" /><path d="M5 18a2 2 0 0 1 2-2h12" /><path d="M9 8h6" /></svg></dt><dd>Fix names in this series' glossary (when "Edit glossary on pages" is on).</dd>
+        <dt>Drag</dt><dd>Move the buttons. Each site keeps its own place.</dd>
+      </dl>
     </details>
     <details><summary>Credits and licences</summary>
       <p class="hint">Sakura Translator is free software under the <a href="LICENSE" target="_blank" rel="noopener noreferrer">GNU GPL v3</a>; source at <a href="https://github.com/verusferro/sakura-translator" target="_blank" rel="noopener noreferrer">github.com/verusferro/sakura-translator</a>.</p>
