@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Sakura Translator",
   "version": "0.6.0",
-  "description": "Translates manga, manhwa and manhua pages in place: on-device text detection, OCR and erasing, translated by the AI provider you choose (OpenCode Go, ClinePass, Claude, OpenRouter, Gemini or any OpenAI-compatible server).",
+  "description": "In-place manga, manhwa, and manhua translator with on-device OCR, cleaning, and English typesetting; only extracted text is sent to your own AI or local model.",
   "browser_specific_settings": {
     "gecko": {
       "id": "sakura-translator@verusferro",
