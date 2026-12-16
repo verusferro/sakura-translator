@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { complete, ping, provider, ProviderError } from "../src/providers";
-import { DEFAULTS, FREE_MODELS, normalize, OPENROUTER_FREE, PROVIDERS, type Settings } from "../src/settings";
+import { DEFAULTS, FREE_ROUTER, normalize, OPENROUTER_FREE, PROVIDERS, type Settings } from "../src/settings";
 
 const free = (extra: Partial<Settings> = {}): Settings => normalize({ provider: "openrouter", fallback: false, providers: { openrouter: { key: "fixture-or", model: OPENROUTER_FREE } }, ...extra });
 const REPLY = JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Whoa. That was close." }], glossary_add: {} });
@@ -11,23 +11,20 @@ const withFetch = async <T>(fetcher: (url: string, body: Record<string, unknown>
   try { return await run(); } finally { globalThis.fetch = real; }
 };
 
-test("the Free menu entry is one stored value; it survives normalize and every listed model is $0", () => {
+test("the Free menu entry is one stored value and survives normalize", () => {
   expect(PROVIDERS.openrouter.models.at(-1)).toEqual([OPENROUTER_FREE, expect.stringContaining("Free")]);
   expect(DEFAULTS.providers.openrouter.model).toBe(PROVIDERS.openrouter.model); // not the default
   const s = free();
   expect(s.providers.openrouter.model).toBe(OPENROUTER_FREE);
   expect(normalize(s)).toEqual(s);
-  expect(FREE_MODELS).toHaveLength(3);
-  for (const m of FREE_MODELS) expect(m.endsWith(":free")).toBe(true); // OpenRouter bills a fallback to a paid model at its own price
-  expect(new Set(FREE_MODELS).size).toBe(3);
 });
 
-test("Free sends one request: the fallback list, the primary as model, reasoning off, no provider pin, streamed", async () => {
+test("Free sends one request to the free router: reasoning off, no provider pin, streamed", async () => {
   const calls: { url: string; body: Record<string, unknown>; auth: string | null }[] = [];
   const real = globalThis.fetch;
   globalThis.fetch = (async (url, init) => {
     calls.push({ url: String(url), body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get("Authorization") });
-    return sse({ choices: [{ delta: { content: REPLY } }] }, { choices: [{ delta: {}, finish_reason: "stop" }], model: FREE_MODELS[1] });
+    return sse({ choices: [{ delta: { content: REPLY } }] }, { choices: [{ delta: {}, finish_reason: "stop" }], model: "google/gemma-4-31b-it:free" });
   }) as typeof fetch;
   try {
     const out = await complete(free(), "translate", "ふい", JSON.parse);
@@ -37,8 +34,8 @@ test("Free sends one request: the fallback list, the primary as model, reasoning
   expect(calls[0]!.url).toBe("https://openrouter.ai/api/v1/chat/completions");
   expect(calls[0]!.auth).toBe("Bearer fixture-or");
   const b = calls[0]!.body;
-  expect(b.model).toBe(FREE_MODELS[0]);
-  expect(b.models).toEqual([...FREE_MODELS]);
+  expect(b.model).toBe(FREE_ROUTER);
+  expect(b.models).toBeUndefined();
   expect(b.reasoning).toEqual({ enabled: false });
   expect(b.provider).toBeUndefined(); // the 1017 host preference must not leak onto the free models
   expect(b.temperature).toBe(0);
@@ -87,13 +84,13 @@ test("a free 429 (HTTP, or an error event inside a 200 stream) becomes the free-
 
 test("the options Test button works with Free and surfaces the free-limit message", async () => {
   const s = free();
-  const ok = await withFetch((_u, body) => { expect(body.stream).toBeUndefined(); expect(body.models).toEqual([...FREE_MODELS]); return Response.json({ choices: [{ message: { content: "Hello" } }] }); }, () => ping(s, "openrouter"));
+  const ok = await withFetch((_u, body) => { expect(body.stream).toBeUndefined(); expect(body.model).toBe(FREE_ROUTER); return Response.json({ choices: [{ message: { content: "Hello" } }] }); }, () => ping(s, "openrouter"));
   expect(ok.text).toBe("Hello");
   await expect(withFetch(() => new Response("{}", { status: 429 }), () => ping(s, "openrouter"))).rejects.toThrow(/free limit reached/);
 });
 
 // last: the step-down is remembered per process
-test("a free model that refuses the reasoning field steps down to the bare list, once", async () => {
+test("a free model that refuses the reasoning field steps down to the bare request, once", async () => {
   const bodies: Record<string, unknown>[] = [];
   const refuse = (_u: string, body: Record<string, unknown>) => {
     bodies.push(body);
@@ -101,7 +98,7 @@ test("a free model that refuses the reasoning field steps down to the bare list,
   };
   await withFetch(refuse, () => complete(free(), "t", "u", JSON.parse));
   expect(bodies.map((b) => b.reasoning)).toEqual([{ enabled: false }, undefined]);
-  expect(bodies[1]!.models).toEqual([...FREE_MODELS]); // the fallback list survives the step-down
+  expect(bodies[1]!.model).toBe(FREE_ROUTER); // the router survives the step-down
   await withFetch(refuse, () => complete(free(), "t", "u", JSON.parse));
   expect(bodies).toHaveLength(3); // remembered: the third request goes straight to the field-less form
 });

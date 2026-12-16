@@ -48,8 +48,8 @@ test("customEndpoint: a base URL gets /chat/completions, a full one is kept with
   expect(tryOrder(normalize({ provider: "custom", fallback: false, providers: { custom: { model: "llama3", url: "localhost:11434" } } }))).toEqual([]); // not an http(s) address: not set up
 });
 
-test("modelLabel: the menu label without its note, a custom id as typed, OpenRouter Free as 3 models", () => {
+test("modelLabel: the menu label without its note, a custom id as typed, OpenRouter Free as Free", () => {
   expect(modelLabel(set("gemini", false, { gemini: "g" }), "gemini")).toBe("Gemini 3.1 Flash-Lite");
   expect(modelLabel(set("gemini", false, { gemini: "g" }, {}, { gemini: "gemini-9-custom" }), "gemini")).toBe("gemini-9-custom");
-  expect(modelLabel(set("openrouter", false, { openrouter: "o" }, {}, { openrouter: OPENROUTER_FREE }), "openrouter")).toBe("Free (3 models)");
+  expect(modelLabel(set("openrouter", false, { openrouter: "o" }, {}, { openrouter: OPENROUTER_FREE }), "openrouter")).toBe("Free");
 });

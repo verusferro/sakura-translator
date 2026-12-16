@@ -1,7 +1,7 @@
 // Translation providers. Each answers `chat(system, user) → text`; `complete()` adds what every provider needs: a
 // hedged duplicate for answers slow to start, retries with backoff (only when nothing else can answer), and (when enabled) fallback to the other configured providers.
 // Environment-agnostic (fetch only).
-import { customEndpoint, FREE_MODELS, OPENROUTER_FREE, PROVIDERS, tryOrder, type ProviderConfig, type ProviderId, type Settings } from "./settings";
+import { customEndpoint, FREE_ROUTER, OPENROUTER_FREE, PROVIDERS, tryOrder, type ProviderConfig, type ProviderId, type Settings } from "./settings";
 
 /** limit: quota/rate limit/no credit · auth: key or sign-in rejected · transient: network, timeout, 5xx · bad: the request itself is wrong (model id…) */
 export type Kind = "limit" | "auth" | "transient" | "bad";
@@ -175,16 +175,13 @@ async function claude(c: ProviderConfig, system: string, user: string, o: Opts):
 
 const OPENROUTER = "https://openrouter.ai/api/v1/chat/completions";
 /**
- * OpenRouter "Free": one request with the `models` fallback list (docs: https://openrouter.ai/docs/guides/routing/model-fallbacks). OpenRouter itself moves to the
- * next model on a rate limit, downtime or when the account's privacy settings leave no endpoint (verified live: a first model that answered 429, and a
- * `data_collection:"deny"` request that skipped both NVIDIA models, were each served by the next one). It is one request to us whichever model answers.
- * Reasoning off with `enabled:false`: all three models honoured it (0 reasoning tokens in 21 of 21 live requests); ultra left thinking on took 37 s for the same answers.
- * A model that refuses the field steps down to none. The model value `free` is not an id, so `c.model` becomes the primary.
+ * OpenRouter "Free": one request to its free router (FREE_ROUTER), which picks a $0 model available now. Reasoning off with `enabled:false`
+ * (an earlier free model left thinking on took 37 s for the same answers); a model that refuses the field steps down to none. The stored
+ * model value `free` is not an id, so the request names the router.
  */
 const openrouterFree: Chat = (c, system, user, o) => {
-  const list = { models: FREE_MODELS };
-  return lenient("openrouter:free", [{ ...list, reasoning: { enabled: false } }, list],
-    (x) => completions("OpenRouter", OPENROUTER, { ...c, model: FREE_MODELS[0] }, system, user, x, o))
+  return lenient("openrouter:free", [{ reasoning: { enabled: false } }, {}],
+    (x) => completions("OpenRouter", OPENROUTER, { ...c, model: FREE_ROUTER }, system, user, x, o))
     .catch((e) => {
       // not tuned: HTTP status 429. The 429 body only says which pool was busy; name the limits that decide whether waiting helps
       throw e instanceof ProviderError && e.kind === "limit" && e.status === 429

@@ -92,12 +92,11 @@ export type Settings = {
 };
 
 /**
- * OpenRouter's "Free" menu entry: stored as this one model value, sent as the FREE_MODELS fallback list (providers.ts) and shown
- * as "Free (n models)" (`modelLabel`). Primary first, then the two automatic fallbacks; every entry MUST be `:free`
- * (OpenRouter bills a fallback to a paid model at its own price). Chosen from the 15 free models tried on 2026-10-25 (PLAN.md §3.5).
+ * OpenRouter's "Free" menu entry: stored as this one model value and sent as FREE_ROUTER (providers.ts), OpenRouter's router that picks one
+ * of the $0 models available at the time. A fixed list of free models broke as OpenRouter retired them (dots-3 was gone within 7 weeks).
  */
 export const OPENROUTER_FREE = "free";
-export const FREE_MODELS = ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free", "dots-studio/dots-3-note-preview:free"] as const;
+export const FREE_ROUTER = "openrouter/free";
 
 type Info = { label: string; model: string; models: [id: string, label: string][]; keyUrl?: string; /** shown after the key link in options */ note?: string };
 /** Display names, default (fast) models, the choices the model list offers (id, label), and where to get a key. */
@@ -127,7 +126,7 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   ] },
   // 1017 with reasoning off: 0 reasoning tokens, first text 0.6-1.4 s, whole 7-bubble page 1.7-5.4 s at about $0.0002 on Sail fp4 (providers.ts sets the host preference).
   openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash-1017", keyUrl: "https://openrouter.ai/keys",
-    note: "Free uses $0 models: 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Two of its three models are NVIDIA trial endpoints that may keep and train on the page text sent; if your OpenRouter privacy settings block that, they are skipped and only dots-3 (which does not train) answers.", models: [
+    note: "Free lets OpenRouter pick one of its $0 models for each page, so quality varies. 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Some free models keep and train on the text sent; your OpenRouter privacy settings decide which ones may answer.", models: [
     ["deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017 (default, fast, cheap)"],
     ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines, ~5x DeepSeek's cost)"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
@@ -206,7 +205,7 @@ export function normalize(saved: unknown): Settings {
 /** What the model menu calls the saved model (a custom id shows as typed); the menu's notes in parentheses are dropped. */
 export function modelLabel(s: Settings, id: ProviderId): string {
   const m = s.providers[id].model;
-  if (id === "openrouter" && m === OPENROUTER_FREE) return `Free (${FREE_MODELS.length} models)`;
+  if (id === "openrouter" && m === OPENROUTER_FREE) return "Free";
   return PROVIDERS[id].models.find(([v]) => v === m)?.[1].replace(/ \(.*\)$/, "") ?? m;
 }
 
