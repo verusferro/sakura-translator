@@ -1,4 +1,4 @@
-// Build the extension into dist/ and pack dist/manhwa-translator.xpi.
+// Build the extension into dist/ and pack dist/sakura-translator.xpi.
 // BAKE_KEYS=1 bun build.ts → embeds your .env keys (OR_KEY, CLINE) as defaults. Personal builds only: anyone
 // with the .xpi can read them, and `web-ext sign` uploads it to Mozilla.
 import { cp, mkdir, rm, exists } from "node:fs/promises";
@@ -10,10 +10,7 @@ await mkdir(`${out}/ort`, { recursive: true });
 
 const baked = process.env.BAKE_KEYS === "1" ? { orKey: process.env.OR_KEY ?? "", clineKey: process.env.CLINE ?? "" } : { orKey: "", clineKey: "" };
 if (process.env.BAKE_KEYS === "1") console.log(`baking keys: OR ${baked.orKey ? "yes" : "MISSING"}, Cline ${baked.clineKey ? "yes" : "missing"}`);
-// Wild Words is commercial (Comicraft): bundled, and the default font, only in a PERSONAL_BUILD=1 build with your own copy in fonts/
-const wildWords = process.env.PERSONAL_BUILD === "1" && await exists("fonts/WildWords-Roman.ttf");
-const animeAce = process.env.PERSONAL_BUILD === "1" && await exists("fonts/AnimeAce-Regular.ttf");
-const define = { __BAKED_KEYS__: JSON.stringify(baked), __WILD_WORDS__: JSON.stringify(wildWords), __ANIME_ACE__: JSON.stringify(animeAce) };
+const define = { __BAKED_KEYS__: JSON.stringify(baked) };
 
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic
@@ -70,12 +67,8 @@ for (const f of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) a
 
 await mkdir(`${out}/fonts`, { recursive: true });
 await mkdir(`${out}/licenses`, { recursive: true });
-// the free (OFL) faces always ship; Anime Ace (Blambot) and Wild Words (Comicraft) are commercial, so only a PERSONAL_BUILD=1 build with your own copy in fonts/ has them
-for (const { file } of Object.values(FACES)) {
-  const personalOnly = ["AnimeAce-Regular.ttf", "WildWords-Roman.ttf"].includes(file);
-  if (personalOnly && !(process.env.PERSONAL_BUILD === "1" && await exists(`fonts/${file}`))) continue;
-  await cp(`fonts/${file}`, `${out}/fonts/${file}`);
-}
+// every bundled face is SIL OFL; other fonts are imported by the user in the options page and kept in storage
+for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
 for (const f of ["AOT-MODIFIED-MIT.txt", "LAMA-CTD-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
@@ -85,5 +78,5 @@ await cp("icons", `${out}/icons`, { recursive: true });
 
 // .xpi is a plain zip with manifest.json at the root (python's zipfile: no `zip` binary here)
 const entries = (await Array.fromAsync(new Bun.Glob("*").scan({ cwd: out, onlyFiles: false }))).sort();
-const zip = Bun.spawnSync(["python3", "-m", "zipfile", "-c", "../manhwa-translator.xpi", ...entries], { cwd: out });
-console.log(zip.exitCode === 0 ? "built dist/ and manhwa-translator.xpi" : `built dist/ (zip failed: ${zip.stderr.toString().trim()})`);
+const zip = Bun.spawnSync(["python3", "-m", "zipfile", "-c", "../sakura-translator.xpi", ...entries], { cwd: out });
+console.log(zip.exitCode === 0 ? "built dist/ and sakura-translator.xpi" : `built dist/ (zip failed: ${zip.stderr.toString().trim()})`);

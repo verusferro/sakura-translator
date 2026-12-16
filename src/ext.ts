@@ -17,7 +17,6 @@ export type Msg =
   | { type: "glossary-save"; entries: { src: string; en: string }[]; /** the `series` the `glossary-get` reply named: the background refuses the save when the tab's page is in another series now */ series: string }
   | { type: "clear-glossaries" }
   | { type: "status" }
-  | { type: "chatgpt"; op: "status" | "login" | "logout" | "models" }
   | { type: "test"; provider: ProviderId };
 /** The units of a translated image in page order (those still `pending` get their patches from a `patches` message), or why it failed.
  * `more`: a tall image is translated top first and these are only its first part: the next ones come one at a time from `units` messages (`MoreReply`), their units follow these in the page's unit order.
@@ -28,7 +27,7 @@ export type MoreReply = { units: Unit[]; more?: true } | { error: string };
 /** Inpainted patches (data URLs) of the `pending` units of a translated image, by unit index; null where inpainting failed. A `patches` message with `part` asks for that part's units only (indexes stay those of the whole page). */
 export type PatchReply = { patches: Record<number, string | null> };
 /** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */
-export type OptionsReply = { error?: string; signedIn?: boolean; planUsage?: boolean; reauthorize?: boolean; waiting?: boolean; trail?: string; email?: string; models?: string[]; ms?: number; text?: string };
+export type OptionsReply = { error?: string; ms?: number; text?: string };
 
 type Listener = (msg: Msg, sender: { tab?: { url?: string } }) => Promise<unknown> | undefined;
 type Event<F> = { addListener(fn: F): void; removeListener(fn: F): void };
@@ -52,15 +51,7 @@ declare global {
     };
     tabs: {
       query(query: { active: boolean; currentWindow?: boolean }): Promise<{ url?: string }[]>;
-      create(props: { url: string }): Promise<{ id: number }>;
-      remove(id: number): Promise<void>;
-      onRemoved: Event<(id: number) => void>;
       onUpdated: Event<(id: number, info: { status?: string; url?: string; title?: string }, tab: { url?: string }) => void>;
-    };
-    webRequest: {
-      onBeforeRequest: {
-        addListener(fn: (d: { url: string; tabId: number }) => { cancel?: boolean }, filter: { urls: string[]; types: string[] }, extra: string[]): void;
-      };
     };
   };
 }

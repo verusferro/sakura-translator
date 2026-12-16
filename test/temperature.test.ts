@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
-import "fake-indexeddb/auto";
 import { complete } from "../src/providers";
 import { DEFAULTS, type Settings } from "../src/settings";
-
-if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } } }); // chatgpt.ts reads it while checking sign-in
 
 const settings: Settings = { ...DEFAULTS, provider: "clinepass", fallback: false, providers: { ...DEFAULTS.providers, clinepass: { ...DEFAULTS.providers.clinepass, key: "k" } } };
 

@@ -1,8 +1,7 @@
-// Options page and (on Android) the browser-action popup. Every change saves itself; the background page owns
-// ChatGPT sign-in and the Test call, so tokens never reach this page.
+// Options page and (on Android) the browser-action popup. Every change saves itself; the background page makes the Test call.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { aheadOf, ANIME_ACE, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
+import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
 import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
 import type { MangaStatus } from "./manga-ocr";
@@ -11,7 +10,7 @@ import { storedModelBytes } from "./models";
 import { estimatePageBytes } from "./pagecache";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
-const provider = $<HTMLSelectElement>("provider"), key = $("key"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
+const provider = $<HTMLSelectElement>("provider"), key = $("key"), url = $("url"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
 const ask = (msg: Msg) => browser.runtime.sendMessage(msg) as Promise<OptionsReply>;
 const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error ? e.message : e) });
 
@@ -19,7 +18,6 @@ const name = (id: ProviderId) => PROVIDERS[id].label.replace(/ \(.*\)$/, ""); //
 for (const id of PROVIDER_IDS) provider.add(new Option(name(id), id));
 
 let s: Settings = normalize(undefined), userFonts: UserFont[] = [];
-let signedIn = false, planUsage = false, liveModels: string[] = [];
 let enabledKey: string | undefined, errorKey: string | undefined, siteDirKey: string | undefined;
 
 // --- saving: every edit persists immediately so closing the popup cannot drop a pending change
@@ -35,14 +33,15 @@ async function save() {
 const commit = () => { void save(); };
 
 // --- translation card
-/** Fills a model <select> and its custom-id box for provider `id`: the select lists the known models plus "" = a typed one; a saved id outside the list shows up pre-filled in the box. */
+/** Fills a model <select> and its custom-id box for provider `id`: the select lists the known models plus "" = a typed one; a saved id outside the list shows up pre-filled in the box. A provider with no list (custom) shows the box alone. */
 function fillModel(select: HTMLSelectElement, box: HTMLInputElement, id: ProviderId, list: [string, string][] = PROVIDERS[id].models) {
   select.replaceChildren(...[...list, ["", "Custom model id…"]].map(([v, l]) => new Option(l, v)));
   const saved = s.providers[id].model, known = list.some(([m]) => m === saved);
   select.value = known ? saved : "";
+  select.hidden = !list.length;
   box.hidden = known;
   box.value = known ? "" : saved;
-  box.placeholder = PROVIDERS[id].model;
+  box.placeholder = PROVIDERS[id].model || "Model id";
 }
 /** Saves model edits of the provider `id()` names (the main panel follows the default provider, the "other providers" rows are fixed). */
 function wireModel(select: HTMLSelectElement, box: HTMLInputElement, id: () => ProviderId) {
@@ -55,11 +54,11 @@ function wireModel(select: HTMLSelectElement, box: HTMLInputElement, id: () => P
 function render() {
   const id = s.provider, info = PROVIDERS[id];
   provider.value = id;
-  $("chatgpt").hidden = id !== "chatgpt";
-  $("keyed").hidden = id === "chatgpt";
+  $("endpoint").hidden = id !== "custom";
+  url.value = s.providers.custom.url ?? "";
   key.value = s.providers[id].key;
-  fillModel(model, custom, id, id === "chatgpt" && liveModels.length ? liveModels.map((m) => [m, m]) : info.models);
-  $("key-label").textContent = `${name(id)} key`;
+  fillModel(model, custom, id);
+  $("key-label").textContent = id === "custom" ? "API key (optional)" : `${name(id)} key`;
   const link = document.createElement("a");
   if (info.keyUrl) { link.href = info.keyUrl; link.target = "_blank"; link.rel = "noopener"; link.textContent = new URL(info.keyUrl).hostname; }
   $("key-hint").replaceChildren("Get a key at ", link, ".");
@@ -77,14 +76,15 @@ function renderOthers() {
   box.replaceChildren(...PROVIDER_IDS.filter((id) => id !== s.provider).map((id) => {
     const row = el("div", "", "other"), sel = el("select"), custom = el("input"), cfg = s.providers[id];
     row.append(el("h3", name(id)));
-    if (id === "chatgpt") row.append(el("p", "Signs in under Provider: choose ChatGPT there.", "hint"));
-    else {
+    const field = (type: "url" | "password", value: string, placeholder: string, aria: string, set: (v: string) => void) => {
       const k = el("input");
-      Object.assign(k, { type: "password", value: cfg.key, placeholder: "API key", autocomplete: "off", spellcheck: false });
-      k.autocapitalize = "off"; k.setAttribute("aria-label", `${name(id)} key`);
-      k.oninput = () => { cfg.key = k.value.trim(); hint(); commit(); };
+      Object.assign(k, { type, value, placeholder, autocomplete: "off", spellcheck: false });
+      k.autocapitalize = "off"; k.setAttribute("aria-label", aria);
+      k.oninput = () => { set(k.value.trim()); hint(); commit(); };
       row.append(k);
-    }
+    };
+    if (id === "custom") field("url", cfg.url ?? "", "Server address (http://localhost:11434/v1)", "Custom server address", (v) => { cfg.url = v; });
+    field("password", cfg.key, id === "custom" ? "API key (optional)" : "API key", `${name(id)} key`, (v) => { cfg.key = v; });
     Object.assign(custom, { type: "text", autocomplete: "off", spellcheck: false });
     custom.autocapitalize = "off"; custom.setAttribute("aria-label", `${name(id)} custom model id`); sel.setAttribute("aria-label", `${name(id)} model`);
     fillModel(sel, custom, id); wireModel(sel, custom, () => id);
@@ -93,20 +93,20 @@ function renderOthers() {
   }));
 }
 const label = (id: ProviderId) => `${name(id)} · ${modelLabel(s, id)}`; // plain text: the model is picked in the provider menu above
-const why = (id: ProviderId) => (id !== "chatgpt" ? "no key" : signedIn ? "plan usage is off" : "not signed in");
+const why = (id: ProviderId) => (id !== "custom" ? "no key" : "needs an http(s) address and a model");
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") => Object.assign(document.createElement(tag), { textContent: text, className: cls });
-/** The fallback list, as `usable()` will run it (both read `tryOrder()`); redrawn on every change of provider, model, key, sign-in or the switch. */
+/** The fallback list, as `complete()` will run it (both read `tryOrder()`); redrawn on every change of provider, model, key or the switch. */
 function hint() {
-  const used = tryOrder(s, planUsage), out: HTMLElement[] = [];
+  const used = tryOrder(s), out: HTMLElement[] = [];
   if (!used.includes(s.provider)) {
-    out.push(el("p", `${name(s.provider)}: ${why(s.provider)}. ${s.fallback && used.length ? `${name(used[0]!)} is used instead.` : `Translations will fail until you ${s.provider === "chatgpt" ? "sign in" : "add a key"}.`}`, "bad"));
+    out.push(el("p", `${name(s.provider)}: ${why(s.provider)}. ${s.fallback && used.length ? `${name(used[0]!)} is used instead.` : `Translations will fail until you ${s.provider === "custom" ? "set its address and model" : "add a key"}.`}`, "bad"));
   } else if (!s.fallback) out.push(el("p", `Only ${label(s.provider)} is used.`));
   if (s.fallback) {
     const order = fallbackList(s), list = el("ol"), first = el("li");
     first.append(el("span", "1.", "num"), el("span", `${label(s.provider)} (default)`, "name"));
     list.append(first);
     for (const [i, id] of order.entries()) {
-      const on = !s.fallbackOff.includes(id), ready = isSetUp(s, id, planUsage), name_ = el("span", label(id), "name");
+      const on = !s.fallbackOff.includes(id), ready = isSetUp(s, id), name_ = el("span", label(id), "name");
       if (!ready) name_.append(el("small", `${why(id)}: skipped`));
       const sw = el("input");
       sw.type = "checkbox"; sw.checked = on; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", `Use ${name(id)} as a fallback`);
@@ -131,27 +131,6 @@ function hint() {
   $("path").replaceChildren(...out);
 }
 
-async function refreshChatgpt(error?: string) {
-  const r = await ask({ type: "chatgpt", op: "status" }).catch(failed);
-  signedIn = r.signedIn === true;
-  planUsage = r.planUsage === true;
-  $("who").textContent = signedIn ? `Signed in${r.email ? ` as ${r.email}` : ""}` : "Not signed in";
-  $("who").classList.toggle("in", signedIn);
-  $("login").hidden = signedIn && planUsage && !r.reauthorize;
-  $("login").textContent = r.reauthorize ? "Sign in again" : signedIn ? "Enable ChatGPT plan usage" : "Continue with ChatGPT";
-  $("logout").hidden = !signedIn;
-  const usageError = signedIn && !planUsage ? "Signed in, but ChatGPT plan usage isn't enabled for this app. Enable it above or choose another provider. Account or workspace eligibility may limit access." : "";
-  const problem = r.error ?? error ?? usageError;
-  message($("login-msg"), problem || (r.waiting ? "A sign-in is waiting in another tab. Finish it there, or tap the button again to start over." : ""), problem ? "bad" : undefined);
-  $("login-trail").textContent = r.trail ? `Steps: ${r.trail}` : "";
-  $("login-trail").hidden = !r.trail;
-  hint();
-  if (planUsage && !r.reauthorize && s.provider === "chatgpt") {
-    const m = await ask({ type: "chatgpt", op: "models" }).catch(failed);
-    if (m.models?.length) { liveModels = m.models; render(); }
-    if (m.error) message($("login-msg"), `Couldn't load ChatGPT models: ${m.error}`, "bad");
-  }
-}
 function message(el: HTMLElement, text: string, kind?: "ok" | "bad") {
   el.textContent = text;
   el.classList.toggle("ok", kind === "ok");
@@ -163,9 +142,10 @@ provider.onchange = () => {
   const old = s.provider, next = provider.value as ProviderId, order = fallbackList(s);
   s.fallbackOrder = order.map((id) => (id === next ? old : id));
   s.fallbackOff = s.fallbackOff.filter((id) => id !== old && id !== next); // each is enabled when it next enters the list
-  s.provider = next; render(); commit(); if (s.provider === "chatgpt") void refreshChatgpt();
+  s.provider = next; render(); commit();
 };
 key.oninput = () => { s.providers[s.provider].key = key.value.trim(); hint(); commit(); };
+url.oninput = () => { s.providers.custom.url = url.value.trim(); hint(); commit(); };
 wireModel(model, custom, () => s.provider);
 $<HTMLDetailsElement>("others").ontoggle = renderOthers;
 $("show").onclick = () => { key.type = key.type === "password" ? "text" : "password"; $("show").textContent = key.type === "password" ? "Show" : "Hide"; };
@@ -201,17 +181,16 @@ const showErase = () => {
 
 // --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
 document.head.append(Object.assign(document.createElement("style"), {
-  textContent: Object.keys(FACES).filter((name) => (name !== "TLAA" || ANIME_ACE) && (name !== "TLWW" || FONT_IDS.includes("wildwords"))).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"), // the personal faces are only declared when this build ships them: no failed font download
+  textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
 }));
 function renderFonts() {
-  // Anime Ace ships only in a personal build with your own copy; Wild Words is in FONT_IDS only when the build bundles it (see settings.ts)
   $("fonts").replaceChildren(...[...FONT_IDS, ...userFonts.map((f) => f.id)].map((id: FontId) => {
     const f = fontSpec(id, userFonts, s.allCaps);
     const label = document.createElement("label"), input = document.createElement("input"), text = document.createElement("span");
     const name = document.createElement("b"), sample = document.createElement("span");
     label.className = "font";
     Object.assign(input, { type: "radio", name: "font", value: id, checked: id === s.font });
-    name.textContent = id === "scanlation" ? `Official look (${ANIME_ACE ? "Anime Ace" : "Bubblegum Sans"})` : f.label;
+    name.textContent = f.label;
     sample.className = "sample";
     sample.textContent = "Wait a sec? A huge rock monster…";
     sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
@@ -278,17 +257,6 @@ async function removeFont(id: UserFont["id"]) {
   message($("font-msg"), `Removed ${gone?.name ?? "the font"}.`);
 }
 
-$("login").onclick = async () => {
-  $("login").disabled = true;
-  message($("login-msg"), "Finish signing in in the tab that just opened. This page updates when you're done.");
-  const r = await ask({ type: "chatgpt", op: "login" }).catch(failed);
-  $("login").disabled = false;
-  await refreshChatgpt(r.error); // the refresh would otherwise replace this error with the stored one, or with nothing
-};
-$("logout").onclick = async () => {
-  const r = await ask({ type: "chatgpt", op: "logout" }).catch(failed);
-  await refreshChatgpt(r.error);
-};
 $("test").onclick = async () => {
   $("test").disabled = true;
   message($("result"), "Testing…");
@@ -327,7 +295,6 @@ async function load() {
   void preview(); // each imported font previews in its own face once its bytes are read (the cards show the fallback until then)
   if (enabledKey) { enabled.checked = data[enabledKey] === true; $<HTMLSelectElement>("dir").value = dirOf(data[siteDirKey!]) ?? ""; showError(String(data[errorKey!] || "")); }
   void refreshStorage(); void refreshModels(); // after the first render: counting the stored rows must not delay it
-  await refreshChatgpt();
 }
 /** The settings' controls, from `s`. */
 function showSettings() {
@@ -397,7 +364,6 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
   if (siteDirKey && siteDirKey in changes) $<HTMLSelectElement>("dir").value = dirOf(changes[siteDirKey]?.newValue) ?? "";
   if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
-  if (changes.chatgpt || changes.chatgptSignedIn || changes.chatgptLoginError) void refreshChatgpt();
   if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
   if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
   if (changes.erase || changes.jocr) void refreshModels(); // a model is downloading or finished

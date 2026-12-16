@@ -1,6 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import "fake-indexeddb/auto";
-import { logout } from "../src/chatgpt";
+import { afterAll, expect, test } from "bun:test";
 import { complete } from "../src/providers";
 import { DEFAULTS, OPENROUTER_FREE, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
 import { asFetch } from "./fetch-mock";
@@ -8,13 +6,6 @@ import { asFetch } from "./fetch-mock";
 // Deterministic timelines of `complete()` against a scripted provider. Nothing waits for real: setTimeout and
 // AbortSignal.timeout (the 60 s request limit, native, so fake timers cannot reach it) run on a virtual clock in
 // milliseconds, and `go` jumps from timer to timer until the call settles.
-if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } } }); // chatgpt.ts reads it while checking sign-in
-
-beforeAll(async () => {
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = asFetch(() => Promise.reject(new Error("offline")));
-  try { await logout(); } finally { globalThis.fetch = realFetch; } // a ChatGPT sign-in left by another test file would be tried between ClinePass and OpenRouter
-});
 
 /** `at`: ms after the request was sent. Text steps stream one chunk each; `end` finishes the reply; `reset` kills the connection. */
 type Step = { at: number; text?: string; end?: true; reset?: true };
@@ -298,4 +289,40 @@ test("(k) Gemini 429 is a limit: one request, then the next provider at once", a
   expect(fell.text).toBe("abcd");
   expect(fell.sentAt("openrouter")).toEqual([0]);
   expect(fell.sentAt("cline")).toEqual([200]);
+});
+
+test("custom provider: base URL or full endpoint, the user's model, and no Authorization header without a key", async () => {
+  const calls: { url: string; headers: Record<string, string>; body: Record<string, any> }[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = asFetch(async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string>, body: JSON.parse(String(init?.body)) });
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  });
+  const ask = (url: string, key: string) => complete({ ...DEFAULTS, provider: "custom", fallback: false,
+    providers: { ...DEFAULTS.providers, custom: { key, model: "llama3", url } } }, "s", "u", (t) => t);
+  try {
+    expect(await ask("http://localhost:11434/v1", "")).toBe("ok");
+    expect(calls[0]).toMatchObject({ url: "http://localhost:11434/v1/chat/completions", body: { model: "llama3" } });
+    expect(calls[0]!.headers.Authorization).toBeUndefined();
+    await ask("http://localhost:8080/v1/chat/completions", "k");
+    expect(calls[1]).toMatchObject({ url: "http://localhost:8080/v1/chat/completions", headers: { Authorization: "Bearer k" }, body: { model: "llama3" } });
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("custom provider: a model that refuses temperature is asked again without it, and a redirect is never followed", async () => {
+  const bodies: Record<string, unknown>[] = [], redirects: (RequestRedirect | undefined)[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = asFetch(async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    bodies.push(body); redirects.push(init?.redirect);
+    return "temperature" in body
+      ? Response.json({ error: { message: "Unsupported value: 'temperature' does not support 0 with this model." } }, { status: 400 })
+      : Response.json({ choices: [{ message: { content: "ok" } }] });
+  });
+  const s: Settings = { ...DEFAULTS, provider: "custom", fallback: false, providers: { ...DEFAULTS.providers, custom: { key: "", model: "reasoner-1", url: "https://api.example.test/v1" } } };
+  try {
+    expect(await complete(s, "s", "u", (t) => t)).toBe("ok");
+    expect(bodies.map((b) => "temperature" in b)).toEqual([true, false]);
+    expect(redirects).toEqual(["error", "error"]); // a 307/308 to another server would carry the page text there
+  } finally { globalThis.fetch = realFetch; }
 });

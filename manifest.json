@@ -1,17 +1,17 @@
 {
   "manifest_version": 2,
   "name": "Sakura Translator",
-  "version": "0.5.7",
-  "description": "Translates manhwa/manga images in place: on-device text detection and OCR, translation with your ChatGPT plan, Claude, OpenRouter, ClinePass, OpenCode Go, RunInfra or Google Gemini.",
+  "version": "0.6.0",
+  "description": "Translates manga, manhwa and manhua pages in place: on-device text detection, OCR and erasing, translated by the AI provider you choose (OpenCode Go, ClinePass, Claude, OpenRouter, Gemini or any OpenAI-compatible server).",
   "browser_specific_settings": {
     "gecko": {
-      "id": "manhwa-translator@kerem.local",
+      "id": "sakura-translator@verusferro",
       "strict_min_version": "142.0",
       "data_collection_permissions": { "required": ["authenticationInfo", "websiteContent"] }
     },
     "gecko_android": { "strict_min_version": "142.0" }
   },
-  "permissions": ["storage", "unlimitedStorage", "tabs", "webRequest", "webRequestBlocking", "<all_urls>"],
+  "permissions": ["storage", "unlimitedStorage", "tabs", "<all_urls>"],
   "background": { "scripts": ["background.js"], "type": "module", "persistent": true },
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }],
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "96": "icons/icon-96.png", "128": "icons/icon-128.png" },

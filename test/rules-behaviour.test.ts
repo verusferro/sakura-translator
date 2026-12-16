@@ -1,5 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import "fake-indexeddb/auto";
+import { expect, test } from "bun:test";
 import { hiddenAhead, pagesAhead, readingDirection, type Box, type Page } from "../src/reader";
 import { analyzeImage, type Env } from "../src/pipeline";
 import { complete, ping, provider } from "../src/providers";
@@ -88,20 +87,6 @@ test("Claude is asked for at most 8192 output tokens", async () => {
   expect(bodies.map((b) => b.max_tokens)).toEqual([8192]);
 });
 
-// ChatGPT needs a sign-in (tokens in IndexedDB, as chatgpt.ts keeps them) before `complete` will send anything.
-if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } } });
-async function authDb(value: object) {
-  const open = Promise.withResolvers<IDBDatabase>(), r = indexedDB.open("translator-auth", 1);
-  r.onupgradeneeded = () => r.result.createObjectStore("auth");
-  r.onsuccess = () => open.resolve(r.result);
-  const tx = (await open.promise).transaction("auth", "readwrite"), done = Promise.withResolvers<void>();
-  tx.objectStore("auth").put(value, "chatgpt");
-  tx.oncomplete = () => done.resolve();
-  await done.promise;
-}
-beforeAll(async () => { await authDb({ hostId: "h", clientId: "c", access: "a", refresh: "r", expiresAt: Date.now() + 3_600_000 }); });
-afterAll(async () => { await authDb({ hostId: "h" }); }); // signed out again: other files expect it
-
 /** Runs `start()` on a virtual clock (setTimeout and AbortSignal.timeout jump from timer to timer, `fetch` is `fetchFn`) until it settles or `stopAt` ms have passed. */
 async function virtual<T>(fetchFn: (init: RequestInit, now: number) => Promise<Response>, start: () => Promise<T>, stopAt = Infinity) {
   const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, fetch: globalThis.fetch, timeout: AbortSignal.timeout };
@@ -132,24 +117,28 @@ const hang = (init: RequestInit) => {
   init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
   return promise;
 };
-const onlyProvider = (id: "chatgpt" | "clinepass"): Settings => ({ ...DEFAULTS, provider: id, fallback: false,
-  providers: Object.fromEntries(PROVIDER_IDS.map((p) => [p, { key: p === "clinepass" && id === "clinepass" ? "k" : "", model: PROVIDERS[p].model }])) as Settings["providers"] });
-
-test("a ChatGPT duplicate goes out after 6 s, not 4", async () => {
-  const sent: number[] = [];
-  await virtual((init, now) => { sent.push(now); return hang(init); }, () => complete(onlyProvider("chatgpt"), "s", "u", (t) => t).catch(() => undefined), 7_000);
-  expect(sent.slice(0, 2)).toEqual([0, 6_000]);
-});
+const onlyProvider = (): Settings => ({ ...DEFAULTS, provider: "clinepass", fallback: false,
+  providers: Object.fromEntries(PROVIDER_IDS.map((p) => [p, { key: p === "clinepass" ? "k" : "", model: PROVIDERS[p].model }])) as Settings["providers"] });
 
 test("the Test button gives up after 30 s", async () => {
-  const out = await virtual(hang, () => ping(onlyProvider("clinepass"), "clinepass"));
+  const out = await virtual(hang, () => ping(onlyProvider(), "clinepass"));
   expect(out.error).toBeInstanceOf(Error);
   expect(out.end).toBe(30_000);
 });
 
+test("a custom (often local) server gets no duplicate while it loads its model, unlike a hosted provider at 4 s", async () => {
+  const sent: number[] = [];
+  const custom: Settings = { ...DEFAULTS, provider: "custom", fallback: false, providers: { ...DEFAULTS.providers, custom: { key: "", model: "llama3", url: "http://localhost:11434/v1" } } };
+  await virtual((init, now) => { sent.push(now); return hang(init); }, () => complete(custom, "s", "u", (t) => t).catch(() => undefined), 20_000);
+  expect(sent).toEqual([0]);
+  sent.length = 0;
+  await virtual((init, now) => { sent.push(now); return hang(init); }, () => complete(onlyProvider(), "s", "u", (t) => t).catch(() => undefined), 5_000);
+  expect(sent).toEqual([0, 4_000]);
+});
+
 test("error text is kept to 200 characters, and 80 of it reach the log", async () => {
   const body = JSON.stringify({ error: { message: "x".repeat(300) } }), log: string[] = [];
-  const out = await virtual(async () => new Response(body, { status: 503 }), () => complete(onlyProvider("clinepass"), "s", "u", (t) => t, (m) => log.push(m)));
+  const out = await virtual(async () => new Response(body, { status: 503 }), () => complete(onlyProvider(), "s", "u", (t) => t, (m) => log.push(m)));
   expect((out.error as Error).message).toBe(`ClinePass HTTP 503: ${"x".repeat(200)}`);
   expect(log[0]).toBe(`ClinePass failed (${`ClinePass HTTP 503: ${"x".repeat(200)}`.slice(0, 80)}), retrying`);
 });

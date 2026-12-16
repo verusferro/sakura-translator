@@ -1,8 +1,6 @@
 import { expect, test } from "bun:test";
-import "fake-indexeddb/auto";
-import { accessToken, login, logout, models, status } from "../src/chatgpt";
 import { analyzeImage, cutOffDash, drawable, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
-import { complete, FIRST_TEXT, STREAM_GAP, usable } from "../src/providers";
+import { complete, FIRST_TEXT, STREAM_GAP } from "../src/providers";
 import { series } from "../src/series";
 import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
@@ -126,37 +124,6 @@ test("pipeline translates through the default provider and its fallback", async 
 
 // --- providers: mocked network, no real calls
 type Call = { host: string; path: string; headers: Record<string, string>; body: Record<string, any> };
-const store: Record<string, unknown> = {}; // browser.storage.local (content-script readable: must never keep OAuth tokens)
-let captureUrl: ((d: { url: string; tabId: number }) => { cancel?: boolean }) | undefined, createdTab = 0, openedUrl = "";
-let tabUpdated: ((id: number, info: { url?: string; title?: string }) => void) | undefined;
-let tabOpened = Promise.withResolvers<void>();
-Object.assign(globalThis, { browser: {
-  storage: { local: {
-    get: async (k: string | string[]) => Object.fromEntries([k].flat().map((key) => [key, store[key]])),
-    set: async (items: Record<string, unknown>) => { Object.assign(store, items); },
-    remove: async (k: string | string[]) => { for (const key of [k].flat()) delete store[key]; },
-  } },
-  webRequest: { onBeforeRequest: { addListener: (fn: typeof captureUrl) => { captureUrl = fn; } } },
-  tabs: {
-    create: async (p: { url: string }) => { openedUrl = p.url; queueMicrotask(tabOpened.resolve); return { id: ++createdTab }; },
-    remove: async () => {}, onRemoved: { addListener() {}, removeListener() {} },
-    onUpdated: { addListener: (fn: typeof tabUpdated) => { tabUpdated = fn; }, removeListener() {} },
-  },
-} });
-async function authDb(value?: object) {
-  const open = Promise.withResolvers<IDBDatabase>();
-  const r = indexedDB.open("translator-auth", 1);
-  r.onupgradeneeded = () => r.result.createObjectStore("auth");
-  r.onsuccess = () => open.resolve(r.result);
-  r.onerror = () => open.reject(r.error);
-  const db = await open.promise;
-  const done = Promise.withResolvers<any>();
-  const tx = db.transaction("auth", value ? "readwrite" : "readonly");
-  const req = value ? tx.objectStore("auth").put(value, "chatgpt") : tx.objectStore("auth").get("chatgpt");
-  tx.oncomplete = () => done.resolve(req.result);
-  tx.onabort = () => done.reject(tx.error);
-  return done.promise;
-}
 const completion = (text: string) => response({ choices: [{ message: { content: text } }] });
 const failure = (status: number, message: string) => new Response(JSON.stringify({ error: { message } }), { status });
 const stream = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -181,12 +148,10 @@ async function withNetwork(routes: Record<string, (call: Call) => Response | Pro
 const hosts = (calls: Call[]) => [...new Set(calls.map((c) => c.host))]; // in order of first use
 
 test("every provider gets its own endpoint, credentials and request shape", async () => {
-  await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "tok", refresh: "r", expiresAt: Date.now() + 3_600_000 });
   const keys = { clinepass: "k-cline", openrouter: "k-or" };
   await withNetwork({
     "api.cline.bot": () => response({ data: { choices: [{ message: { content: "hello" } }] } }),
     "openrouter.ai": () => completion("hello"),
-    "api.openai.com": () => stream({ type: "response.output_text.delta", delta: "hel" }, { type: "response.output_text.delta", delta: "lo" }, { type: "response.completed" }),
   }, async (calls) => {
     const request = async (id: ProviderId) => {
       calls.length = 0;
@@ -196,8 +161,7 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
     };
     expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
     expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash-1017", reasoning: { effort: "none" }, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
-    expect(PROVIDER_IDS).toEqual(["chatgpt", "clinepass", "opencode", "claude", "openrouter", "runinfra", "gemini"]); // Claude's plan-included credits come before pay-per-token; RunInfra and Gemini are selectable, not new defaults
-    expect(await request("chatgpt")).toMatchObject({ path: "/v1/responses", headers: { Authorization: "Bearer tok" }, body: { model: "gpt-6-luna", instructions: "sys", input: [{ role: "user", content: "usr" }], store: false, stream: true, reasoning: { effort: "none" } } });
+    expect(PROVIDER_IDS).toEqual(["opencode", "clinepass", "claude", "openrouter", "gemini", "custom"]); // Claude's plan-included credits come before pay-per-token OpenRouter; custom is selectable last, not a default
   });
 });
 
@@ -249,7 +213,6 @@ test("Gemini: Google's OpenAI endpoint with a Bearer key and minimal reasoning, 
 });
 
 test("fallback off fails with the default's error; on tries the other configured providers in order", async () => {
-  await authDb({ hostId: "urn:uuid:x" }); // not signed in: skipped
   const setUp = { clinepass: "c", openrouter: "o" };
   const ok = () => completion("OpenRouter says hi");
   const limited = () => failure(429, "Rate limit exceeded");
@@ -278,303 +241,13 @@ test("fallback off fails with the default's error; on tries the other configured
   });
 });
 
-test("ChatGPT tokens live in IndexedDB, refresh safely across logout, and guard concurrent login", async () => {
-  const refreshes: string[] = [];
-  let valid = "new";
-  const refreshReached = Promise.withResolvers<void>(), releaseRefresh = Promise.withResolvers<void>();
-  const ask = () => complete(config("chatgpt", {}), "s", "u", (t) => t);
-  await withNetwork({
-    "auth.openai.com": async (c) => {
-      if (c.path.endsWith("/revoke")) return new Response("", { status: 200 });
-      if (c.body.refresh_token === "slow") { refreshReached.resolve(); await releaseRefresh.promise; }
-      if (c.body.refresh_token === "dead") return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
-      refreshes.push(c.body.refresh_token);
-      return response({ access_token: valid, refresh_token: `r${refreshes.length + 1}`, expires_in: 3600 });
-    },
-    "api.openai.com": (c) => c.headers.Authorization === `Bearer ${valid}`
-      ? stream({ type: "response.output_text.delta", delta: "hi" }, { type: "response.completed" }) : failure(401, "invalid_jwt"),
-  }, async () => {
-    await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "old", refresh: "r1", expiresAt: Date.now() - 1 });
-    expect(store.chatgpt).toBeUndefined();
-    expect(await ask()).toBe("hi");
-    expect(refreshes).toEqual(["r1"]);
-    expect(await authDb()).toMatchObject({ access: "new", refresh: "r2" }); // stored in IndexedDB, never storage.local
-    expect(store.chatgpt).toBeUndefined();
-    expect(store.chatgptSignedIn).toBe(true);
-    expect(await ask()).toBe("hi"); // still valid: no refresh
-    expect(refreshes).toHaveLength(1);
-    valid = "newer"; // the server dropped the token early: one forced refresh, then the call is retried
-    expect(await ask()).toBe("hi");
-    expect(refreshes).toEqual(["r1", "r2"]);
-
-    // Stale refresh in flight when logout runs must not restore the signed-out session.
-    await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "old", refresh: "slow", expiresAt: Date.now() - 1 });
-    const stale = accessToken(true);
-    await refreshReached.promise;
-    await logout();
-    releaseRefresh.resolve();
-    await expect(stale).rejects.toThrow("session changed");
-    expect((await status()).signedIn).toBe(false);
-
-    await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "old", refresh: "dead", expiresAt: Date.now() - 1 });
-    await expect(ask()).rejects.toThrow("sign in again");
-    expect(await authDb()).toEqual({ hostId: "urn:uuid:x", clientId: "oaiapp_x" });
-    await expect(ask()).rejects.toThrow("isn't set up"); // signed out until the next sign-in
-
-    // A second login() replaces one still waiting for its callback (abandoned tab, lost callback) instead of locking the user out,
-    // and the replaced attempt must not overwrite its successor's state.
-    tabOpened = Promise.withResolvers<void>();
-    const firstLogin = login().catch((e: Error) => e.message);
-    await tabOpened.promise;
-    tabOpened = Promise.withResolvers<void>();
-    const secondLogin = login().catch((e: Error) => e.message);
-    expect(await firstLogin).toBe("Sign-in was replaced by a newer attempt");
-    await tabOpened.promise;
-    expect(store.chatgptLoginError).toBe("");
-    const redirectUri = new URL(openedUrl).searchParams.get("redirect_uri")!;
-    captureUrl!({ url: `${redirectUri}?${new URLSearchParams({ error: "access_denied", state: new URL(openedUrl).searchParams.get("state")! })}`, tabId: createdTab });
-    expect(await secondLogin).toBe("Sign-in was cancelled");
-  });
-});
-
-// A sign-out that lands while a refresh is still reading the stored credentials (before it holds a generation) was missed: the refresh then committed the old session over it.
-test("a sign-out is not undone by a refresh that was reading the credentials, or that started during the sign-out", async () => {
-  let gate: Promise<void> | undefined;
-  await withNetwork({
-    "auth.openai.com": async (c) => {
-      if (c.path.endsWith("/revoke")) return new Response("", { status: 200 });
-      await gate;
-      return response({ access_token: "fresh", refresh_token: "r-fresh", expires_in: 3600 });
-    },
-  }, async () => {
-    const signedOut = { hostId: "urn:uuid:x", clientId: "oaiapp_x" };
-    await authDb({ ...signedOut, access: "old", refresh: "r1", expiresAt: Date.now() - 1 });
-    const reading = accessToken(true).catch((e: Error) => e.message); // started, still reading the credentials
-    await logout();
-    expect(await reading).toContain("session changed");
-    expect((await status()).signedIn).toBe(false);
-    expect(await authDb()).toEqual(signedOut);
-
-    // a refresh that starts while the sign-out is under way reads the old tokens, and its reply comes after the sign-out was stored
-    await authDb({ ...signedOut, access: "old", refresh: "r1", expiresAt: Date.now() - 1 });
-    const release = Promise.withResolvers<void>();
-    gate = release.promise;
-    const out = logout();
-    const during = accessToken(true).catch((e: Error) => e.message);
-    await out;
-    release.resolve();
-    expect(await during).toContain("session changed");
-    expect((await status()).signedIn).toBe(false);
-    expect(await authDb()).toEqual(signedOut);
-  });
-});
-
-test("OAuth uses token grants, accepts optional callback scope and preserves credentials on failed login", async () => {
-  let scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct", tokenError = false;
-  let hold: Promise<void> | undefined, exchanged = Promise.withResolvers<void>();
-  const keys = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
-  const publicKey = { ...await crypto.subtle.exportKey("jwk", keys.publicKey), kid: "fixture", alg: "RS256", use: "sig" };
-  const encode = (s: string | Uint8Array) => btoa(typeof s === "string" ? s : String.fromCharCode(...s)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  let invalid = "", quota = 0, omitRefreshScope = false, omitAccess = false, omitRefresh = false;
-  const begin = async (callbackScope?: string, overrides: Record<string, string> = {}) => {
-    tabOpened = Promise.withResolvers<void>();
-    const result = login();
-    await tabOpened.promise;
-    const url = new URL(openedUrl), q = new URLSearchParams({ code: "fixture-code", state: url.searchParams.get("state")!, client_id: "oaiapp_fixture" });
-    if (callbackScope !== undefined) q.set("scope", callbackScope);
-    for (const [key, value] of Object.entries(overrides)) q.set(key, value);
-    expect(captureUrl!({ url: `${url.searchParams.get("redirect_uri")}?${q}`, tabId: createdTab })).toEqual({ cancel: true });
-    return { result };
-  };
-  await authDb({ hostId: "urn:uuid:fixture" });
-  await withNetwork({
-    "auth.openai.com": async (c) => {
-      if (c.path.endsWith("/revoke")) return new Response("", { status: 200 });
-      if (c.path.endsWith("/jwks.json")) return response({ keys: [publicKey] });
-      if (c.body.grant_type === "refresh_token") return response({ access_token: "fixture-access", refresh_token: "fixture-refresh-rotated", expires_in: 3600, ...(omitRefreshScope ? {} : { scope }) });
-      const url = new URL(openedUrl);
-      expect(c.body.redirect_uri).toBe(url.searchParams.get("redirect_uri"));
-      expect(c.body.code_verifier).toBeTruthy();
-      expect(c.body.resource).toBe("https://api.openai.com/v1");
-      exchanged.resolve();
-      await hold;
-      if (tokenError) return new Response(JSON.stringify({ error: "invalid_grant", error_description: "https://example.com/?code=DO_NOT_SHOW" }), { status: 400 });
-      const id = { iss: "https://auth.openai.com", aud: "oaiapp_fixture", nonce: url.searchParams.get("nonce"), sub: "fixture-user", exp: Date.now() / 1000 + 3600, iat: Date.now() / 1000 };
-      if (invalid === "exp") id.exp = 1;
-      if (invalid === "iss") id.iss = "https://wrong.invalid";
-      if (invalid === "aud") id.aud = "wrong";
-      if (invalid === "nonce") id.nonce = "wrong";
-      if (invalid === "sub") id.sub = "different-user";
-      const signed = `${encode(JSON.stringify({ alg: "RS256", kid: "fixture" }))}.${encode(JSON.stringify(id))}`;
-      const signature = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(signed)));
-      if (invalid === "signature") signature[0]! ^= 1;
-      return response({ ...(omitAccess ? {} : { access_token: "fixture-access" }), ...(omitRefresh ? {} : { refresh_token: "fixture-refresh" }), expires_in: 3600, scope, id_token: `${signed}.${encode(signature)}` });
-    },
-    "api.openai.com": (c) => {
-      expect(c.headers.Authorization).toBe("Bearer fixture-access");
-      if (quota) return failure(quota, quota === 429 ? "subscription_sharing_usage_limit_exceeded" : "subscription_sharing_user_not_eligible");
-      return response({ models: [{ slug: "fixture-model", visibility: "list" }] });
-    },
-  }, async () => {
-    // First registration may omit callback scope. Token grants alone authorize plan use.
-    await (await begin()).result;
-    expect(await status()).toEqual({ signedIn: true, planUsage: true, email: undefined });
-    expect(await accessToken()).toBe("fixture-access");
-    expect(await models()).toEqual(["fixture-model"]);
-    for (const [overrides, error] of [[{ state: "wrong", error: "access_denied" }, "(state)"], [{ client_id: "oaiapp_wrong" }, "different client id"]] as const) {
-      await expect((await begin(undefined, overrides)).result).rejects.toThrow(error);
-      expect((await status()).signedIn).toBe(true);
-    }
-    expect(store.chatgpt).toBeUndefined();
-    scope = "openid profile email";
-    omitAccess = true; omitRefresh = true;
-    await (await begin("chatgpt.tokens.use.direct")).result;
-    expect(await status()).toMatchObject({ signedIn: true, planUsage: false });
-    await expect(accessToken()).rejects.toThrow("plan usage isn't enabled");
-    await expect(models()).rejects.toThrow("plan usage isn't enabled");
-    expect(await usable(config("chatgpt", {}))).toEqual([]);
-    omitAccess = false;
-    scope += " resource.invoke chatgpt.tokens.use.direct";
-    await (await begin("openid")).result;
-    expect(await status()).toMatchObject({ signedIn: true, planUsage: true });
-    expect(await accessToken()).toBe("fixture-access"); // valid direct grant without offline_access
-    await authDb({ ...await authDb(), expiresAt: Date.now() + 60_000 });
-    expect(await accessToken()).toBe("fixture-access"); // no early refresh cutoff for nonrenewable grants
-    await authDb({ ...await authDb(), expiresAt: Date.now() - 1 });
-    await expect(accessToken()).rejects.toThrow("Sign in again");
-    expect(await status()).toMatchObject({ signedIn: true, planUsage: true, reauthorize: true });
-    await expect(complete(config("chatgpt", {}), "s", "u", (t) => t)).rejects.toMatchObject({ kind: "auth" }); // a deterministic sign-in error is not backed off as transient
-    expect((await authDb()).idToken).toBeTruthy();
-    omitRefresh = false;
-    await (await begin()).result;
-    expect((await status()).error).toBeUndefined();
-    omitRefreshScope = true;
-    await accessToken(true);
-    expect((await status()).planUsage).toBe(true);
-    expect((await authDb()).refresh).toBe("fixture-refresh-rotated");
-    omitRefreshScope = false;
-    scope = "openid";
-    await expect(accessToken(true)).rejects.toThrow("plan usage isn't enabled");
-    expect(await status()).toMatchObject({ signedIn: true, planUsage: false });
-    scope += " chatgpt.tokens.use.direct";
-    await (await begin()).result;
-    for (invalid of ["signature", "exp", "iss", "aud", "nonce", "sub"]) {
-      await expect((await begin()).result).rejects.toThrow(invalid === "sub" ? "different account" : "could not be verified");
-      expect(await status()).toMatchObject({ signedIn: true, planUsage: true });
-      expect(await accessToken()).toBe("fixture-access");
-    }
-    invalid = "";
-    for (quota of [429, 403]) {
-      await expect(complete(config("chatgpt", {}), "s", "u", (t) => t)).rejects.toThrow(quota === 429 ? "subscription_sharing_usage_limit_exceeded" : "subscription_sharing_user_not_eligible");
-      expect(await status()).toMatchObject({ signedIn: true, planUsage: true });
-    }
-    quota = 0;
-    tokenError = true;
-    await expect((await begin()).result).rejects.toThrow("invalid_grant");
-    expect(JSON.stringify(await status())).not.toContain("DO_NOT_SHOW");
-    expect(JSON.stringify(store)).not.toContain("fixture-refresh");
-    expect((await status()).signedIn).toBe(true);
-    tokenError = false;
-    const release = Promise.withResolvers<void>(); hold = release.promise;
-    exchanged = Promise.withResolvers<void>();
-    const pending = (await begin()).result;
-    await exchanged.promise;
-    await logout();
-    release.resolve();
-    await expect(pending).rejects.toThrow("session changed");
-    expect((await status()).signedIn).toBe(false);
-  });
-});
-
-test("a sign-in that fails, stalls or loses its callback explains itself with redacted steps", async () => {
-  const keys = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
-  const publicKey = { ...await crypto.subtle.exportKey("jwk", keys.publicKey), kid: "fixture", alg: "RS256", use: "sig" };
-  const encode = (s: string | Uint8Array) => btoa(typeof s === "string" ? s : String.fromCharCode(...s)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  let mode = "ok";
-  const steps = () => (store.chatgptLoginTrail as { steps: string[] }).steps.join(" › ");
-  const begin = async (callbackQuery: Record<string, string> = {}) => {
-    tabOpened = Promise.withResolvers<void>();
-    const result = login();
-    await tabOpened.promise;
-    const url = new URL(openedUrl);
-    const callback = `${url.searchParams.get("redirect_uri")}?${new URLSearchParams({ code: "SECRET-CODE", state: url.searchParams.get("state")!, client_id: "oaiapp_trail", ...callbackQuery })}`;
-    return { result, callback };
-  };
-  await authDb({ hostId: "urn:uuid:trail" });
-  delete store.chatgptLoginError; delete store.chatgptLoginTrail;
-  await withNetwork({
-    "auth.openai.com": async (c) => {
-      if (c.path.endsWith("/jwks.json")) return response({ keys: [publicKey] });
-      if (mode === "html") return new Response("<html>Just a moment...</html>", { status: 403 });
-      const now = Date.now() / 1000;
-      const id = { iss: "https://auth.openai.com", aud: "oaiapp_trail", nonce: new URL(openedUrl).searchParams.get("nonce"), sub: "trail-user", exp: now + 7200, iat: mode === "clock" ? now + 3600 : now };
-      const signed = `${encode(JSON.stringify({ alg: "RS256", kid: "fixture" }))}.${encode(JSON.stringify(id))}`;
-      const signature = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(signed)));
-      return response({ access_token: "fixture-access", refresh_token: "fixture-refresh", expires_in: 3600, id_token: `${signed}.${encode(signature)}`,
-        scope: mode === "noplan" ? "openid profile email" : "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct" });
-    },
-  }, async () => {
-    // Where the sign-in tab went is logged without query values; other tabs are not logged; the callback arrives through the blocking listener.
-    let s = await begin();
-    tabUpdated!(createdTab, { url: "https://auth.openai.com/log-in?tracking=SECRET-QUERY" });
-    tabUpdated!(createdTab, { title: "Welcome back - OpenAI" });
-    tabUpdated!(createdTab + 99, { url: "https://other.test/elsewhere" });
-    expect(captureUrl!({ url: s.callback, tabId: createdTab })).toEqual({ cancel: true });
-    await s.result;
-    expect(steps()).toBe('started › tab opened › auth.openai.com/log-in › "Welcome back - OpenAI" › callback via webRequest › state ok › token exchange HTTP 200 › id token ok › plan permission yes, refresh token yes › stored');
-    expect(await status()).toEqual({ signedIn: true, planUsage: true, email: undefined }); // a clean success shows no trail
-
-    // Another tab may deliver the callback only with this attempt's own state; the status says a sign-in is waiting.
-    s = await begin();
-    expect(await status()).toMatchObject({ signedIn: true, waiting: true, trail: "started › tab opened" });
-    expect(captureUrl!({ url: s.callback.replace(/state=[^&]+/, "state=wrong"), tabId: createdTab + 50 })).toEqual({});
-    expect(captureUrl!({ url: s.callback, tabId: createdTab + 50 })).toEqual({ cancel: true });
-    await s.result;
-    expect(steps()).toContain("callback via webRequest in another tab");
-
-    // A Cloudflare page instead of the token JSON names the HTTP status.
-    mode = "html";
-    s = await begin();
-    captureUrl!({ url: s.callback, tabId: createdTab });
-    await expect(s.result).rejects.toThrow("token exchange (HTTP 403)");
-    expect(await status()).toMatchObject({ signedIn: true, error: expect.stringContaining("HTTP 403"), trail: expect.stringContaining("token exchange HTTP 403 › stopped") });
-
-    // A phone clock far behind OpenAI's is named, not reported as a bad token.
-    mode = "clock";
-    s = await begin();
-    captureUrl!({ url: s.callback, tabId: createdTab });
-    await expect(s.result).rejects.toThrow(/could not be verified \(device clock 3[56]\d\d s behind OpenAI\)/);
-
-    // OpenAI's own explanation of a refusal is kept, with URLs and token-like runs removed.
-    mode = "ok";
-    s = await begin({ error: "access_denied", error_description: "Plan not eligible for kerem@example.com, see https://x.test/?code=LEAK-ME and abcdefghijklmnopqrstuvwxyz0123" });
-    captureUrl!({ url: s.callback, tabId: createdTab });
-    await expect(s.result).rejects.toThrow("Sign-in was cancelled: Plan not eligible for <email>, see <url> and …");
-    expect(steps()).toContain("callback error access_denied");
-
-    // A sign-in without plan permission lists what OpenAI granted.
-    mode = "noplan";
-    s = await begin();
-    captureUrl!({ url: s.callback, tabId: createdTab });
-    await s.result;
-    expect(await status()).toMatchObject({ signedIn: true, planUsage: false, trail: expect.stringContaining("plan permission no (granted: openid profile email), refresh token yes › stored") });
-
-    // The extension restarted mid sign-in (Android can kill its process): the lost attempt is reported once the options page asks.
-    store.chatgptLoginTrail = { boot: "previous-run", running: true, steps: ["started", "tab opened", "auth.openai.com/log-in"] };
-    delete store.chatgptLoginError;
-    expect(await status()).toMatchObject({ error: expect.stringContaining("interrupted"), trail: "started › tab opened › auth.openai.com/log-in › extension restarted" });
-    expect(JSON.stringify(store)).not.toMatch(/SECRET|LEAK-ME|fixture-(access|refresh)/);
-  });
-});
-
 test("refusal-only or empty completions fail instead of caching an empty translation", async () => {
-  await authDb({ hostId: "urn:uuid:x", clientId: "oaiapp_x", access: "tok", refresh: "r", expiresAt: Date.now() + 3_600_000 });
   await withNetwork({
-    "api.openai.com": () => stream({ type: "response.refusal.delta", delta: "I cannot translate that." }, { type: "response.completed" }),
-    "openrouter.ai": () => completion('{"items":[{"id":1,"kind":"speech","en":"Recovered","same_as":null}]}'),
+    "openrouter.ai": () => response({ choices: [{ message: { content: "", refusal: "I cannot translate that." } }] }),
+    "api.cline.bot": () => response({ data: { choices: [{ message: { content: '{"items":[{"id":1,"kind":"speech","en":"Recovered","same_as":null}]}' } }] } }),
   }, async () => {
     const env = (fallback: boolean): Env => ({
-      settings: config("chatgpt", { openrouter: "or-key" }, fallback),
+      settings: config("openrouter", { openrouter: "or-key", clinepass: "cl-key" }, fallback),
       detect: freeText, ocr: async () => ({ text: "안녕", ruby: [] }), patch: async () => "AA==", log() {},
     });
     await expect((await analyzeImage(env(false), image())).translate({ previous: [], glossary: {} })).rejects.toThrow("I cannot translate that.");
@@ -608,8 +281,8 @@ test("saved settings normalize: a replaced default model moves to the current on
   expect(normalize({ rev: 6, providers: { gemini: { key: "g", model: "gemini-3.5-flash-lite" } } }).providers.gemini.model).toBe("gemini-3.5-flash-lite");
   expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);
-  expect(DEFAULTS.font).toBe("scanlation"); // no __WILD_WORDS__ define under bun test: a PERSONAL_BUILD=1 build defaults to "wildwords"
-  expect(normalize({ font: "wildwords" }).font).toBe("scanlation"); // this build doesn't bundle Wild Words
+  expect(DEFAULTS.font).toBe("scanlation");
+  expect(normalize({ font: "unknown" }).font).toBe("scanlation"); // an unknown font falls back to the default
   expect(normalize({ font: "boogaloo" }).font).toBe("boogaloo");
   expect(normalize({ font: "nope" }).font).toBe("scanlation");
   // removed API-key-only providers: the saved default falls back to the build's default and their configs are dropped

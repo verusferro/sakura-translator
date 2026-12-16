@@ -1,11 +1,10 @@
-// Persistent background: fetch and translate images, cache results by model, and keep per-series context.
+// Persistent background: fetch and translate images, cache results, and keep per-series context.
 import "./ext";
 import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
 import { analyzeImage, PROMPT_ID, shifted, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
 import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, respellUnit, type Glossary, type Rename } from "./glossary";
-import { login, logout, models, status } from "./chatgpt";
-import { ping, usable } from "./providers";
-import { dirKey, dirOf, normalize, PROVIDERS, siteKey, type Dir } from "./settings";
+import { ping } from "./providers";
+import { dirKey, dirOf, normalize, PROVIDERS, siteKey, tryOrder, type Dir } from "./settings";
 import { pageKeys } from "./pagecache";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
@@ -434,10 +433,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         }, () => !entry.foreground, () => entry.cancelled);
         return { units: hit as Unit[], key };
       }
-      if (!(await usable(settings)).length)
-        return { error: settings.provider === "chatgpt" ? (await status()).signedIn
-          ? "Signed in to ChatGPT, but plan usage isn't enabled: enable it in options or choose another provider"
-          : "Not signed in to ChatGPT: open the extension's options" : `No ${PROVIDERS[settings.provider].label} key: open the extension's options` };
+      if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       const env: Env = { detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
@@ -473,19 +469,6 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
   finally {
     if (preparing) { foregroundPreparing--; analyses.wake(); upcomingDownloads.wake(); }
     leave(src);
-  }
-}
-
-/** Everything the options page asks of the background: ChatGPT sign-in (needs webRequest and the tokens) and the Test button. */
-async function options(msg: Msg & { type: "chatgpt" | "test" }): Promise<OptionsReply> {
-  try {
-    if (msg.type === "test") return await ping(await loadSettings(), msg.provider);
-    if (msg.op === "login") await login();
-    else if (msg.op === "logout") await logout();
-    else if (msg.op === "models") return { models: await models() };
-    return await status();
-  } catch (e) {
-    return { error: String(e instanceof Error ? e.message : e) };
   }
 }
 
@@ -576,25 +559,12 @@ browser.tabs.onUpdated.addListener((_id, info, tab) => {
   void browser.storage.local.get(key).then((s) => { if (s[key] === true) void detectors.start().catch(() => undefined); });
 });
 
-// Rows of an older CACHE_VERSION are never read again (each holds base64 patches), nor are the versioned context rows (`ctx<n>:`, now `ctx:`), replies to
-// another prompt, or `error:` rows of pages long gone: drop them at start. Rows 0.5.6 keyed by the model (`tl<n>:[...]:…`) move to the model-free keys first.
+// Rows of an older CACHE_VERSION are never read again (each holds base64 patches), nor are replies to another prompt or `error:` rows of pages long gone: drop them at start.
 // ponytail: current-version rows are kept forever (no size-based eviction); evict least-recently-read rows if storage use ever matters.
-/** The model tag of a 0.5.6 row (a JSON array ending at the first `]:`), and the key the row has without it. */
-const untagged = (k: string) => { const m = /^(tl|story|ctx)(\d+):\[.*?\]:(.*)$/s.exec(k); return m && (m[1] === "ctx" ? `ctx:${m[3]}` : `${m[1]}${m[2]}:${m[3]}`); };
-/** Rows moved per storage read: a page row holds its patches, so all of them at once could exhaust a phone's memory. Unmeasured. */
-const MOVE_BATCH = 20;
 void (async () => {
-  const tagged = (await allKeys()).filter((k) => untagged(k) && (!/^(?:tl|story)/.test(k) || k.startsWith(`tl${CACHE_VERSION}:`) || k.startsWith(`story${CACHE_VERSION}:`)));
-  for (let i = 0; i < tagged.length; i += MOVE_BATCH) {
-    const batch = tagged.slice(i, i + MOVE_BATCH), rows = await browser.storage.local.get(batch), have = await browser.storage.local.get(batch.map((k) => untagged(k)!));
-    const moved: Record<string, unknown> = {};
-    for (const k of batch) { const to = untagged(k)!; if (have[to] === undefined && !(to in moved)) moved[to] = rows[k]; } // another model's row of the same page: the first one stays
-    await browser.storage.local.set(moved);
-    await browser.storage.local.remove(batch);
-  }
   const old = (await allKeys()).filter((k) => {
-    const m = /^(tl|ctx|story)(\d*):/.exec(k), r = /^rp:([^:]*):/.exec(k);
-    return m ? (m[1] === "ctx" ? m[2] !== "" : m[2] !== String(CACHE_VERSION)) : r ? r[1] !== PROMPT_ID : k.startsWith("error:");
+    const m = /^(?:tl|story)(\d+):/.exec(k), r = /^rp:([^:]*):/.exec(k);
+    return m ? m[1] !== String(CACHE_VERSION) : r ? r[1] !== PROMPT_ID : k.startsWith("error:");
   });
   await removeRows(old);
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
@@ -632,6 +602,6 @@ browser.runtime.onMessage.addListener((msg: Msg, sender) => {
     analyses.wake(); upcomingDownloads.wake();
     return Promise.resolve();
   }
-  if (msg.type === "chatgpt" || msg.type === "test") return options(msg);
+  if (msg.type === "test") return loadSettings().then((s) => ping(s, msg.provider)).catch((e) => ({ error: String(e instanceof Error ? e.message : e) }));
   return undefined;
 });

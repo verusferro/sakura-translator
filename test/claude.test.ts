@@ -1,19 +1,8 @@
-import { afterEach, beforeAll, expect, test } from "bun:test";
-import "fake-indexeddb/auto";
-import { logout } from "../src/chatgpt";
-import { complete, FIRST_TEXT, ping, provider, STREAM_GAP, usable, type Kind, type ProviderError } from "../src/providers";
-import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, type ProviderId, type Settings } from "../src/settings";
-import { asFetch } from "./fetch-mock";
+import { afterEach, expect, test } from "bun:test";
+import { complete, FIRST_TEXT, ping, provider, STREAM_GAP, type Kind, type ProviderError } from "../src/providers";
+import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, tryOrder, type ProviderId, type Settings } from "../src/settings";
 
 // No live request was made (no key available): the bodies below follow the shapes in the Messages API streaming and errors docs.
-if (!("browser" in globalThis)) Object.assign(globalThis, { browser: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } } }); // chatgpt.ts reads it while checking sign-in
-
-beforeAll(async () => {
-  // another test file may leave a ChatGPT sign-in in the shared IndexedDB; it would be tried first and call api.openai.com
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = asFetch(() => Promise.reject(new Error("offline")));
-  try { await logout(); } finally { globalThis.fetch = realFetch; }
-});
 
 const config = (provider: ProviderId, keys: Partial<Record<ProviderId, string>>, fallback = false): Settings => ({
   ...DEFAULTS, provider, fallback,
@@ -73,7 +62,7 @@ test("Claude defaults: Haiku 5.5 then Sonnet 5.5, empty key, ordered before pay-
   expect(s.providers.claude).toEqual({ key: "sk-ant-x", model: "claude-sonnet-5-5" });
   expect(normalize(s)).toEqual(s);
   expect(normalize({ providers: { claude: { key: "k" } } }).providers.claude.model).toBe("claude-haiku-5-5");
-  expect(await usable(s)).toEqual(["claude"]);
+  expect(tryOrder(s)).toEqual(["claude"]);
 });
 
 test("Claude request: Messages API url and headers, top-level system, streaming, thinking off, no sampling parameters", async () => {

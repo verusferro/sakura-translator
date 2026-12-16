@@ -42,7 +42,7 @@
   .line { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
   .line > .field { margin: 0; color: var(--text); font-size: 16px; }
   .line > select { width: auto; min-height: 40px; padding: 6px 8px; font-size: 16px; }
-  input[type="text"], input[type="password"], select {
+  input[type="text"], input[type="password"], input[type="url"], select {
     width: 100%; min-height: 44px; padding: 8px 10px; font: inherit; color: inherit; background: var(--field);
     border: 1px solid var(--line); border-radius: 8px;
   }
@@ -81,9 +81,6 @@
   #site { overflow-wrap: anywhere; }
   .panel { margin-top: 12px; }
   .panel > :first-child { margin-top: 0; }
-  #who { margin: 0 0 10px; }
-  #who::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 7px; border-radius: 50%; background: var(--line); }
-  #who.in::before { background: var(--ok); }
   .result { flex: 1; min-width: 0; font-size: 16px; overflow-wrap: anywhere; }
   .result.ok { color: var(--ok); }
   .result.bad, .hint.bad, .stat.bad { color: var(--danger); }
@@ -119,7 +116,8 @@
   .other { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
   .other:first-of-type { margin-top: 4px; padding-top: 0; border-top: 0; }
   .other h3 { margin: 0 0 6px; font-size: 16px; }
-  .other input[type="text"], .other select { margin-top: 6px; }
+  .other input[type="text"], .other select, .other input[type="url"] + input { margin-top: 6px; }
+  #endpoint:not([hidden]) + div > .field { margin-top: 14px; }
   .stat { margin: 0; }
   .stat + .stat { margin-top: 4px; }
 </style>
@@ -138,15 +136,13 @@
     <select id="provider"></select>
 
     <div class="panel">
-      <div id="chatgpt" hidden>
-        <p id="who">Checking sign-in…</p>
-        <div class="row wrap"><button id="login" class="primary">Continue with ChatGPT</button><button id="logout" hidden>Sign out</button></div>
-        <p class="hint" id="login-msg" role="status"></p>
-        <p class="hint" id="login-trail" hidden></p>
-        <p class="hint">Needs ChatGPT Plus or higher; a free account can't be used. Uses that plan's usage. <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener">Manage usage</a></p>
+      <div id="endpoint" hidden>
+        <label class="field" for="url">Server address</label>
+        <input id="url" type="url" placeholder="http://localhost:11434/v1" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <p class="hint">The base URL (ending in /v1) or the full /chat/completions URL.</p>
       </div>
 
-      <div id="keyed" hidden>
+      <div>
         <label class="field" for="key" id="key-label">API key</label>
         <div class="row"><input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" /><button id="show" type="button" aria-controls="key">Show</button></div>
         <p class="hint" id="key-hint"></p>

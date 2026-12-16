@@ -1,8 +1,7 @@
 // Translation providers. Each answers `chat(system, user) → text`; `complete()` adds what every provider needs: a
 // hedged duplicate for answers slow to start, retries with backoff (only when nothing else can answer), and (when enabled) fallback to the other configured providers.
-// Environment-agnostic (fetch only), except chatgpt, which reads its tokens through ./chatgpt.
-import { accessToken, SignedOut, status as chatgptStatus } from "./chatgpt";
-import { FREE_MODELS, OPENROUTER_FREE, PROVIDERS, tryOrder, type ProviderConfig, type ProviderId, type Settings } from "./settings";
+// Environment-agnostic (fetch only).
+import { customEndpoint, FREE_MODELS, OPENROUTER_FREE, PROVIDERS, tryOrder, type ProviderConfig, type ProviderId, type Settings } from "./settings";
 
 /** limit: quota/rate limit/no credit · auth: key or sign-in rejected · transient: network, timeout, 5xx · bad: the request itself is wrong (model id…) */
 export type Kind = "limit" | "auth" | "transient" | "bad";
@@ -31,8 +30,7 @@ function httpError(label: string, status: number, body: string): ProviderError {
   } catch { /* not JSON: the raw text is the detail */ }
   detail = detail.slice(0, ERROR_DETAIL);
   const kind = kindOf(status, detail);
-  const hint = /usage_limit/.test(detail) ? " (see chatgpt.com/settings/usage)"
-    : label === "Claude" && /credit balance/i.test(detail) ? " (claim your Max plan's monthly API credits at claude.ai under Settings, Billing, or add credits at platform.claude.com/settings/billing)"
+  const hint = label === "Claude" && /credit balance/i.test(detail) ? " (claim your Max plan's monthly API credits at claude.ai under Settings, Billing, or add credits at platform.claude.com/settings/billing)"
     // not tuned: HTTP status 429. Google's 429 RESOURCE_EXHAUSTED names the quota in the body (quotaId …PerDay… / …PerMinute…), often past the 200 characters kept in `detail`
     : label === "Gemini" && status === 429 ? (/per.?day|daily/i.test(body) ? " (the Gemini daily free quota is used up; it resets at midnight Pacific time)" : /per.?minute/i.test(body) ? " (the Gemini per-minute rate limit was hit; it clears within a minute)" : " (the Gemini quota or rate limit is used up)") : "";
   return new ProviderError(`${label} HTTP ${status}: ${detail}${hint}`, kind, status);
@@ -41,11 +39,11 @@ const asProviderError = (e: unknown, label: string) => e instanceof ProviderErro
 
 /** Hard limit of one provider request (connect, reasoning and streaming together), so a request that never ends frees its caller. Named in PLAN 3.2, never measured: DeepSeek's hidden reasoning took 7-25 s and a few replies up to 77 s (PLAN 0.3.3), so the slowest of those are cut. Test: providers.test.ts "(c)" (a silent stall is cut at 60 s: sends at 0 and 64 s, the 4 s backoff after the cut). */
 const REQUEST_LIMIT = 60_000;
-async function post(label: string, url: string, headers: Record<string, string>, body: object, o: Opts): Promise<Response> {
+async function post(label: string, url: string, headers: Record<string, string>, body: object, o: Opts, redirect: RequestRedirect = "follow"): Promise<Response> {
   const timeout = AbortSignal.timeout(REQUEST_LIMIT);
   let r: Response;
   try {
-    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: o.signal ? AbortSignal.any([o.signal, timeout]) : timeout });
+    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), redirect, signal: o.signal ? AbortSignal.any([o.signal, timeout]) : timeout });
   } catch (e) { throw asProviderError(e, label); }
   if (!r.ok) throw httpError(label, r.status, await r.text().catch(() => ""));
   o.onOpen?.();
@@ -77,11 +75,11 @@ function chunks(label: string, onText: () => void): (e: unknown) => string | und
   };
 }
 
-/** OpenAI-style chat completions (ClinePass, OpenRouter). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). */
-async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts, headers: Record<string, string> = {}): Promise<string> {
-  const r = await post(label, url, { Authorization: `Bearer ${c.key}`, ...(o.onText ? { Accept: "text/event-stream" } : {}), ...headers },
+/** OpenAI-style chat completions (ClinePass, OpenRouter, a custom endpoint). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). No key: no Authorization header (a local server). */
+async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts, req: { headers?: Record<string, string>; redirect?: RequestRedirect } = {}): Promise<string> {
+  const r = await post(label, url, { ...(c.key ? { Authorization: `Bearer ${c.key}` } : {}), ...(o.onText ? { Accept: "text/event-stream" } : {}), ...req.headers },
     // temperature 0: the same OCR text must give the same English on every reload, not a fresh sample
-    { model: c.model, temperature: o.temperature ?? 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o);
+    { model: c.model, temperature: o.temperature ?? 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o, req.redirect);
   if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
   // Cline wraps the completion as {data: …}; the others return it bare.
   const body = await r.json() as Completion & InBody;
@@ -93,7 +91,7 @@ async function completions(label: string, url: string, c: ProviderConfig, system
   return text;
 }
 
-// Optional request fields (reasoning/thinking off) that a model may refuse with HTTP 400: step down the list until one
+// Optional request fields (reasoning/thinking off, temperature) that a model may refuse with HTTP 400: step down the list until one
 // is accepted, and remember which, so the extra round trip happens once.
 const accepted = new Map<string, number>();
 async function lenient(id: string, steps: object[], send: (extra: object) => Promise<string>): Promise<string> {
@@ -103,7 +101,7 @@ async function lenient(id: string, steps: object[], send: (extra: object) => Pro
       accepted.set(id, i);
       return text;
     } catch (e) {
-      if (!(e instanceof ProviderError && e.kind === "bad" && /reasoning|thinking|effort/i.test(e.message)) || i >= steps.length - 1) throw e;
+      if (!(e instanceof ProviderError && e.kind === "bad" && /reasoning|thinking|effort|temperature/i.test(e.message)) || i >= steps.length - 1) throw e;
     }
   }
 }
@@ -128,27 +126,6 @@ async function events(body: ReadableStream<Uint8Array>, on: (data: unknown) => s
       }
     }
   } finally { void reader.cancel().catch(() => undefined); }
-}
-
-/** Responses API stream: success only after `response.completed`; a stream that ends any other way is a failure. */
-function responses(onText?: () => void): (e: unknown) => string | undefined {
-  let text = "", refusal = "";
-  const fail = (detail: string) => new ProviderError(`ChatGPT: ${detail}`, LIMIT.test(detail) ? "limit" : "transient");
-  return (data) => {
-    if (data === "[DONE]") return undefined;
-    const e = data as { type: string; delta?: string; refusal?: string; code?: string; message?: string; response?: { error?: { code?: string; message?: string } } };
-    if (e.type === "response.output_text.delta") { text += e.delta ?? ""; onText?.(); }
-    else if (e.type === "response.refusal.delta") refusal += e.delta ?? "";
-    else if (e.type === "response.refusal.done" && e.refusal) refusal ||= e.refusal;
-    else if (e.type === "response.completed") {
-      if (!text.trim()) throw fail(refusal.trim() || "empty response");
-      return text;
-    }
-    else if (e.type === "response.failed") throw fail(`${e.response?.error?.code ?? "response failed"} ${e.response?.error?.message ?? ""}`.trim());
-    else if (e.type === "error") throw fail(`${e.code ?? "error"} ${e.message ?? ""}`.trim());
-    else if (e.type === "response.incomplete") throw fail("response incomplete");
-    return undefined;
-  };
 }
 
 /** Messages API error types → the HTTP status they carry outside a stream, so a mid-stream `error` event maps to the same Kind as the HTTP error. */
@@ -196,8 +173,6 @@ async function claude(c: ProviderConfig, system: string, user: string, o: Opts):
   });
 }
 
-const signedIn = (force: boolean) => accessToken(force).catch((e) => { throw e instanceof SignedOut ? new ProviderError(e.message, "auth") : e; });
-
 const OPENROUTER = "https://openrouter.ai/api/v1/chat/completions";
 /**
  * OpenRouter "Free": one request with the `models` fallback list (docs: https://openrouter.ai/docs/guides/routing/model-fallbacks). OpenRouter itself moves to the
@@ -228,8 +203,7 @@ const CHAT: Record<ProviderId, Chat> = {
   claude,
   // Reasoning as low as the model allows: "none", else "low" (DeepSeek's lowest on Go), else the model's default.
   opencode: (c, system, user, o) => lenient(`opencode:${c.model}`, [{ reasoning_effort: "none" }, { reasoning_effort: "low" }, {}],
-    (x) => completions("OpenCode Go", "https://opencode.ai/inference/go/openai/v1/chat/completions", c, system, user, x, o, OPENCODE_HEADERS)),
-  runinfra: (c, system, user, o) => completions("RunInfra", "https://api.runinfra.ai/v1/chat/completions", c, system, user, { reasoning_effort: "none", ...(o.onText ? { stream_options: { include_usage: true } } : {}) }, o),
+    (x) => completions("OpenCode Go", "https://opencode.ai/inference/go/openai/v1/chat/completions", c, system, user, x, o, { headers: OPENCODE_HEADERS })),
   // Gemini 3 cannot turn thinking off; "minimal" is its lowest level. A model that refuses the field steps down to none.
   gemini: (c, system, user, o) => lenient(`gemini:${c.model}`, [{ reasoning_effort: "minimal" }, {}],
     (x) => completions("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", c, system, user, x, o)),
@@ -242,27 +216,13 @@ const CHAT: Record<ProviderId, Chat> = {
     return lenient(`openrouter:${c.model}`, [{ reasoning: { effort: "none" }, ...host }, host],
       (x) => completions("OpenRouter", OPENROUTER, c, system, user, x, o));
   },
-  // ChatGPT plan route (preview): store:false and stream:true are required; effort `none` may be refused → minimal → default
-  chatgpt: (c, system, user, o) => lenient(`chatgpt:${c.model}`, [{ reasoning: { effort: "none" } }, { reasoning: { effort: "minimal" } }, {}], async (x) => {
-    const call = async (force: boolean) => {
-      const r = await post("ChatGPT", "https://api.openai.com/v1/responses", { Authorization: `Bearer ${await signedIn(force)}`, Accept: "text/event-stream" },
-        { model: c.model, instructions: system, input: [{ role: "user", content: user }], store: false, stream: true, ...x }, o);
-      return events(r.body!, responses(o.onText), "ChatGPT");
-    };
-    try { return await call(false); } catch (e) {
-      if (e instanceof ProviderError && e.status === 401) return call(true); // not tuned: HTTP status 401; the token was revoked or rotated: refresh once
-      throw e;
-    }
-  }),
+  // Any OpenAI-compatible server the user names (see `customEndpoint`): no reasoning switches, and `temperature` left out for a model that refuses it
+  // (some reasoning models accept only their default). A redirect is refused: a 307/308 would carry the page text to a server the user did not name.
+  custom: (c, system, user, o) => lenient(`custom:${c.url}:${c.model}`, [{}, { temperature: undefined }],
+    (x) => completions("Custom", customEndpoint(c.url) ?? "", c, system, user, x, o, { redirect: "error" })),
 };
 
 export const provider = (id: ProviderId, c: ProviderConfig) => ({ chat: (system: string, user: string, opts: Opts = {}) => CHAT[id](c, system, user, opts) });
-
-/** Providers a translation may use, in order: the default if set up, then (fallback on) the other set-up ones. */
-export async function usable(s: Settings): Promise<ProviderId[]> {
-  const planUsage = (s.fallback || s.provider === "chatgpt") && (await chatgptStatus()).planUsage;
-  return tryOrder(s, planUsage);
-}
 
 const sleep = (ms: number) => { const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, ms); return promise; };
 /** Longest silence tolerated once a reply has started streaming (healthy streams pause for well under a second, unmeasured beyond that). Test: providers.test.ts "(e)" (cut at 15 s, restarted). */
@@ -310,8 +270,6 @@ function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () =>
 
 /** A duplicate request goes out only when no response headers (and no text) arrived within this time. Measured headers: DeepSeek 0.9-2.1 s, qwen 1.6-2.5 s (PLAN 3.2), so the nearest pass is 2.5 s (38% under the cut-off); no late header was ever measured, the nearest fail is "no headers at all". Test: providers.test.ts "nobody answers at all" (duplicate at 4 s) and "a healthy answer that starts at once ... is sent once". */
 const HEDGE_DELAY = 4_000;
-/** The same wait for ChatGPT, whose duplicate spends plan usage: a longer wait. Unmeasured; test/rules-behaviour.test.ts "a ChatGPT duplicate goes out after 6 s, not 4". */
-const HEDGE_DELAY_CHATGPT = 6_000;
 /** Wait before retry round n of a provider with no alternative: 2 s x 2^n (4, 8, 16 s). PLAN 3.2 ("backoff rounds of 4, 8 and 16 s"); never measured. Test: providers.test.ts "(c)". */
 const BACKOFF = 2_000;
 /** Retry rounds after the first attempt (4 attempts in all), only for a provider that has no other provider to hand over to. PLAN 3.2, never measured. Test: providers.test.ts "(c)". */
@@ -325,17 +283,18 @@ const LOG_TEXT = 80;
  * one. Throws a ProviderError whose message names every provider that failed.
  */
 export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, temperature?: number): Promise<T> {
-  const ids = await usable(s);
+  const ids = tryOrder(s);
   if (!ids.length) throw new ProviderError(`${PROVIDERS[s.provider].label} isn't set up: open the extension's options`, "auth");
   const failures: string[] = [];
   let kind: Kind = "bad";
   for (const [i, id] of ids.entries()) {
     const label = PROVIDERS[id].label, next = ids[i + 1];
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
-    // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone. A ChatGPT duplicate spends plan usage: wait longer.
-    // An OpenRouter Free or Gemini duplicate spends the daily free quota (OpenRouter's 50 a day; Gemini's 500 a day on its free tier): never send one.
-    const free = (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE) || id === "gemini";
-    const hedge = free ? Infinity : id === "chatgpt" ? HEDGE_DELAY_CHATGPT : HEDGE_DELAY;
+    // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone.
+    // An OpenRouter Free or Gemini duplicate spends the daily free quota (OpenRouter's 50 a day; Gemini's 500 a day on its free tier), and a custom
+    // (often local) server may take longer than that just to load its model, where a duplicate only doubles its load: never send one.
+    const noDuplicate = (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE) || id === "gemini" || id === "custom";
+    const hedge = noDuplicate ? Infinity : HEDGE_DELAY;
     const once = (signal: AbortSignal, onText: () => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen, temperature }).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0, unusable = 0; ; attempt++) {
@@ -371,7 +330,7 @@ export async function complete<T>(s: Settings, system: string, user: string, par
 const PING_LIMIT = 30_000;
 /** The Test button: one tiny translation with exactly this provider (no hedge, retry or fallback). */
 export async function ping(s: Settings, id: ProviderId): Promise<{ ms: number; text: string }> {
-  if (!(await usable({ ...s, provider: id, fallback: false })).length) throw new Error(id === "chatgpt" ? "Sign in first" : "Enter a key first");
+  if (!tryOrder({ ...s, provider: id, fallback: false }).length) throw new Error(id === "custom" ? "Enter the server address and the model first" : "Enter a key first");
   const t = Date.now();
   const text = await provider(id, s.providers[id]).chat("Translate the user's Korean text into English. Reply with the translation only.", "안녕하세요", { signal: AbortSignal.timeout(PING_LIMIT) }).catch((e) => { throw asProviderError(e, PROVIDERS[id].label); });
   return { ms: Date.now() - t, text: text.trim().slice(0, LOG_TEXT) };

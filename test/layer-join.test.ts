@@ -431,7 +431,7 @@ test("lettering far larger than the page's usual may pass the page's size ceilin
 });
 
 // A loud unit's ceiling grows from the page's size ceiling (W * 0.08), not from its own glyphs, so a unit only 2 times the page's usual could reach 3 times its own
-// size. English is held to the source's lettering: caps as tall as the source's (the Wild Words capital is 0.79 em). Japanese and Chinese lettering (book pages) keeps the old ceiling.
+// size. English is held to the source's lettering: caps as tall as the source's (a capitals face's letter is about 0.79 em). Japanese and Chinese lettering (book pages) keeps the old ceiling.
 test("a loud Latin-source unit is lettered no larger than its source, a Japanese one keeps the page ceiling's growth", async () => {
   const title = (src: string): Unit => ({ ...unit(400, 600, "Night Shift Security guard"), kind: "sign", glyphH: 60, src, interior: undefined, contained: true, box: { x1: 50, y1: 300, x2: 750, y2: 900 }, area: { x1: 50, y1: 300, x2: 750, y2: 900 }, text: { x1: 100, y1: 350, x2: 700, y2: 850 } });
   const sizeOf2 = async (src: string) => {

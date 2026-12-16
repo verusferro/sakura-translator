@@ -103,7 +103,7 @@ function paint() {
 }
 // TL off lasts for this tab's visit to the site: next-page URL changes and full page loads keep it (the page's own
 // sessionStorage is per tab and survives same-site navigation; storage may be blocked, then it lasts for this document).
-const pauseKey = (site: string) => `manhwa-translator-paused:${site}`;
+const pauseKey = (site: string) => `sakura-translator-paused:${site}`;
 function pausedFor(site: string) {
   try { return sessionStorage.getItem(pauseKey(site)) === "1"; } catch { return false; }
 }

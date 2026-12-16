@@ -10,7 +10,7 @@ beforeAll(async () => {
     entrypoints: [new URL("../src/background.ts", import.meta.url).pathname], target: "browser", format: "iife",
     plugins: [{ name: "controlled-reader-replies", setup(b) {
       b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);export const shifted=(u)=>u;export const PROMPT_ID=\"p1\";" }));
-      b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const usable=async()=>['fixture'];export const ping=async()=>({});" }));
+      b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const ping=async()=>({});" }));
       b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();" })); // the downloaded models are stored: no IndexedDB here
     } }],
   });
@@ -20,7 +20,10 @@ beforeAll(async () => {
 
 function background(saved: Record<string, unknown> = {}, keysApi = true) {
   const changed: ((c: Record<string, unknown>, area: string) => void)[] = [];
-  const data = structuredClone(saved), counts: Record<number, { ocr: number; provider: number; inpaint: number }> = {};
+  const data = structuredClone(saved) as Record<string, any>, counts: Record<number, { ocr: number; provider: number; inpaint: number }> = {};
+  // Background checks tryOrder() before translating: every fixture starts with a set-up default provider unless the test replaces settings itself.
+  const s = (data.settings && typeof data.settings === "object" ? data.settings : {}) as Record<string, any>;
+  data.settings = { ...s, provider: "opencode", fallback: false, providers: { ...(s.providers ?? {}), opencode: { key: "k", model: "fixture", ...(s.providers?.opencode ?? {}) } } };
   const gates = new Map<string, PromiseWithResolvers<void>>(), previous: Record<number, string[]> = {};
   const failures = new Set<number>();
   const patchFailures = new Set<number>();
@@ -34,7 +37,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   let listener: (m: Msg, sender: { tab?: { url?: string } }) => Promise<unknown>;
   const failuresAt = new Set<string>(), writes: string[] = []; // a provider failure of one window (`id@top`); the keys of every storage write
   const wait = async (stage: string, id: number | string) => { await gates.get(`${stage}:${id}`)?.promise; }; // `id@top`: the window of a strip starting at `top`
-  const fixture = { async analyze(env: { settings: { providers: { chatgpt: { model: string } } }; temperature?: number }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
+  const fixture = { async analyze(env: { settings: { providers: { opencode: { model: string } } }; temperature?: number }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
     const id = img.id, at = `${id}@${img.top ?? 0}`, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 }; // `data` holds one byte of the id: too few for a thousand pages
     count.ocr++;
     const ys = tall[id]?.units(img.top ?? 0, img.height ?? 0) ?? [undefined];
@@ -49,7 +52,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
         if (failures.delete(id) || failuresAt.delete(at)) throw new Error("controlled provider failure");
         mergeGlossary(ctx, glossaryAdds[id] ?? {}); // the pipeline's own rule
         glossSeen[id] = { ...ctx.glossary };
-        return ys.map((y) => ({ box: { x1: 0, y1: (y ?? 5) - 5, x2: 10, y2: (y ?? 5) + 5 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.chatgpt.model, pending: true }));
+        return ys.map((y) => ({ box: { x1: 0, y1: (y ?? 5) - 5, x2: 10, y2: (y ?? 5) + 5 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.opencode.model, pending: true }));
       },
       patches: async () => {
         count.inpaint++;
@@ -66,7 +69,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   }
   runInNewContext(code, {
     fixture, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
-    OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global (chatgpt.ts reads it at load)
+    OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global
     clearTimeout: (handle: Timer) => { const i = timeouts.findIndex((t) => t.handle === handle); if (i >= 0) timeouts.splice(i, 1); clearTimeout(handle); },
     setTimeout: (fn: () => void, ms = 0) => {
       if (ms > 0 && ms < 20_000) { sleeps.push(ms); return setImmediate(fn) as never; } // a wait is over by the next turn of the test's own flush()
@@ -165,7 +168,7 @@ test("three future pages overlap providers, retain chronological context, and re
   await b.translate(2); // still pending inpainting, not a finished cache hit
   expect(b.counts[2]).toEqual({ ocr: 1, provider: 1, inpaint: 1 });
   expect(Object.keys(b.data).some((k) => /^tl\d+:/.test(k) && k.endsWith("/2"))).toBe(false);
-  b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "different-model" } } };
+  b.data.settings = { rev: 2, provider: "opencode", providers: { opencode: { key: "k", model: "different-model" } } };
   const different = await b.translate(2);
   expect("units" in different && different.key === first.key).toBe(true); // another model keeps the page: same row, no new call
   expect(b.counts[2]?.provider).toBe(1);
@@ -228,7 +231,7 @@ test("ready: a page counts once its translation returned units, whatever the mod
   let states = await ready(2, 3, 4);
   for (let i = 0; i < 100 && states[0] !== "ready"; i++) { await flush(); states = await ready(2, 3, 4); }
   expect(states).toEqual(["ready", "failed", "ready"]);
-  b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "other-model" } } };
+  b.data.settings = { rev: 2, provider: "opencode", providers: { opencode: { key: "k", model: "other-model" } } };
   b.changed("settings");
   expect(await ready(2, 4)).toEqual(["ready", "ready"]); // another model keeps the pages translated so far
 });
@@ -425,29 +428,15 @@ test("page-controlled image URLs on private, loopback, link-local or .local host
   expect("units" in await b.translate(1)).toBe(true);
 });
 
-test("startup drops cache rows of other CACHE_VERSIONs, versioned context rows, replies to another prompt and stale error rows; keeps current rows, context and this prompt's replies", async () => {
+test("startup drops cache rows of other CACHE_VERSIONs, replies to another prompt and stale error rows; keeps current rows, all context rows and this prompt's replies", async () => {
   const v = Number(/CACHE_VERSION = (\d+)/.exec(code)![1]);
-  const keep = { [`tl${v}:https://images.test/1`]: [], "ctx:https://reader.test/g/1": {}, [`story${v}:x`]: {}, "rp:p1:https://images.test/1:0a1b": { items: [], glossary_add: {} }, settings: {}, "site:reader.test": true, lang: "korean" };
-  const stale = { [`tl${v - 1}:m:https://images.test/1`]: [], [`ctx${v - 1}:m:s`]: {}, [`ctx${v}:s`]: {}, "rp:p0:https://images.test/1:0a1b": {}, [`story${v - 1}:m:x`]: {}, "tl:m:unversioned": [], [`tl${v + 1}:m:other`]: [], "error:https://reader.test/g/1": "boom" };
+  const keep = { [`tl${v}:https://images.test/1`]: [], "ctx:https://reader.test/g/1": {}, [`ctx${v - 1}:m:s`]: {}, [`ctx${v}:s`]: {}, [`story${v}:x`]: {}, "rp:p1:https://images.test/1:0a1b": { items: [], glossary_add: {} }, "tl:m:unversioned": [], settings: {}, "site:reader.test": true, lang: "korean" };
+  const stale = { [`tl${v - 1}:m:https://images.test/1`]: [], "rp:p0:https://images.test/1:0a1b": {}, [`story${v - 1}:m:x`]: {}, [`tl${v + 1}:m:other`]: [], "error:https://reader.test/g/1": "boom" };
   for (const keysApi of [true, false]) { // getKeys() (Firefox 143+) or the get(null) fallback
     const b = background({ ...keep, ...stale }, keysApi);
     await until(() => Object.keys(stale).every((k) => !(k in b.data)));
     expect(Object.keys(keep).filter((k) => !(k in b.data))).toEqual([]); // every current row survives (other startup writes may add rows of their own)
   }
-});
-
-// 0.5.6 keyed page, story and context rows by the model; the update moves them to the model-free keys, so a page read before is not paid for again.
-test("startup moves rows keyed by a model to the model-free keys: the page is a cache hit, one model's row per page", async () => {
-  const v = Number(/CACHE_VERSION = (\d+)/.exec(code)![1]), tag = '["chatgpt","gpt-6-luna",true,["openrouter","x"]]';
-  const unit = (en: string) => [{ box: { x1: 0, y1: 0, x2: 10, y2: 10 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: "source 1", en, style: {} }];
-  const b = background({ [`tl${v}:${tag}:https://images.test/1`]: unit("kept"), [`tl${v}:["claude","h",false]:https://images.test/1`]: unit("other model"), [`tl${v}:${tag}:rtl:https://images.test/2`]: unit("rtl"),
-    [`story${v}:${tag}:https://images.test/1`]: { glossary: {} }, [`ctx${v}:${tag}:https://reader.test/g/123`]: { previous: ["old line"], lang: "japanese" }, [`tl${v - 1}:${tag}:https://images.test/3`]: [] });
-  await until(() => !Object.keys(b.data).some((k) => k.includes("[")));
-  expect(Object.keys(b.data).filter((k) => /^(?:tl|story|ctx)/.test(k)).sort()).toEqual([`ctx:https://reader.test/g/123`, `story${v}:https://images.test/1`, `tl${v}:https://images.test/1`, `tl${v}:rtl:https://images.test/2`]);
-  expect(["kept", "other model"]).toContain((b.data[`tl${v}:https://images.test/1`] as { en: string }[])[0]!.en);
-  const hit = await b.translate(1);
-  expect("units" in hit).toBe(true);
-  expect(b.counts[1]).toBeUndefined(); // no analysis, no provider call
 });
 
 test("a page whose OCR fails is reported and not cached as translated; the next attempt works", async () => {
@@ -507,7 +496,7 @@ test("the glossary lives in its own row: it survives another model and 'Clear tr
   const stories = Object.entries(b.data).filter(([k]) => k.startsWith("ctx"));
   expect(stories.length).toBe(1);
   expect(stories[0]![1]).not.toHaveProperty("glossary"); // the versioned row keeps only the story lines
-  b.data.settings = { rev: 2, provider: "chatgpt", providers: { chatgpt: { model: "other-model" } } };
+  b.data.settings = { rev: 2, provider: "opencode", providers: { opencode: { key: "k", model: "other-model" } } };
   b.changed("settings");
   await b.translate(2);
   expect(b.glossSeen[2]).toEqual({ 田: "Ta" }); // another model tag, same glossary
