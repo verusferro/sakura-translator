@@ -129,6 +129,7 @@
   .keys .pill:not(.on) { box-shadow: 0 0 0 1px var(--line); } /* the on-page grey, outlined so it shows on the dark page too */
   .keys .pill.round { display: flex; width: 28px; height: 28px; padding: 0; align-items: center; justify-content: center; }
   .keys .pill svg { width: 16px; height: 16px; }
+  .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } /* read aloud, not shown */
   /* Desktop: two columns, the provider and its fallbacks on the left, reading and device info on the right. */
   @media (min-width: 960px) {
     body:not(.popup) main { max-width: 1060px; display: grid; grid-template-columns: 1fr 1fr; column-gap: 16px; align-items: start; }
@@ -228,7 +229,7 @@
         <dt>Tap TL</dt><dd>Pause or resume this tab.</dd>
         <dt>Hold TL</dt><dd>Translate the page on screen again with other wording. Pages ahead stay as they are.</dd>
         <dt class="pill">Original</dt><dd>Show the untouched page.</dd>
-        <dt class="pill round"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h13a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a2 2 0 0 1-2-2z" /><path d="M5 18a2 2 0 0 1 2-2h12" /><path d="M9 8h6" /></svg></dt><dd>Fix names in this series' glossary (when "Edit glossary on pages" is on).</dd>
+        <dt class="pill round"><span class="vh">Edit glossary</span><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h13a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a2 2 0 0 1-2-2z" /><path d="M5 18a2 2 0 0 1 2-2h12" /><path d="M9 8h6" /></svg></dt><dd>Fix names in this series' glossary (when "Edit glossary on pages" is on).</dd>
         <dt>Drag</dt><dd>Move the buttons. Each site keeps its own place.</dd>
       </dl>
     </details>

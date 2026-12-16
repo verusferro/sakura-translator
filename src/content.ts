@@ -88,7 +88,8 @@ bar.translate = glossary.panel.translate = false;
 bar.append(glossary.button, origBtn, autoBtn);
 function paint() {
   if (!auto || paused || document.hidden) stopReader();
-  if (!auto) { bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) { document.documentElement.append(style, bar, glossary.panel); void loadUiFace(); placeBar(); }
+  // a removed button sends its lost capture to the document, not the bar: the gesture ends here
+  if (!auto) { if (drag) endGesture(false); bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) { document.documentElement.append(style, bar, glossary.panel); void loadUiFace(); placeBar(); }
   autoBtn.className = auto && !paused ? "tl-on" : "";
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
@@ -133,39 +134,57 @@ function settleRedo(ok: boolean) {
   paint();
 }
 // Pointer events: the same code serves a finger and a mouse. A touch long press may also arrive as a contextmenu event; it is never shown.
-const press = pressGesture(retranslate);
+const press = pressGesture(() => { if (drag) drag.held = true; retranslate(); }); // a press that has turned long no longer drags
 let touching = false;
-autoBtn.addEventListener("pointerdown", (e) => { touching = e.pointerType === "touch"; if (e.button === 0) press.down(); });
-for (const type of ["pointerup", "pointercancel", "pointerleave"]) autoBtn.addEventListener(type, press.cancel);
+// The press timer starts and stops with the bar's one gesture (below), so a second finger can neither hold TL nor end another finger's hold.
 autoBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); if (touching) press.fire(); });
 // The bar can be dragged by any of its buttons: a move past DRAG_PX follows the pointer, and on release the bar lands on the nearer side of the
-// window at that height (bar-place.ts), saved for this site. The click that ends a drag is no tap. `touch-action:none` keeps a finger on the bar
-// from scrolling or swiping the page.
-let barAt: BarAt | undefined, drag: { id: number; x: number; y: number; dx: number; dy: number; moved: boolean } | undefined, dragged = false;
+// window at that height (bar-place.ts), saved for this site. One pointer owns a gesture from down to up; the pressed button captures it, so its
+// own click still arrives and a mouse that slides over an iframe stays ours. A press that turned long (retranslate) does not drag, and the
+// pointer click that ends a drag is no tap (a keyboard click, detail 0, always is). `touch-action:none` keeps a finger on the bar from
+// scrolling or swiping the page.
+let barAt: BarAt | undefined, dragged = false;
+let drag: { id: number; x: number; y: number; dx: number; dy: number; moved: boolean; held: boolean } | undefined;
+let pending: { at: BarAt | undefined } | undefined; // a place saved by another tab of this site while a press was going on here
+const inset = (side: string) => `env(safe-area-inset-${side}, 0px)`;
 function placeBar() {
   const b = bar.style, p = glossary.panel.style;
-  if (!barAt) { b.left = b.right = b.top = b.bottom = p.left = p.right = p.top = p.bottom = ""; return; }
-  const h = bar.offsetHeight || 34, top = topFor(barAt, h, innerHeight);
-  b.top = `${top}px`; b.bottom = "auto";
-  b.left = p.left = barAt.side === "left" ? `${EDGE}px` : "auto";
-  b.right = p.right = barAt.side === "right" ? `${EDGE}px` : "auto";
-  // the name list opens beside the bar's side: below a bar in the top half of the window, above one in the bottom half
-  if (top + h / 2 < innerHeight / 2) { p.top = `${top + h + EDGE}px`; p.bottom = "auto"; } else { p.top = "auto"; p.bottom = `${innerHeight - top + EDGE}px`; }
+  if (!barAt) { b.left = b.right = b.top = b.bottom = p.left = p.right = p.top = p.bottom = p.maxHeight = p.width = ""; return; }
+  const h = bar.offsetHeight || 34, side = `calc(${EDGE}px + ${inset(barAt.side)})`;
+  // the phone's safe areas (a notch, the gesture bar) are kept clear as the default placement does
+  b.top = `clamp(calc(${EDGE}px + ${inset("top")}), ${topFor(barAt, h, innerHeight)}px, calc(${innerHeight - h - EDGE}px - ${inset("bottom")}))`; b.bottom = "auto";
+  b.left = p.left = barAt.side === "left" ? side : "auto";
+  b.right = p.right = barAt.side === "right" ? side : "auto";
+  p.width = `min(420px, calc(100vw - ${2 * EDGE}px - ${inset("left")} - ${inset("right")}))`;
+  // the name list opens beside the bar as it now stands: below a bar in the top half of the window, above one in the bottom half, never taller than that room
+  const r = bar.getBoundingClientRect(), below = (r.top + r.bottom) / 2 < innerHeight / 2, room = below ? innerHeight - r.bottom - 2 * EDGE : r.top - 2 * EDGE;
+  p.top = below ? `${r.bottom + EDGE}px` : "auto";
+  p.bottom = below ? "auto" : `${innerHeight - r.top + EDGE}px`;
+  p.maxHeight = `min(70vh, 520px, calc(${Math.max(0, room)}px - ${inset(below ? "bottom" : "top")}))`;
 }
 addEventListener("resize", placeBar);
+/** The gesture is over (released, cancelled, or the bar is going away); a place another tab saved meanwhile applies unless this one was dragged. */
+function endGesture(moved: boolean) {
+  drag = undefined;
+  press.cancel();
+  if (!moved && pending) { barAt = pending.at; placeBar(); }
+  pending = undefined;
+}
 bar.addEventListener("pointerdown", (e) => {
+  const button = (e.target as Element).closest("button");
+  if (drag || e.button !== 0 || !button) return; // a second finger, or the gap between the buttons, starts nothing
   dragged = false;
-  if (e.button !== 0) return;
   const r = bar.getBoundingClientRect();
-  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: e.clientX - r.left, dy: e.clientY - r.top, moved: false };
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: e.clientX - r.left, dy: e.clientY - r.top, moved: false, held: false };
+  button.setPointerCapture(e.pointerId);
+  if (button === autoBtn) { touching = e.pointerType === "touch"; press.down(); }
 });
-document.addEventListener("pointermove", (e) => { // on the document: a quick mouse leaves the bar before it has moved DRAG_PX
-  if (drag?.id !== e.pointerId) return;
+bar.addEventListener("pointermove", (e) => {
+  if (drag?.id !== e.pointerId || drag.held) return;
   if (!drag.moved) {
     if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < DRAG_PX) return;
     drag.moved = true;
     press.cancel(); // a drag is no long press
-    bar.setPointerCapture(e.pointerId);
   }
   const b = bar.style;
   b.right = b.bottom = "auto";
@@ -174,17 +193,16 @@ document.addEventListener("pointermove", (e) => { // on the document: a quick mo
 const drop = (e: PointerEvent) => {
   if (drag?.id !== e.pointerId) return;
   const moved = drag.moved;
-  drag = undefined;
+  endGesture(moved);
   if (!moved) return;
-  dragged = e.type === "pointerup"; // a cancelled pointer sends no click to eat
+  dragged = true;
   const r = bar.getBoundingClientRect();
   barAt = snap(r.left + r.width / 2, r.top + r.height / 2, innerWidth, innerHeight);
   placeBar();
   void browser.storage.local.set({ [barKey(enabledKey)]: barAt });
 };
-document.addEventListener("pointerup", drop);
-document.addEventListener("pointercancel", drop);
-bar.addEventListener("click", (e) => { if (dragged) { dragged = false; e.stopPropagation(); e.preventDefault(); } }, true);
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) bar.addEventListener(type, drop);
+bar.addEventListener("click", (e) => { if (dragged && e.detail > 0) { dragged = false; e.stopPropagation(); e.preventDefault(); } }, true);
 const loadBar = (key: string) => browser.storage.local.get(barKey(key)).then((s) => { if (key === enabledKey) { barAt = barAtOf(s[barKey(key)]); placeBar(); } });
 
 autoBtn.onclick = () => {
@@ -1156,6 +1174,8 @@ browser.storage.onChanged.addListener((changes, area) => {
     paint();
     if (auto) tick();
   }
+  const moved = changes[barKey(enabledKey)];
+  if (moved) { const at = barAtOf(moved.newValue); if (drag) pending = { at }; else { barAt = at; placeBar(); } } // dragged in another tab of this site
   if (changes.ahead) lookahead = aheadOf(changes.ahead.newValue);
   if (changes.editGlossary) { glossaryOn = changes.editGlossary.newValue === true; paint(); }
   if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating

@@ -38,6 +38,7 @@ declare global {
       sendMessage(msg: Msg): Promise<unknown>;
       onMessage: { addListener(fn: Listener): void };
       openOptionsPage(): Promise<void>;
+      getPlatformInfo(): Promise<{ os: string }>;
     };
     storage: {
       local: {

@@ -8,7 +8,7 @@ export const glossaryCss = `
 .tl-bar button.tl-round{width:34px;height:34px;padding:0;display:flex;align-items:center;justify-content:center}
 .tl-bar button.tl-round svg{width:18px;height:18px;display:block}
 .tl-gl[hidden]{display:none!important}
-.tl-gl{position:fixed;right:10px;bottom:calc(54px + env(safe-area-inset-bottom, 0px));z-index:2147483001;width:min(420px,calc(100vw - 20px));max-height:min(70vh,520px);display:flex;flex-direction:column;box-sizing:border-box;padding:12px;border-radius:14px;background:#222;color:#fff;box-shadow:0 2px 10px #0008;font:400 14px/1.3 sans-serif;text-align:left}
+.tl-gl{position:fixed;right:10px;bottom:calc(54px + env(safe-area-inset-bottom, 0px));z-index:2147483001;width:min(420px,calc(100vw - 20px));max-height:min(70vh,520px);display:flex;flex-direction:column;box-sizing:border-box;padding:12px;border-radius:14px;background:#222;color:#fff;box-shadow:0 2px 10px #0008;font:400 14px/1.3 sans-serif;text-align:left;overflow-y:auto}
 .tl-gl *{box-sizing:border-box}
 .tl-gl .tl-gl-title{margin:0 0 8px;font-weight:700;font-size:15px}
 .tl-gl .tl-gl-list{flex:1 1 auto;min-height:48px;overflow:auto;overscroll-behavior:contain}

@@ -12,7 +12,12 @@ import { estimatePageBytes } from "./pagecache";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
 const provider = $<HTMLSelectElement>("provider"), key = $("key"), url = $("url"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
-if (location.pathname.endsWith("/popup.html") && !navigator.userAgent.includes("Android")) document.body.classList.add("popup");
+// popup.html on desktop shows only the quick settings. The user agent guesses at once (no full page flashes in the popup); the platform, which a
+// user-agent override cannot change, decides.
+if (location.pathname.endsWith("/popup.html")) {
+  document.body.classList.toggle("popup", !navigator.userAgent.includes("Android"));
+  void browser.runtime.getPlatformInfo().then((p) => document.body.classList.toggle("popup", p.os !== "android"));
+}
 $("all-settings").onclick = () => { void browser.runtime.openOptionsPage(); window.close(); };
 const ask = (msg: Msg) => browser.runtime.sendMessage(msg) as Promise<OptionsReply>;
 const failed = (e: unknown): OptionsReply => ({ error: String(e instanceof Error ? e.message : e) });
