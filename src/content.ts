@@ -9,6 +9,7 @@ import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
 import { pressGesture } from "./press";
+import { barAtOf, barKey, DRAG_PX, EDGE, snap, topFor, type BarAt } from "./bar-place";
 import { glossaryCss, glossaryUi } from "./glossary-panel";
 
 // A page of the comic: an <img>, or a <canvas> a viewer draws its pages on.
@@ -55,7 +56,7 @@ style.textContent = `
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
-.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+.tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:none}
 .tl-bar button.tl-on{background:#fdb8ca;color:#4a1026}
 ${glossaryCss}
 .tl-bar,.tl-bar button,.tl-gl,.tl-gl input,.tl-gl button{font-family:"TL UI",sans-serif}`;
@@ -87,7 +88,7 @@ bar.translate = glossary.panel.translate = false;
 bar.append(glossary.button, origBtn, autoBtn);
 function paint() {
   if (!auto || paused || document.hidden) stopReader();
-  if (!auto) { bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) { document.documentElement.append(style, bar, glossary.panel); void loadUiFace(); }
+  if (!auto) { bar.remove(); glossary.panel.remove(); } else if (!bar.isConnected) { document.documentElement.append(style, bar, glossary.panel); void loadUiFace(); placeBar(); }
   autoBtn.className = auto && !paused ? "tl-on" : "";
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
@@ -137,6 +138,55 @@ let touching = false;
 autoBtn.addEventListener("pointerdown", (e) => { touching = e.pointerType === "touch"; if (e.button === 0) press.down(); });
 for (const type of ["pointerup", "pointercancel", "pointerleave"]) autoBtn.addEventListener(type, press.cancel);
 autoBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); if (touching) press.fire(); });
+// The bar can be dragged by any of its buttons: a move past DRAG_PX follows the pointer, and on release the bar lands on the nearer side of the
+// window at that height (bar-place.ts), saved for this site. The click that ends a drag is no tap. `touch-action:none` keeps a finger on the bar
+// from scrolling or swiping the page.
+let barAt: BarAt | undefined, drag: { id: number; x: number; y: number; dx: number; dy: number; moved: boolean } | undefined, dragged = false;
+function placeBar() {
+  const b = bar.style, p = glossary.panel.style;
+  if (!barAt) { b.left = b.right = b.top = b.bottom = p.left = p.right = p.top = p.bottom = ""; return; }
+  const h = bar.offsetHeight || 34, top = topFor(barAt, h, innerHeight);
+  b.top = `${top}px`; b.bottom = "auto";
+  b.left = p.left = barAt.side === "left" ? `${EDGE}px` : "auto";
+  b.right = p.right = barAt.side === "right" ? `${EDGE}px` : "auto";
+  // the name list opens beside the bar's side: below a bar in the top half of the window, above one in the bottom half
+  if (top + h / 2 < innerHeight / 2) { p.top = `${top + h + EDGE}px`; p.bottom = "auto"; } else { p.top = "auto"; p.bottom = `${innerHeight - top + EDGE}px`; }
+}
+addEventListener("resize", placeBar);
+bar.addEventListener("pointerdown", (e) => {
+  dragged = false;
+  if (e.button !== 0) return;
+  const r = bar.getBoundingClientRect();
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: e.clientX - r.left, dy: e.clientY - r.top, moved: false };
+});
+document.addEventListener("pointermove", (e) => { // on the document: a quick mouse leaves the bar before it has moved DRAG_PX
+  if (drag?.id !== e.pointerId) return;
+  if (!drag.moved) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < DRAG_PX) return;
+    drag.moved = true;
+    press.cancel(); // a drag is no long press
+    bar.setPointerCapture(e.pointerId);
+  }
+  const b = bar.style;
+  b.right = b.bottom = "auto";
+  b.left = `${e.clientX - drag.dx}px`; b.top = `${e.clientY - drag.dy}px`;
+});
+const drop = (e: PointerEvent) => {
+  if (drag?.id !== e.pointerId) return;
+  const moved = drag.moved;
+  drag = undefined;
+  if (!moved) return;
+  dragged = e.type === "pointerup"; // a cancelled pointer sends no click to eat
+  const r = bar.getBoundingClientRect();
+  barAt = snap(r.left + r.width / 2, r.top + r.height / 2, innerWidth, innerHeight);
+  placeBar();
+  void browser.storage.local.set({ [barKey(enabledKey)]: barAt });
+};
+document.addEventListener("pointerup", drop);
+document.addEventListener("pointercancel", drop);
+bar.addEventListener("click", (e) => { if (dragged) { dragged = false; e.stopPropagation(); e.preventDefault(); } }, true);
+const loadBar = (key: string) => browser.storage.local.get(barKey(key)).then((s) => { if (key === enabledKey) { barAt = barAtOf(s[barKey(key)]); placeBar(); } });
+
 autoBtn.onclick = () => {
   if (!press.tap()) return; // the click that ends a long press is not a tap
   if (lastError && !paused) {
@@ -1061,6 +1111,7 @@ function tick() {
     state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });
     if (changedSite) {
+      void loadBar(key);
       auto = false;
       void browser.storage.local.get(key).then((s) => {
         if (currentPage === page) { auto = s[key] === true; paint(); }
@@ -1117,6 +1168,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
+void loadBar(initialKey);
 browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "ahead", "editGlossary"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);

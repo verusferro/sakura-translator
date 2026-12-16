@@ -131,6 +131,7 @@
   #all-settings { display: none; }
   .popup main { width: 380px; padding-bottom: 14px; }
   .popup h2 { display: none; } /* one setting per card: a section name would only repeat it */
+  .popup .between > .field { color: var(--text); font-size: 16px; } /* with no section name above it, the slider's name is the card's title, like Reading direction */
   .popup .full { display: none !important; }
   .popup #all-settings { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; }
 </style>
@@ -208,7 +209,7 @@
 
   <section class="card minor full">
     <details><summary>What the TL button shows</summary>
-      <p class="hint" id="pill-hint">TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone.</p>
+      <p class="hint" id="pill-hint">TL ✓ 12(3): TL is the translator. ✓ means nothing is being translated right now and … means it is working. The first number counts pages translated since this page's address last changed. The number in brackets is how many of the pages ahead are already translated, up to the slider value, and it is left out when nothing is ahead. TL ⚠ means an error: tap it to read the error and try again. TL off means paused: tap it to turn translation back on. Long-press TL (hold it for half a second) to translate the page you are looking at again with a different wording: the button says TL ↻ Retranslating… while it works, then TL ✓ Retranslated for about two seconds. Pages already translated ahead are left alone. Drag any of the buttons to move them to the other side of the screen or another height; each site keeps its own place.</p>
     </details>
     <details><summary>Credits and licences</summary>
       <p class="hint">Sakura Translator is free software under the <a href="LICENSE" target="_blank" rel="noopener noreferrer">GNU GPL v3</a>; source at <a href="https://github.com/verusferro/sakura-translator" target="_blank" rel="noopener noreferrer">github.com/verusferro/sakura-translator</a>.</p>
