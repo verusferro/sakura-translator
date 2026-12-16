@@ -54,3 +54,7 @@ fixtures/
 *.rgba
 *:Zone.Identifier
 /59
+
+# internal notes (agent rules, handbook, plans): local only
+*.md
+!README.md
