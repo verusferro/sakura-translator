@@ -285,6 +285,21 @@ test("the halo grows about two stroke widths: a 150 px tall 3 px stroke grows it
   expect(left(haloScene(700, 3, 12, 6, 150))).toBe(60 - 6);
   expect(left(haloScene(700, 10, 12))).toBe(60 - 8);
 });
+test("a dark background reaching the box edge is no halo: a tone covering 30.0% of the edge is the surround, 29.7% is still the halo", () => {
+  // an 80 x 80 box on black ground with a white face; its edge is painted white except for the dark remainder, so the dark tone's share of the edge straddles HALO_BORDER
+  const plate = (white: number) => {
+    const w = 240, h = 200, px = page(w, h, 0), b: Box = { x1: 80, y1: 60, x2: 160, y2: 140 };
+    rect(px, w, 100, 80, 140, 94, 255);
+    const per: [number, number][] = [];
+    for (let x = b.x1 + 1; x < b.x2 - 1; x++) { per.push([x, b.y1]); per.push([x, b.y2 - 1]); }
+    for (let y = b.y1 + 1; y < b.y2 - 1; y++) { per.push([b.x1, y]); per.push([b.x2 - 1, y]); }
+    for (const [x, y] of per.slice(0, white)) put(px, w, x, y, 255);
+    return { px, w, h, b };
+  };
+  const high = plate(224), low = plate(225); // 96/320 = 0.300 dark, 95/320 = 0.2969 dark
+  expect(haloedGlyphs(high.px, high.w, high.h, high.b, [40, 40, 40], [], null)).toBeNull();
+  expect(haloedGlyphs(low.px, low.w, low.h, low.b, [40, 40, 40], [], null)).not.toBeNull();
+});
 
 // ---- INK: a pixel is ink from 60 levels (L1) off the surface
 test("a pixel is lettering ink from 60 levels off the surface: a glow ring 57 off is left out of the trace, 63 off is traced", () => {

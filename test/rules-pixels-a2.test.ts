@@ -2,7 +2,7 @@
 // FACE_TOTAL, GROW_TONE, RUN_CAP, THICK_MIN), the line height they report (LINE_RUN_MIN, INK_FLOOR) and `artMask` (ART_PAD, ART_RADIUS, ART_DELTA, ART_STRONG, ART_HOLE, ART_N). Each case stands on
 // both sides of its cut-off by a few percent, so a moved or deleted value flips it. Synthetic images only: grey bars on a flat page.
 import { expect, test } from "bun:test";
-import { artMask, glyphMask, outlinedLetters, type Box, type Mask } from "../src/pixels";
+import { artMask, count, glyphMask, outlinedLetters, type Box, type Mask } from "../src/pixels";
 
 /** [x1, y1, x2, y2, grey] or [x1, y1, x2, y2, r, g, b], painted in order on a flat page of grey `bg`. */
 type Rect = [number, number, number, number, number, number?, number?];
@@ -134,6 +134,19 @@ test("an outline grows at least 2 px", () => {
   // a 30 x 5 face whose long sides carry a 1 px fringe over the outline: the walks there end at 0 and give the median 0, the short sides' 4 px outline still grows 3 px
   const m = outlined([[31, 28, 69, 43, 0], [35, 32, 65, 38, 150], [35, 33, 65, 38, 255]], { x1: 25, y1: 23, x2: 75, y2: 48 })!.mask;
   expect(hull(m).x1).toBe(32);
+});
+
+test("a dark plate or background round the faces is no outline, and a thin light ruby piece beside them joins the mask", () => {
+  // a white face on a black ground reaching the window's edge: the dark ring is the background, so the mask is the face alone (no dark growth)
+  const plate = paint(W, H, 0, [[40, 32, 60, 36, 255]]);
+  const a = outlinedLetters(plate, W, H, { x1: 20, y1: 18, x2: 80, y2: 52 })!;
+  expect([count(a.mask.m), count(a.faces!.m), at(a.mask, 40, 30)]).toEqual([80, 80, 0]);
+  // a 1 px wide white ruby piece 6 px right of the face: hairline art is not a face, but it joins the mask on the plate
+  const ruby = outlinedLetters(paint(W, H, 0, [[40, 32, 60, 36, 255], [66, 32, 67, 40, 255]]), W, H, { x1: 20, y1: 18, x2: 80, y2: 52 })!;
+  expect([at(ruby.faces!, 66, 34), at(ruby.mask, 66, 34), count(ruby.faces!.m)]).toEqual([0, 1, 80]);
+  // a real 4 px black outline on grey art is one thickness all round and grows with the faces into the mask
+  const uniform = outlinedLetters(paint(W, H, 160, [[36, 28, 64, 40, 0], [40, 32, 60, 36, 255]]), W, H, { x1: 20, y1: 18, x2: 80, y2: 52 })!;
+  expect([at(uniform.mask, 37, 34), at(uniform.mask, 34, 34)]).toEqual([1, 0]);
 });
 
 // ---- the line height outlinedLetters reports (lineHeight, lineHeightOf, inkFloor)

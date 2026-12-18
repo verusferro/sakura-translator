@@ -408,6 +408,7 @@ function faceColor(px: Pixels, w: number, h: number, ps: number[], at: (p: numbe
  * integer` (zh-soshiki-2 p006) from `lineHeight`'s `new Array(h)`. At the shipped 24 with the integer boxes every caller passes
  * (`pipeline.ts` rounds every box, `clean.ts` pads it by whole pixels, `ix2 > ix1` is checked first) `bw` and `bh` are positive
  * integers, so no non-positive or fractional length is reachable; a fractional box or margin would be a caller's bug, not an input.
+ * It is also the reach within which a hairline light piece of the face tone near the faces joins `outlinedLetters`' mask on a plate (ruby).
  */
 const GLYPH_MARGIN = 24;
 /**
@@ -627,6 +628,15 @@ const GROW_K = 4;
  * erase pages each (suite 1 page, 6 / 4 changes). Test `rules-pixels-a1 "the halo grows"`. */
 const GROW_MAX = 8;
 /**
+ * Share of the box's edge within `tol` of a dark tone above which that tone is the dark surround/art (a plate), not a halo of the
+ * lettering: a halo is a ring round the faces, while a dark plate or foliage reaches the edge of the box. Tuning on ja-fix: the retrace
+ * is reached on no ja-fix page (0 decisions, as `TONE_SHARE`); validation: p104-Hah 0.183 (-39%), es-120 p002 two units 0.000 (-100%);
+ * held-out ja-dandadan-1 p001 dd-L 0.39 (+30%); nearest sides are the validation fail at -39% and the held-out pass at +30%, not within 10%.
+ * A synthetic test pins the cut-off (30.0% vs 29.7%).
+ * Test `rules-pixels-a1 "a dark background reaching the box edge is no halo: a tone covering 30.0% ... 29.7% ..."`.
+ */
+const HALO_BORDER = 0.3;
+/**
  * Lettering with a halo over textured art: the ring around the box is a mix of tones, not a surface, and tracing against
  * its median ties the dark face, its light halo and any dark art touching the halo into one blob that is dropped as art
  * (no mask), or leaves only the halo's fragments read as an ink of the wrong colour. The halo is a surface of its own
@@ -650,8 +660,18 @@ export function haloedGlyphs(px: Pixels, w: number, h: number, b: Box, ring: Rgb
   idx.sort((p, q) => luma(px[p]!, px[p + 1]!, px[p + 2]!) - luma(px[q]!, px[q + 1]!, px[q + 2]!));
   const part = (a: number[]) => medianRgb(px, a), k = Math.floor(idx.length * TONE_SHARE);
   if (!k) return first;
+  const bx1 = Math.max(0, b.x1), by1 = Math.max(0, b.y1), bx2 = Math.min(w, b.x2), by2 = Math.min(h, b.y2);
+  let border = 0;
+  for (let x = bx1; x < bx2; x++) for (const y of [by1, by2 - 1]) if (y >= 0 && y < h) border++;
+  for (let y = by1; y < by2; y++) for (const x of [bx1, bx2 - 1]) if (x >= 0 && x < w) border++;
   for (const tone of [part(idx.slice(-k)), part(idx.slice(0, k))]) {
     if (Math.abs(tone[0] - ring[0]) + Math.abs(tone[1] - ring[1]) + Math.abs(tone[2] - ring[2]) <= TONE_NEW) continue; // the ring already is that tone
+    if (luma(tone[0], tone[1], tone[2]) < TONE.faceDark && border) {
+      let on = 0;
+      for (let x = bx1; x < bx2; x++) for (const y of [by1, by2 - 1]) if (y >= 0 && y < h && dist(px, (y * w + x) * 4, tone) <= tol) on++;
+      for (let y = by1; y < by2; y++) for (const x of [bx1, bx2 - 1]) if (x >= 0 && x < w && dist(px, (y * w + x) * 4, tone) <= tol) on++;
+      if (on >= HALO_BORDER * border) continue; // a dark ground reaching the box's edge is no halo of the faces
+    }
     const g = glyphMask(px, w, h, b, tone, ignore, tol);
     if (!g || leavesExtremes(px, w, h, b, g, tone, ignore, tol)) continue;
     // the halo: pixels of the tone that touch the face, up to about two stroke widths deep (a halo is a ring about a
@@ -734,6 +754,17 @@ const OUTLINE_RING = { near: 2, far: 4 };
  */
 const RING_SHARE = 0.75;
 /**
+ * The opposite-tone ring round light faces is the dark background/plate, not the lettering's own outline, when its pixels within `INK`
+ * of the ring tone connect to the faces, reach the window's edge, and cover at least this share of the window: an outline is a bounded
+ * band round the faces, while a dark plate or foliage behind white lettering fills the box. Light faces only: dark faces on light paper
+ * are the common black-with-white-halo lettering, where white paper and the halo merge and this fill test cannot tell them apart.
+ * Tuning on ja-fix: p022 light faces (OCR crop) share 0.259 at the window edge fails to reach it (-13.7%); no ja-fix call passes. Validation
+ * and held-out: cf3 .22 at the edge fails (-27%), dd-L .37 passes (+23%), dd-R .56 passes, p120-TL .18, p120-TR .15, p120-L .23 fail
+ * (edge 0); p104-hah .43 edge 0 fails. The nearest sides are 13.7% (ja-fix p022) and 23% (dd-L), not within 10%. Occluded/black plates:
+ * see `haloedGlyphs`' `HALO_BORDER`. Test: `test/rules-pixels-a2.test.ts` "a dark plate or background round the faces is no outline".
+ */
+const RING_BACKGROUND = 0.3;
+/**
  * Face pixels of both polarities' lettering in one box: below this the box has none (a few faces by chance in art). ja-fix 124 boxes (87 qualify, nearest 37; the other 37 hold 0), validation 204 (121; nearest qualify 25, ja-b1 p105, 4.2%; nearest not 21, p104, 12.5%): THIN on validation, none within 10% on ja-fix. Mutation: off 60+ of 211 pages change a reading (r85
  * s96 c18; hand-read 2 of 6, error -7; truth 0 of 40): the readings of 唔阿, 哈, the kana title are lost or corrupted, はあ gains nothing: worse; ±10% (21.6, 26.4): no page in band (0 of 3 pages). Test:
  * rules-pixels-a2.test.ts "a box needs 24 face pixels".
@@ -768,44 +799,76 @@ const THICK_MIN = 2;
  */
 export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore: Box[] = []): Traced | null {
   const x1 = Math.max(0, b.x1 - OUTLINE_PAD), y1 = Math.max(0, b.y1 - OUTLINE_PAD), x2 = Math.min(w, b.x2 + OUTLINE_PAD), y2 = Math.min(h, b.y2 + OUTLINE_PAD), bw = x2 - x1, bh = y2 - y1;
+  const at = (p: number) => ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4;
   const lum = new Uint8Array(bw * bh);
   for (let p = 0; p < lum.length; p++) { const i = ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4; lum[p] = luma(px[i]!, px[i + 1]!, px[i + 2]!); }
   const shortSide = Math.min(b.x2 - b.x1, b.y2 - b.y1);
   const { near, far } = OUTLINE_RING, none = far + 1;
-  let best: { faces: Uint8Array; halo: Uint8Array; n: number; light: boolean } | null = null;
+  /** The piece's 2..4 px band is mostly the opposite tone: one qualification shared by the faces and the thin pieces near them. */
+  const ringed = (comp: number[], id: number, label: Int32Array, ring: (v: number) => boolean) => {
+    const c = extent(comp, bw);
+    let dark = 0, seen = 0;
+    for (let y = Math.max(0, c.y1 - far); y <= Math.min(bh - 1, c.y2 + far); y++)
+      for (let x = Math.max(0, c.x1 - far); x <= Math.min(bw - 1, c.x2 + far); x++) {
+        const p = y * bw + x;
+        if (label[p] === id) continue;
+        // Chebyshev distance `near`..`far` (OUTLINE_RING) from the piece: its own outline, not the antialiasing next to it
+        let d = none;
+        for (let r = 1; r <= far && d === none; r++) for (let dy = -r; dy <= r && d === none; dy++) for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+          const nx = x + dx, ny = y + dy;
+          if (nx >= 0 && ny >= 0 && nx < bw && ny < bh && label[ny * bw + nx] === id) { d = r; break; }
+        }
+        if (d < near || d > far) continue;
+        seen++;
+        if (ring(lum[p]!)) dark++;
+      }
+    return seen > 0 && dark >= RING_SHARE * seen;
+  };
+  /** Extent and stroke width of a piece (twice area over perimeter px), shared by the faces and the thin pieces near them. */
+  const shape = (comp: number[], on: Uint8Array) => {
+    let edge = 0;
+    for (const p of comp) { const x = p % bw; if (!x || x === bw - 1 || p < bw || p >= on.length - bw || !on[p - 1] || !on[p + 1] || !on[p - bw] || !on[p + bw]) edge++; }
+    return { c: extent(comp, bw), stroke: (2 * comp.length) / Math.max(1, edge) };
+  };
+  let best: { faces: Uint8Array; n: number; light: boolean; on: Uint8Array; label: Int32Array; comps: number[][] } | null = null;
   for (const light of [true, false]) {
     const face = (v: number) => (light ? v > TONE.faceLight : v < TONE.faceDark), ring = (v: number) => (light ? v < TONE.ringOfLight : v > TONE.ringOfDark);
     const on = lum.map((v) => +face(v)), { label, comps } = components(on, bw, bh, 1, true), faces = new Uint8Array(bw * bh);
     let total = 0;
     for (const [k, comp] of comps.entries()) {
-      const c = extent(comp, bw);
-      let edge = 0;
-      for (const p of comp) { const x = p % bw; if (!x || x === bw - 1 || p < bw || p >= on.length - bw || !on[p - 1] || !on[p + 1] || !on[p - bw] || !on[p + bw]) edge++; }
-      // stroke width of the piece: twice area over perimeter
-      const stroke = (2 * comp.length) / Math.max(1, edge);
+      const { c, stroke } = shape(comp, on);
       if (c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1 || stroke < FACE_STROKE.min || stroke > FACE_STROKE.maxShare * shortSide || comp.length < FACE_MIN_AREA) continue;
-      let dark = 0, seen = 0;
-      for (let y = Math.max(0, c.y1 - far); y <= Math.min(bh - 1, c.y2 + far); y++)
-        for (let x = Math.max(0, c.x1 - far); x <= Math.min(bw - 1, c.x2 + far); x++) {
-          const p = y * bw + x;
-          if (label[p] === k + 1) continue;
-          // Chebyshev distance `near`..`far` (OUTLINE_RING) from the piece: its own outline, not the antialiasing next to it
-          let d = none;
-          for (let r = 1; r <= far && d === none; r++) for (let dy = -r; dy <= r && d === none; dy++) for (let dx = -r; dx <= r; dx++) {
-            if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
-            const nx = x + dx, ny = y + dy;
-            if (nx >= 0 && ny >= 0 && nx < bw && ny < bh && label[ny * bw + nx] === k + 1) { d = r; break; }
-          }
-          if (d < near || d > far) continue;
-          seen++;
-          if (ring(lum[p]!)) dark++;
-        }
-      if (seen && dark >= RING_SHARE * seen) { for (const p of comp) faces[p] = 1; total += comp.length; }
+      if (ringed(comp, k + 1, label, ring)) { for (const p of comp) faces[p] = 1; total += comp.length; }
     }
-    if (total >= FACE_TOTAL && (!best || total > best.n)) best = { faces, halo: new Uint8Array(0), n: total, light }; // not tuned: `total > best.n` compares two measured sums, the polarity with more face pixels wins
+    if (total >= FACE_TOTAL && (!best || total > best.n)) best = { faces, n: total, light, on, label, comps }; // not tuned: `total > best.n` compares two measured sums, the polarity with more face pixels wins
   }
   if (!best) return null;
-  const { faces, light } = best, ring = (v: number) => (light ? v < GROW_TONE.light : v > GROW_TONE.dark);
+  const { faces, light, on, label, comps } = best, ring = (v: number) => (light ? v < GROW_TONE.light : v > GROW_TONE.dark);
+  const facesMask: Mask = { x: x1, y: y1, w: bw, h: bh, m: faces }, idx: number[] = [];
+  for (let p = 0; p < faces.length; p++) if (faces[p]) idx.push(at(p));
+  // Light faces on a dark ring: the ring's tone from the 2..4 px band, then the pixels within INK of it connected to the faces. A tone
+  // reaching the window's edge and filling RING_BACKGROUND of the window is the background/plate the faces sit on, not an outline.
+  let background = false;
+  if (light) {
+    const outer = dilate(facesMask, far).m, inner = dilate(facesMask, near - 1).m, band: number[] = [];
+    for (let p = 0; p < faces.length; p++) if (outer[p] && !inner[p] && !faces[p] && lum[p]! < TONE.ringOfLight) band.push(at(p));
+    if (band.length) {
+      const tone = medianRgb(px, band), onTone = new Uint8Array(bw * bh);
+      for (let p = 0; p < onTone.length; p++) {
+        if (faces[p]) continue;
+        const i = at(p);
+        if (Math.abs(px[i]! - tone[0]) + Math.abs(px[i + 1]! - tone[1]) + Math.abs(px[i + 2]! - tone[2]) <= INK) onTone[p] = 1;
+      }
+      let n = 0, edge = false;
+      for (const comp of components(onTone, bw, bh, 1, true).comps) {
+        if (!comp.some((p) => { const x = p % bw; return (x > 0 && faces[p - 1]) || (x < bw - 1 && faces[p + 1]) || (p >= bw && faces[p - bw]) || (p + bw < faces.length && faces[p + bw]); })) continue;
+        n += comp.length;
+        if (!edge) edge = comp.some((p) => { const x = p % bw, y = (p - x) / bw; return x === 0 || y === 0 || x === bw - 1 || y === bh - 1; });
+      }
+      background = edge && n >= RING_BACKGROUND * bw * bh;
+    }
+  }
   // the outline's thickness: how far the opposite tone runs out from the faces' edge (runs that end within `RUN_CAP` px; a run into a
   // black band of the art never ends)
   const runs: number[] = [];
@@ -822,16 +885,26 @@ export function outlinedLetters(px: Pixels, w: number, h: number, b: Box, ignore
   }
   const thick = Math.max(THICK_MIN, median(runs));
   const mask = new Uint8Array(bw * bh);
-  let s: Mask = { x: x1, y: y1, w: bw, h: bh, m: faces };
+  let s: Mask = { x: x1, y: y1, w: bw, h: bh, m: faces.slice() };
   mask.set(faces);
-  for (let step = 0; step < thick + 1; step++) {
+  // An outline grows round the faces; a plate/background is left as the ground the faces sit on.
+  if (!background) for (let step = 0; step < thick + 1; step++) {
     const grown = dilate(s, 1).m;
     for (let p = 0; p < grown.length; p++) if (grown[p] && !s.m[p] && !ring(lum[p]!)) grown[p] = 0;
     s = { ...s, m: grown };
   }
+  // On a dark plate/background behind light faces, hairline ruby (white kana) has no outline of its own and the face stroke filter dropped
+  // it: a thin piece of the same light face tone near the faces, not touching the window edge, with the same qualifying ring band, is lettering too.
+  if (background && light) {
+    const close = dilate(facesMask, GLYPH_MARGIN).m, qring = (v: number) => v < TONE.ringOfLight;
+    for (const [k, comp] of comps.entries()) {
+      if (comp.length < 2 || comp.some((p) => faces[p])) continue;
+      const { c, stroke } = shape(comp, on);
+      if (c.x1 === 0 || c.y1 === 0 || c.x2 === bw - 1 || c.y2 === bh - 1 || stroke >= FACE_STROKE.min || !comp.some((p) => close[p])) continue;
+      if (ringed(comp, k + 1, label, qring)) for (const p of comp) s.m[p] = 1;
+    }
+  }
   for (let p = 0; p < mask.length; p++) if (s.m[p] && !inAny(x1 + (p % bw), y1 + ((p / bw) | 0), ignore)) mask[p] = 1;
-  const at = (p: number) => ((y1 + ((p / bw) | 0)) * w + x1 + (p % bw)) * 4, idx: number[] = [];
-  for (let p = 0; p < faces.length; p++) if (faces[p]) idx.push(at(p));
   const ink = medianRgb(px, idx);
   return { ink, lineH: lineHeight(faces, bw, bh, b.y2 - b.y1), mask: { x: x1, y: y1, w: bw, h: bh, m: mask }, faces: { x: x1, y: y1, w: bw, h: bh, m: faces } };
 }
