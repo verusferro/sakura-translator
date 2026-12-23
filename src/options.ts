@@ -6,9 +6,8 @@ import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, f
 import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
 import type { MangaStatus } from "./manga-ocr";
-import type { EraseStatus } from "./erase-status";
 import { storedModelBytes } from "./models";
-import { estimatePageBytes } from "./pagecache";
+import { pageStats } from "./pagestore";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
 const provider = $<HTMLSelectElement>("provider"), key = $("key"), url = $("url"), model = $<HTMLSelectElement>("model"), custom = $("custom"), enabled = $("enabled");
@@ -163,12 +162,12 @@ $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahe
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
 $("all-caps").onchange = () => { s.allCaps = $("all-caps").checked; renderFonts(); commit(); };
 
-// --- quality: the background page downloads both models when it starts and one is not stored yet, and reports under the `jocr` / `erase` key
+// --- quality: the background page downloads the models when it starts and one is not stored yet, and reports under the `jocr` / `erase` key
 const mb = (n: number) => (n / 1e6).toFixed(0);
 /** One status line per model: what the background reports (nothing yet: it is still checking the store). */
-function showModel(id: string, name: string, status: MangaStatus | undefined, more = "") {
+function showModel(id: string, name: string, status: MangaStatus | undefined) {
   const el = $(id);
-  el.textContent = status?.state === "ready" ? `${name}: ready.${more}`
+  el.textContent = status?.state === "ready" ? `${name}: ready.`
     : status?.state === "downloading" ? `${name}: downloading ${mb(status.done)} of ${mb(status.total)} MB…`
     : status?.state === "error" ? `${name}: download failed (${status.error}). It is tried again the next time the extension starts.`
     : `${name}: starting…`;
@@ -176,16 +175,8 @@ function showModel(id: string, name: string, status: MangaStatus | undefined, mo
 }
 let jocr: MangaStatus | undefined;
 const showJocr = () => showModel("jocr-status", "Japanese OCR model", jocr);
-// the second erase model (text mask) downloads only when the first see-through caption needs it
-let erase: EraseStatus | undefined;
-const showErase = () => {
-  const t = erase?.text;
-  const more = t?.state === "downloading" ? ` Text mask: downloading ${mb(t.done)} of ${mb(t.total)} MB…`
-    : t?.state === "ready" ? " Text mask: downloaded."
-    : t?.state === "error" ? ` Text mask failed: ${t.error}.`
-    : " Text mask: downloads when first needed.";
-  showModel("erase-status", "Erase model", erase, more);
-};
+let erase: MangaStatus | undefined;
+const showErase = () => showModel("erase-status", "Erase models", erase);
 
 // --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
 document.head.append(Object.assign(document.createElement("style"), {
@@ -298,7 +289,7 @@ async function load() {
   showSettings();
   jocr = data.jocr as MangaStatus | undefined;
   showJocr();
-  erase = data.erase as EraseStatus | undefined;
+  erase = data.erase as MangaStatus | undefined;
   showErase();
   void preview(); // each imported font previews in its own face once its bytes are read (the cards show the fallback until then)
   if (enabledKey) { enabled.checked = data[enabledKey] === true; $<HTMLSelectElement>("dir").value = dirOf(data[siteDirKey!]) ?? ""; showError(String(data[errorKey!] || "")); }
@@ -316,8 +307,7 @@ function showSettings() {
 }
 void load().catch((e) => showError(String(e)));
 
-// --- storage: the cached page translations (storage.local rows with their patches), the glossaries (`gloss:` rows) and the downloaded models (IndexedDB)
-// A big reading history is hundreds of MB: `get(null)` or measuring every row would load it all into this page (and the shared extension process), so only the keys are listed and the pages' size is estimated from a sample.
+// --- storage: the translated pages and the downloaded models (IndexedDB), the glossaries (`gloss:` rows of storage.local)
 const mb1 = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
 let sizing = false, sizeAgain = false;
 async function refreshStorage() {
@@ -326,16 +316,15 @@ async function refreshStorage() {
   try {
     do {
       sizeAgain = false;
+      $("pages-size").textContent = await pageStats().then(({ pages, bytes }) => `Translated pages: ${pages.toLocaleString()}, ${mb1(bytes)}`, () => "Translated pages: size unavailable");
       const local = browser.storage.local;
       if (!local.getKeys) throw new Error("getKeys needs Firefox 143"); // older Firefox could only list keys by loading every row
-      const all = await local.getKeys();
+      const glossaries = (await local.getKeys()).filter(isGlossaryKey);
       // getBytesInUse is not on every Firefox: without it the size is the JSON length of the rows
       const usage = async (keys: string[]) => !keys.length ? 0 : local.getBytesInUse ? await local.getBytesInUse(keys) : JSON.stringify(await local.get(keys)).length;
-      const glossaries = all.filter(isGlossaryKey), pages = all.filter((k) => /^tl\d*:/.test(k)).length, est = await estimatePageBytes(all, usage);
-      $("pages-size").textContent = `Translated pages: ${pages.toLocaleString()}, ${est.exact ? "" : "about "}${mb1(est.bytes)}`;
       $("glossary-size").textContent = `Glossaries: ${glossaries.length} series, ${((await usage(glossaries)) / 1e3).toFixed(1)} KB`;
     } while (sizeAgain);
-  } catch { $("pages-size").textContent = "Translated pages: size unavailable"; $("glossary-size").textContent = "Glossaries: size unavailable"; }
+  } catch { $("glossary-size").textContent = "Glossaries: size unavailable"; }
   finally { sizing = false; }
 }
 const refreshModels = () => storedModelBytes().then((n) => { $("models-size").textContent = `Downloaded models: ${mb1(n)}`; }, () => { $("models-size").textContent = "Downloaded models: size unavailable"; });
@@ -372,7 +361,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
   if (siteDirKey && siteDirKey in changes) $<HTMLSelectElement>("dir").value = dirOf(changes[siteDirKey]?.newValue) ?? "";
   if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
-  if (changes.erase) { erase = changes.erase.newValue as EraseStatus | undefined; showErase(); }
+  if (changes.erase) { erase = changes.erase.newValue as MangaStatus | undefined; showErase(); }
   if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
   if (changes.erase || changes.jocr) void refreshModels(); // a model is downloading or finished
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); renderFonts(); void preview(); } // also an import or removal in another options page

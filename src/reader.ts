@@ -1,4 +1,5 @@
 // Only explicit, same-chapter reader navigation; never guess page numbers or crawl a gallery.
+// Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 /** Opaque id of one page's pretranslation owner. `crypto.randomUUID` exists only in secure contexts, so it threw on plain-http reader sites; `getRandomValues` does not. */
 export const newOwner = (): string => crypto.getRandomValues(new Uint32Array(4)).join("-");
 // Not series(): there another chapter of the work is the same series, here it is another chapter (no next-page link into it), and `p` is a page number (pinned in reader.test.ts).
@@ -40,20 +41,17 @@ export function readerImage(doc: Document, page: string): string | undefined {
 }
 
 /**
- * Narrowest natural width (px) of an image taken for a comic page, hidden (`hiddenAhead`) or shown (content.ts `wide`, `shownReader`, `pageSized`
- * and the load handler that fills `small`): 400 or more passes. Keeps thumbnails, icons and sprites out. A guess of 0.3.6 (PLAN §2.7), never measured;
- * no fixture page shows a hidden-page list (live readers only), so no crop: synthetic, test/rules-behaviour.test.ts "a hidden image is a reader page
- * only from 400 px wide". Nearest pass 400, nearest fail 399 (the test); real pages are far away (MangaDex blob pages 2300 wide pass, 300 px thumbnails
- * fail), so no page is known within 10%: the margin is unmeasured. Tuning pages: none (not ja-fix); validation: none (no suite covers readers).
+ * Narrowest natural width (px) of an image taken for a comic page, hidden (`hiddenAhead`) or shown (content.ts `wide`, `shownReader`, `pageSized` and the load
+ * handler that fills `small`): 400 or more passes. Keeps thumbnails, icons and sprites out.
  */
 export const PAGE_MIN_WIDTH = 400;
-/** A hidden page is within 1/this .. this times the shown page's width: one reader shows one scan width, so a banner, cover or thumbnail of another size fails. A guess (PLAN 0.3.6); synthetic, test/rules-behaviour.test.ts "a hidden image is a reader page only within half to double the shown width" (passes at exactly 0.5x and 2x, fails 1 px beyond); no real page near the edges, tuning and validation: none. */
+/** A hidden page is within 1/this. this times the shown page's width: one reader shows one scan width, so a banner, cover or thumbnail of another size fails. */
 const PAGE_WIDTH_RATIO = 2;
-/** A hidden page's height is at least this share of its width: portrait and squarish pages pass, landscape banners fail. A guess (PLAN 0.3.6). The only real value near it is senmanga's `ajax-loader.gif` placeholder, 800x600 = 0.75 (25% above the cut-off, passes: a known limit, PLAN §9); the test banner 1200x300 = 0.25 fails. Synthetic, test/rules-behaviour.test.ts "a hidden image is a reader page only from 0.6 of its width in height". Tuning and validation pages: none. */
+/** A hidden page's height is at least this share of its width: portrait and squarish pages pass, landscape banners fail. A guess. */
 const PAGE_MIN_ASPECT = 0.6;
 /** Hidden pages needed before any counts: a reader keeps many pages hidden, a lone lightbox, ad or preload is not a page list. Structural (PLAN 0.3.6), not measured; synthetic, test/rules-behaviour.test.ts "one hidden page is no page list, two are". */
 const HIDDEN_PAGES_MIN = 2;
-/** Hidden pages taken ahead when the caller gives no limit (content.ts always passes the user's "Pre-translate ahead" setting, whose default is also 3: PLAN 0.3.10). Unmeasured; test/rules-behaviour.test.ts "the hidden-page look-ahead stops at three unless told otherwise". */
+/** Hidden pages taken ahead when the caller gives no limit. */
 const HIDDEN_AHEAD_LIMIT = 3;
 /**
  * Pages a reader has already loaded but keeps hidden while it shows one (a single-page reader that flips by toggling display).
@@ -90,7 +88,10 @@ export function sourceKind(tag: string, src: string): "url" | "pixels" | undefin
 export type Box = { left: number; top: number; right: number; bottom: number };
 export type Page<T> = { el: T; box: Box };
 export type Direction = "rtl" | "ltr" | "down";
-/** Pages count as one size (a step of the reader) when their widths (and, sideways, heights) differ by at most this many px: absorbs the rounding of fractional layout sizes, so a step between pages of one size is not lost to a 1 px difference. A guess, never measured; synthetic, test/rules-behaviour.test.ts "pages differing by 2 px are one size, 3 px are not". Tuning and validation pages: none. */
+/**
+ * Pages count as one size (a step of the reader) when their widths (and, sideways, heights) differ by at most this many px: absorbs the rounding of fractional
+ * layout sizes, so a step between pages of one size is not lost to a 1 px difference.
+ */
 const SAME_SIZE_PX = 2;
 /**
  * Which way reading runs through page boxes given in document order: the commonest step from one page to the next (sideways to the left,
@@ -112,7 +113,10 @@ export function readingOrder<T>(pages: Page<T>[]): Page<T>[] {
   const dir = readingDirection(pages.map((p) => p.box));
   return pages.toSorted((a, b) => dir === "rtl" ? b.box.left - a.box.left : dir === "ltr" ? a.box.left - b.box.left : a.box.top - b.box.top);
 }
-/** How far ahead (in viewport widths or heights) a page after the nearest one still counts as "ahead": a page needs 6-17 s to translate (content.ts), and 8 screens keeps the translation in front of normal reading without chasing the far end of a long strip. A guess of 0.3.9 (PLAN §2.7), unmeasured; test/rules-behaviour.test.ts "a page is ahead within 8 viewports of the reader, and the next page always" (7.9 screens passes, 8.0 fails; the nearest page passes at any distance). Tuning and validation pages: none. */
+/**
+ * How far ahead (in viewport widths or heights) a page after the nearest one still counts as "ahead": a page needs 6-17 s to translate (content.ts), and 8 screens
+ * keeps the translation in front of normal reading without chasing the far end of a long strip.
+ */
 const AHEAD_SCREENS = 8;
 /**
  * Pages the reader has not reached yet: wholly beyond the viewport in the reading direction (below, or to the left in a right-to-left

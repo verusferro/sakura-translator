@@ -15,43 +15,38 @@ const define = { __BAKED_KEYS__: JSON.stringify(baked) };
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic
 const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/manga-ocr-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
-const rest = await Bun.build({ entrypoints: ["src/content.ts", "src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
-for (const r of [bg, rest]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
+const options = await Bun.build({ entrypoints: ["src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
+// background.ts may put the content script into a page that already has it: the second copy does nothing
+const content = await Bun.build({ entrypoints: ["src/content.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: "if(!globalThis.sakuraTranslator){globalThis.sakuraTranslator=true;", footer: "}" });
+for (const r of [bg, options, content]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
 
-// detector model: fetched once into models/ (gitignored)
-const model = "models/detector.onnx";
-if (!(await exists(model))) {
-  await mkdir("models", { recursive: true });
-  const r = await fetch("https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector-v4-s_int8.onnx", { signal: AbortSignal.timeout(120_000) });
-  if (!r.ok) throw new Error(`model download: HTTP ${r.status}`);
-  await Bun.write(model, await r.arrayBuffer());
-}
-await cp(model, `${out}/models/detector.onnx`, { recursive: true });
-
-// on-device OCR (PP-OCRv5 mobile ONNX exports from RapidOCR, Apache-2.0): fetched once into models/ocr/, pinned by hash
-const OCR = "https://raw.githubusercontent.com/403323726/PP-OCRv5/master";
-const ocrFiles: [string, string, string][] = [
-  ["det.onnx", "det/ch_PP-OCRv5_det_mobile.onnx", "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"],
-  ["rec-korean.onnx", "rec/korean_PP-OCRv5_rec_mobile.onnx", "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b"],
-  ["rec-latin.onnx", "rec/latin_PP-OCRv5_rec_mobile.onnx", "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"],
-  ["dict-korean.txt", "dict/ppocrv5_korean_dict.txt", "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7"],
-  ["dict-latin.txt", "dict/ppocrv5_latin_dict.txt", "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"],
+// Text detector (ogkalu, Apache-2.0) and on-device OCR (PP-OCRv5 mobile ONNX exports of RapidOCR's own release, Apache-2.0): fetched once into models/ (gitignored),
+// each from a pinned revision and checked against a pinned hash
+const RAPID = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0", ONNX = `${RAPID}/onnx/PP-OCRv5`, DICT = `${RAPID}/paddle/PP-OCRv5/rec`;
+const modelFiles: [file: string, url: string, sha256: string][] = [
+  ["detector.onnx", "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/16e8a622f91fabc6b5b65c96d32d1183f8843546/detector-v4-s_int8.onnx", "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79"],
+  ["ocr/det.onnx", `${ONNX}/det/ch_PP-OCRv5_det_mobile.onnx`, "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"],
+  ["ocr/rec-korean.onnx", `${ONNX}/rec/korean_PP-OCRv5_rec_mobile.onnx`, "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b"],
+  ["ocr/rec-latin.onnx", `${ONNX}/rec/latin_PP-OCRv5_rec_mobile.onnx`, "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"],
+  ["ocr/dict-korean.txt", `${DICT}/korean_PP-OCRv5_rec_mobile/ppocrv5_korean_dict.txt`, "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7"],
+  ["ocr/dict-latin.txt", `${DICT}/latin_PP-OCRv5_rec_mobile/ppocrv5_latin_dict.txt`, "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"],
   // Chinese and Japanese (simplified, traditional, kana): one PP-OCRv5 recognizer, its dictionary holds all of them
-  ["rec-cjk.onnx", "rec/ch_PP-OCRv5_rec_mobile.onnx", "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5"],
-  ["dict-cjk.txt", "dict/ppocrv5_ch_dict.txt", "17665d27ed39f0deb82007859992d626d3105d0ee4578c120b7c72138dc04d05"],
+  ["ocr/rec-cjk.onnx", `${ONNX}/rec/ch_PP-OCRv5_rec_mobile.onnx`, "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5"],
+  ["ocr/dict-cjk.txt", `${DICT}/ch_PP-OCRv5_rec_mobile/ppocrv5_dict.txt`, "17665d27ed39f0deb82007859992d626d3105d0ee4578c120b7c72138dc04d05"],
 ];
 await mkdir("models/ocr", { recursive: true });
 await mkdir(`${out}/ocr`, { recursive: true });
-for (const [name, path, sha] of ocrFiles) {
-  const local = `models/ocr/${name}`;
+for (const [file, url, sha] of modelFiles) {
+  const local = `models/${file}`;
   if (!(await exists(local))) {
-    const r = await fetch(`${OCR}/${path}`, { signal: AbortSignal.timeout(120_000) }); // a stalled download fails instead of hanging the build
-    if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-    await Bun.write(local, await r.arrayBuffer()); // read whole first: writing the Response stream straight to disk stalled at times
+    const r = await fetch(url, { signal: AbortSignal.timeout(120_000) }); // a stalled download fails instead of hanging the build
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    const bytes = new Uint8Array(await r.arrayBuffer()); // read whole first: writing the Response stream straight to disk stalled at times
+    await Bun.write(local, file === "ocr/dict-cjk.txt" ? bytes.subarray(0, -1) : bytes); // RapidOCR's file ends in one newline more than the pinned one, which the reader drops anyway
   }
   const got = new Bun.CryptoHasher("sha256").update(await Bun.file(local).arrayBuffer()).digest("hex");
   if (got !== sha) throw new Error(`${local}: sha256 ${got}, expected ${sha} (delete it to re-download)`);
-  await cp(local, `${out}/ocr/${name}`);
+  await cp(local, file === "detector.onnx" ? `${out}/models/${file}` : `${out}/${file}`);
 }
 // on-device inpainting (AOT-GAN, manga-trained: ogkalu/aot-inpainting aot.onnx, sha256 ffd39ed8…eada, 23 MB) with the
 // weights stored as fp16 (11.7 MB; ORT folds the casts away at load, so outputs differ by ≤ 2/255). models/ is gitignored
@@ -71,7 +66,7 @@ await mkdir(`${out}/licenses`, { recursive: true });
 for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
-for (const f of ["AOT-MODIFIED-MIT.txt", "LAMA-CTD-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["AOT-MODIFIED-MIT.txt", "ERASE-MODELS-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("LICENSE", `${out}/LICENSE`);
 await cp("src/options.html", `${out}/options.html`);

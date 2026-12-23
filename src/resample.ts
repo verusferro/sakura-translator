@@ -19,7 +19,7 @@ export function resize(s: Rgba, w: number, h: number): Rgba {
 }
 // Separable resampling: `taps(n, m)` gives, for each of m outputs along an axis of n inputs, the first input and the weights
 type Tap = { i: number; t: number[] };
-function sample(s: Rgba, w: number, h: number, taps: (n: number, m: number) => Tap[]): Rgba {
+export function resample(s: Rgba, w: number, h: number, taps: (n: number, m: number) => Tap[]): Rgba {
   const tx = taps(s.w, w), ty = taps(s.h, h), mid = new Float32Array(w * s.h * 3), d = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < s.h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
     const { i, t } = tx[x]!;
@@ -52,9 +52,9 @@ const gauss = kernel(4.5, (x) => Math.exp(-(x * x) / 4.5)); // σ = 1.5 px
  * enlarged; bilinear blurs away the hairline strokes of mincho type that tell 岩 from 台. Lanczos plus a light unsharp
  * mask (only when enlarging; amounts 0.3–1 read 岩, from 0.7 つ starts reading っ and from 1 己 reads 已) keeps them. */
 export function cjkLine(s: Rgba, w: number, h: number): Rgba {
-  const r = sample(s, w, h, lanczos);
+  const r = resample(s, w, h, lanczos);
   if (h <= s.h) return r;
-  const b = sample(r, w, h, gauss);
+  const b = resample(r, w, h, gauss);
   for (let p = 0; p < r.d.length; p++) if (p % 4 < 3) r.d[p] = r.d[p]! + 0.5 * (r.d[p]! - b.d[p]!);
   return r;
 }

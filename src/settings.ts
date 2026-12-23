@@ -1,4 +1,5 @@
 // Build-time constants: your .env keys when built with BAKE_KEYS=1 (personal builds only), else empty strings; decided in build.ts.
+// Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 declare const __BAKED_KEYS__: { orKey: string; clineKey: string };
 const baked = typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" } : __BAKED_KEYS__;
 
@@ -13,12 +14,7 @@ export const FACES: Record<string, { file: string; weight: number; range?: strin
   TLBO: { file: "Boogaloo-Regular.woff2", weight: 400 }, TLPH: { file: "PatrickHand-Regular.woff2", weight: 400 },
 };
 export const faceCss = (name: string, url: string) => `@font-face{font-family:${name};font-weight:${FACES[name]!.weight};src:url(${url});${FACES[name]!.range ? `unicode-range:${FACES[name]!.range}` : ""}}`;
-/**
- * The blank between two lines of lettering, in em, on top of the face's cap height. Not a cut-off: a style value set by the user's blind judging (2026-10-31, 24 pairs
- * each, Wild Words, ja-fix and held-out pages mixed): 0.37 (`lead20`, line height ×1.2) 17 preferred / 5 either / 2 old preferred; 0.27 (`lead10`) 12 / 9 / 3; a 4.25 px floor
- * for small lettering only (`leadfloor`) 6 / 15 / 1. The old 0.17 left small lettering tight (outline, halo and antialiasing do not shrink with the size). Cost: where the
- * lines fill the room the lettering is smaller (lead20 pairs: median -6%, worst -13%), which the verdicts accepted. Crops: fixtures/regress/rules/LINE_GAP/.
- */
+/** The blank between two lines of lettering, in em, on top of the face's cap height. */
 const LINE_GAP = 0.37;
 /**
  * Lettering fonts. `stack` is tried in order. `lh` is the line-height ratio the layout breaks lines for. scanlation = the ALL CAPS look of

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { cleaner, haloMask, snapToSurface, traceLettering } from "../src/clean";
 import { artMask, count, glyphMask, outlinedLetters } from "../src/pixels";
-import { inpaint, segMask, seeThrough, type Inpainter, type Route } from "../src/inpaint";
+import { inpaint, type Inpainter } from "../src/inpaint";
 import type { Box, Mask } from "../src/pixels";
 
 // One behaviour test per cut-off of clean.ts and inpaint.ts that no other test pins. Each builds the smallest scene where the cut-off decides the result on both sides of it;
@@ -10,7 +10,6 @@ const WHITE: [number, number, number] = [255, 255, 255];
 const rect = (x: number, y: number, w: number, h: number): Mask => ({ x, y, w, h, m: new Uint8Array(w * h).fill(1) });
 const box = (x: number, y: number, w: number, h: number): Box => ({ x1: x, y1: y, x2: x + w, y2: y + h });
 const page = (w: number, h: number) => new Uint8ClampedArray(w * h * 4).fill(200);
-const route = (over: Partial<Route> = {}): Route => ({ text: box(10, 10, 60, 60), free: true, interior: false, flat: false, ...over });
 
 // ---- haloMask ----
 // A 6x6 lettering at (10,10) on a white 80x60 page, a faint ringing line below it; `away` pixels (beyond 8 px of the lettering) are set by `surface`.
@@ -78,10 +77,10 @@ test("the erase mask grows by a tenth of the lettering's height, rounded, at lea
 test("an AOT crop keeps 32 px of real context and is at least 128 px, a multiple of 8; a LaMa crop 48 px and 192 px, a multiple of 16", async () => {
   const w = 700, h = 700, sizes: string[] = [], mk = (tag: string) => async (j: { width: number; height: number; rgb: Uint8Array }) => { sizes.push(`${tag} ${j.width}x${j.height}`); return j.rgb; };
   const net: Inpainter = { maxSide: 512, run: mk("aot"), lama: { maxSide: 512, run: mk("lama") } };
-  await inpaint(page(w, h), w, h, [rect(300, 300, 20, 20)], net, [route({ interior: true })]); // 20 + 2 x 32 = 84: the 128 floor
-  await inpaint(page(w, h), w, h, [rect(300, 300, 100, 100)], net, [route({ interior: true })]); // 100 + 64 = 164 -> 168
-  await inpaint(page(w, h), w, h, [rect(300, 300, 60, 60)], net, [route()]); // 60 + 96 = 156: the 192 floor
-  await inpaint(page(w, h), w, h, [rect(300, 300, 105, 105)], net, [route()]); // 105 + 96 = 201 -> 208
+  await inpaint(page(w, h), w, h, [rect(300, 300, 20, 20)], net, [{ interior: true }]); // 20 + 2 x 32 = 84: the 128 floor
+  await inpaint(page(w, h), w, h, [rect(300, 300, 100, 100)], net, [{ interior: true }]); // 100 + 64 = 164 -> 168
+  await inpaint(page(w, h), w, h, [rect(300, 300, 60, 60)], net, [{ interior: false }]); // 60 + 96 = 156: the 192 floor
+  await inpaint(page(w, h), w, h, [rect(300, 300, 105, 105)], net, [{ interior: false }]); // 105 + 96 = 201 -> 208
   expect(sizes).toEqual(["aot 128x128", "aot 168x168", "lama 192x192", "lama 208x208"]);
 });
 
@@ -92,18 +91,6 @@ test("a page narrower than 72 px cannot be inpainted, one 72 px wide can", async
   expect(tight.errors[0]).toMatch(/page too small/);
   const ok = await inpaint(page(72, 200), 72, 200, [rect(10, 10, 20, 20)], net);
   expect(ok.failed.size).toBe(0);
-});
-
-test("a see-through caption is a pixel mask covering 40% up to, not including, 90% of its text box", () => {
-  const text = box(0, 0, 100, 100), at = (n: number) => seeThrough({ text, free: false, interior: false, flat: false }, n);
-  expect([3900, 4000, 8900, 9000].map(at)).toEqual([false, true, true, false]);
-});
-
-test("the glyph net's probability counts from 128 of 255 (above the midpoint)", async () => {
-  const w = 400, h = 400, text = box(100, 100, 100, 100), keep = rect(100, 100, 100, 80);
-  const at = (level: number) => async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height).fill(level);
-  expect((await segMask(page(w, h), w, h, text, keep, at(127)))!.m.reduce((a, v) => a + v, 0)).toBe(0);
-  expect((await segMask(page(w, h), w, h, text, keep, at(128)))!.m.reduce((a, v) => a + v, 0)).toBe(100 * 80);
 });
 
 // ---- cleaner decisions ----

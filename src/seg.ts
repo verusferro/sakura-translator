@@ -1,58 +1,54 @@
-// Glyph segmentation for "Better erase over art": the text-mask head (`seg`) of comic-text-detector (zyddnys/dmMaze, Apache-2.0 export
-// huggingface.co/mayocream/comic-text-detector-onnx, 94.7 MB). The export is one fixed 1024×1024 graph with the detector and line heads
-// besides; only the `seg` output is wanted, on a crop of any 64-multiple size. So, instead of hosting a trimmed file, the
-// download is trimmed in memory before the session is created: nodes `seg` does not depend on are dropped (the unused weights
-// with them) and the input/output sizes become symbolic.
+// Which pixels are lettering: comic-text-mask (int8, MIT: huggingface.co/DeWoke/comic-text-mask-onnx), used to erase lettering over art. Downloaded once (models.ts), never packaged.
+// The net takes one 384×384 RGB picture and gives each pixel the probability that it belongs to a letter, outline included.
 import * as ort from "onnxruntime-web/wasm";
 import { configureOrt, exclusive } from "./ort-wasm";
-import { cat, fields, ld, text, varint, type Field } from "./onnx-proto";
-/** ValueInfoProto: float tensor `name` of shape `dims` (a number = fixed, a string = symbolic). */
-const valueInfo = (name: string, dims: (number | string)[]) => cat([text(1, name), ld(2, ld(1, cat([Uint8Array.from([0x08, 1]), ld(2, cat(dims.map((d) => ld(1, typeof d === "number" ? Uint8Array.from([0x08, ...varint(d)]) : text(2, d)))))])))]);
+import { cut, resample, triangle } from "./resample";
 
+/** The glyph mask (1 = lettering) of an RGB region of any size. */
+export type SegFn = (job: { rgb: Uint8Array; width: number; height: number }) => Promise<Uint8Array>;
+/** The net itself: a `SIDE`² picture (three planes of bytes) to the probability of each of its pixels. */
+export type GlyphNet = (planes: Uint8Array) => Promise<Float32Array>;
+
+/** Side of the net's square input and output (a net contract). */
+const SIDE = 384;
 /**
- * The sub-graph of the comic-text-detector export that computes `seg` from `images`, as a new model with input
- * `images` [1,3,h,w] and output `seg` [1,1,oh,ow]. Same nodes and weights, nothing re-encoded: graph pieces are copied byte for byte.
+ * A region is read in square windows, each scaled to `SIDE`: `share` 1.6 times the region's shorter side, so a column or a line keeps its letters large enough to be seen,
+ * at least `min` 200 px (a smaller window blows the art up until strokes of it look like letters), each `step` 0.75 of a window after the last. Sizes, not pass/fail.
  */
-export function extractSeg(model: Uint8Array): Uint8Array {
-  // not tuned: protobuf field numbers of the ONNX schema: ModelProto.graph = 7, GraphProto.node = 1, .initializer = 5, .input = 11, .output = 12, .value_info = 13, NodeProto.input = 1, .output = 2, TensorProto.name = 8
-  const top = fields(model, 0, model.length), graph = top.find((f) => f.field === 7);
-  if (!graph) throw new Error("ONNX: no graph");
-  const parts = fields(model, graph.start, graph.end);
-  const names = (f: Field, k: number) => fields(model, f.start, f.end).filter((n) => n.field === k).map((n) => new TextDecoder().decode(model.subarray(n.start, n.end)));
-  const nodes = parts.filter((f) => f.field === 1), producer = new Map<string, Field>();
-  for (const n of nodes) for (const o of names(n, 2)) producer.set(o, n);
-  // walk back from `seg`
-  const need = new Set<Field>(), wanted = new Set<string>(), todo = ["seg"];
-  for (let t = todo.pop(); t !== undefined; t = todo.pop()) {
-    const n = producer.get(t);
-    if (!n || need.has(n)) continue;
-    need.add(n);
-    for (const i of names(n, 1)) { wanted.add(i); todo.push(i); }
-  }
-  if (!need.size) throw new Error("ONNX: no node produces seg");
-  const bytes = (f: Field) => model.subarray(f.tag, f.end);
-  const inits = parts.filter((f) => f.field === 5 && wanted.has(names(f, 8)[0]!)); // not tuned: field 5 = GraphProto.initializer, 8 = TensorProto.name
-  const newGraph = cat([
-    // not tuned: GraphProto field 2 = name, kept as is
-    ...nodes.filter((n) => need.has(n)).map(bytes), ...parts.filter((f) => f.field === 2).map(bytes), ...inits.map(bytes),
-    ld(11, valueInfo("images", [1, 3, "h", "w"])), ld(12, valueInfo("seg", [1, 1, "oh", "ow"])),
-  ]);
-  // not tuned: ModelProto.graph = 7 (every other top-level field is copied)
-  return cat([...top.filter((f) => f.field !== 7).map((f) => model.subarray(f.tag, f.end)), ld(7, newGraph)]);
+const WINDOW = { share: 1.6, min: 200, step: 0.75 };
+/** A pixel is lettering from this probability, the net's own midpoint. */
+const LETTER = 0.5;
+
+/** Where the windows of `side` start along a length of `n`: at 0, evenly on, the last one flush with the end. */
+function starts(n: number, side: number): number[] {
+  const gaps = Math.max(0, Math.ceil((n - side) / (side * WINDOW.step)));
+  return Array.from({ length: gaps + 1 }, (_, i) => gaps && Math.round(((n - side) * i) / gaps));
 }
 
-/** Probability map (0–255) of glyph pixels for an RGB crop. Sides: multiples of 64, at least 256 (smaller or other sizes fail inside the net). */
-export type SegFn = (job: { rgb: Uint8Array; width: number; height: number }) => Promise<Uint8Array>;
+/** `SegFn` over `net`: a pixel is lettering when any window that holds it says so. */
+export const segmenter = (net: GlyphNet): SegFn => async ({ rgb, width: W, height: H }) => {
+  const d = new Uint8Array(W * H * 4), mask = new Uint8Array(W * H), side = Math.max(WINDOW.min, Math.round(WINDOW.share * Math.min(W, H))), w = Math.min(side, W), h = Math.min(side, H);
+  for (let p = 0; p < W * H; p++) for (let c = 0; c < 3; c++) d[p * 4 + c] = rgb[p * 3 + c]!;
+  // the longer side of the window fills the picture; what is left of the other stays black
+  const k = SIDE / Math.max(w, h), nw = Math.max(1, Math.round(w * k)), nh = Math.max(1, Math.round(h * k)), kx = nw / w, ky = nh / h;
+  for (const oy of starts(H, side)) for (const ox of starts(W, side)) {
+    const small = resample(cut({ d, w: W, h: H }, ox, oy, ox + w, oy + h), nw, nh, triangle), planes = new Uint8Array(3 * SIDE * SIDE);
+    for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) for (let c = 0; c < 3; c++) planes[(c * SIDE + y) * SIDE + x] = small.d[(y * nw + x) * 4 + c]!;
+    const p = await net(planes);
+    for (let y = 0; y < h; y++) {
+      const fy = Math.min(nh - 1, Math.max(0, (y + 0.5) * ky - 0.5)), y0 = Math.floor(fy), y1 = Math.min(nh - 1, y0 + 1), ay = fy - y0;
+      for (let x = 0; x < w; x++) {
+        const fx = Math.min(nw - 1, Math.max(0, (x + 0.5) * kx - 0.5)), x0 = Math.floor(fx), x1 = Math.min(nw - 1, x0 + 1), ax = fx - x0;
+        const row = (r: number) => p[r * SIDE + x0]! * (1 - ax) + p[r * SIDE + x1]! * ax;
+        if (row(y0) * (1 - ay) + row(y1) * ay >= LETTER) mask[(oy + y) * W + ox + x] = 1;
+      }
+    }
+  }
+  return mask;
+};
 
 export async function createSeg(model: Uint8Array, wasmPaths?: string, module?: WebAssembly.Module): Promise<SegFn> {
   configureOrt(wasmPaths, module);
-  const session = await ort.InferenceSession.create(extractSeg(model), { executionProviders: ["wasm"] });
-  return async ({ rgb, width: w, height: h }) => {
-    const n = w * h, x = new Float32Array(3 * n);
-    // not tuned: RGB channels; /255 maps bytes to 0-1 (not ImageNet normalisation, measured: that paints the whole crop)
-    for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) x[c * n + i] = rgb[i * 3 + c]! / 255; // /255, not ImageNet normalisation (measured: the latter paints the whole crop)
-    const out = (await exclusive(() => session.run({ images: new ort.Tensor("float32", x, [1, 3, h, w]) }))).seg!.data as Float32Array;
-    // not tuned: 255 = byte range of the 0-1 probability map
-    return Uint8Array.from(out, (v) => Math.max(0, Math.min(255, Math.round(v * 255))));
-  };
+  const session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
+  return segmenter(async (planes) => (await exclusive(() => session.run({ image: new ort.Tensor("uint8", planes, [1, 3, SIDE, SIDE]) })))[session.outputNames[0]!]!.data as Float32Array);
 }

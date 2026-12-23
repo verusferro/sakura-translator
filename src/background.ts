@@ -1,4 +1,5 @@
 // Persistent background: fetch and translate images, cache results, and keep per-series context.
+// Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import "./ext";
 import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
 import { analyzeImage, PROMPT_ID, shifted, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
@@ -6,18 +7,19 @@ import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlos
 import { ping } from "./providers";
 import { dirKey, dirOf, normalize, PROVIDERS, siteKey, tryOrder, type Dir } from "./settings";
 import { pageKeys } from "./pagecache";
+import { dropPages, getPage, putPage, type PageStory } from "./pagestore";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
 import { escalator, loadMangaRest, mangaReady, MANGA_FILES, withMangaOcr, type MangaStatus } from "./manga-ocr";
-import { cachedModel, hasModel, type ModelFile } from "./models";
+import { cachedModel, dropOtherModels, hasModel, type ModelFile } from "./models";
 import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
-import { createEraseStatus, ensureModel, throttled } from "./erase-status";
+import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 72; // 0.6.0: a dark plate/background behind white vertical titles stays as the ground the faces sit on (72); 0.6.0: the prompt keeps coarse words coarse without explicit examples (71); 0.5.6: a letterless manga-ocr reading needs SURE_P, a see-through balloon keeps its room, a balloon box covers its lettering (70); 0.5.5: no emoji read or lettered, a lettering gap is no balloon waist, a text box grows over the big glyph it cuts (69); 0.5.3: tall strips are translated in 4096 px windows (other units than one 16384 px window gave), a Chinese sign on another-language page is read (68); phase 10: English with CJK letters stays as drawn and CJK brackets become quotes, wide edge credits make no ignore column, lettering tied to the outline by a faint line is traced (67); phase 9 fixes: publisher text stays as drawn, logos and margin strips are not read, long crops are read in windows, free text keeps air from art (66); a free reading of few letters one of them hardly read stays as drawn (`unsure`, 65); restructure: line gap 0.17 → 0.37 em (`LINE_GAP`, 64); phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
+const CACHE_VERSION = 74; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -62,10 +64,10 @@ function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
     report(s);
   }).catch(() => undefined).finally(() => fetching.delete(id));
 }
-// Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads at every background start while it is not stored. Until it is there a weak
-// bubble keeps PP-OCR's reading. Its sessions live in a dedicated worker (a one-worker pool) that the first weakly read bubble boots and that is terminated
-// after a minute without a read, or when a read gets no answer for 30 s. The first read of a new worker also builds the two sessions (117 MB, the encoder
-// moved to the worker, the decoder and vocab with it): it gets 60 s more, unmeasured on a phone, as the read deadline alone would kill a slow build every time.
+// Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads at every background start while it is not stored. Until it is there a weak bubble keeps PP-OCR's
+// reading. Its sessions live in a dedicated worker (a one-worker pool) that the first weakly read bubble boots and that is terminated after a minute without a
+// read, or when a read gets no answer for 30 s. The first read of a new worker also builds the two sessions (117 MB, the encoder moved to the worker, the decoder
+// and vocab with it).
 /** manga-ocr worker: ended after MANGA_IDLE ms without a read, restarted after MANGA_DEADLINE ms without an answer; its first read gets MANGA_BOOT ms more (sessions build). Guesses, unmeasured on a phone (above). */
 const MANGA_IDLE = 60_000, MANGA_DEADLINE = 30_000, MANGA_BOOT = 60_000;
 const mangaStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
@@ -81,28 +83,29 @@ prefetch(MANGA_FILES, mangaStatus);
 const android = /Android/i.test(navigator.userAgent);
 /** AOT inpaint workers at most (~400 MB each, see above) and the longest side (px) of a crop sent to the AOT and LaMa models (sharpness of the erased art against memory); a phone gets less of both. Unmeasured memory bounds. */
 const INPAINT_WORKERS = android ? 1 : 2, INPAINT_SIDE = android ? 384 : 512;
-const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", INPAINT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0);
+/** An AOT worker that answers no job for this long (ms) is restarted: its page falls back, and on Android the other erase models wait for it. The LaMa worker's limit; a guess. */
+const INPAINT_DEADLINE = 120_000;
+const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", INPAINT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0, 0, INPAINT_DEADLINE);
 const inpaint: Env["inpaint"] = { maxSide: INPAINT_SIDE, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
-// "Better erase over art" (inpaint.ts): LaMa repaints the lettering over art that AOT smears, comic-text-detector's glyph mask
-// narrows see-through captions. Both models download once (models.ts), never in a page's way: LaMa at background start, the
-// glyph model on the first see-through caption; until a model is there its units use AOT / the pixel mask. Each runs in its own
+// "Better erase over art" (inpaint.ts, clean.ts): the glyph net says which pixels of a unit over art are lettering, LaMa repaints the large ones, which AOT smears.
+// Both models download once (models.ts) at background start, never in a page's way; until they are there such units use the traced mask and AOT. Each runs in its own
 // worker (one, as the AOT session is already ~400 MB), terminated after a minute (glyphs: 20 s) without a job, and restarted when a job gets no
-// answer for 120 s (glyphs: 30 s). A call that fails or takes too long falls back (inpaint.ts), so a broken model changes nothing for a page.
+// answer for 120 s. A call that fails or takes too long falls back, so a broken model changes nothing for a page.
 const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
 const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
 /** LaMa worker: ended after LAMA_IDLE ms without a job, restarted after LAMA_DEADLINE ms silent; glyph-segmentation worker: SEG_IDLE / SEG_DEADLINE (comment above). Guesses, unmeasured. */
-const LAMA_IDLE = 60_000, LAMA_DEADLINE = 120_000, SEG_IDLE = 20_000, SEG_DEADLINE = 30_000;
+const LAMA_IDLE = 60_000, LAMA_DEADLINE = 120_000, SEG_IDLE = 20_000, SEG_DEADLINE = 120_000;
 const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, LAMA_IDLE, LAMA_DEADLINE);
 const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, SEG_IDLE, SEG_DEADLINE);
 // what the options page shows for the erase models (erase-status.ts)
-const eraseStatus = createEraseStatus((v) => void browser.storage.local.set({ erase: v }));
-const fetchModel = (f: ModelFile) => prefetch([f], f === LAMA_MODEL ? eraseStatus.lama : eraseStatus.text);
-/** Resolves when `f` is stored; else starts its download and rejects (with why, once it failed): its units use AOT / the pixel mask meanwhile. */
+const eraseStatus = throttled((s) => void browser.storage.local.set({ erase: s })), ERASE_MODELS = [LAMA_MODEL, SEG_MODEL];
+const fetchEraseModels = () => prefetch(ERASE_MODELS, eraseStatus);
+/** Resolves when `f` is stored; else starts its download and rejects (with why, once it failed): its units use AOT / the traced mask meanwhile. */
 async function present(f: ModelFile) {
   if (await hasModel(f)) return;
-  const why = failed.get(f.name);
+  const why = failed.get(ERASE_MODELS[0]!.name);
   if (why) throw new Error(why);
-  fetchModel(f);
+  fetchEraseModels();
   throw new Error(`${f.name} model is not downloaded yet`);
 }
 // Android: at most one big inpaint model (AOT, LaMa or glyph segmentation, 340-400 MB each) is resident. A job of one kind waits for
@@ -134,9 +137,8 @@ const betterInpaint: Env["inpaint"] = {
     seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out)); },
   },
 };
-// LaMa downloads at every background start while it is not stored; the glyph model only when the first see-through caption needs it
-fetchModel(LAMA_MODEL);
-void hasModel(SEG_MODEL).then((has) => { if (has) eraseStatus.text({ state: "ready" }); }).catch(() => undefined);
+fetchEraseModels(); // at every background start, while one is not stored
+void dropOtherModels([...MANGA_FILES, ...ERASE_MODELS]).catch((e: unknown) => console.warn("[translator] dropping old models failed:", e));
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved
@@ -154,11 +156,17 @@ function publicUrl(src: string): boolean {
   return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168));
 }
 
-/** Tries to download an image (network error, 5xx, 408) and the first wait between them (IMAGE_BACKOFF x 2^i, 75-125% jitter: 1 s, 2 s, 4 s, 8 s, 16 s). Chosen for the manhwa site's Cloudflare 520s, otherwise unmeasured. Test: reader-flow.test.ts "an image that always answers 5xx is tried 6 times, 1, 2, 4, 8 and 16 s apart". */
+/**
+ * Tries to download an image (network error, 5xx, 408) and the first wait between them (IMAGE_BACKOFF x 2^i, 75-125% jitter: 1 s, 2 s, 4 s, 8 s, 16 s). Chosen for
+ * the manhwa site's Cloudflare 520s, otherwise unmeasured.
+ */
 const IMAGE_TRIES = 6, IMAGE_BACKOFF = 1000;
 /** Longest wait a 429's Retry-After is obeyed (one retry): a guess, no host's value was measured. Test: reader-flow.test.ts "a 429 waits Retry-After, at most 10 s". */
 const RETRY_AFTER_CAP = 10_000;
-/** Longest one image download (response headers and body together) may take before it is aborted and tried again like a network error. A hung fetch otherwise holds a foreground slot or the serial speculative-download queue forever. A guess, never measured. Test: reader-flow.test.ts "an image download that hangs is aborted after IMAGE_TIMEOUT and retried". */
+/**
+ * Longest one image download (response headers and body together) may take before it is aborted and tried again like a network error. A hung fetch otherwise holds
+ * a foreground slot or the serial speculative-download queue forever. A guess, never measured.
+ */
 const IMAGE_TIMEOUT = 30_000;
 /**
  * Downloads an image (the body read inside the attempt, so a stall there is retried too): fetch with exponential backoff + jitter on network errors, timeouts, 5xx and 408 (the manhwa site's Cloudflare 520s). A 429 gets one retry after its
@@ -182,13 +190,17 @@ async function get(url: string, tries = IMAGE_TRIES): Promise<Blob> {
 }
 
 /**
- * WINDOW: tallest slice (px) of an image analysed and translated in one call (a taller strip is cut into windows, top first, and its parts reach the page one by one); OVERLAP: what consecutive windows share (a unit belongs to the
- * window holding its centre, half the overlap each side). A webtoon page is one 14000 px strip (about ten phone screens): as one window nothing was lettered until the whole strip was read and translated (17 s on a desktop, far longer on a phone);
- * as four, its top is up after about a quarter of that. An image no taller than one window is one analysis and one translate call. 4096 is a guess (the size a 9000 px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured.
- * Tests: reader-flow.test.ts "a strip taller than one window is cut in overlapping windows and each unit is kept once", "the first part of a strip arrives before its later windows are analysed".
+ * WINDOW: tallest slice (px) of an image analysed and translated in one call (a taller strip is cut into windows, top first, and its parts reach the page one by
+ * one); OVERLAP: what consecutive windows share (a unit belongs to the window holding its centre, half the overlap each side). A webtoon page is one 14000 px
+ * strip (about ten phone screens): as one window nothing was lettered until the whole strip was read and translated (17 s on a desktop, far longer on a phone); as
+ * four, its top is up after about a quarter of that. An image no taller than one window is one analysis and one translate call. 4096 is a guess (the size a 9000
+ * px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured.
  */
 const WINDOW = 4096, OVERLAP = 512;
-/** Provider (translate) calls at once, one per analysed window; unmeasured. The analyses and speculative-download queues are serial by design (`queue(1)`: local analyses one at a time, foreground first). Test: reader-flow.test.ts "a strip's windows are translated four at a time". */
+/**
+ * Provider (translate) calls at once, one per analysed window; unmeasured. The analyses and speculative-download queues are serial by design (`queue(1)`: local
+ * analyses one at a time, foreground first).
+ */
 const NETWORK_CALLS = 4;
 const analyses = queue(1), network = queue(NETWORK_CALLS), upcomingDownloads = queue(1, true);
 let foregroundPreparing = 0;
@@ -316,15 +328,17 @@ const repliesOf = (src: string): Env["replies"] => {
 const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
 /** The parts of each tall page being translated, by the job id its `translate` reply named (`job`), until its cache row is written or it failed. */
 const strips = { last: 0, parts: new Map<number, Promise<Part>[]>() };
-type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
 /** Keys of images whose translation returned all its units (a page still inpainting counts; a tall strip counts once every part is translated): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 /** `whole`: settles when every part of the page is translated (true), or one failed (false): a one-part job is whole at once. */
 type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean };
-/** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. 0.7 is unmeasured (no run compared other values). Test: reader-flow.test.ts "translate again skips the cached reply, asks with temperature 0.7 ...". */
+/** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
 const RETRANSLATE_TEMPERATURE = 0.7;
 const translations = new Map<string, Translation>();
-/** Speculative pre-translations running at once; a further `prefetch` is refused and the page asks again on its next tick. "Three speculative pipelines overlap network waits" (comment at the use), unmeasured. Test: reader-flow.test.ts "three future pages overlap providers ..." (a fourth is refused). */
+/**
+ * Speculative pre-translations running at once; a further `prefetch` is refused and the page asks again on its next tick. "Three speculative pipelines overlap
+ * network waits" (comment at the use), unmeasured.
+ */
 const PREFETCH_CAP = 3;
 let prefetching = 0;
 /** Images with a translate() call still running (any caller): what the pill's `ready` query calls pending; no reply and not in flight means failed. */
@@ -343,7 +357,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     const settings = await loadSettings();
     if (owner?.cancelled) return { error: "Prefetch cancelled" };
     const dir = await siteDir(page);
-    const key = pageKey(dir, src), ctxKey = `ctx:${series(page)}`, storyKey = `story${CACHE_VERSION}:${src}`, gKey = glossaryKey(series(page));
+    const key = pageKey(dir, src), ctxKey = `ctx:${series(page)}`, gKey = glossaryKey(series(page));
     if (again) {
       // An earlier job still writing its inpainted row must not land after the new one. A speculative strip has windows still queued behind the foreground (this request): it is waited for as foreground work, or neither would move.
       const running = translations.get(key);
@@ -421,20 +435,22 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         if (!owner.contexts.has(ctxKey)) owner.contexts.set(ctxKey, current.then((ctx) => structuredClone(ctx)));
         return owner.contexts.get(ctxKey)!;
       };
-      const saved = await browser.storage.local.get([key, storyKey]), hit = saved[key];
-      if (hit && !again) { // "translate again" skips the cached reply
-        if (saved[storyKey]) Object.assign(entry.story, saved[storyKey] as PageStory);
-        entry.sourceReady((hit as Unit[]).map((u) => u.src));
+      const hit = again ? undefined : await getPage(key); // "translate again" skips the cached page
+      if (hit) {
+        const lines = hit.units.map((u) => u.src);
+        Object.assign(entry.story, hit.story);
+        entry.sourceReady(lines);
         if (owner) await analyses(async () => {
-          const ctx = await context(), fresh = (hit as Unit[]).map((u) => u.src).filter((s) => !ctx.previous.includes(s));
+          const ctx = await context(), fresh = lines.filter((s) => !ctx.previous.includes(s));
           ctx.previous = [...ctx.previous, ...fresh].slice(-HISTORY);
           mergeGlossary(ctx, entry.story.glossary);
           if (entry.story.lang) ctx.lang = entry.story.lang;
         }, () => !entry.foreground, () => entry.cancelled);
-        return { units: hit as Unit[], key };
+        return { units: hit.units, key };
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
-      const env: Env = { detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      let whole = true;
+      const env: Env = { partial: () => { whole = false; }, detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const parts = await translateUrl(src, env, context, entry, pixels), first = await parts[0]!, tall = parts.length > 1;
@@ -450,7 +466,8 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
             console.warn("[translator] Inpainting failed; incomplete translation was not cached");
             return patched;
           }
-          await browser.storage.local.set({ [key]: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: patched[i] ?? undefined } : u; }), [storyKey]: entry.story });
+          if (!whole) return patched; // the next visit renders it again from the stored reply
+          await putPage(key, { units: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: patched[i] ?? undefined } : u; }), story: entry.story });
           return patched;
         });
         void stored.catch(() => undefined).finally(() => strips.parts.delete(job));
@@ -512,10 +529,9 @@ async function clearGlossaries(): Promise<void> {
   for (const loaded of glossaries.values()) { const g = await loaded; replace(g.glossary, {}); replace(g.pinned, {}); }
 }
 
-/** "Clear translated pages": every cached page and its patches, all versions, and the in-memory copies (the pill's replies, finished jobs); settings and `ctx` rows stay. Jobs still running finish and cache normally. */
+/** "Clear translated pages": every cached page and its patches, the provider replies, and the in-memory copies (the pill's replies, finished jobs); settings and `ctx` rows stay. Jobs still running finish and cache normally. */
 async function clearPages(): Promise<void> {
-  const keys = await allKeys();
-  await removeRows(pageKeys(keys));
+  await Promise.all([dropPages(() => true), allKeys().then((keys) => removeRows(pageKeys(keys)))]);
   replied.clear();
   for (const [key, job] of translations) if (!inFlight.has(job.src)) translations.delete(key);
 }
@@ -527,8 +543,7 @@ async function patchesOf(key: string, part?: number, job?: number): Promise<Patc
   if (own) return { patches: await (await own).patches() };
   const running = patchJobs.get(key);
   if (running) return { patches: await running };
-  const units = ((await browser.storage.local.get(key))[key] ?? []) as Unit[];
-  return { patches: Object.fromEntries(units.map((u, i) => [i, u.patch ?? null])) };
+  return { patches: Object.fromEntries(((await getPage(key))?.units ?? []).map((u, i) => [i, u.patch ?? null])) };
 }
 
 /**
@@ -540,33 +555,57 @@ async function partOf(key: string, job: number, part: number, from: number, page
   if (!key.startsWith(`tl${CACHE_VERSION}:`)) return { error: "Unknown page" };
   try {
     const parts = strips.parts.get(job), got = await parts?.[part];
-    const row = got ? undefined : (await browser.storage.local.get(key))[key] as Unit[] | undefined;
+    const row = got ? undefined : (await getPage(key))?.units;
     if (!got && !row) return { error: "The translation of this page is no longer available" };
     return { units: await respelled(glossaryKey(series(page)), got?.units ?? row!.slice(from)), ...(got && part < parts!.length - 1 ? { more: true as const } : {}) }; // the rest of a cached page may be no units at all (its last windows held no text)
   } catch (e) { return { error: String(e instanceof Error ? e.message : e) }; }
 }
 
-// the first inpainter loads when a site is enabled (~0.5 s, ~400 MB), so the first page that needs it doesn't wait for it
+// The content script runs only on the sites the user switched on: no other page gets a script, a timer or an observer. One registration per site (`site:` key); they
+// end with this background page, so each start makes them anew. A registration reaches only pages loaded after it, so the site's open tabs get the script by hand;
+// build.ts wraps content.js so that a second copy in one page does nothing.
+const CONTENT_SCRIPT = "/content.js";
+const sites = new Map<string, Promise<{ unregister(): Promise<void> }>>();
+const inject = (tab: number) => browser.tabs.executeScript(tab, { file: CONTENT_SCRIPT, runAt: "document_idle" }).catch(() => undefined); // the tab was closed, or shows a page no extension may script
+function enableSite(key: string) {
+  if (sites.has(key)) return;
+  const host = key.slice("site:".length), matches = [`*://${host}/*`, `*://www.${host}/*`]; // `siteKey` drops the www.
+  const registered = browser.contentScripts.register({ matches, js: [{ file: CONTENT_SCRIPT }], runAt: "document_idle" });
+  sites.set(key, registered);
+  registered.then(() => browser.tabs.query({ url: matches })).then((tabs) => { if (sites.get(key) === registered) for (const t of tabs) if (t.id !== undefined) void inject(t.id); }) // not when switched off meanwhile
+    .catch((e) => { sites.delete(key); console.warn(`[translator] ${host} cannot be translated:`, e); });
+}
+function disableSite(key: string) {
+  const registered = sites.get(key);
+  sites.delete(key);
+  void registered?.then((r) => r.unregister()).catch(() => undefined); // open pages see the same storage change and take their overlay down
+}
+void allKeys().then((keys) => browser.storage.local.get(keys.filter((k) => k.startsWith("site:")))).then((saved) => { for (const [key, on] of Object.entries(saved)) if (on === true) enableSite(key); });
+
 browser.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && Object.entries(changes).some(([k, c]) => k.startsWith("site:") && c.newValue === true)) warmInpainter();
+  if (area !== "local") return;
+  for (const [key, { newValue }] of Object.entries(changes)) if (key.startsWith("site:")) {
+    if (newValue !== true) { disableSite(key); continue; }
+    enableSite(key);
+    warmInpainter(); // ~0.5 s, ~400 MB: the first page that needs it doesn't wait for it
+  }
 });
-// the detector workers boot (~1 s wasm instantiate each, 4 s on slow cores) while an enabled site's tab is still loading,
-// not when its first image is picked up a second later
-browser.tabs.onUpdated.addListener((_id, info, tab) => {
+browser.tabs.onUpdated.addListener((id, info, tab) => {
   const url = info.url ?? tab.url;
-  if (info.status !== "loading" || !url || !/^https?:/.test(url)) return;
-  const key = siteKey(url);
-  void browser.storage.local.get(key).then((s) => { if (s[key] === true) void detectors.start().catch(() => undefined); });
+  if (!url || !/^https?:/.test(url) || !sites.has(siteKey(url))) return;
+  // the detector workers boot (~1 s wasm instantiate each, 4 s on slow cores) while an enabled site's tab is still loading, not when its first image is picked up a second later
+  if (info.status === "loading") void detectors.start().catch(() => undefined);
+  else if (info.status === "complete") void inject(id); // a page restored from the back/forward cache may be older than the registration
 });
 
-// Rows of an older CACHE_VERSION are never read again (each holds base64 patches), nor are replies to another prompt or `error:` rows of pages long gone: drop them at start.
-// ponytail: current-version rows are kept forever (no size-based eviction); evict least-recently-read rows if storage use ever matters.
+// Dropped at start: pages of another CACHE_VERSION, replies to another prompt, `error:` rows of pages long gone, and the `tl`/`story` rows 0.6.1 and older kept in storage.local.
+// ponytail: this prompt's replies are kept forever (a few KB of text a page, and each was paid for); evict the oldest if their size ever matters.
 void (async () => {
-  const old = (await allKeys()).filter((k) => {
-    const m = /^(?:tl|story)(\d+):/.exec(k), r = /^rp:([^:]*):/.exec(k);
-    return m ? m[1] !== String(CACHE_VERSION) : r ? r[1] !== PROMPT_ID : k.startsWith("error:");
-  });
-  await removeRows(old);
+  await removeRows((await allKeys()).filter((k) => {
+    const r = /^rp:([^:]*):/.exec(k);
+    return r ? r[1] !== PROMPT_ID : /^(?:tl|story)\d*:/.test(k) || k.startsWith("error:");
+  }));
+  await dropPages((k) => !k.startsWith(`tl${CACHE_VERSION}:`));
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
 
 browser.runtime.onMessage.addListener((msg: Msg, sender) => {

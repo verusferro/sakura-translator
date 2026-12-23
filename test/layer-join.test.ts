@@ -46,7 +46,7 @@ beforeAll(async () => {
     console, Promise, URL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     location: { href: "https://reader.test/1" }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
-    document: { createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: () => site.els, images: [] },
+    document: { createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.startsWith("img") ? site.els : [], images: [] },
     browser: { runtime: { getURL: (p: string) => p, sendMessage: (m: Record<string, unknown>) => site.reply(m) }, storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener: (fn: typeof changed) => { changed = fn; } } } },
   };
   sandbox.globalThis = sandbox.self = sandbox; // the hyphenator looks for Promise on `self`

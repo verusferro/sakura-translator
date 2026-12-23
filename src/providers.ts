@@ -1,6 +1,7 @@
 // Translation providers. Each answers `chat(system, user) → text`; `complete()` adds what every provider needs: a
 // hedged duplicate for answers slow to start, retries with backoff (only when nothing else can answer), and (when enabled) fallback to the other configured providers.
 // Environment-agnostic (fetch only).
+// Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import { customEndpoint, FREE_ROUTER, OPENROUTER_FREE, PROVIDERS, tryOrder, type ProviderConfig, type ProviderId, type Settings } from "./settings";
 
 /** limit: quota/rate limit/no credit · auth: key or sign-in rejected · transient: network, timeout, 5xx · bad: the request itself is wrong (model id…) */
@@ -18,7 +19,7 @@ function kindOf(status: number, detail: string): Kind {
   if (status === 403) return "auth"; // not tuned: HTTP status code
   return status >= 500 || status === 408 ? "transient" : "bad";
 }
-/** Characters of a vendor's error text kept in a ProviderError and shown to the user: one readable message. Unmeasured (a size bound, no error body was ever measured against it). Test: test/rules-behaviour.test.ts "error text is kept to 200 characters, and 80 of it reach the log". */
+/** Characters of a vendor's error text kept in a ProviderError and shown to the user: one readable message. */
 const ERROR_DETAIL = 200;
 /** Error bodies differ per vendor ({error:{message}}, {detail}, [{error:{status}}]): keep every readable field. */
 function httpError(label: string, status: number, body: string): ProviderError {
@@ -37,7 +38,7 @@ function httpError(label: string, status: number, body: string): ProviderError {
 }
 const asProviderError = (e: unknown, label: string) => e instanceof ProviderError ? e : new ProviderError(`${label}: ${e instanceof Error ? e.message : e}`, "transient");
 
-/** Hard limit of one provider request (connect, reasoning and streaming together), so a request that never ends frees its caller. Named in PLAN 3.2, never measured: DeepSeek's hidden reasoning took 7-25 s and a few replies up to 77 s (PLAN 0.3.3), so the slowest of those are cut. Test: providers.test.ts "(c)" (a silent stall is cut at 60 s: sends at 0 and 64 s, the 4 s backoff after the cut). */
+/** Hard limit of one provider request (connect, reasoning and streaming together), so a request that never ends frees its caller. */
 const REQUEST_LIMIT = 60_000;
 async function post(label: string, url: string, headers: Record<string, string>, body: object, o: Opts, redirect: RequestRedirect = "follow"): Promise<Response> {
   const timeout = AbortSignal.timeout(REQUEST_LIMIT);
@@ -149,7 +150,7 @@ function claudeStream(onText: () => void): (e: unknown) => string | undefined {
   };
 }
 
-/** Output cap of a Claude request (the API requires one; a cap, not a cost): the largest cached page reply is about 1.5k tokens, so 8192 leaves room (see `claude`). Never measured against a live request; test/rules-behaviour.test.ts "Claude is asked for at most 8192 output tokens". */
+/** Output cap of a Claude request (the API requires one; a cap, not a cost): the largest cached page reply is about 1.5k tokens, so 8192 leaves room (see `claude`). */
 const CLAUDE_MAX_TOKENS = 8192;
 /**
  * Claude Messages API with the user's own API key (a Max plan's monthly API credits are spent by keys of its linked Console organization; the
@@ -265,7 +266,7 @@ function hedged<T>(once: (signal: AbortSignal, onText: () => void, onOpen: () =>
   return Promise.any([first, second]).finally(() => ctl.forEach((c) => c.abort()));
 }
 
-/** A duplicate request goes out only when no response headers (and no text) arrived within this time. Measured headers: DeepSeek 0.9-2.1 s, qwen 1.6-2.5 s (PLAN 3.2), so the nearest pass is 2.5 s (38% under the cut-off); no late header was ever measured, the nearest fail is "no headers at all". Test: providers.test.ts "nobody answers at all" (duplicate at 4 s) and "a healthy answer that starts at once ... is sent once". */
+/** A duplicate request goes out only when no response headers (and no text) arrived within this time. */
 const HEDGE_DELAY = 4_000;
 /** Wait before retry round n of a provider with no alternative: 2 s x 2^n (4, 8, 16 s). PLAN 3.2 ("backoff rounds of 4, 8 and 16 s"); never measured. Test: providers.test.ts "(c)". */
 const BACKOFF = 2_000;

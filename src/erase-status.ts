@@ -1,10 +1,6 @@
-// What the options page shows for a downloaded model: manga-ocr's (`jocr`) and the erase models' (`erase`: the LaMa download and, as a
-// second line, the text-mask model that is only fetched when the first see-through caption needs it).
+// What the options page shows for the downloaded models: manga-ocr's (`jocr`) and the erase models' (`erase`: LaMa and the glyph net, one progress over both).
 import { cachedModel, hasModel, type ModelFile, type Store } from "./models";
 import type { MangaStatus } from "./manga-ocr";
-
-/** Stored under `erase`: LaMa's state, and `text` for the text-mask model (absent: not needed yet). */
-export type EraseStatus = MangaStatus & { text?: MangaStatus };
 
 /** `write` receives every status change; download progress is passed on at most 4 times a second (`now`: the clock). */
 export function throttled(write: (s: MangaStatus) => void, now: () => number = Date.now) {
@@ -18,31 +14,18 @@ export function throttled(write: (s: MangaStatus) => void, now: () => number = D
 }
 
 /**
- * `write` receives the whole erase status after every change (progress throttled, see `throttled`).
- * ponytail: the state lives in the background page only; a restart rebuilds it from what is stored (`ready` lines).
- */
-export function createEraseStatus(write: (s: EraseStatus) => void, now: () => number = Date.now) {
-  let lama: MangaStatus | undefined, text: MangaStatus | undefined;
-  const publish = throttled(() => write({ ...(lama ?? { state: "ready" as const }), ...(text ? { text } : {}) }), now);
-  return {
-    lama(s: MangaStatus) { lama = s; publish(s); },
-    text(s: MangaStatus) { text = s; publish(s); },
-  };
-}
-
-/**
- * Make sure every file of `files` is stored, reporting `ready` at once when they are, else `downloading` progress over all of them (one
- * file at a time), then `ready` or `error` (and rejecting). Nothing is stored for a file that fails; the next start tries again.
+ * Make sure every file of `files` is stored, reporting `ready` at once when they are, else `downloading` progress over all of them, then `ready` or `error` (and
+ * rejecting). They are fetched side by side, so one that fails or stalls does not keep the others from being stored; the next start tries a failed one again.
  */
 export async function ensureModel(files: ModelFile[], report: (s: MangaStatus) => void, store?: Store): Promise<void> {
   try {
-    if (!(await Promise.all(files.map((f) => hasModel(f, store)))).every(Boolean)) {
-      const total = files.reduce((n, f) => n + f.size, 0);
-      let base = 0;
-      for (const f of files) {
-        await cachedModel(f, (done) => report({ state: "downloading", done: base + done, total }), store);
-        base += f.size;
-      }
+    const stored = await Promise.all(files.map((f) => hasModel(f, store))), missing = files.filter((_, i) => !stored[i]);
+    if (missing.length) {
+      const total = files.reduce((n, f) => n + f.size, 0), done = files.map((f, i) => (stored[i] ? f.size : 0));
+      const progress = () => report({ state: "downloading", done: done.reduce((a, b) => a + b, 0), total });
+      progress();
+      const jobs = await Promise.allSettled(missing.map((f) => cachedModel(f, (n) => { done[files.indexOf(f)] = n; progress(); }, store)));
+      for (const j of jobs) if (j.status === "rejected") throw j.reason;
     }
     report({ state: "ready" });
   } catch (e) {

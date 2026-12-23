@@ -50,8 +50,10 @@ declare global {
       };
       onChanged: { addListener(fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void): void };
     };
+    contentScripts: { register(script: { matches: string[]; js: { file: string }[]; runAt: "document_idle" }): Promise<{ unregister(): Promise<void> }> };
     tabs: {
-      query(query: { active: boolean; currentWindow?: boolean }): Promise<{ url?: string }[]>;
+      query(query: { active?: boolean; currentWindow?: boolean; url?: string[] }): Promise<{ id?: number; url?: string }[]>;
+      executeScript(tab: number, script: { file: string; runAt: "document_idle" }): Promise<unknown>;
       onUpdated: Event<(id: number, info: { status?: string; url?: string; title?: string }, tab: { url?: string }) => void>;
     };
   };

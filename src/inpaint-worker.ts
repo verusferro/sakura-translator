@@ -1,6 +1,6 @@
 // One inpainting session per worker, AOT (a few of these at most: ~330–490 MB each) or, when the boot message says `kind`,
-// the sessions of "Better erase over art": "lama" (LaMa, ~380 MB more) or "seg" (glyph segmentation, ~340 MB), each in its own
-// worker that background.ts terminates after a while idle. Jobs: see InpaintJob (a seg job has no mask and returns glyph probabilities).
+// the sessions of "Better erase over art": "lama" (LaMa, ~380 MB more) or "seg" (the glyph net, ~300 MB), each in its own
+// worker that background.ts terminates after a while idle. Jobs: see InpaintJob (a seg job has no mask and returns one).
 import { createInpainter, type InpaintFn, type InpaintJob } from "./aot";
 import { createLama } from "./lama";
 import { createSeg, type SegFn } from "./seg";

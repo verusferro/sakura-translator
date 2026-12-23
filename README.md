@@ -35,7 +35,7 @@ For Ollama, start it with `OLLAMA_ORIGINS=moz-extension://*`; in LM Studio, turn
 
 Full policy: [PRIVACY.md](PRIVACY.md).
 
-Page images never leave the device. The provider gets the page's recognised text, up to 40 earlier lines of the series and its name list. Free OpenRouter models and Gemini without billing may train on what they receive. Translated pages, glossaries and fonts stay in the extension's storage until you clear them in the settings.
+Page images never leave the device. The provider gets the page's recognised text, up to 40 earlier lines of the series and its name list. Free OpenRouter models and Gemini without billing may train on what they receive. Translated pages, glossaries and fonts stay in the extension's storage until you clear them in the settings; past 300 MB of translated pages, the ones you read longest ago are dropped first.
 
 ## Build
 
@@ -45,11 +45,11 @@ bun build.ts    # dist/ and sakura-translator.xpi
 bun test ./test/*.test.ts
 ```
 
-Needs Bun 1.3 and network access: the build downloads the text detector and OCR models and checks their hashes. The inpainting model needs a one-time conversion (Python 3 with `onnx` and `numpy`): download `aot.onnx` from [ogkalu/aot-inpainting](https://huggingface.co/ogkalu/aot-inpainting) and run `python3 tools/aot-fp16.py aot.onnx models/inpaint/aot_f16w.onnx`.
+Needs Bun 1.3 and network access: the build downloads the text detector (Hugging Face) and OCR models (RapidOCR's ModelScope release) and checks each against a pinned SHA-256. The inpainting model needs a one-time conversion (Python 3 with `onnx` and `numpy`): download `aot.onnx` from [ogkalu/aot-inpainting](https://huggingface.co/ogkalu/aot-inpainting) and run `python3 tools/aot-fp16.py aot.onnx models/inpaint/aot_f16w.onnx`.
 
 ## Credits
 
-Detector by [ogkalu](https://huggingface.co/ogkalu/comic-text-and-bubble-detector), OCR by [RapidOCR](https://github.com/RapidAI/RapidOCR) (PP-OCRv5) and [manga-ocr](https://huggingface.co/kha-white/manga-ocr-base), inpainting by [zyddnys](https://github.com/zyddnys/manga-image-translator) (AOT) and LaMa-manga. Fonts are SIL OFL. Model notices are in `licenses/`.
+Detector by [ogkalu](https://huggingface.co/ogkalu/comic-text-and-bubble-detector), OCR by [RapidOCR](https://github.com/RapidAI/RapidOCR) (PP-OCRv5) and [manga-ocr](https://huggingface.co/kha-white/manga-ocr-base), inpainting by [zyddnys](https://github.com/zyddnys/manga-image-translator) (AOT) and LaMa-manga, letter masks by [DeWoke](https://huggingface.co/DeWoke/comic-text-mask-onnx). Fonts are SIL OFL. Model notices are in `licenses/`.
 
 ## Licence
 

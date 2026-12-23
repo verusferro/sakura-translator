@@ -1,5 +1,5 @@
 // Optional models that are not packaged in the XPI: downloaded once from a pinned URL at background start, checked against a pinned
-// SHA-256 and kept in this extension's IndexedDB (survives restarts; `unlimitedStorage` lifts the quota). Nothing deletes them.
+// SHA-256 and kept in this extension's IndexedDB (survives restarts; `unlimitedStorage` lifts the quota) until a version of the extension no longer uses them (`dropOtherModels`).
 export type ModelFile = { name: string; url: string; sha256: string; size: number };
 /** Where verified bytes live. Default: IndexedDB; tests pass a Map-backed one. */
 export type Store = { has(key: string): Promise<boolean>; get(key: string): Promise<Uint8Array | undefined>; put(key: string, bytes: Uint8Array): Promise<void> };
@@ -80,6 +80,18 @@ export function cachedModel(f: ModelFile, onProgress?: (done: number) => void, s
     inflight.set(key, job);
   }
   return job;
+}
+
+/** Deletes every stored model that is not one of `keep`: an update that changes a pin or drops a model would leave the old file (up to 100 MB) on the disk for good. */
+export async function dropOtherModels(keep: ModelFile[]): Promise<void> {
+  const d = await db(), keys = new Set<IDBValidKey>(keep.map(keyOf)), { promise, resolve, reject } = Promise.withResolvers<void>();
+  try {
+    const t = d.transaction("files", "readwrite"), files = t.objectStore("files"), r = files.getAllKeys();
+    r.onsuccess = () => { for (const k of r.result) if (!keys.has(k)) files.delete(k); };
+    t.oncomplete = () => resolve();
+    t.onerror = t.onabort = () => reject(t.error);
+    await promise;
+  } finally { d.close(); }
 }
 
 /** Total bytes of every downloaded model file in the store (sizes only: no file is read into memory). */

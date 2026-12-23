@@ -11,14 +11,19 @@ beforeAll(async () => {
     plugins: [{ name: "controlled-reader-replies", setup(b) {
       b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);export const shifted=(u)=>u;export const PROMPT_ID=\"p1\";" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const ping=async()=>({});" }));
-      b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();" })); // the downloaded models are stored: no IndexedDB here
+      b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();export const dropOtherModels=async()=>{};" })); // the downloaded models are stored: no IndexedDB here
+      b.onLoad({ filter: /\/pagestore\.ts$/ }, () => ({ loader: "js", contents: "export const getPage=async(k)=>structuredClone(pages[k]);export const putPage=async(k,row)=>{writes.push(k);pages[k]=structuredClone(row)};export const dropPages=async(stale)=>{for(const k of Object.keys(pages))if(stale(k))delete pages[k]};" })); // the real store: pagestore.test.ts
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
   code = await built.outputs[0]!.text();
 });
 
-function background(saved: Record<string, unknown> = {}, keysApi = true) {
+type Pages = Record<string, { units: { en: string }[]; story: object }>;
+function background(saved: Record<string, unknown> = {}, keysApi = true, savedPages: Pages = {}) {
+  const pages = structuredClone(savedPages), pagesOf = (id?: number) => Object.keys(pages).filter((k) => id === undefined || k.endsWith(`/${id}`)); // the page store's rows
+  const scripts: string[] = [], injected: number[] = [], tabs: { id: number; url: string }[] = []; // the match patterns content.js is registered for; the tabs it was put into by hand; the open tabs
+  let updated: (id: number, info: { status?: string }, tab: { url?: string }) => void;
   const changed: ((c: Record<string, unknown>, area: string) => void)[] = [];
   const data = structuredClone(saved) as Record<string, any>, counts: Record<number, { ocr: number; provider: number; inpaint: number }> = {};
   // Background checks tryOrder() before translating: every fixture starts with a set-up default provider unless the test replaces settings itself.
@@ -26,7 +31,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   data.settings = { ...s, provider: "opencode", fallback: false, providers: { ...(s.providers ?? {}), opencode: { key: "k", model: "fixture", ...(s.providers?.opencode ?? {}) } } };
   const gates = new Map<string, PromiseWithResolvers<void>>(), previous: Record<number, string[]> = {};
   const failures = new Set<number>();
-  const patchFailures = new Set<number>();
+  const patchFailures = new Set<number>(), busy = new Set<number>(); // busy[id]: its next render leaves a unit as drawn because the glyph net was busy
   const analysisFailures = new Set<number>(), fetched: string[] = [];
   const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
   const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string | undefined> = {};
@@ -37,7 +42,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
   let listener: (m: Msg, sender: { tab?: { url?: string } }) => Promise<unknown>;
   const failuresAt = new Set<string>(), writes: string[] = []; // a provider failure of one window (`id@top`); the keys of every storage write
   const wait = async (stage: string, id: number | string) => { await gates.get(`${stage}:${id}`)?.promise; }; // `id@top`: the window of a strip starting at `top`
-  const fixture = { async analyze(env: { settings: { providers: { opencode: { model: string } } }; temperature?: number }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
+  const fixture = { async analyze(env: { settings: { providers: { opencode: { model: string } } }; temperature?: number; partial?: () => void }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
     const id = img.id, at = `${id}@${img.top ?? 0}`, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 }; // `data` holds one byte of the id: too few for a thousand pages
     count.ocr++;
     const ys = tall[id]?.units(img.top ?? 0, img.height ?? 0) ?? [undefined];
@@ -52,6 +57,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
         if (failures.delete(id) || failuresAt.delete(at)) throw new Error("controlled provider failure");
         mergeGlossary(ctx, glossaryAdds[id] ?? {}); // the pipeline's own rule
         glossSeen[id] = { ...ctx.glossary };
+        if (busy.delete(id)) env.partial!();
         return ys.map((y) => ({ box: { x1: 0, y1: (y ?? 5) - 5, x2: 10, y2: (y ?? 5) + 5 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 }, src: `source ${id}`, en: replyEn[id] ?? env.settings.providers.opencode.model, pending: true }));
       },
       patches: async () => {
@@ -68,7 +74,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
     getContext() { return { drawImage: (bmp: { id: number }, _x: number, y: number) => { this.id = bmp.id; this.top = y; }, getImageData: () => ({ width: 720, height: this.height, top: this.top, id: this.id, data: new Uint8ClampedArray([this.id]) }) }; }
   }
   runInNewContext(code, {
-    fixture, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
+    fixture, pages, writes, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
     OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global
     clearTimeout: (handle: Timer) => { const i = timeouts.findIndex((t) => t.handle === handle); if (i >= 0) timeouts.splice(i, 1); clearTimeout(handle); },
     setTimeout: (fn: () => void, ms = 0) => {
@@ -98,7 +104,10 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
         ...(keysApi ? { getKeys: async () => Object.keys(data) } : {}),
         set: async (values: Record<string, unknown>) => { writes.push(...Object.keys(values)); Object.assign(data, structuredClone(values)); },
         remove: async (keys: string | string[]) => { removals.push([keys].flat().length); for (const k of [keys].flat()) delete data[k]; },
-      }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } }, tabs: { onUpdated: { addListener() {} } },
+      }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } },
+      contentScripts: { register: async ({ matches }: { matches: string[] }) => { scripts.push(...matches); return { unregister: async () => { for (const m of matches) scripts.splice(scripts.indexOf(m), 1); } }; } },
+      tabs: { onUpdated: { addListener: (fn: typeof updated) => { updated = fn; } }, executeScript: async (id: number) => { injected.push(id); },
+        query: async ({ url }: { url: string[] }) => tabs.filter((t) => url.some((m) => t.url.startsWith(m.replace("*", "https").slice(0, -1)))) },
     },
   });
   const send = (m: Msg, url?: string) => listener(m, url ? { tab: { url } } : {});
@@ -122,7 +131,9 @@ function background(saved: Record<string, unknown> = {}, keysApi = true) {
     }
     return { key: first.key, units };
   };
-  return { data, counts, previous, glossSeen, temps, dirs, replyEn, failures, failuresAt, writes, strip, more, patchKeys, patchFailures, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall, stalls, timeouts, expire,
+  return { data, pages, pagesOf, scripts, injected, tabs, updated: (id: number, status: string, url: string) => updated(id, { status }, { url }),
+    site: (host: string, on: boolean) => { data[`site:${host}`] = on; for (const fn of changed) fn({ [`site:${host}`]: { newValue: on } }, "local"); }, // the popup's switch
+    counts, previous, glossSeen, temps, dirs, replyEn, failures, failuresAt, writes, strip, more, patchKeys, patchFailures, busy, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall, stalls, timeouts, expire,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
     translate: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>),
     again: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>),
@@ -141,11 +152,11 @@ async function until(condition: () => boolean) {
   expect(condition()).toBe(true);
 }
 
-test("the background start checks both downloaded models and reports them under the options page's keys", async () => {
+test("the background start checks the downloaded models and reports them under the options page's keys", async () => {
   const b = background();
   await until(() => !!b.data.jocr && !!b.data.erase);
   expect(b.data.jocr).toEqual({ state: "ready" });
-  expect(b.data.erase).toEqual({ state: "ready", text: { state: "ready" } });
+  expect(b.data.erase).toEqual({ state: "ready" }); // LaMa and the glyph net together
 });
 
 test("three future pages overlap providers, retain chronological context, and reuse running/final image and patch jobs whatever the model", async () => {
@@ -167,19 +178,19 @@ test("three future pages overlap providers, retain chronological context, and re
   if (!("units" in first)) throw new Error(first.error);
   await b.translate(2); // still pending inpainting, not a finished cache hit
   expect(b.counts[2]).toEqual({ ocr: 1, provider: 1, inpaint: 1 });
-  expect(Object.keys(b.data).some((k) => /^tl\d+:/.test(k) && k.endsWith("/2"))).toBe(false);
+  expect(b.pagesOf(2)).toEqual([]);
   b.data.settings = { rev: 2, provider: "opencode", providers: { opencode: { key: "k", model: "different-model" } } };
   const different = await b.translate(2);
   expect("units" in different && different.key === first.key).toBe(true); // another model keeps the page: same row, no new call
   expect(b.counts[2]?.provider).toBe(1);
   b.release("patch", 2);
   await b.send({ type: "patches", key: first.key });
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k) && k.endsWith("/2")).length === 1);
+  await until(() => b.pagesOf(2).length === 1);
   delete b.data.settings;
   await b.translate(2);
   expect(b.counts[2]).toEqual({ ocr: 1, provider: 1, inpaint: 1 }); // finished cache replay adds no work
   for (const id of [3, 4]) { b.release("provider", id); b.release("patch", id); }
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 4);
+  await until(() => b.pagesOf().length === 4);
 });
 
 // The model is sent the last 40 lines (pipeline.ts); the context keeps many more so a name seen again 20 pages later is attested (pipeline.ts `attested`).
@@ -187,6 +198,19 @@ test("the series context keeps more earlier lines than the model is sent", async
   const b = background();
   for (let id = 1; id <= 45; id++) expect("units" in await b.translate(id)).toBe(true);
   expect(b.previous[45]).toHaveLength(44);
+});
+
+test("a page with a unit left as drawn because the glyph net was busy is shown but not cached", async () => {
+  const b = background();
+  b.busy.add(7);
+  const first = await b.translate(7);
+  if (!("units" in first)) throw new Error(first.error);
+  expect(first.units.length).toBe(1);
+  await b.send({ type: "patches", key: first.key });
+  await flush();
+  expect(b.pages[first.key]).toBeUndefined();
+  await b.translate(7);
+  await until(() => b.pages[first.key] !== undefined);
 });
 
 test("failed inpainting is not cached as a completed translation and a later attempt can recover", async () => {
@@ -199,10 +223,10 @@ test("failed inpainting is not cached as a completed translation and a later att
   b.release("patch", 7);
   await patches;
   await flush();
-  expect(b.data[first.key]).toBeUndefined();
+  expect(b.pages[first.key]).toBeUndefined();
   const retry = await b.translate(7);
   expect("units" in retry).toBe(true);
-  await until(() => b.data[first.key] !== undefined);
+  await until(() => b.pages[first.key] !== undefined);
   await b.translate(7);
   expect(b.counts[7]).toEqual({ ocr: 2, provider: 2, inpaint: 2 });
 });
@@ -237,16 +261,17 @@ test("ready: a page counts once its translation returned units, whatever the mod
 });
 
 test("clear-pages drops every cached page row and the memory of replies, but keeps settings, series context and running jobs", async () => {
-  const b = background({ settings: { rev: 2 }, font: "comic", ahead: 5, "ctx1:old:series": { previous: ["x"], glossary: {} }, "tl1:old:https://images.test/9": [], "story1:old:https://images.test/9": {} });
+  const b = background({ settings: { rev: 2 }, font: "comic", ahead: 5, "ctx1:old:series": { previous: ["x"], glossary: {} }, "rp:p1:https://images.test/9:0a1b": {} });
   await b.translate(1);
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k) && k.endsWith("/1")).length === 1);
+  await until(() => b.pagesOf(1).length === 1);
   const ready = () => b.send({ type: "ready", srcs: ["https://images.test/1"] });
   expect(await ready()).toEqual(["ready"]);
   b.hold("provider", 2);
   await b.prefetch(2);
   await until(() => !!b.counts[2]?.provider);
   await b.send({ type: "clear-pages" });
-  expect(Object.keys(b.data).filter((k) => /^(?:tl|story)\d*:/.test(k))).toEqual([]);
+  expect(b.pagesOf()).toEqual([]);
+  expect(Object.keys(b.data).filter((k) => k.startsWith("rp:"))).toEqual([]);
   expect(Object.keys(b.data).sort()).toEqual(expect.arrayContaining(["settings", "font", "ahead"]));
   expect(Object.keys(b.data).some((k) => k.startsWith("ctx"))).toBe(true);
   expect(await ready()).toEqual(["failed"]); // no reply remembered, nothing running for it
@@ -264,7 +289,7 @@ test("pause cancels queued local work, foreground navigation can retry it, and s
   const navigation = b.translate(3);
   b.release("analysis", 2);
   expect("units" in await navigation).toBe(true);
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 2);
+  await until(() => b.pagesOf().length === 2);
   expect(b.counts[3]?.ocr).toBe(1);
   expect(b.counts[4]).toBeUndefined();
   b.failures.add(6);
@@ -285,7 +310,7 @@ test("replenishing after navigation adopts the visible OCR but keeps joined futu
   await flush();
   expect(await b.prefetch(3, "reader2")).toBe(true);
   b.release("provider", 3);
-  await until(() => Object.keys(b.data).some((k) => /^tl\d+:/.test(k) && k.endsWith("/3")));
+  await until(() => b.pagesOf(3).length === 1);
   expect(await b.prefetch(4, "reader2")).toBe(true);
   await until(() => !!b.counts[4]?.provider);
   expect(b.previous[4]).toEqual(["source 1", "source 2", "source 3"]);
@@ -330,7 +355,7 @@ test("running prefetch adoption imports only that page's glossary and language, 
   b.glossaryAdds[3] = { "別": "Other" }; b.langs[3] = "korean";
   b.hold("provider", 2);
   await b.prefetch(2); await b.prefetch(3);
-  await until(() => Object.keys(b.data).some((k) => /^tl\d+:/.test(k) && k.endsWith("/3")));
+  await until(() => b.pagesOf(3).length === 1);
   const navigation = b.translate(2);
   await flush();
   b.release("provider", 2);
@@ -346,8 +371,8 @@ test("completed cache adoption restores the page-local glossary and language aft
   b.glossaryAdds[2] = { "世田時": "Setaji" }; b.langs[2] = "japanese";
   b.glossaryAdds[3] = { "別": "Other" }; b.langs[3] = "korean";
   await b.prefetch(2); await b.prefetch(3);
-  await until(() => Object.keys(b.data).filter((k) => /^tl\d+:/.test(k)).length === 3);
-  const restarted = background(b.data);
+  await until(() => b.pagesOf().length === 3);
+  const restarted = background(b.data, true, b.pages);
   await restarted.translate(2);
   const ctx = Object.entries(restarted.data).find(([k]) => /^ctx:/.test(k))![1] as { lang: string };
   expect((restarted.data["gloss:https://reader.test/g/123"] as { glossary: Record<string, string> }).glossary).toEqual({ "世田時": "Setaji" });
@@ -428,13 +453,15 @@ test("page-controlled image URLs on private, loopback, link-local or .local host
   expect("units" in await b.translate(1)).toBe(true);
 });
 
-test("startup drops cache rows of other CACHE_VERSIONs, replies to another prompt and stale error rows; keeps current rows, all context rows and this prompt's replies", async () => {
+test("startup drops pages of other CACHE_VERSIONs, the page rows older releases kept in storage.local, replies to another prompt and stale error rows; keeps current pages, all context rows and this prompt's replies", async () => {
   const v = Number(/CACHE_VERSION = (\d+)/.exec(code)![1]);
-  const keep = { [`tl${v}:https://images.test/1`]: [], "ctx:https://reader.test/g/1": {}, [`ctx${v - 1}:m:s`]: {}, [`ctx${v}:s`]: {}, [`story${v}:x`]: {}, "rp:p1:https://images.test/1:0a1b": { items: [], glossary_add: {} }, "tl:m:unversioned": [], settings: {}, "site:reader.test": true, lang: "korean" };
-  const stale = { [`tl${v - 1}:m:https://images.test/1`]: [], "rp:p0:https://images.test/1:0a1b": {}, [`story${v - 1}:m:x`]: {}, [`tl${v + 1}:m:other`]: [], "error:https://reader.test/g/1": "boom" };
+  const keep = { "ctx:https://reader.test/g/1": {}, [`ctx${v - 1}:m:s`]: {}, [`ctx${v}:s`]: {}, "rp:p1:https://images.test/1:0a1b": { items: [], glossary_add: {} }, settings: {}, "site:reader.test": true, lang: "korean" };
+  const stale = { [`tl${v}:https://images.test/1`]: [], [`tl${v - 1}:m:https://images.test/1`]: [], "tl:m:unversioned": [], "rp:p0:https://images.test/1:0a1b": {}, [`story${v}:x`]: {}, "error:https://reader.test/g/1": "boom" };
+  const page = { units: [], story: {} };
   for (const keysApi of [true, false]) { // getKeys() (Firefox 143+) or the get(null) fallback
-    const b = background({ ...keep, ...stale }, keysApi);
+    const b = background({ ...keep, ...stale }, keysApi, { [`tl${v}:https://images.test/1`]: page, [`tl${v - 1}:https://images.test/1`]: page });
     await until(() => Object.keys(stale).every((k) => !(k in b.data)));
+    expect(b.pagesOf()).toEqual([`tl${v}:https://images.test/1`]);
     expect(Object.keys(keep).filter((k) => !(k in b.data))).toEqual([]); // every current row survives (other startup writes may add rows of their own)
   }
 });
@@ -444,8 +471,29 @@ test("a page whose OCR fails is reported and not cached as translated; the next 
   b.analysisFailures.add(11);
   expect(await b.translate(11)).toEqual({ error: expect.stringContaining("ocr worker died") });
   await flush();
-  expect(Object.keys(b.data).filter((k) => /^(?:tl|story)\d+:/.test(k))).toEqual([]);
+  expect(b.pagesOf()).toEqual([]);
   expect("units" in await b.translate(11)).toBe(true);
+});
+
+test("the content script runs only on the sites switched on: registered at start and by the switch, put into the site's open tabs, gone when switched off", async () => {
+  const b = background({ "site:on.test": true, "site:off.test": false, "dir:site:rtl.test": "rtl" });
+  await until(() => b.scripts.length === 2);
+  expect(b.scripts).toEqual(["*://on.test/*", "*://www.on.test/*"]);
+  b.tabs.push({ id: 7, url: "https://www.new.test/ch/1" }, { id: 8, url: "https://other.test/" });
+  b.site("new.test", true);
+  await until(() => b.injected.length === 1);
+  expect(b.injected).toEqual([7]);
+  expect(b.scripts).toContain("*://new.test/*");
+  b.updated(9, "complete", "https://new.test/ch/2"); // restored from the back/forward cache
+  b.updated(8, "complete", "https://other.test/");
+  b.tabs.push({ id: 10, url: "https://quick.test/" });
+  b.site("quick.test", true); b.site("quick.test", false); // switched off again before the registration is through
+  b.site("new.test", false);
+  await until(() => b.scripts.length === 2);
+  b.updated(9, "complete", "https://new.test/ch/2");
+  await flush();
+  expect(b.injected).toEqual([7, 9]);
+  expect(b.scripts).toEqual(["*://on.test/*", "*://www.on.test/*"]);
 });
 
 test("a page the reader moved past is cancelled before it starts, so the new page is next; a started page, or one another reader still waits for, is not", async () => {
@@ -531,7 +579,7 @@ test("glossary editing: checked in the background, the series comes from the tab
   // a pinned wrong English spelling also fixes the English of fresh and cached replies, while the cached row keeps what the model wrote
   expect(await save([{ src: "vegunaria", en: "vignaria" }], page)).toEqual({ renames: [["vegunaria", "vignaria"]] });
   b.replyEn[2] = "Vegunaria met vegunaria";
-  const en = (r: TranslateReply) => "units" in r && r.units[0]!.en, row = () => Object.entries(b.data).find(([k]) => /^tl\d+:/.test(k) && k.endsWith("/2"))?.[1] as { en: string }[] | undefined;
+  const en = (r: TranslateReply) => "units" in r && r.units[0]!.en, row = () => b.pages[b.pagesOf(2)[0]!]?.units;
   expect(en(await b.translate(2))).toBe("Vignaria met vignaria");
   await until(() => row() !== undefined);
   expect(row()![0]!.en).toBe("Vegunaria met vegunaria");
@@ -581,7 +629,7 @@ test("an image download that hangs, in its headers or in its body, is aborted af
 
 test("translate again skips the cached reply, asks with temperature 0.7 for that one request, redoes the analysis and replaces the cached row; other pages are untouched", async () => {
   const b = background();
-  const row = (id: number) => (Object.entries(b.data).find(([k]) => /^tl\d+:/.test(k) && k.endsWith(`/${id}`))?.[1] as { en: string }[] | undefined)?.[0]?.en;
+  const row = (id: number) => b.pages[b.pagesOf(id)[0]!]?.units[0]?.en;
   await b.translate(1);
   await b.prefetch(2);
   await until(() => row(1) !== undefined && row(2) !== undefined);
@@ -711,7 +759,7 @@ test("a part's erase patches do not wait for the later windows' inpainting; the 
   await until(() => cacheWrites(b).length > 0);
   await quiet();
   expect(cacheWrites(b)).toEqual([first.key]); // once
-  expect(b.data[first.key]).toHaveLength(8); // whole page, today's format
+  expect(b.pages[first.key]!.units).toHaveLength(8); // whole page
   const replay = await b.translate(47);
   if (!("units" in replay)) throw new Error(replay.error);
   expect(replay.units).toHaveLength(8);

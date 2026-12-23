@@ -57,5 +57,7 @@ fixtures/
 
 # internal notes (agent rules, handbook, plans): local only
 *.md
+*.md.bak-*
 !README.md
 !PRIVACY.md
+!docs/cutoffs.md

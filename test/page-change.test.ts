@@ -26,6 +26,8 @@ type Hook = { tick(): void; sync(): void; renames: [string, string][]; respell(u
 let hook: Hook;
 const sent: { type: string; src?: string }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
 const world = { page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined };
+const leftovers = new El("body"), oldLayer = new El("div"); // what a dead script of the version before an update left in the page
+oldLayer.className = "tl-layer"; leftovers.append(oldLayer);
 type Img = ReturnType<typeof image>;
 const image = (src: string) => ({
   localName: "img", naturalWidth: 800, naturalHeight: 1200, clientWidth: 800, offsetLeft: 0, offsetTop: 0, offsetWidth: 800, offsetHeight: 1200, complete: true,
@@ -52,7 +54,7 @@ beforeAll(async () => {
     console, Promise, URL: XrayURL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image: Picture, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     get location() { return { href: world.page }; }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
-    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: () => world.images.filter((i) => i.isConnected), images: [] },
+    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.startsWith("img") ? world.images.filter((i) => i.isConnected) : leftovers.querySelectorAll(sel.slice(0, sel.indexOf("["))), images: [] },
     browser: {
       runtime: { getURL: (p: string) => p, sendMessage: async (m: { type: string; src?: string }) => {
         sent.push(m);
@@ -73,6 +75,10 @@ async function flush(times = 10) {
   for (let i = 0; i < times; i++) { const next = Promise.withResolvers<void>(); setImmediate(next.resolve); await next.promise; }
 }
 const translations = (src: string) => sent.filter((m) => m.type === "translate" && m.src === src).length;
+
+test("the overlay a previous version left in an open page is taken down", () => {
+  expect(leftovers.children).toEqual([]);
+});
 
 test("an image that leaves the page and is put back with the same source is translated again, whether its translation was done or still running", async () => {
   const done = image("https://img.test/done.jpg"), running = image("https://img.test/running.jpg");

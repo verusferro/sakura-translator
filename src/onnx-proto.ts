@@ -1,4 +1,4 @@
-// The little protobuf the in-memory ONNX edits of lama.ts and seg.ts need: read a message's fields, write length-delimited ones.
+// The little protobuf the in-memory ONNX edit of lama.ts needs: read a message's fields.
 export type Field = { field: number; wire: number; start: number; end: number; tag: number };
 
 const readVarint = (b: Uint8Array, p: number): [value: number, next: number] => {
@@ -27,9 +27,3 @@ export function fields(b: Uint8Array, from: number, to: number): Field[] {
   }
   return out;
 }
-
-export const varint = (n: number) => { const o: number[] = []; for (; n > 127; n = Math.floor(n / 128)) o.push((n % 128) | 128); o.push(n); return o; };
-export const cat = (parts: Uint8Array[]) => { const o = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let q = 0; for (const p of parts) { o.set(p, q); q += p.length; } return o; };
-/** A length-delimited field. */
-export const ld = (field: number, payload: Uint8Array) => cat([Uint8Array.from([...varint(field * 8 + 2), ...varint(payload.length)]), payload]);
-export const text = (field: number, s: string) => ld(field, new TextEncoder().encode(s));
