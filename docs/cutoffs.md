@@ -816,6 +816,14 @@ Where a bubble has no measured interior the outline is only a guess: the overflo
 
 A tall narrow bubble lettered in vertical CJK: its "glyph height" is a column's width or a fragment (6 to 149 px measured on one page), no basis for a size, and the horizontal English takes the whole interior (the official releases fill ~70% of its width). Size it from the interior alone. 2.6: the middle of the gap between the nearest room not tall (2.46, ja-fix p12 "Wai—!!") and the nearest tall one (2.69, ja-fix p11), 5% from either; 299 CJK units on 50 pages.
 
+## `furigana.ts`
+
+### `RUBY`, `DOTS`, `INK`
+
+Furigana is found from CharSpot's character boxes: the small ink beside a run of kanji that no box explains, read in one more run, all columns of a crop in one picture. Against PP-OCR's own furigana on 189 cached crops: it finds 341 more columns (コードネーム beside 暗号名, たそがれ beside 黄昏), misses 5, and where both read one the readings agree 53 times and differ 23, mostly to its favour (じかん for じゃん, かぐつ for かぐっ). What is found over art does not read as kana of one script and is dropped (39 of 430 columns).
+
+Moved by 10% down / up, of the 391 columns that read as kana or are dots, lost: `INK` 6 / 10, `reach` 4 / 1, `past` 0 / 1, `kana` 8 / 1, `least` 0 / 1, `DOTS.size` 1 / 0, `DOTS.row` 2 / 0. At 20%: `kana` 0.48 loses 73 (a kana's largest stroke group is 0.5 of a character), nothing else more than 16. `under` (furigana over a part of a compound belongs to that part; a share of a kanji's length it must stand beside) changes the base of 3 of 381 real furigana: 社交場(しゃこう) -> 社交 and 偶然(ぜん) -> 然 are right, 城城主(ッ) -> 城 is a speck either way; not moved by 10%. Tests: charspot.test.ts "furigana: ...", "furigana over a horizontal line ...".
+
 ## `glossary.ts`
 
 ### `LIMITS`
