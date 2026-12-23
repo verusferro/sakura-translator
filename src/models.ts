@@ -1,5 +1,7 @@
 // Optional models that are not packaged in the XPI: downloaded once from a pinned URL at background start, checked against a pinned
 // SHA-256 and kept in this extension's IndexedDB (survives restarts; `unlimitedStorage` lifts the quota) until a version of the extension no longer uses them (`dropOtherModels`).
+/** What the options page shows of a downloaded model (erase-status.ts reports it). */
+export type ModelStatus = { state: "downloading"; done: number; total: number } | { state: "ready" } | { state: "error"; error: string };
 export type ModelFile = { name: string; url: string; sha256: string; size: number };
 /** Where verified bytes live. Default: IndexedDB; tests pass a Map-backed one. */
 export type Store = { has(key: string): Promise<boolean>; get(key: string): Promise<Uint8Array | undefined>; put(key: string, bytes: Uint8Array): Promise<void> };

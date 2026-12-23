@@ -168,3 +168,39 @@ test("halves of one box cut by a tile seam become one region; neighbouring colum
   expect(merged[0]!.box).toMatchObject({ x1: 100, y1: 500, x2: 200, y2: 880 });
   expect(await run([230, 400, 330, 600])).toHaveLength(2); // beside it, not the same box
 });
+
+// In a series known to be Japanese the probes say so (CharSpot then reads first and the three-way guess is not needed), and a region both Japanese readers found nothing in is not asked in every other language.
+test("a series known to be Japanese is a hint for the probes, and spares a region that read nothing the other recognizers", async () => {
+  const run = async (lang?: Lang, checked?: true) => {
+    const asked: [string, string | undefined][] = [];
+    const env: Env = {
+      settings: DEFAULTS, log() {}, patch: async () => "AA==", ...(lang && { lang }),
+      detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
+      ocr: async (img, l, series) => { asked.push([l, series]); return { text: l === "auto" ? (img.width > 150 ? "japanese\nこれは何" : "") : "", ruby: [], ...(checked && { checked }) }; }, // the fourth box, the narrowest, reads as nothing
+    };
+    await analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 });
+    return asked;
+  };
+  expect(await run("japanese", true)).toEqual([["auto", "japanese"], ["auto", "japanese"], ["auto", "japanese"], ["japanese", undefined]]);
+  // while the CharSpot model is still downloading nobody but PP-OCR has looked: the others are asked as before
+  expect((await run("japanese")).at(-1)).toEqual(["auto", undefined]);
+  expect((await run()).filter(([l]) => l === "auto")).toEqual([["auto", undefined], ["auto", undefined], ["auto", undefined], ["auto", undefined]]);
+});
+
+// zh-soshiki-2: a Chinese scanlation whose largest region is a Japanese ad in the margin; the page was read, and its dialogue sent, as Japanese
+test("a page that votes Japanese by an ad but reads mostly without kana is a Chinese page; one of kanji signs, or with one odd character, is not", async () => {
+  const run = async (texts: string[]) => {
+    let n = 0;
+    const env: Env = {
+      settings: DEFAULTS, log() {}, patch: async () => "AA==",
+      detect: async () => ({ labels: [2, 2, 2, 2], boxes, scores: [0.9, 0.9, 0.9, 0.9] }),
+      ocr: async (_img, l) => ({ text: l === "auto" ? (n++ === 0 ? "japanese\n大好評発売中のまんが" : "chinese") : l === "japanese" ? texts[(n++) - 3]! : `${l}:read`, ruby: [], ...(l === "auto" && { mass: n === 1 ? 10 : 2, letters: 4 }) }),
+    };
+    const a = await analyzeImage(env, { data: new Uint8ClampedArray(720 * 600 * 4).fill(255), width: 720, height: 600 });
+    return { lang: a.lang, srcs: a.regions.map((r) => r.src) };
+  };
+  expect(await run(["这个刀好快", "你从什么时候", "是这样吧"])).toEqual({ lang: "chinese", srcs: ["chinese:read", "chinese:read", "chinese:read", "chinese:read"] });
+  expect((await run(["緊急事態", "立入禁止", "東京都内"])).lang).toBe("japanese"); // no kana, but nothing Japanese lacks either
+  expect((await run(["緊急事態", "立入禁止", "这个刀好快"])).lang).toBe("japanese"); // one such character may be a misread
+  expect((await run(["这个刀好快", "是这样吧", "何だこれは"])).lang).toBe("japanese"); // half of the page has kana
+});

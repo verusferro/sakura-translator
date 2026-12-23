@@ -10,15 +10,12 @@ import { cjkLine, cut, level, resize, unlevel, type Rgba } from "./resample";
 import { UNSURE_FLOOR } from "./unsure";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
-/** A furigana column's box in crop pixels and, when no annotation was made of it here, `base`: the kanji it stands beside (`withMangaOcr` reads the column and writes the reading after them). */
-export type Furigana = Box & { base?: string };
 /** `text`: lines joined with \n (with `"auto"`: the language id, then optionally \n and the text). `ruby`: the boxes, in
  * crop pixels, of small kana columns set beside a vertical base column (furigana), whether read as an annotation or not:
  * lettering the translation replaces, so its erase must take them too. `mass` (`"auto"` only, when a language was named): the confidence
  * mass of the winning reading, the sum of its characters' probabilities: how much was read, and how surely (the page language vote weighs probes by it).
- * `letters` (`"auto"`, a Chinese reading only): its letter count, since that reading comes back as the bare id without its text. `span`: a crop read in windows (`manga-ocr.ts` `windows`) took
- * its text from the windows from `span[0]` to `span[1]`, in crop pixels along the crop's long side: the rest of the crop (a logo, a date) was not read, so it is none of the reading's lettering. */
-export type OcrResult = { text: string; ruby: Furigana[]; mass?: number; letters?: number; weak?: true; rows?: true; short?: true; garbled?: true; faint?: true; doubt?: number; span?: [number, number] };
+ * `letters` (`"auto"`, a Chinese reading only): its letter count, since that reading comes back as the bare id without its text. `weak`: Japanese, a glyph it was unsure of: with CharSpot unsure too the crop is scribble (charspot.ts). `checked`: CharSpot has read the crop too. */
+export type OcrResult = { text: string; ruby: Box[]; checked?: true; mass?: number; letters?: number; weak?: true; garbled?: true; faint?: true; doubt?: number };
 /** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
  * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
  * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
@@ -48,10 +45,7 @@ export function kanjiTwins(cell: string[], sizes: [number, number][], cw: number
   const ref = sizes.filter((_, i) => han(cell[i])), w = Math.max(0, ...ref.map((s) => s[0])), h = Math.max(0, ...ref.map((s) => s[1]));
   return cell.map((t, i) => (t === "カ" && han(cell[i - 1]) && w >= KANJI_AS_LARGE * cw && sizes[i]![0] >= KANJI_AS_LARGE * w && sizes[i]![1] >= KANJI_AS_LARGE * h ? "力" : t));
 }
-/**
- * A Japanese reading by the vertical-column path is `weak` when its weakest glyph is below this probability (a rows reading of a tall crop is `weak` at any
- * confidence, see `flagged`): background.ts re-reads `weak` crops with manga-ocr (~27% of bubbles).
- */
+/** A Japanese reading is `weak` when its weakest glyph is below this probability. It decides only what a crop is that CharSpot can't read either (charspot.ts): scribble. */
 const WEAK = 0.4;
 /**
  * `garbled`: scribble, not lettering. At least GARBLED_LETTERS letters were recognized and none read at GARBLED_PEAK or more: even poor handwriting has a letter
@@ -61,7 +55,7 @@ const WEAK = 0.4;
  * two instead of five ("之", "c", "VC2Y" at 0.5x): a letter, none above GARBLED_FAINT. THIN.
  */
 const GARBLED_LETTERS = 4, GARBLED_PEAK = 0.6, GARBLED_SURE = 2, GARBLED_FAINT = 0.35;
-export type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sure?: number; ul?: number; doubts?: [number, number][]; sideways?: true; cut?: true; ambiguous?: number }; // confidence mass, weakest emitted glyph; recognized letters, peak and sure count; ul: final letters; doubts: zero-based letter positions and probabilities under UNSURE_FLOOR; sideways Latin run; cut column end; ambiguous: kanji cells a kana-only reading contradicts (see `doubtedKanji`)
+export type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sure?: number; ul?: number; doubts?: [number, number][]; sideways?: true; cut?: true }; // confidence mass, weakest emitted glyph; recognized letters, peak and sure count; ul: final letters; doubts: zero-based letter positions and probabilities under UNSURE_FLOOR; sideways Latin run; cut column end
 /** A second reading of a crop (the columns retry, the faces-only retry) with its confidence. */
 type Reread = { r: OcrResult; stat: Stat };
 /** One recognized character's confidence `v` into `stat`. */
@@ -72,7 +66,6 @@ export const tally = (stat: Stat, ch: string, v: number) => {
 const absorb = (to: Stat, from: Stat) => {
   to.sum += from.sum; to.n += from.n;
   if (from.cut) to.cut = true;
-  if (from.ambiguous) to.ambiguous = (to.ambiguous ?? 0) + from.ambiguous;
   if (from.min !== undefined) to.min = Math.min(to.min ?? 1, from.min);
   if (from.letters) { to.letters = (to.letters ?? 0) + from.letters; to.peak = Math.max(to.peak ?? 0, from.peak ?? 0); to.sure = (to.sure ?? 0) + (from.sure ?? 0); }
   if (from.doubts) for (const [at, v] of from.doubts) (to.doubts ??= []).push([(to.ul ?? 0) + at, v]);
@@ -104,8 +97,7 @@ export const trimmed = (st: Stat, from: string, to: string): Stat => {
 /**
  * A scribble read smaller or recompressed does not always come out unsure: strokes read as a few Latin letters and digits ("rc9", "yー2", "VC2Y", "u", "12"),
  * sometimes at 0.9. Japanese lettering reads as kana or kanji, so a reading of STRAY_GLYPHS glyphs or fewer with an ASCII letter or digit and no kana or kanji is
- * strokes misread (a sideways Latin run is the exception, see `flagged`). It is `faint` evidence: the pipeline weighs it with the size of the crop, and manga-ocr
- * must be sure (`SURE_P`) to replace it. Over 1563 vertical readings of three works it matches 13, 2 of them in large crops.
+ * strokes misread (a sideways Latin run is the exception, see `flagged`). It is `faint` evidence: the pipeline weighs it with the size of the crop. Over 1563 vertical readings of three works it matches 13, 2 of them in large crops.
  */
 const STRAY_GLYPHS = 5;
 export const stray = (text: string) => !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(text) && /[A-Za-z0-9]/.test(text) && [...text.replace(/\s/g, "")].length <= STRAY_GLYPHS;
@@ -138,25 +130,17 @@ export const cleanWins = (s: Stat, text: string, bar: number, held?: { stat: Sta
   return s.sum > (surer ? held.floor : bar) && s.sum / Math.max(1, s.n) >= CLEAN_FLOOR && !stray(text);
 };
 /**
- * The rows path reads a crop of Japanese that the vertical path could not (a sign or a caption in a frame, text the column finder gave up on). A rows reading of a
- * tall crop is re-read by manga-ocr, which must be sure to replace it (`rows`), but one that stays as read is never doubted again, and `scribble` wants a letter
- * read at 0.6.
+ * The rows path reads a crop of Japanese that the vertical path could not (a sign or a caption in a frame, text the column finder gave up on): four letters or more read this unsurely on
+ * average are scribble.
  */
 const ROWS_UNSURE = 0.54;
 export const unsureRows = (st: Stat) => (st.letters ?? 0) >= GARBLED_LETTERS && st.sum / Math.max(1, st.n) < ROWS_UNSURE;
 /**
  * `v`'s flags from its confidence `st`. Both paths: `garbled` (scribble), and `faint` (any language on the rows path; on the vertical path, and for `stray`,
- * Japanese only). The vertical path (Japanese only; Chinese keeps its reading as it is) also sets `weak`, and `short` when fewer than GARBLED_LETTERS letters were
- * recognized. A sideways Latin run is read by the Latin recognizer, which manga-ocr can't match (it read a kanji for the H of a band name): such a reading stays
- * unflagged and is never re-read. The rows path of Japanese is also `garbled` when it is `unsureRows`. The vertical path is also `weak` when a cell is `ambiguous`
- * (`Stat.ambiguous`, see `doubtedKanji`): the line's own reading cannot tell a kanji from a kana there. `tall`: the crop of a rows-path reading (`vertical` false)
- * is at least as tall as wide. A Japanese rows reading of such a crop is `weak` whatever it scored, and `rows` (manga-ocr must then be sure of its own reading to
- * replace it, see `withMangaOcr` and SURE_P): columns set so tight that the detector joined them into rows read as the right glyphs in the wrong order, as
- * confidently as in the right one ("時見私|にえし|なか|い" at 0.87 for 私しか見えない時に), and a crop's glyph confidence cannot show it; manga-ocr reads the whole crop, whatever
- * the order. `tall` is ratio 1, not tuned: the shape vertical text has (the vertical path itself skips a block wider than tall, `vertical`), where a rows reading
- * is the suspect one. A cut of 0.9 would add those three and no other reading. The cut also decides what is paid for.
+ * Japanese only). Japanese is `weak` when a glyph is unsure (WEAK); Chinese by the vertical path keeps its reading as it is. A sideways Latin run is read by the
+ * Latin recognizer and stays unflagged. The rows path of Japanese is also `garbled` when it is `unsureRows`.
  */
-export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean, tall = false): OcrResult {
+export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): OcrResult {
   const japanese = lang === "japanese";
   if (!v.text || st.sideways) return v;
   const doubt = !japanese && doubtOf(st) !== undefined ? { doubt: doubtOf(st)! } : {};
@@ -164,7 +148,7 @@ export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean, t
   return {
     ...v,
     ...doubt,
-    ...(vertical && ((st.min ?? 1) < WEAK || st.ambiguous) ? { weak: true as const, ...((st.letters ?? 0) < GARBLED_LETTERS ? { short: true as const } : {}) } : japanese && !vertical && tall ? { weak: true as const, rows: true as const } : {}),
+    ...(japanese && (st.min ?? 1) < WEAK ? { weak: true as const } : {}),
     ...(scribble(st, lang !== "latin" && /[A-Za-z\u00c0-\u024f]/.test(v.text)) || (japanese && !vertical && unsureRows(st)) ? { garbled: true as const } : faint(st) || (japanese && stray(v.text)) ? { faint: true as const } : {}),
   };
 }
@@ -680,25 +664,6 @@ type Seen = { order: number; i: number; ch: string; shaped: boolean };
 /** Whether a cell's reading holds a kanji and the language is Japanese: the case where a small-kana-sized cell is suspect (no small kana on a Chinese page; a small cell read as kana is left alone). */
 export const kanjiRead = (text: string, lang: Lang) => lang === "japanese" && /\p{Script=Han}/u.test(text);
 /**
- * Hand-lettered kana of a vertical column share their strokes with kanji (ハ read 八, ん 九, 才 for オ, 口 for ロ), and a recognizer that sees one cell at a time cannot
- * tell which the line means: 八ラ空かして, 八メてくだひゃい. A single-glyph cell of `cell` read as a kanji is asked again with only kana allowed (decode `KANA`) when the
- * recognizer is unsure of it (`rubySure` fails) or when its ink is no larger than a kana's (`small`: at most KANA_INK times the median ink of the column's kana,
- * at least two of them) and no kanji beside it is read surely (a word of kanji: 魔力, its 力 is no カ). The cell is ambiguous when `kanaWins`: the kana reading is
- * sure and, against a kanji the recognizer read surely, KANA_MARGIN surer. The reading is not replaced by the kana: a cell cannot say which is meant (吠 read げ at
- * 0.96 in "もっと吠えてみろ", 口 read ロ in 口を離しも, both lines manga-ocr reads right), so the crop is `weak` (see `flagged`) and manga-ocr, which reads the whole line,
- * decides. `skip`: cells that read as a shape (bar, dots, heart, bracket, wave) or sideways Latin. KANA_INK 1.2 and KANA_MARGIN 0.1: a kana's ink against a
- * kanji's, and how much surer than the kanji's own reading the kana-only one must be to doubt a kanji read surely. THIN.
- */
-const KANA_INK = 1.2, KANA_MARGIN = 0.1;
-export const doubtedKanji = (cell: string[], per: Stat[], skip: (i: number) => boolean, small: (i: number) => boolean): number[] =>
-  cell.flatMap((t, i) => (!skip(i) && per[i]!.n === 1 && kanjiRead(t, "japanese") && (!rubySure(per[i]!) || small(i)) && ![i - 1, i + 1].some((j) => per[j] && kanjiRead(cell[j]!, "japanese") && rubySure(per[j]!)) ? [i] : []));
-export const kanaWins = (kana: Stat, own: Stat) => kana.n === 1 && rubySure(kana) && (!rubySure(own) || (kana.min ?? 0) - (own.min ?? 1) >= KANA_MARGIN);
-/** Whether cell `i`'s ink is a kana's: no more than KANA_INK times the median ink of the column's cells read as other than kanji (`inks`), of which there are at least two. */
-export const kanaSized = (inks: number[], cell: string[], i: number) => {
-  const ref = cell.flatMap((t, k) => (t && k !== i && !/\p{Script=Han}/u.test(t) && inks[k]! > 0 ? [inks[k]!] : [])).sort((a, b) => a - b);
-  return ref.length >= 2 && inks[i]! <= KANA_INK * ref[ref.length >> 1]!;
-};
-/**
  * CTC drops a glyph now and then, depending on the exact strip width: a cell with ink from `ink` of the glyph area (cw x pitch) and no character is read again
  * with the cells set these `gaps` (pitches) apart, in turn, until it reads.
  */
@@ -1002,7 +967,7 @@ const REC_STRIP = { height: 48, minWidth: 16, maxWidth: 3200 } as const;
  */
 export const emojiMask = (chars: string[], C: number) => Uint8Array.from({ length: C }, (_, c) => (c > 0 && /\p{Emoji_Presentation}/u.test(chars[c - 1] ?? " ") ? 1 : 0));
 /** The output the CTC decode takes at the step whose probabilities start at `p[off]`: the likeliest of the blank (0) and the `allowed` characters that are not `banned`. A banned output keeps its probability out of the
- * reading (not renormalized into the others), so a step only emoji claimed reads as the blank or as a character with a low confidence, and the crop is weak (`flagged`): manga-ocr, which reads the whole line, decides. */
+ * reading (not renormalized into the others), so a step only emoji claimed reads as the blank or as a character with a low confidence, and the crop is `weak`. */
 export function bestStep(p: Float32Array, off: number, C: number, allowed: Uint8Array | undefined, banned: Uint8Array): number {
   let best = 0;
   for (let c = 1; c < C; c++) if ((!allowed || allowed[c]) && !banned[c] && p[off + c]! > p[off + best]!) best = c;
@@ -1204,12 +1169,12 @@ export function createOcr(base: string) {
     const carrying = [...rubies].filter(([, rs]) => rs.some((r) => !specks(r))).map(([b]) => b);
     for (const r of lettering) if (!carrying.some((o) => over(r, o))) for (const p of r.pixels) dead[p] = 1;
     // each ruby column's own ink rows (its box spans the whole block it was split from)
-    const rubyBoxes: Furigana[] = [], boxOf = new Map<(typeof cols)[number], Furigana>();
+    const rubyBoxes: Box[] = [];
     for (const r of ruby) {
       let top = r.y2, bottom = r.y1;
       for (let y = r.y1; y < r.y2; y++) for (let x = r.x1; x < r.x2; x++)
         if (!deadFor(r, x, y) && isInk(x, y, r.bg, r.sign)) { top = Math.min(top, y); bottom = y + 1; break; }
-      if (top < bottom) { const box = { x1: r.x1, y1: top, x2: r.x2, y2: bottom }; rubyBoxes.push(box); boxOf.set(r, box); }
+      if (top < bottom) rubyBoxes.push({ x1: r.x1, y1: top, x2: r.x2, y2: bottom });
     }
     // a column of a ruby's own block that lies inside a wider column's width and rows is that column's ink seen through this block's box (the ruby's block overlaps its base column), not a column of its own
     for (let i = cols.length - 1; i >= 0; i--) {
@@ -1374,13 +1339,6 @@ export function createOcr(base: string) {
           if (again.dig.has(i)) digit.add(i); else digit.delete(i);
         }
       }
-      // A kanji the recognizer reads in a cell that, with only kana allowed, reads as a kana as surely as furigana must (see `doubtedKanji`) is a glyph it cannot place: the crop is `weak` and manga-ocr, which reads the whole line, decides
-      const doubted = lang === "japanese" ? doubtedKanji(cell, per, (i) => !!kinds[i] || latin.has(i), (i) => kanaSized(inks, cell, i)) : [];
-      let ambiguous = 0;
-      if (doubted.length) {
-        const kana = await decode(gap, cells, KANA);
-        for (const i of doubted) if (kanaWins(kana.per[i]!, per[i]!)) ambiguous++; // the cell keeps its reading and its confidence: the kana-only share is no part of the flags
-      }
       // a flat, cell-wide glyph the recognizer is unsure of whose shape is a vertical bracket's is that bracket (see BRACKET): its cell's reading is no glyph and
       // no confidence, as a heart's. An opening bracket never ends a column and a closing one never starts it (a line cannot break there). A column that reads
       // nothing else is no bracket (strokes of art: 'SW' became '「' and lost its faint flag). Only a bracket with its partner in the reading stands (`keep`, from
@@ -1403,7 +1361,6 @@ export function createOcr(base: string) {
       for (const [i, t] of cell.entries()) if (lang === "japanese" && !kinds[i] && !latin.has(i) && waveCell(t, sizes[i]!, cw, pitch)) { kinds[i] = "wave"; cell[i] = ""; per[i] = { sum: 0, n: 0 }; recovered.delete(i); }
       const own = per.reduce((s, p) => (absorb(s, p), s), { sum: 0, n: 0 } as Stat);
       if (latin.size) absorb(own, latinStat);
-      own.ambiguous = ambiguous;
       // what `unsure` counts is what the column finally says: not a cell a shape replaced (a bar's guess 'l', dots), a cell recovered with its own reading
       const settled = settledStat(per, kinds, latin, recovered, digit);
       own.ul = settled.ul; own.doubts = settled.doubts;
@@ -1431,7 +1388,7 @@ export function createOcr(base: string) {
         if (reading) {
           cell[last] += `(${reading})`;
           accepted.add(r);
-        } else { const box = boxOf.get(r); if (box) box.base = cell.slice(first, last + 1).join(""); }
+        }
       }
       // Ruby the annotation check above rejected is read here as a column of its own, and unclear furigana comes out as
       // unrelated kanji that was then translated as dialogue. Ordinary narrow kana reads as surely as an annotation must.
@@ -1486,7 +1443,7 @@ export function createOcr(base: string) {
     let won = flat, kept = own, redo = rowsRead.get(flat);
     if (lean) {
       const lv = level(img, lean), [lrows, , lboxes] = await lines(lv, scale), s: Stat = { sum: 0, n: 0 }, r = await readRows(lv, lrows, lboxes, lang, s);
-      if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => ({ ...unlevel(b, img, lv, lean), ...(b.base && { base: b.base }) })) }; kept = s; redo = undefined; } // not tuned: the reading with more confidence mass wins (ratio 1, see TILT_GAIN)
+      if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => unlevel(b, img, lv, lean)) }; kept = s; redo = undefined; } // not tuned: the reading with more confidence mass wins (ratio 1, see TILT_GAIN)
     }
     // The end of a column holds ink and read nothing, or the border flood took glyphs past it (see `unread`): the detector's box stopped inside that glyph (huge lettering is boxed badly at the usual scale, and a
     // box can end a pixel short of a column's last glyph at any size), and the flood took the rest of it. The crop is detected again at the coarser scale, which boxes such lettering whole; that reading, with the junk it added taken out (`tidied`), stands only where it adds glyphs at the ends of columns (`extended`)
@@ -1553,7 +1510,7 @@ export function createOcr(base: string) {
     let img = source, [rows, slant, boxes] = await lines(img, scale);
     const tilted = Math.abs(slant) > LEVEL_SLANT;
     if (tilted) [rows, , boxes] = await lines((img = level(source, slant)), scale);
-    const back = (r: OcrResult): OcrResult => (tilted ? { ...r, ruby: r.ruby.map((b) => ({ ...unlevel(b, source, img, slant), ...(b.base && { base: b.base }) })) } : r);
+    const back = (r: OcrResult): OcrResult => (tilted ? { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) } : r);
     return { img, rows, boxes, tilted, back };
   }
 
@@ -1672,7 +1629,7 @@ export function createOcr(base: string) {
     for (const ri of rows.keys()) if (!done.has(ri)) absorb(own, stats[ri]!);
     for (const [ri, put] of notes) for (const [at, note] of put.sort((a, b) => b[0] - a[0])) texts[ri] = texts[ri]!.slice(0, at) + note + texts[ri]!.slice(at);
     for (const text of texts) if (text.trim()) out.push(text.trim());
-    const result = flagged({ text: out.join("\n"), ruby: rubyBoxes }, own, lang, false, img.h >= img.w);
+    const result = flagged({ text: out.join("\n"), ruby: rubyBoxes }, own, lang, false);
     if (cjk(lang) && boxes.length) {
       let retry: Promise<Reread | undefined> | undefined; // read once: `cleanRead` asks for it too
       rowsRead.set(result, () => retry ??= (async () => {
@@ -1698,7 +1655,7 @@ export function createOcr(base: string) {
    * so it comes back as its bare id. */
   async function script(source: Rgba, scale = 1): Promise<OcrResult> {
     const { img, rows, boxes, tilted, back } = await upright(source, scale);
-    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; rows?: true; short?: true; garbled?: true; faint?: true; doubt?: number }>;
+    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; garbled?: true; faint?: true; doubt?: number }>;
     let redo: (() => Promise<Reread | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
@@ -1716,8 +1673,8 @@ export function createOcr(base: string) {
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [], ...(lang && { mass: reads.cjk.score, letters: count(reads.cjk.text, /\p{L}/gu) }) };
     const r = reads[lang === "japanese" ? "cjk" : lang];
-    const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, rows: byRows, short, garbled, faint: dim, doubt } = again?.r ?? r;
-    return back({ text: `${lang}\n${text}`, ruby, mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(byRows && { rows: byRows }), ...(short && { short }), ...(garbled && { garbled }), ...(dim && { faint: dim }), ...(doubt !== undefined && { doubt }) });
+    const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, garbled, faint: dim, doubt } = again?.r ?? r;
+    return back({ text: `${lang}\n${text}`, ruby, mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(garbled && { garbled }), ...(dim && { faint: dim }), ...(doubt !== undefined && { doubt }) });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.

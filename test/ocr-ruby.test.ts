@@ -48,7 +48,6 @@ test.skipIf(!have)("a ruby column read surely is attached to its base glyph in b
   const unsure = await ocr(withRuby("ス"), "japanese");
   expect(unsure.text).toBe("日田王");
   expect(unsure.ruby.length).toBeGreaterThan(0);
-  expect(unsure.ruby.some((b) => b.base && "日田王".includes(b.base))).toBe(true); // not annotated: carries the kanji it stands beside, for withMangaOcr to write the reading after them
 }, 60_000);
 
 // The same set horizontally (3804万円 with まんえん over 万円, Chainsaw Man p1): a small row of kana over a larger row is its furigana, not a line of its own: the reading of the base row has it in

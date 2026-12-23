@@ -224,54 +224,6 @@ test("a free box that fills half a book page's height and is 12 times as tall as
   expect(await seen({ labels: [2], boxes: [100, 100, 200, 1200], scores: [0.9] }, tall)).toContain("130x1130"); // (the page is cut in two windows, each gets the stub's box)
 });
 
-// A crop read in windows (a tall strip: logo, blurb, date) takes its text from the windows manga-ocr was sure of: the erase takes that lettering, not the logo the reading never saw.
-test("an erase takes the lettering of the windows that were read, not the rest of the detector box", async () => {
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
-    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((i) => ({ id: i.id, kind: "narration", en: "Hi", same_as: null })), glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
-  }) as typeof fetch;
-  try {
-    const img = page();
-    const ticks = (y1: number, y2: number) => { for (let y = y1; y < y2; y += 10) for (let x = 104; x < 126; x++) for (let dy = 0; dy < 4; dy++) img.data.set([0, 0, 0, 255], ((y + dy) * img.width + x) * 4); };
-    ticks(110, 170); // the logo: in the box, outside the windows that were read
-    ticks(210, 280); // the blurb: in the windows that were read
-    const before = img.data.slice(), at = (y: number) => (y * img.width + 110) * 4;
-    // box 100,100 to 129,390 (29 x 290: 0.48 of the page, so no margin strip); its crop starts at y 94: windows 100-200 of the crop are rows 194-294
-    const det = { labels: [2], boxes: [100, 100, 129, 390], scores: [0.9] };
-    const e: Env = { ...env(det, () => "そもそも", "japanese"), ocr: async (_i, l) => ({ text: l === "auto" ? "japanese\nそもそも" : "そもそも", ruby: [], span: [100, 200] }) };
-    const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
-    expect(units).toHaveLength(1);
-    expect(units[0]!.text!.y1).toBeGreaterThanOrEqual(194);
-    expect(units[0]!.text!.y2).toBeLessThanOrEqual(294);
-    for (let y = 110; y < 170; y += 10) expect(img.data[at(y + 1)]).toBe(before[at(y + 1)]); // the logo's ticks stay
-    expect(img.data[at(211)]).toBe(255); // the blurb's tick is gone
-  } finally { globalThis.fetch = realFetch; }
-});
-
-// A region whose probe read another language than the page's keeps that reading when the page-language read finds less; its windows (`span`) come back with it.
-test("a probe reading restored over the page-language read keeps the windows it was read in", async () => {
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
-    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((i) => ({ id: i.id, kind: "narration", en: "Hi", same_as: null })), glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
-  }) as typeof fetch;
-  try {
-    const img = page([[320, 120, 580, 140, 0], [320, 220, 580, 240, 0]]);
-    for (let y = 210; y < 280; y += 10) for (let x = 104; x < 126; x++) for (let dy = 0; dy < 4; dy++) img.data.set([0, 0, 0, 255], ((y + dy) * img.width + x) * 4);
-    // two Latin lines vote the page Latin; the tall column (crop rows 100-200 = page rows 194-294 read) is Japanese, and read as Latin it is one stray letter
-    const det = { labels: [2, 2, 2], boxes: [300, 100, 600, 160, 300, 200, 600, 260, 100, 100, 129, 390], scores: [0.9, 0.9, 0.9] };
-    const e: Env = {
-      ...env(det, () => ""),
-      ocr: async (i, l) => i.height > 3 * i.width ? (l === "auto" ? { text: "japanese\nそもそもそも", ruby: [], span: [100, 200] } : { text: "i", ruby: [] }) : { text: l === "auto" ? "latin\nHELLO THERE" : "HELLO THERE", ruby: [] },
-    };
-    const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
-    const column = units.find((u) => u.box.x1 < 200)!;
-    expect(column.text!.y1).toBeGreaterThanOrEqual(194);
-    expect(column.text!.y2).toBeLessThanOrEqual(294);
-  } finally { globalThis.fetch = realFetch; }
-});
-
 // The detector's box can stop a whole stroke short of a big glyph (ja-b3 p1: a 110 px て ends 37 px above its box, past the OCR crop's margin and the erase's glyph margin).
 // Ink that reaches the edge of a crop or of the trace is taken for outline, and thick ink running on out of the lettering boxes is taken for art, so the recognizers never saw
 // the glyph's top and the erase left it whole.

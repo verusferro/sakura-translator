@@ -1,4 +1,4 @@
-// Pixel resampling and rotation for the OCR crops. No onnxruntime import: manga-ocr.ts (bundled into the background page) shares `kernel`.
+// Pixel resampling and rotation for the OCR crops. No onnxruntime import: charspot.ts (bundled into the background page) shares it.
 import type { Box } from "./pixels";
 
 export type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
@@ -44,8 +44,10 @@ export const kernel = (radius: number, f: (x: number) => number) => (n: number, 
   const t = Array.from({ length: end - i + 1 }, (_, j) => f((i + j - c) / scale)), sum = t.reduce((a, b) => a + b, 0);
   return { i, t: t.map((v) => v / sum) };
 });
-/** Triangle (bilinear) taps that widen when shrinking, like PIL/ImageMagick: manga-ocr's encoder was trained on PIL-resized crops. */
+/** Triangle (bilinear) taps that widen when shrinking, like PIL/ImageMagick. */
 export const triangle = kernel(1, (x) => Math.max(0, 1 - Math.abs(x)));
+/** PIL's bicubic (a = -0.5), which CharSpot's crops were resized with. */
+export const cubic = kernel(2, (x) => { const a = Math.abs(x); return a < 1 ? (1.5 * a - 2.5) * a * a + 1 : a < 2 ? ((-0.5 * a + 2.5) * a - 4) * a + 2 : 0; });
 const lanczos = kernel(3, (x) => (x === 0 ? 1 : Math.abs(x) >= 3 ? 0 : (3 * Math.sin(Math.PI * x) * Math.sin((Math.PI * x) / 3)) / (Math.PI * x) ** 2));
 const gauss = kernel(4.5, (x) => Math.exp(-(x * x) / 4.5)); // σ = 1.5 px
 /** A line for the CJK recognizer. Small lettering (a vertical column's cells are ~25 px against the model's 48) is

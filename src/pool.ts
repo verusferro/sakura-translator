@@ -16,7 +16,7 @@ export type PoolHost = {
 /**
  * `init`: what every worker is told at boot besides its model and the ORT module. `modelFile`: a path in the extension, or a
  * function that reads the model (a downloaded one). `idleMs`: terminate the workers after that long without a job and forget
- * the model bytes (the next job boots again); the boot message then moves the model to the worker instead of copying it.
+ * the model bytes (the next job boots again); the boot message then moves the model to the pool's last worker instead of copying it.
  * `deadlineMs`: a worker that has jobs but answers none for that long is dead (a never-settling ORT run blocks every job behind it
  * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. A worker
  * that raises an error event is dropped the same way at once. The
@@ -40,6 +40,7 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     slot.worker.terminate();
     for (const p of slot.pending.values()) p.reject(new Error(why));
     slot.pending.clear();
+    rest();
   };
   const stop = () => {
     epoch++;
@@ -52,7 +53,12 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     const ms = deadlineMs + (slot.answered ? 0 : bootMs);
     slot.timer = setTimeout(() => drop(slot, `${script}: no answer in ${ms / 1000} s, worker restarted`), ms);
   };
-  const rest = () => { clearTimeout(idle); if (idleMs) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs); };
+  const rest = () => {
+    clearTimeout(idle);
+    if (!idleMs) return;
+    if (slots.length) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs);
+    else boot = null; // no worker is left to close: the model bytes go now
+  };
   // the boot counts against the deadline too: a model load that never ends (a stalled download) must not hold its callers
   const bounded = <T>(p: Promise<T>): Promise<T> => {
     if (!deadlineMs) return p;
@@ -73,9 +79,10 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     };
     // a worker that fails to load would leave every request waiting forever, and its slot would keep taking jobs: drop it
     slot.worker.onerror = (e) => drop(slot, `${script}: ${e.message}`);
-    const copy = idleMs ? bytes : bytes.slice(0);
-    // single-use boot bytes (idleMs) are moved, not copied: the typed arrays in `extra` too (a second model file, say)
-    const moved = idleMs ? [copy, ...new Set(Object.values(extra).filter(ArrayBuffer.isView).map((v) => v.buffer as ArrayBuffer))] : [copy];
+    // the last worker there is room for takes the boot bytes (idleMs), the typed arrays in `extra` too (a second model file, say); the ones before it get copies
+    const single = idleMs > 0 && slots.length + 1 >= size, copy = single ? bytes : bytes.slice(0);
+    if (single) boot = null;
+    const moved = single ? [copy, ...new Set(Object.values(extra).filter(ArrayBuffer.isView).map((v) => v.buffer as ArrayBuffer))] : [copy];
     try { slot.worker.postMessage({ model: new Uint8Array(copy), wasm, ...extra }, moved); }
     catch (cause) { slot.worker.terminate(); throw new Error(`${script}: cannot share ORT WebAssembly.Module`, { cause }); }
     slots.push(slot);
@@ -85,19 +92,18 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     if (slots.length >= Math.max(1, n)) return;
     const gen = epoch, loaded = await load();
     if (gen !== epoch) { if (prewarm) return; throw new Error(`${script} stopped while loading`); }
-    while (slots.length < Math.max(1, n)) spawn(loaded);
-    if (idleMs) boot = null;
-    rest();
+    try { while (slots.length < Math.max(1, n)) spawn(loaded); } finally { rest(); }
   };
   const run = async <T>(msg: object, transfer: Transferable[]): Promise<T> => {
     await bounded(start());
     clearTimeout(idle);
     if (!slots.length) throw new Error(`${script} stopped`); // stopped between the boot and here
-    let slot = slots.reduce((a, b) => (b.busy < a.busy ? b : a));
+    const free = () => slots.reduce((a, b) => (b.busy < a.busy ? b : a));
+    let slot = free();
     if (slot.busy > 0 && slots.length < size) {
       const gen = epoch, loaded = await bounded(load());
       if (gen !== epoch) throw new Error(`${script} stopped while loading`);
-      if (slots.length < size) slot = spawn(loaded);
+      slot = slots.length < size ? spawn(loaded) : free(); // jobs that waited here together share the workers the first of them started
     }
     slot.busy++;
     if (slot.busy === 1) watch(slot); // a busy worker's clock already runs

@@ -14,7 +14,7 @@ const define = { __BAKED_KEYS__: JSON.stringify(baked) };
 
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic
-const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/manga-ocr-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
+const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/charspot-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
 const options = await Bun.build({ entrypoints: ["src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
 // background.ts may put the content script into a page that already has it: the second copy does nothing
 const content = await Bun.build({ entrypoints: ["src/content.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: "if(!globalThis.sakuraTranslator){globalThis.sakuraTranslator=true;", footer: "}" });

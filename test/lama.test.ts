@@ -2,8 +2,7 @@ import { expect, test } from "bun:test";
 import { inpaint, wantsLama, type Inpainter, type Route } from "../src/inpaint";
 import { createPool, type PoolHost } from "../src/pool";
 import { ensureModel, throttled } from "../src/erase-status";
-import type { ModelFile, Store } from "../src/models";
-import type { MangaStatus } from "../src/manga-ocr";
+import type { ModelFile, ModelStatus, Store } from "../src/models";
 import { unfix } from "../src/lama";
 import type { Box, Mask } from "../src/pixels";
 import { asFetch } from "./fetch-mock";
@@ -224,6 +223,44 @@ test("with idleMs the boot moves the typed arrays of `init` to the worker too (n
   }
 });
 
+// CharSpot: a page's bubbles arrive in one burst, and its workers boot with idleMs, which moved the only copy of the model to the first of them
+test("a burst of jobs boots every worker there is room for, each with the whole model, and shares the jobs out evenly", async () => {
+  const made: { model: number; jobs: number }[] = [];
+  const host: PoolHost = {
+    worker: () => {
+      const w = { model: 0, jobs: 0, terminate() {}, postMessage(m: { model?: Uint8Array }, transfer: Transferable[]) { const got = structuredClone(m, { transfer }); if (got.model) w.model = got.model.byteLength; else w.jobs++; } };
+      made.push(w);
+      return w as unknown as Worker;
+    },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  const p = createPool(host, "x.js", "m.onnx", 3, async () => ({}), 0, 60_000);
+  for (let i = 0; i < 9; i++) void p.run({ job: i }, []).catch(() => undefined);
+  await Bun.sleep(10);
+  expect(made.map((w) => w.model)).toEqual([8, 8, 8]);
+  expect(made.map((w) => w.jobs)).toEqual([3, 3, 3]);
+  p.stop();
+});
+
+test("a pool whose only worker dies keeps no model bytes: the next job reads the model again", async () => {
+  let loads = 0;
+  const made: { onerror?: (e: { message: string }) => void }[] = [];
+  const host: PoolHost = {
+    worker: () => { const w: (typeof made)[number] & { postMessage(): void; terminate(): void } = { postMessage() {}, terminate() {} }; made.push(w); return w as unknown as Worker; },
+    packaged: async () => new ArrayBuffer(8),
+    ort: async () => ({}) as WebAssembly.Module,
+  };
+  const p = createPool(host, "x.js", async () => { loads++; return new ArrayBuffer(8); }, 2, async () => ({}), 0, 60_000), first = p.run({}, []);
+  await Bun.sleep(5);
+  made[0]!.onerror!({ message: "out of memory" });
+  await expect(first).rejects.toThrow("out of memory");
+  void p.run({}, []).catch(() => undefined);
+  await Bun.sleep(5);
+  expect(loads).toBe(2); // room for a second worker had kept the bytes of the first boot
+  p.stop();
+});
+
 test("a model load that never ends rejects the job after the deadline, and the next job loads the model again", async () => {
   const spawned: string[] = [];
   const host: PoolHost = {
@@ -287,7 +324,7 @@ test("ensureModel over several files: one progress total, a failed file keeps th
   let fetches = 0, bad = true;
   try {
     globalThis.fetch = asFetch(async (url: string) => { fetches++; const i = url.endsWith("f0") ? 0 : 1; return new Response(i === 1 && bad ? Uint8Array.from([9, 9, 9, 9]) : bodies[i]!); });
-    const seen: MangaStatus[] = [];
+    const seen: ModelStatus[] = [];
     await expect(ensureModel(files, (s) => seen.push(s), store)).rejects.toThrow(/sha256/); // the second file fails its hash
     expect(seen.map((s) => s.state)).toEqual(["downloading", "downloading", "downloading", "error"]);
     expect(seen[2]).toEqual({ state: "downloading", done: 7, total: 7 }); // progress runs over both files: 3 + 4

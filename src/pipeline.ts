@@ -4,6 +4,7 @@
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import { gutterRows, planCuts, quietRow } from "./strip";
 import { cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Plan } from "./clean";
+import { foreignHan, kanaPoor } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, without, type Rows } from "./typeset";
 import { panelFrames } from "./panels";
 import { components, dilate, growBlock, growColumn, growGlyphs, median, paperRoom, ringStats, type Box, type Mask, type Rgb } from "./pixels";
@@ -23,7 +24,7 @@ export type Context = { previous: string[]; glossary: Record<string, string>; pi
  * `regions` are the detector's text boxes (image px) with what OCR read in each, before merging into parts. */
 export type Analysis = {
   /** `lang`: the page language (see `languageVote`); undefined when nothing was read and none was known, which a caller must not keep as the series language */
-  lang: Lang | undefined; sources: string[]; regions: { box: Box; src: string }[];
+  lang: Lang | undefined; /** some text stands outside every balloon: its erase may need the art models */ overArt: boolean; sources: string[]; regions: { box: Box; src: string }[];
   /** the units, cleaned except those marked `pending` (text over art, still being inpainted) */
   translate(ctx: Context): Promise<Unit[]>;
   /** after `translate`: the patch of each pending unit by index (data URL), or null where inpainting failed (draw a solid box) */
@@ -54,8 +55,8 @@ export interface Env {
   lang?: Lang;
   /** `text`: the crop's text (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
    * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). `ruby`:
-   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). `mass` (`"auto"`): how confidently that language read it, the vote's weight; `letters` (`"auto"`, Chinese): the letters of the reading that comes back without its text. The image's pixels may be transferred away */
-  ocr(img: Img, lang: Lang | "auto"): Promise<OcrResult>;
+   * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). `mass` (`"auto"`): how confidently that language read it, the vote's weight; `letters` (`"auto"`, Chinese): the letters of the reading that comes back without its text. `series`: with `"auto"`, the language of the series so far, a first guess that saves asking every recognizer. The image's pixels may be transferred away */
+  ocr(img: Img, lang: Lang | "auto", series?: Lang): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
   /** AOT inpainting for text over art; absent: such text gets a solid box */
@@ -692,6 +693,8 @@ const PROBES = 3;
  * "…아니"); the re-read is kept only if it has more letters.
  */
 const SHORT_READING = 2;
+/** Readings with a Han character Japanese lacks (`foreignHan`) that make a page Chinese when most of its readings are without kana (see `readPage`); one may be a misread. */
+const CHINESE_READS = 2;
 /**
  * OCR needs no story context, so every region is read now, in parallel (the background runs it in its worker pool); translation stays in order. Language: the
  * three largest regions are each asked which language their text is ("auto": all three recognizers read the crop and the one reading it most confidently wins, see
@@ -704,26 +707,25 @@ const SHORT_READING = 2;
  * failed. `ruby`: furigana boxes by region box; `garbled`: the region boxes read as scribble.
  */
 async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
-  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>(), shown = new Map<string, Box>();
+  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), checked = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>();
   // A crop whose OCR fails (worker error, deadline) reads as nothing: the region stays as drawn and the rest of the page is read; a failed probe says nothing, so it casts no vote.
   // Only when no crop of the page was read at all does the page fail (an engine that is down must not give an empty page, cached as one).
   let calls = 0, failures = 0, firstError: unknown;
-  const read1 = async (d: Det, lang: Lang | "auto") => {
+  const read1 = async (d: Det, lang: Lang | "auto", series?: Lang) => {
     const [crop1, ox, oy] = crop(img, d.box, regions.flatMap((rs) => rs.map((o) => o.box)), d.cut);
     calls++;
-    const r = await env.ocr(crop1, lang).catch((e): OcrResult => { env.log(`ocr failed: ${e}`); if (!failures++) firstError = e; return { text: "", ruby: [] }; });
+    const r = await env.ocr(crop1, lang, series).catch((e): OcrResult => { env.log(`ocr failed: ${e}`); if (!failures++) firstError = e; return { text: "", ruby: [] }; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     if (r.faint) faint.add(key(d.box)); else faint.delete(key(d.box));
     if (r.doubt !== undefined) doubt.set(key(d.box), r.doubt); else doubt.delete(key(d.box));
+    if (r.checked) checked.add(key(d.box));
     if (lang === "auto") auto.set(key(d.box), r);
-    // a crop read in windows: the lettering is what the taken windows hold (see `OcrResult.span`), not the whole detector box
-    if (r.span) shown.set(key(d.box), crop1.height >= crop1.width ? { x1: d.box.x1, y1: Math.max(d.box.y1, oy + r.span[0]), x2: d.box.x2, y2: Math.min(d.box.y2, oy + r.span[1]) } : { x1: Math.max(d.box.x1, ox + r.span[0]), y1: d.box.y1, x2: Math.min(d.box.x2, ox + r.span[1]), y2: d.box.y2 }); else shown.delete(key(d.box));
     return r.text;
   };
-  const ocr = async (d: Det, lang: Lang | "auto") => {
+  const ocr = async (d: Det, lang: Lang | "auto", series?: Lang) => {
     const strips = lang !== "auto" && cjk(lang) ? lineStrips(img, d) : [];
-    if (!strips.length) return read1(d, lang);
+    if (!strips.length) return read1(d, lang, series);
     ruby.set(key(d.box), []);
     const lines = (await Promise.all(strips.map(async (s) => [await read1(s, lang), doubt.get(key(s.box))] as const))).filter(([t]) => t.trim());
     const text = lines.map(([t]) => t).join("\n"), weakest = lines.flatMap(([, v]) => (v === undefined ? [] : [v]));
@@ -735,11 +737,11 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const probed = new Map<Det, string>();
   const readAll = (lang: Lang) => Promise.all(regions.map((rs) => Promise.all(rs.map((d) => (cjk(lang) && lineStrips(img, d).length ? undefined : probed.get(d)) ?? ocr(d, lang)))));
   const big = regions.flat().sort((a, b) => area(b.box) - area(a.box)).slice(0, PROBES);
-  const probes = (await Promise.all(big.map((d) => ocr(d, "auto")))).map((v) => v.split("\n"));
+  const probes = (await Promise.all(big.map((d) => ocr(d, "auto", env.lang)))).map((v) => v.split("\n"));
   // a reading without a confidence (a test double) counts its letters
   let lang = languageVote(probes.map(([l, ...text], i) => { const r = auto.get(key(big[i]!.box)), n = letters(text.join("")); return { lang: l!, mass: r?.mass ?? n, letters: r?.letters ?? n }; }), env.lang);
   // `own`: a region whose probe read another language than the page's, with the state of that reading (the page-language read below overwrites it)
-  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)), shown: shown.get(key(d.box)) });
+  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)) });
   const own = new Map<Det, ReturnType<typeof snap>>();
   for (const [i, [l, ...text]] of probes.entries()) {
     const d = big[i]!;
@@ -754,6 +756,11 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     lang = latinLooking(text) ? "latin" : hangul(text) >= VOTE_LETTERS ? "korean" : undefined;
     if (lang === "latin") read = await readAll("latin");
   }
+  // A Chinese scanlation with a Japanese ad in its margin votes Japanese by the ad: a page most of whose readings hold no kana (`kanaPoor`), CHINESE_READS of them with a character Japanese lacks, is read as Chinese
+  if (lang === "japanese") {
+    const said = read.flat().filter((t) => letters(t) > SHORT_READING), poor = said.filter(kanaPoor);
+    if (poor.length * 2 > said.length && poor.filter(foreignHan).length >= CHINESE_READS) { lang = "chinese"; probed.clear(); own.clear(); read = await readAll(lang); }
+  }
   const final: Lang = lang ?? "korean"; // what the page is read as
   await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
     const b = bubbleOf(d.box, dets[k]!.filter((x) => x.cls === 0)), s = read[k]![i]!;
@@ -764,7 +771,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     // Nothing, or less than its own probe read, in the page's language: the lettering may be another one (a title, signs, borrowed words, a bubble in a
     // second language), which a page-language vote must not discard. Only an identified different language counts; a region nobody probed is asked now when it read nothing.
     let a = own.get(d);
-    if (!a && !read[k]![i]!.trim()) {
+    if (!a && !read[k]![i]!.trim() && !(checked.has(key(d.box)) && final === "japanese" && env.lang === final)) { // in a series known to be Japanese both of its readers found nothing: the others would only find strokes
       const [l, ...text] = (await ocr(d, "auto")).split("\n");
       if (l === "chinese") { if (!READS[final].includes("chinese") && auto.get(key(d.box))?.letters) a = snap(d, await ocr(d, "chinese")); } // a CJK page's recognizer has read it already; a bare id is all "auto" says of Chinese
       else if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
@@ -773,7 +780,6 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
       read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby);
       if (a.garbled) garbled.add(key(d.box)); else garbled.delete(key(d.box));
       if (a.doubt !== undefined) doubt.set(key(d.box), a.doubt); else doubt.delete(key(d.box));
-      if (a.shown) shown.set(key(d.box), a.shown); else shown.delete(key(d.box));
     }
   })));
   // No language voted and the Korean guess found no language either (fewer than VOTE_LETTERS Hangul): a reading it was unsure of (`faint`) is a stray glyph at any crop size; FAINT_SCRIBBLE spares small crops only where the page's language is known
@@ -783,11 +789,11 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   for (const [k, rs] of regions.entries()) for (const [i, d] of rs.entries()) if (unsure(letters(read[k]![i]!), doubt.get(key(d.box)))) doubtful.add(key(d.box));
   // ponytail: a page with some failed crops is cached like any other, its unread regions as drawn (PLAN §9); "translate again" reads it afresh. Carry a flag to the page cache if such failures turn out to be common.
   if (failures && failures === calls) throw firstError;
-  return { lang, final, read, ruby, garbled, unsure: doubtful, shown };
+  return { lang, final, read, ruby, garbled, unsure: doubtful };
 }
 
 /** `frames`: the page's panels, found on first use and shared by every chunk (a long strip has many chunks, `panelFrames` reads the whole image). */
-type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; shown: Map<string, Box>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
+type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
 
 const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
@@ -1034,7 +1040,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     balloon.members.set(i, { box: d.box, owned: [...pg.texts, ...regions.map((r) => r.box)].filter((t) => bubbleOf(t, bubbles) === d) });
   });
   const parts: Part[] = [], byUtterance: Record<number, Part> = {};
-  const add = (idx: number, text: Box, src: string, ruby: Box[], shown = text) => {
+  const add = (idx: number, text: Box, src: string, ruby: Box[]) => {
     if (!src.trim() || isCredit(src) || (img.height > STRIP * img.width && inEdgeStrip(text, img.width))) return;
     // `unsure` (ocr.ts): outside a bubble it is as good as scribble (nothing says what the text should be); in a bubble the translator is told it is dialogue and reads it from the story
     const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = utterance.root(idx), bad = garbled.has(key(text)) || (own < 0 && unsure.has(key(text)));
@@ -1053,11 +1059,11 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     }
     const b = own >= 0 ? bubbles[own]!.box : null;
     // provisional kind; the translator labels the real one
-    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text: b ? text : shown, layout: b ? inset(b, LAYOUT_INSET) : shown, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
+    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
-  for (const [d, i] of readingOrder(regions, final, pg.frames, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? [], pg.shown.get(key(d.box)));
+  for (const [d, i] of readingOrder(regions, final, pg.frames, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
   mergeBlocks(parts);
   // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
@@ -1313,15 +1319,16 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   const logos = raw.flat().filter((d) => d.cls !== 0 && !dets.some((ds) => ds.includes(d))).map((d) => d.box);
   const wm = watermarks(raw.flat(), img.width, img.height), { isWatermark } = wm, ignore = [...wm.ignore, ...logos.map(round)], texts = wm.texts.filter((t) => !logos.includes(t));
   const regions = dets.map((ds) => regionsOf(img, ds, isWatermark, ignore));
-  const { lang, final, read, ruby, garbled, unsure, shown } = await readPage(env, img, dets, regions);
+  const { lang, final, read, ruby, garbled, unsure } = await readPage(env, img, dets, regions);
   let framed: Box[] | undefined;
-  const rtl = env.dir !== "ltr", pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, shown, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
+  const rtl = env.dir !== "ltr", pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flatMap((b) => b.parts), bubbles = built.flatMap((b) => b.bubbles);
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
   return {
     lang,
+    overArt: parts.some((p) => p.free),
     sources: parts.map((p) => p.src),
     regions: regions.flatMap((rs, k) => rs.map((d, i) => ({ box: round(d.box), src: read[k]![i]! }))),
     patches: () => later,

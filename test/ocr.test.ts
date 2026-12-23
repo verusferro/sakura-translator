@@ -45,7 +45,7 @@ test("doubt: a non-Japanese reading carries its weakest letter under 0.3, whatev
   expect(read("최 명하원\n경", [[2, 0.24], [1, 0.29]], "korean", false).doubt).toBe(0.24); // weakest of two letters
   expect(read("電撃", [], "chinese", true).doubt).toBeUndefined(); // the same logo read right: no letter under 0.3
   expect(read("¡SÍ!", [[0, 0.2]], "latin", false).doubt).toBe(0.2);
-  expect(read("やだ", [[0, 0.2]], "japanese", true).doubt).toBeUndefined(); // manga-ocr decides Japanese
+  expect(read("やだ", [[0, 0.2]], "japanese", true).doubt).toBeUndefined(); // CharSpot reads Japanese
   expect(unsure(6, 0.29)).toBe(true);
   expect(unsure(6, 0.3)).toBe(false); // 0.3 is the cut
   expect(unsure(7, 0.1)).toBe(false);
@@ -108,13 +108,13 @@ test("stray: a short vertical reading of Latin letters and digits only is stroke
   expect(stray("ab\ncd\nef")).toBe(false); // six glyphs
 });
 
-test("flags: a vertical Japanese reading with an unsure glyph is weak (re-read by manga-ocr), scribble and faint are told apart, a sideways Latin run or Chinese is left as read", () => {
+test("flags: a Japanese reading with an unsure glyph is weak (scribble, when CharSpot is unsure too), scribble and faint are told apart, a sideways Latin run or Chinese is left as read", () => {
   const read = (text: string, st: object, lang: "japanese" | "chinese" | "latin", vertical: boolean) => flagged({ text, ruby: [] }, { sum: 3, n: 3, ...st }, lang, vertical);
   expect(read("こんな", { min: 0.35 }, "japanese", true).weak).toBe(true);
   expect(read("こんな", { min: 0.45 }, "japanese", true).weak).toBeUndefined(); // a surer weakest glyph
-  expect(read("こんな", { min: 0.35 }, "japanese", false).weak).toBeUndefined(); // only the vertical path is re-read
+  expect(read("こんな", { min: 0.35 }, "japanese", false).weak).toBe(true); // by the rows path too
   expect(read("こんな", { min: 0.35 }, "chinese", true)).toEqual({ text: "こんな", ruby: [] }); // Chinese keeps its reading
-  expect(read("FETHEL", { min: 0.35, sideways: true }, "japanese", true)).toEqual({ text: "FETHEL", ruby: [] }); // a Latin run is never re-read
+  expect(read("FETHEL", { min: 0.35, sideways: true }, "japanese", true)).toEqual({ text: "FETHEL", ruby: [] }); // a sideways Latin run is left as read
   expect(read("", { min: 0.1 }, "japanese", true)).toEqual({ text: "", ruby: [] });
   expect(read("像地「ができ。", { letters: 6, peak: 0.47, sure: 0 }, "japanese", true).garbled).toBe(true);
   expect(read("像地「ができ。", { letters: 6, peak: 0.47 }, "japanese", true).faint).toBeUndefined(); // one or the other
@@ -122,17 +122,11 @@ test("flags: a vertical Japanese reading with an unsure glyph is weak (re-read b
   expect(read("rc9", { letters: 3, peak: 0.9 }, "japanese", true).faint).toBe(true); // strokes read as Latin letters, however surely
   expect(read("rc9", { letters: 3, peak: 0.9 }, "japanese", false).faint).toBe(true); // by the rows path too (it was vertical only: ja-fix p39's sign balloon read "L" by rows)
   expect(read("Hello", { letters: 5, peak: 0.55, sure: 0 }, "latin", false).garbled).toBe(true);
-  expect(read("世定作y", { min: 0.29, letters: 4, peak: 0.99, sure: 1 }, "japanese", true)).toMatchObject({ weak: true, garbled: true }); // one lucky glyph beside a Latin letter is no lettering (and not `short`: four letters)
+  expect(read("世定作y", { min: 0.29, letters: 4, peak: 0.99, sure: 1 }, "japanese", true)).toMatchObject({ weak: true, garbled: true }); // one lucky glyph beside a Latin letter is no lettering
   expect(read("ッミユン", { min: 0.31, letters: 4, peak: 0.92, sure: 1 }, "japanese", true).garbled).toBeUndefined(); // the same count without a Latin letter: ja-b1 p105's gasp
   expect(read("MWWN", { min: 0.24, letters: 4, peak: 0.65, sure: 1 }, "chinese", false).garbled).toBe(true); // a drawing of meat read by the rows path in a Chinese page
   expect(read("Cice", { min: 0.33, letters: 4, peak: 0.6, sure: 1 }, "latin", false).garbled).toBeUndefined(); // a Latin reading's own letters are no evidence
   expect(read("こんなだ", { min: 0.35, letters: 4, peak: 0.9, sure: 2 }, "japanese", true).garbled).toBeUndefined();
-  // `short`: a weak reading of fewer than 4 letters is too little for scribble by itself, manga-ocr's own doubt completes it (manga-ocr.ts)
-  expect(read("正く", { min: 0.13, letters: 2, peak: 0.64 }, "japanese", true).short).toBe(true); // ja-fix p22's jagged balloon: two letters, the surest 0.64
-  expect(read("333\n2", { min: 0.23 }, "japanese", true).short).toBe(true); // no letter at all
-  expect(read("こんなだ", { min: 0.35, letters: 4, peak: 0.9 }, "japanese", true).short).toBeUndefined(); // four letters
-  expect(read("正く", { min: 0.45, letters: 2, peak: 0.64 }, "japanese", true).short).toBeUndefined(); // not weak, never re-read
-  expect(read("正く", { min: 0.13, letters: 2, peak: 0.64 }, "japanese", false).short).toBeUndefined();
 });
 
 test("a vertical bar is the long-vowel mark unless it starts a column or follows a digit, then the numeral", () => {
@@ -170,18 +164,6 @@ test("CJK line resize keeps a 1 px stroke dark when enlarging (bilinear leaves ~
   for (const n of [20, 96]) expect(new Set(cjkLine(flat(n, 200), 48, 48).d.filter((_, i) => i % 4 < 3))).toEqual(new Set([200]));
 });
 
-test("flags: a Japanese rows reading of a tall crop is weak and rows whatever it scored (columns joined into rows read in the wrong order as confidently as in the right one); a wide crop, the vertical path, Latin and Chinese are not", () => {
-  const read = (text: string, st: object, lang: "japanese" | "chinese" | "latin", vertical: boolean, tall: boolean) => flagged({ text, ruby: [] }, { sum: 3, n: 3, ...st }, lang, vertical, tall);
-  // ja-fix p5: 時見私|にえし|なか|い at min 0.87 is 私しか見えない時に read row by row
-  expect(read("時見私\nにえし\nなか\nい", { min: 0.87 }, "japanese", false, true)).toEqual({ text: "時見私\nにえし\nなか\nい", ruby: [], weak: true, rows: true });
-  expect(read("こんな", { min: 0.99 }, "japanese", false, false)).toEqual({ text: "こんな", ruby: [] });
-  expect(read("こんな", { min: 0.99 }, "japanese", true, true)).toEqual({ text: "こんな", ruby: [] }); // the vertical path keeps its own weak rule
-  expect(read("こんな", { min: 0.35 }, "japanese", true, true).rows).toBeUndefined();
-  expect(read("こんな", { min: 0.35 }, "chinese", false, true)).toEqual({ text: "こんな", ruby: [] });
-  expect(read("Hello", { min: 0.35 }, "latin", false, true)).toEqual({ text: "Hello", ruby: [] });
-  expect(read("", { min: 0.1 }, "japanese", false, true)).toEqual({ text: "", ruby: [] });
-});
-
 test("flagged: a rows reading of four or more letters read under 0.54 on average is scribble, one read surely or by the columns path is not (ja-fix p39's sign)", () => {
   const st = (n: number, mean: number, letters = n, sure = 2) => ({ sum: n * mean, n, letters, peak: 0.66, sure, min: 0.3 });
   const sign = { text: "人规\nりめ想", ruby: [] };
@@ -189,7 +171,7 @@ test("flagged: a rows reading of four or more letters read under 0.54 on average
   expect(flagged(sign, st(5, 0.53), "japanese", false).garbled).toBe(true);
   expect(flagged(sign, st(5, 0.55), "japanese", false).garbled).toBeUndefined(); // 0.54 is the cut
   expect(flagged(sign, st(3, 0.3), "japanese", false).garbled).toBeUndefined(); // fewer letters is no evidence: a bold gasp reads as unsurely
-  expect(flagged(sign, st(5, 0.47), "japanese", true).garbled).toBeUndefined(); // the columns path has manga-ocr (weak) to ask
+  expect(flagged(sign, st(5, 0.47), "japanese", true).garbled).toBeUndefined(); // the columns path is only weak
   expect(flagged(sign, st(5, 0.47), "latin", false).garbled).toBeUndefined(); // other languages keep their own rules
 });
 test("flagged: a lone Latin letter on a Japanese rows reading is stray too (faint: the pipeline drops it from a large crop)", () => {
@@ -246,14 +228,6 @@ test("a Latin S in a thin, tall cell is a drawn tilde", () => {
   expect(waveCell("S", [14, 19], 16, 19.5)).toBe(false); // a letter S is nearly as wide as the column
   expect(waveCell("S", [6, 8], 16, 19.5)).toBe(false); // a short speck
   expect(waveCell("L", [6, 19], 16, 19.5)).toBe(false); // another letter keeps its reading
-});
-
-// ハラ read 八ラ (Chainsaw Man p29): a cell the recognizer reads as a kanji and, kana-only, as a kana, makes the crop weak so manga-ocr reads the whole line; the cells themselves keep their reading.
-test("a crop with a cell a kana reading contradicts is weak", () => {
-  const read = (st: object) => flagged({ text: "八ラ空かして", ruby: [] }, { sum: 5.5, n: 6, min: 0.71, ...st }, "japanese", true);
-  expect(read({ ambiguous: 1 }).weak).toBe(true);
-  expect(read({ ambiguous: 1 }).text).toBe("八ラ空かして");
-  expect(read({}).weak).toBeUndefined();
 });
 
 // ん― in a bubble was read ん1: the bar is a digit only where a numeral can stand.

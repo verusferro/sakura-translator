@@ -5,7 +5,7 @@ import type { Msg, OptionsReply } from "./ext";
 import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
 import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
-import type { MangaStatus } from "./manga-ocr";
+import type { ModelStatus } from "./models";
 import { storedModelBytes } from "./models";
 import { pageStats } from "./pagestore";
 
@@ -165,7 +165,7 @@ $("all-caps").onchange = () => { s.allCaps = $("all-caps").checked; renderFonts(
 // --- quality: the background page downloads the models when it starts and one is not stored yet, and reports under the `jocr` / `erase` key
 const mb = (n: number) => (n / 1e6).toFixed(0);
 /** One status line per model: what the background reports (nothing yet: it is still checking the store). */
-function showModel(id: string, name: string, status: MangaStatus | undefined) {
+function showModel(id: string, name: string, status: ModelStatus | undefined) {
   const el = $(id);
   el.textContent = status?.state === "ready" ? `${name}: ready.`
     : status?.state === "downloading" ? `${name}: downloading ${mb(status.done)} of ${mb(status.total)} MB…`
@@ -173,9 +173,9 @@ function showModel(id: string, name: string, status: MangaStatus | undefined) {
     : `${name}: starting…`;
   el.classList.toggle("bad", status?.state === "error");
 }
-let jocr: MangaStatus | undefined;
+let jocr: ModelStatus | undefined;
 const showJocr = () => showModel("jocr-status", "Japanese OCR model", jocr);
-let erase: MangaStatus | undefined;
+let erase: ModelStatus | undefined;
 const showErase = () => showModel("erase-status", "Erase models", erase);
 
 // --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
@@ -287,9 +287,9 @@ async function load() {
   userFonts = userFontsOf(data.userFonts);
   if (isUserFont(s.font) && !userFonts.some((f) => f.id === s.font)) s.font = DEFAULTS.font;
   showSettings();
-  jocr = data.jocr as MangaStatus | undefined;
+  jocr = data.jocr as ModelStatus | undefined;
   showJocr();
-  erase = data.erase as MangaStatus | undefined;
+  erase = data.erase as ModelStatus | undefined;
   showErase();
   void preview(); // each imported font previews in its own face once its bytes are read (the cards show the fallback until then)
   if (enabledKey) { enabled.checked = data[enabledKey] === true; $<HTMLSelectElement>("dir").value = dirOf(data[siteDirKey!]) ?? ""; showError(String(data[errorKey!] || "")); }
@@ -361,8 +361,8 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
   if (siteDirKey && siteDirKey in changes) $<HTMLSelectElement>("dir").value = dirOf(changes[siteDirKey]?.newValue) ?? "";
   if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
-  if (changes.erase) { erase = changes.erase.newValue as MangaStatus | undefined; showErase(); }
-  if (changes.jocr) { jocr = changes.jocr.newValue as MangaStatus | undefined; showJocr(); }
+  if (changes.erase) { erase = changes.erase.newValue as ModelStatus | undefined; showErase(); }
+  if (changes.jocr) { jocr = changes.jocr.newValue as ModelStatus | undefined; showJocr(); }
   if (changes.erase || changes.jocr) void refreshModels(); // a model is downloading or finished
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); renderFonts(); void preview(); } // also an import or removal in another options page
   // another open options page saved: this one shows (and later saves) those settings, not its stale copy; this page's own saves, which can

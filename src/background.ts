@@ -12,14 +12,14 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
-import { escalator, loadMangaRest, mangaReady, MANGA_FILES, withMangaOcr, type MangaStatus } from "./manga-ocr";
-import { cachedModel, dropOtherModels, hasModel, type ModelFile } from "./models";
+import { CHARSPOT_FILES, reader, withCharspot } from "./charspot";
+import { cachedModel, dropOtherModels, hasModel, type ModelFile, type ModelStatus } from "./models";
 import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
 import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 74; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 75; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -51,11 +51,11 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, letters, weak, rows, short, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(rows ? { rows } : {}), ...(short ? { short } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
 // Models that are not in the XPI (models.ts) download once, never in a page's way: one download per model at a time, and a failed one
 // is shown in the options page (`failed`: why) and not retried until the next background start.
 const failed = new Map<string, string>(), fetching = new Set<string>();
-function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
+function prefetch(files: ModelFile[], report: (s: ModelStatus) => void) {
   const id = files[0]!.name;
   if (failed.has(id) || fetching.has(id)) return;
   fetching.add(id);
@@ -64,24 +64,25 @@ function prefetch(files: ModelFile[], report: (s: MangaStatus) => void) {
     report(s);
   }).catch(() => undefined).finally(() => fetching.delete(id));
 }
-// Better Japanese OCR (manga-ocr.ts). The 117 MB model downloads at every background start while it is not stored. Until it is there a weak bubble keeps PP-OCR's
-// reading. Its sessions live in a dedicated worker (a one-worker pool) that the first weakly read bubble boots and that is terminated after a minute without a
-// read, or when a read gets no answer for 30 s. The first read of a new worker also builds the two sessions (117 MB, the encoder moved to the worker, the decoder
-// and vocab with it).
-/** manga-ocr worker: ended after MANGA_IDLE ms without a read, restarted after MANGA_DEADLINE ms without an answer; its first read gets MANGA_BOOT ms more (sessions build). Guesses, unmeasured on a phone (above). */
-const MANGA_IDLE = 60_000, MANGA_DEADLINE = 30_000, MANGA_BOOT = 60_000;
-const mangaStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
-const mangaWorkers = pool("manga-ocr-worker.js", async () => {
-  if (!(await mangaReady())) { prefetch(MANGA_FILES, mangaStatus); throw new Error("the model is not downloaded yet"); }
-  return modelBytes(MANGA_FILES[0]!);
-}, 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ...(await loadMangaRest()) }), 0, MANGA_IDLE, MANGA_DEADLINE, MANGA_BOOT);
-const readManga = escalator(mangaWorkers, (m) => console.log(`[translator] ${m}`));
-prefetch(MANGA_FILES, mangaStatus);
+// Japanese OCR (charspot.ts). The 13 MB model downloads at every background start while it is not stored; until it is there Japanese keeps PP-OCR's reading.
+// Its sessions live in their own workers, which the first Japanese crops boot and which are terminated after a minute without a read, or when
+// a read gets no answer for 30 s. The first read of a new worker also builds the session.
+/** CharSpot workers (about 200 MB each while they live), started one by one while every other is busy; ended after CHARSPOT_IDLE ms without a read, restarted after CHARSPOT_DEADLINE ms without an answer; its first read gets CHARSPOT_BOOT ms more (session build). Guesses, unmeasured on a phone (above). */
+const CHARSPOT_WORKERS = Math.min(WORKERS, /Android/i.test(navigator.userAgent) ? 2 : 4), CHARSPOT_IDLE = 60_000, CHARSPOT_DEADLINE = 30_000, CHARSPOT_BOOT = 60_000;
+const charspotStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
+const charspotWorkers = pool("charspot-worker.js", async () => {
+  if (!(await Promise.all(CHARSPOT_FILES.map((f) => hasModel(f)))).every(Boolean)) { prefetch(CHARSPOT_FILES, charspotStatus); throw new Error("the model is not downloaded yet"); }
+  return modelBytes(CHARSPOT_FILES[0]);
+}, CHARSPOT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), vocab: await vocabText() }), 0, CHARSPOT_IDLE, CHARSPOT_DEADLINE, CHARSPOT_BOOT);
+/** The vocabulary, "" while it is not stored: loading never starts a download, and the model's own check above names the reason. */
+const vocabText = async () => ((await hasModel(CHARSPOT_FILES[1])) ? new TextDecoder().decode(await cachedModel(CHARSPOT_FILES[1])) : "");
+const readChars = reader(charspotWorkers, (m) => console.log(`[translator] ${m}`));
+prefetch(CHARSPOT_FILES, charspotStatus);
 // Inpainting (text over art): a session is ~330–490 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
 const android = /Android/i.test(navigator.userAgent);
-/** AOT inpaint workers at most (~400 MB each, see above) and the longest side (px) of a crop sent to the AOT and LaMa models (sharpness of the erased art against memory); a phone gets less of both. Unmeasured memory bounds. */
+/** AOT, and LaMa, inpaint workers at most (~400 MB each, see above) and the longest side (px) of a crop sent to the AOT and LaMa models (sharpness of the erased art against memory); a phone gets less of both. Unmeasured memory bounds. */
 const INPAINT_WORKERS = android ? 1 : 2, INPAINT_SIDE = android ? 384 : 512;
 /** An AOT worker that answers no job for this long (ms) is restarted: its page falls back, and on Android the other erase models wait for it. The LaMa worker's limit; a guess. */
 const INPAINT_DEADLINE = 120_000;
@@ -95,7 +96,7 @@ const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); ret
 const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
 /** LaMa worker: ended after LAMA_IDLE ms without a job, restarted after LAMA_DEADLINE ms silent; glyph-segmentation worker: SEG_IDLE / SEG_DEADLINE (comment above). Guesses, unmeasured. */
 const LAMA_IDLE = 60_000, LAMA_DEADLINE = 120_000, SEG_IDLE = 20_000, SEG_DEADLINE = 120_000;
-const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), 1, async () => ({ ...(await ort()), kind: "lama" }), 0, LAMA_IDLE, LAMA_DEADLINE);
+const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), INPAINT_WORKERS, async () => ({ ...(await ort()), kind: "lama" }), 0, LAMA_IDLE, LAMA_DEADLINE);
 const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, SEG_IDLE, SEG_DEADLINE);
 // what the options page shows for the erase models (erase-status.ts)
 const eraseStatus = throttled((s) => void browser.storage.local.set({ erase: s })), ERASE_MODELS = [LAMA_MODEL, SEG_MODEL];
@@ -126,8 +127,11 @@ async function resident<T>(kind: Model, job: () => Promise<T>): Promise<T> {
     for (const wake of waiting.splice(0)) wake();
   }
 }
-/** The AOT worker boots ahead of need, except on Android while LaMa or glyph segmentation holds the memory. */
-const warmInpainter = () => { if (!(android && (active.lama || active.seg))) void inpainters.start(1, true).catch(() => undefined); };
+/** The AOT worker boots ahead of need, except on Android while LaMa or glyph segmentation holds the memory. A page with text outside balloons (`overArt`) also boots those two while the translator answers (LaMa takes 4 s to load); a phone keeps one big model at a time. */
+const warmInpainter = (overArt = false) => {
+  if (!(android && (active.lama || active.seg))) void inpainters.start(1, true).catch(() => undefined);
+  if (overArt && !android) for (const [f, workers] of [[SEG_MODEL, segWorkers], [LAMA_MODEL, lamaWorkers]] as const) void hasModel(f).then((stored) => (stored ? workers.start(1, true) : undefined)).catch(() => undefined);
+};
 const betterInpaint: Env["inpaint"] = {
   maxSide: inpaint.maxSide,
   run: (job) => resident("aot", () => inpaint.run(job)),
@@ -138,7 +142,7 @@ const betterInpaint: Env["inpaint"] = {
   },
 };
 fetchEraseModels(); // at every background start, while one is not stored
-void dropOtherModels([...MANGA_FILES, ...ERASE_MODELS]).catch((e: unknown) => console.warn("[translator] dropping old models failed:", e));
+void dropOtherModels([...CHARSPOT_FILES, ...ERASE_MODELS]).catch((e: unknown) => console.warn("[translator] dropping old models failed:", e));
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved
@@ -234,8 +238,9 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
       const analysis = analyses(async () => {
         if (last) job.started = true; // work still queued can be cancelled (`abandon`, `cancel-prefetch`): for a strip until its last window starts
         const ctx = await context();
+        if (ctx.lang === "japanese") void charspotWorkers.start(CHARSPOT_WORKERS, true).catch(() => undefined); // it loads while the balloons are being found
         const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
-        warmInpainter();
+        warmInpainter(a.overArt);
         if (a.lang) { // a page that read nothing and knew no language says nothing of the series'
           ctx.lang = a.lang;
           job.story.lang = a.lang;
@@ -450,7 +455,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       let whole = true;
-      const env: Env = { partial: () => { whole = false; }, detect, ocr: withMangaOcr(ocr, readManga), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { partial: () => { whole = false; }, detect, ocr: withCharspot(ocr, readChars), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const parts = await translateUrl(src, env, context, entry, pixels), first = await parts[0]!, tall = parts.length > 1;
