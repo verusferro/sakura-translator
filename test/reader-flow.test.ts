@@ -2,6 +2,7 @@ import { beforeAll, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import type { Msg, MoreReply, PatchReply, TranslateReply } from "../src/ext";
 import { mergeGlossary, type Pins } from "../src/glossary";
+import { shifted } from "../src/pipeline";
 import { dirKey } from "../src/settings";
 
 let code: string;
@@ -9,7 +10,7 @@ beforeAll(async () => {
   const built = await Bun.build({
     entrypoints: [new URL("../src/background.ts", import.meta.url).pathname], target: "browser", format: "iife",
     plugins: [{ name: "controlled-reader-replies", setup(b) {
-      b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img)=>fixture.analyze(env,img);export const shifted=(u)=>u;export const PROMPT_ID=\"p1\";" }));
+      b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img,rows)=>fixture.analyze(env,img,rows);export const shifted=(u,dy)=>fixture.shifted(u,dy);export const PROMPT_ID=\"p1\";export const STRIP=3;" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const ping=async()=>({});" }));
       b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();export const dropOtherModels=async()=>{};" })); // the downloaded models are stored: no IndexedDB here
       b.onLoad({ filter: /\/pagestore\.ts$/ }, () => ({ loader: "js", contents: "export const getPage=async(k)=>structuredClone(pages[k]);export const putPage=async(k,row)=>{writes.push(k);pages[k]=structuredClone(row)};export const dropPages=async(stale)=>{for(const k of Object.keys(pages))if(stale(k))delete pages[k]};" })); // the real store: pagestore.test.ts
@@ -40,20 +41,25 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
   const removals: number[] = [], sleeps: number[] = []; // rows per storage `remove`; every wait under 20 s (image retries), run at once
   const stalls: Record<string, ("headers" | "body")[]> = {}, timeouts: { ms: number; fn: () => void; handle: Timer }[] = []; // stalls[url]: how each next fetch of it hangs until its signal aborts; timeouts: the pending waits of 20 s or more (the image download limit), run out by hand
   const tall: Record<number, { height: number; units: (top: number, height: number) => number[] }> = {}; // tall[id]: a strip of that height; units(): centre row (window coordinates) of each unit a window of it returns
+  const widths: Record<number, number> = {}, blank = new Set<number>(); // blank: images whose rows at a join are flat
+  const ends: Record<number, { above: boolean; below: boolean }> = {}, followed: string[] = []; // ends[id]: something on the image ends at its top / bottom; followed: redirect targets asked for
+  const reads: { id: number; height: number; own?: number[]; page?: number[]; draws: number[][] }[] = []; // each analysis: its canvas height, the rows it owns, the page's own rows, and what was drawn on it as [image, from row, rows, at row]
   let listener: (m: Msg, sender: { tab?: { id?: number; url?: string } }) => Promise<unknown>;
   const failuresAt = new Set<string>(), writes: string[] = []; // a provider failure of one window (`id@top`); the keys of every storage write
   const wait = async (stage: string, id: number | string) => { await gates.get(`${stage}:${id}`)?.promise; }; // `id@top`: the window of a strip starting at `top`
-  const fixture = { async analyze(env: { settings: { providers: { opencode: { model: string } } }; temperature?: number; partial?: () => void }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
+  const fixture = { shifted, async analyze(env: { settings: { providers: { opencode: { model: string } } }; temperature?: number; partial?: () => void }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number; draws?: number[][] }, rows?: { own: number[]; page: number[] }) {
+    const own = rows?.own;
+    reads.push({ id: img.id, height: img.height!, own: own && [...own], page: rows && [...rows.page], draws: img.draws! });
     const id = img.id, at = `${id}@${img.top ?? 0}`, count = counts[id] ??= { ocr: 0, provider: 0, inpaint: 0 }; // `data` holds one byte of the id: too few for a thousand pages
     count.ocr++;
-    const ys = tall[id]?.units(img.top ?? 0, img.height ?? 0) ?? [undefined];
+    const ys = (tall[id]?.units(img.top ?? 0, img.height ?? 0) ?? [undefined]).filter((y) => y === undefined || !own || (y >= own[0]! && y < own[1]!)); // the pipeline's own rule
     (temps[id] ??= []).push(env.temperature);
     dirs.push((env as { dir?: string }).dir);
     if (analysisFailures.delete(id)) throw new Error("ocr worker died");
     await wait("analysis", id); await wait("analysis", at);
-    return { lang: id in langs ? langs[id] : "spanish", sources: [`source ${id}`],
-      translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }, early?: (u?: { en: string; box: object }) => void) => {
-        for (const [en, y] of earlies[id] ?? []) early?.(en ? { en, box: { x1: 0, y1: y - 5, x2: 10, y2: y + 5 } } : undefined);
+    return { lang: id in langs ? langs[id] : "spanish", sources: [`source ${id}`], ends: ends[id] ?? { above: false, below: false },
+      translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }, early?: (u?: { en: string; box: object; area: object }) => void) => {
+        for (const [en, y] of earlies[id] ?? []) early?.(en ? { en, box: { x1: 0, y1: y - 5, x2: 10, y2: y + 5 }, area: { x1: 0, y1: 0, x2: 10, y2: 10 } } : undefined);
         count.provider++; previous[id] = ctx.previous;
         await wait("provider", id); await wait("provider", at);
         if (failures.delete(id) || failuresAt.delete(at)) throw new Error("controlled provider failure");
@@ -71,26 +77,40 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     };
   } };
   class Canvas {
-    id = 0; top = 0;
+    draws: number[][] = [];
     constructor(public width: number, public height: number) {}
-    getContext() { return { drawImage: (bmp: { id: number }, _x: number, y: number) => { this.id = bmp.id; this.top = y; }, getImageData: () => ({ width: 720, height: this.height, top: this.top, id: this.id, data: new Uint8ClampedArray([this.id]) }) }; }
+    getContext() {
+      return {
+        drawImage: (bmp: { id: number }, _x: number, sy: number, _w: number, h: number, _dx: number, dy: number) => { this.draws.push([bmp.id, sy, h, dy]); },
+        getImageData: () => {
+          // the page is the tallest draw (a neighbour's margin is at most a page width); one row is the look at a join: flat where the test says
+          const [id, top] = this.draws.reduce((a, b) => (b[2]! > a[2]! ? b : a));
+          const data = this.height === 1 ? Uint8ClampedArray.from({ length: this.width * 4 }, (_, i) => (blank.has(id!) || i % 16 < 8 ? 255 : 0)) : new Uint8ClampedArray([id!]);
+          return { width: this.width, height: this.height, top, id, data, draws: this.draws };
+        },
+      };
+    }
   }
   runInNewContext(code, {
     fixture, pages, writes, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
     OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global
     clearTimeout: (handle: Timer) => { const i = timeouts.findIndex((t) => t.handle === handle); if (i >= 0) timeouts.splice(i, 1); clearTimeout(handle); },
     setTimeout: (fn: () => void, ms = 0) => {
-      if (ms > 0 && ms < 20_000) { sleeps.push(ms); return setImmediate(fn) as never; } // a wait is over by the next turn of the test's own flush()
+      if (ms > 0 && ms < 20_000 && ms !== 5000) { sleeps.push(ms); return setImmediate(fn) as never; } // a wait is over by the next turn of the test's own flush()
       const handle = setTimeout(fn, ms);
-      if (ms >= 20_000) timeouts.push({ ms, fn, handle });
+      if (ms >= 20_000 || ms === 5000) timeouts.push({ ms, fn, handle }); // 5000: the download limit of a neighbour image
       return handle;
     },
-    fetch: async (url: string, init?: { signal: AbortSignal }) => {
+    fetch: async (url: string, init?: { signal: AbortSignal; redirect?: string }) => {
       if (!url.startsWith("asset:")) fetched.push(url);
       const stall = stalls[url]?.shift(), aborted = () => { const hang = Promise.withResolvers<never>(); init!.signal.addEventListener("abort", () => hang.reject(new Error("aborted"))); return hang.promise; };
       if (stall === "headers") return aborted();
       if (stall === "body") return { ok: true, blob: aborted };
       const r = replies[url]?.(fetched.filter((u) => u === url).length), blob = async () => ({ id: Number(url.split("/").pop()) });
+      if (r?.url && r.url !== url) {
+        if (init?.redirect === "error") throw new TypeError("redirected");
+        followed.push(r.url);
+      }
       if (r) return { ok: r.status < 300, status: r.status, url: r.url, headers: { get: (h: string) => (h === "Retry-After" ? r.retryAfter ?? null : null) }, blob };
       if (!url.startsWith("https://images.test/")) throw new Error("No workers in controlled replay");
       await wait("fetch", Number(url.split("/").pop()));
@@ -98,7 +118,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     },
     createImageBitmap: async (blob: { id: number }) => {
       if (Number.isNaN(blob.id)) throw new Error("The image could not be decoded"); // an SVG logo
-      return { id: blob.id, width: 720, height: tall[blob.id]?.height ?? 1000, close() {} };
+      return { id: blob.id, width: widths[blob.id] ?? 720, height: tall[blob.id]?.height ?? 1000, close() {} };
     },
     browser: { runtime: { getURL: (p: string) => `asset:${p}`, onMessage: { addListener: (fn: typeof listener) => { listener = fn; } } },
       storage: { local: {
@@ -133,11 +153,15 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     }
     return { key: first.key, units };
   };
-  return { data, pages, pagesOf, scripts, injected, tabs, updated: (id: number, status: string, url: string) => updated(id, { status }, { url }),
+  const beside = (id: number, above?: number | string, below?: number | string) => {
+    const at = (n?: number | string) => (typeof n === "number" ? `https://images.test/${n}` : n);
+    return reply(send({ type: "translate", src: `https://images.test/${id}`, page: page(id), above: at(above), below: at(below) }) as Promise<TranslateReply>);
+  };
+  return { ends, followed, beside, widths, blank, reads, data, pages, pagesOf, scripts, injected, tabs, updated: (id: number, status: string, url: string) => updated(id, { status }, { url }),
     site: (host: string, on: boolean) => { data[`site:${host}`] = on; for (const fn of changed) fn({ [`site:${host}`]: { newValue: on } }, "local"); }, // the popup's switch
     counts, previous, glossSeen, temps, dirs, replyEn, failures, failuresAt, writes, strip, more, patchKeys, patchFailures, busy, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall, stalls, timeouts, expire,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
-    earlies, told, translate: (id: number, tab?: number, ask = `ask${id}`) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, ...(tab !== undefined && { ask }) }, undefined, tab) as Promise<TranslateReply>),
+    earlies, told, translate: (id: number, tab?: number, ask = `ask${id}`) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, ask, ...(tab !== undefined && { early: true as const }) }, undefined, tab) as Promise<TranslateReply>),
     again: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>),
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
     hold: (stage: string, id: number, top?: number) => { gates.set(`${stage}:${top === undefined ? id : `${id}@${top}`}`, Promise.withResolvers<void>()); },
@@ -366,13 +390,13 @@ test("balloons ready before the reply go to every request that waits for the pag
   for (const id of [1, 2]) b.release("provider", id);
   await Promise.all([...pages, next]);
 });
-test("a strip shows early only what its first window will keep: no balloon of the next one, whose own reply brings it", async () => {
+test("a strip shows balloons early from its first window only", async () => {
   const b = background();
   b.tall[3] = { height: 9000, units: () => [100] };
-  b.earlies[3] = [["top", 100], ["last of the first window", 3839], ["next window's", 3841]];
+  b.earlies[3] = [["top", 100], ["lower", 2000]]; // every window has these to show
   await b.translate(3, 7);
-  await until(() => b.counts[3]!.provider === 3);
-  expect(b.told.map((t) => t[2])).toEqual(["top", "last of the first window"]);
+  await until(() => b.counts[3]!.provider >= 3);
+  expect(b.told.map((t) => t[2])).toEqual(["top", "lower"]);
 });
 test("running prefetch adoption imports only that page's glossary and language, not the unread future", async () => {
   const b = background();
@@ -523,13 +547,13 @@ test("the content script runs only on the sites switched on: registered at start
 });
 
 test("a page the reader moved past is cancelled before it starts, so the new page is next; a started page, or one another reader still waits for, is not", async () => {
-  const b = background(), src = (id: number) => `https://images.test/${id}`;
+  const b = background();
   b.hold("analysis", 1); // page 1 is being analysed when the reader flips on
   const first = b.translate(1);
   await until(() => b.counts[1]?.ocr === 1);
   const stale = [2, 3, 4].map((id) => b.translate(id));
   await flush();
-  for (const id of [1, 2, 3, 4]) await b.send({ type: "abandon", src: src(id) });
+  for (const id of [1, 2, 3, 4]) await b.send({ type: "abandon", ask: `ask${id}` });
   const last = b.translate(5);
   b.release("analysis", 1);
   expect(await Promise.all(stale)).toEqual([2, 3, 4].map(() => ({ error: "Prefetch cancelled" })));
@@ -543,7 +567,7 @@ test("a page the reader moved past is cancelled before it starts, so the new pag
   await until(() => b.counts[6]?.ocr === 1);
   const [a, c] = [b.translate(7), b.translate(7)];
   await flush();
-  await b.send({ type: "abandon", src: src(7) });
+  await b.send({ type: "abandon", ask: "ask7" });
   b.release("analysis", 6);
   expect("units" in await busy && "units" in await a && "units" in await c).toBe(true);
   expect(b.counts[7]).toMatchObject({ ocr: 1, provider: 1 });
@@ -553,7 +577,7 @@ test("a page the reader moved past is cancelled before it starts, so the new pag
   await until(() => b.counts[8]?.ocr === 1);
   expect(await b.prefetch(9)).toBe(true);
   await flush();
-  await b.send({ type: "abandon", src: src(9) });
+  await b.send({ type: "abandon", ask: "ask9" });
   b.release("analysis", 8);
   await holder;
   await until(() => b.counts[9]?.provider === 1);
@@ -707,9 +731,9 @@ test("the series context keeps the last 1000 lines", async () => {
   expect(b.previous[1002]![0]).toBe("source 2"); // 1001 earlier pages: the oldest is dropped
 });
 
-// A 14000 px strip (a webtoon page): windows of 4096 px starting every 3584 (512 px overlap) at 0, 3584, 7168 and 10752, the last one 3248 px high. A unit belongs to the window holding its
+// A 14000 px strip (a webtoon page): windows of 4096 px starting every 3376 (512 px overlap) at 0, 3376, 7168 and 10128, the last one 3248 px high. A unit belongs to the window holding its
 // centre outside the 256 px each side of a cut. A window gives one part of the reply: its units in order; the indexes of the page never change once a part is out.
-const strip14000 = (): { height: number; units: (top: number) => number[] } => ({ height: 14000, units: (top) => (top === 0 ? [100, 3700, 3900] : [100, 328, 3000]) });
+const strip14000 = (): { height: number; units: (top: number) => number[] } => ({ height: 14000, units: (top) => (top === 0 ? [100, 3700, 3900] : [100, 400, 3000]) });
 const centres = (units: { box: { y1: number; y2: number } }[]) => units.map((u) => (u.box.y1 + u.box.y2) / 2);
 const quiet = async () => { for (let i = 0; i < 10; i++) await flush(); };
 const cacheWrites = (b: { writes: string[] }) => b.writes.filter((k) => /^tl\d+:/.test(k));
@@ -719,8 +743,8 @@ test("a strip taller than one window is cut in overlapping windows and each unit
   b.tall[20] = strip14000();
   const { units } = await b.strip(20);
   expect(b.counts[20]!.ocr).toBe(4);
-  // window 0 keeps centres below 4096 - 256 (3900 is dropped), the other windows those from 256 on (each one's 100 is dropped); the last window's end is the image's own
-  expect(centres(units)).toEqual([100, 3700, 328, 3000, 328, 3000, 328, 3000]);
+  // windows overlap by a page width (720): window 0 keeps centres below 4096 - 360 (3900 is dropped), the others those from 360 on (each one's 100 is dropped); the last window's end is the image's own
+  expect(centres(units)).toEqual([100, 3700, 3776, 6376, 7152, 9752, 10528, 13128]); // in the strip's own rows: windows start every 3376
   b.tall[21] = { height: 4096, units: () => [] }; // one window holds exactly 4096 px
   await b.translate(21);
   expect(b.counts[21]!.ocr).toBe(1);
@@ -746,8 +770,8 @@ test("an image no taller than one window is one reply without `more`, cached onc
 test("the first part of a strip arrives before its later windows are analysed, the rest in order with stable indexes", async () => {
   const b = background();
   b.tall[40] = strip14000();
-  b.hold("analysis", 40, 3584); // the second window's analysis is not done
-  b.hold("patch", 40, 10752); // the job stays alive (it is dropped once the page is cached), so the parts come from it
+  b.hold("analysis", 40, 3376); // the second window's analysis is not done
+  b.hold("patch", 40, 10128); // the job stays alive (it is dropped once the page is cached), so the parts come from it
   const first = await b.translate(40); // arrives without it
   if (!("units" in first)) throw new Error(first.error);
   expect(first.more).toBe(true);
@@ -757,31 +781,31 @@ test("the first part of a strip arrives before its later windows are analysed, t
   void b.more(40, first.key, 1, 2).then((r) => { second = r; });
   await quiet();
   expect(second).toBeUndefined(); // part 1 is out only when its window is
-  b.release("analysis", 40, 3584);
+  b.release("analysis", 40, 3376);
   await until(() => second !== undefined);
   if (!second || "error" in second) throw new Error("part 1 failed");
   expect(second.more).toBe(true);
-  expect(centres(second.units)).toEqual([328, 3000]);
+  expect(centres(second.units)).toEqual([3776, 6376]);
   const third = await b.more(40, first.key, 2, 4), fourth = await b.more(40, first.key, 3, 6);
   expect(third).toMatchObject({ more: true });
   expect("more" in fourth).toBe(false); // the last part says nothing more follows
   // each part's patches carry the indexes of the whole page
   expect([await b.patchKeys(first.key, 0), await b.patchKeys(first.key, 1), await b.patchKeys(first.key, 2)]).toEqual([[0, 1], [2, 3], [4, 5]]);
-  b.release("patch", 40, 10752);
+  b.release("patch", 40, 10128);
   expect(await b.patchKeys(first.key, 3)).toEqual([6, 7]);
 });
 
 test("a part's erase patches do not wait for the later windows' inpainting; the page is cached once, whole, after the last, and replayed whole", async () => {
   const b = background();
   b.tall[47] = strip14000();
-  b.hold("patch", 47, 3584);
+  b.hold("patch", 47, 3376);
   const first = await b.translate(47);
   if (!("units" in first)) throw new Error(first.error);
   expect(await b.patchKeys(first.key, 0)).toEqual([0, 1]); // resolves while window 1's inpainting is held
   for (const part of [1, 2, 3]) await b.more(47, first.key, part, 2 * part);
   await quiet();
   expect(cacheWrites(b)).toEqual([]); // nothing cached while a window is still being inpainted
-  b.release("patch", 47, 3584);
+  b.release("patch", 47, 3376);
   await until(() => cacheWrites(b).length > 0);
   await quiet();
   expect(cacheWrites(b)).toEqual([first.key]); // once
@@ -800,7 +824,7 @@ test("a part's erase patches do not wait for the later windows' inpainting; the 
 test("a second requester of a running strip gets the first part and every later one, also those finished before it joined", async () => {
   const b = background();
   b.tall[42] = strip14000();
-  b.hold("provider", 42, 10752); // the last window's translation is not done
+  b.hold("provider", 42, 10128); // the last window's translation is not done
   const one = await b.translate(42);
   await until(() => b.counts[42]?.provider === 4);
   const two = await b.translate(42); // joins the running job: windows 0 to 2 are translated already
@@ -809,29 +833,29 @@ test("a second requester of a running strip gets the first part and every later 
   const parts = [1, 2, 3].map((part) => b.more(42, two.key, part, 2 * part));
   expect(await parts[0]).toMatchObject({ more: true });
   expect(await parts[1]).toMatchObject({ more: true });
-  b.release("provider", 42, 10752);
+  b.release("provider", 42, 10128);
   expect("more" in (await parts[2]!)).toBe(false);
   expect(b.counts[42]).toMatchObject({ ocr: 4, provider: 4 }); // one pipeline for both
 });
 
 test("a strip abandoned while a window is queued stops analysing the rest, before its first reply and after it", async () => {
-  const b = background(), src = (id: number) => `https://images.test/${id}`;
+  const b = background();
   b.tall[43] = strip14000();
   b.hold("analysis", 43, 0);
   const never = b.translate(43);
   await until(() => b.counts[43]?.ocr === 1);
-  await b.send({ type: "abandon", src: src(43) });
+  await b.send({ type: "abandon", ask: "ask43" });
   b.release("analysis", 43, 0);
   expect(await never).toEqual({ error: "Prefetch cancelled" });
   await quiet();
   expect(b.counts[43]).toMatchObject({ ocr: 1, provider: 0 }); // the running analysis finished; no later window started, nothing went to the provider
   b.tall[44] = strip14000(); // after the first part: the window running then finishes, the ones behind it never start
-  b.hold("analysis", 44, 3584);
+  b.hold("analysis", 44, 3376);
   const first = await b.translate(44);
   if (!("units" in first)) throw new Error(first.error);
   await until(() => b.counts[44]?.ocr === 2);
-  await b.send({ type: "abandon", src: src(44) });
-  b.release("analysis", 44, 3584);
+  await b.send({ type: "abandon", ask: "ask44" });
+  b.release("analysis", 44, 3376);
   expect("error" in await b.more(44, first.key, 1, 2)).toBe(true);
   await quiet();
   expect(b.counts[44]).toMatchObject({ ocr: 2, provider: 1 });
@@ -843,14 +867,14 @@ test("a strip abandoned while a window is queued stops analysing the rest, befor
 test("a window that fails keeps the parts already out and fails the later ones; nothing is cached; the pill sees pending, then failed", async () => {
   const b = background(), url = (id: number) => `https://images.test/${id}`;
   b.tall[45] = strip14000();
-  b.failuresAt.add("45@3584");
-  b.hold("provider", 45, 3584); // the failing window's call is still out while the first part is used
+  b.failuresAt.add("45@3376");
+  b.hold("provider", 45, 3376); // the failing window's call is still out while the first part is used
   const first = await b.translate(45);
   if (!("units" in first)) throw new Error(first.error);
   expect(first.more).toBe(true);
   expect(await b.send({ type: "ready", srcs: [url(45)] })).toEqual(["pending"]);
   expect(await b.patchKeys(first.key, 0)).toEqual([0, 1]); // what is up gets its erase
-  b.release("provider", 45, 3584);
+  b.release("provider", 45, 3376);
   expect(await b.more(45, first.key, 1, 2)).toEqual({ error: expect.stringContaining("controlled provider failure") });
   expect("error" in await b.more(45, first.key, 2, 4)).toBe(true); // the windows behind a failed one fail with it
   await quiet();
@@ -861,11 +885,11 @@ test("a window that fails keeps the parts already out and fails the later ones; 
 test("the pill's ready means the whole strip is translated", async () => {
   const b = background(), src = "https://images.test/46";
   b.tall[46] = strip14000();
-  b.hold("analysis", 46, 10752);
+  b.hold("analysis", 46, 10128);
   const first = await b.translate(46);
   if (!("units" in first)) throw new Error(first.error);
   expect(await b.send({ type: "ready", srcs: [src] })).toEqual(["pending"]);
-  b.release("analysis", 46, 10752);
+  b.release("analysis", 46, 10128);
   for (const part of [1, 2, 3]) await b.more(46, first.key, part, 2 * part);
   await until(() => cacheWrites(b).length > 0);
   expect(await b.send({ type: "ready", srcs: [src] })).toEqual(["ready"]);
@@ -890,7 +914,7 @@ test("clearing rows removes at most 100 at a time", async () => {
 
 test("a strip's windows are translated four at a time", async () => {
   const b = background();
-  b.tall[30] = { height: 5 * 3584 + 600, units: () => [] }; // six windows
+  b.tall[30] = { height: 5 * 3376 + 4096, units: () => [] }; // six windows
   b.hold("provider", 30);
   const reply = b.strip(30);
   await until(() => b.counts[30]?.provider === 4);
@@ -938,13 +962,13 @@ test("a slow asker whose strip is cached gets no units, not an error, when the l
 test("translate again while a speculative strip still has windows queued is not a deadlock", async () => {
   const b = background();
   b.tall[61] = strip14000();
-  b.hold("analysis", 61, 3584); // window 1 is being analysed, windows 2 and 3 wait behind it (and behind the foreground, for a speculative job)
+  b.hold("analysis", 61, 3376); // window 1 is being analysed, windows 2 and 3 wait behind it (and behind the foreground, for a speculative job)
   expect(await b.prefetch(61)).toBe(true);
   await until(() => b.counts[61]?.ocr === 2);
   let again: Awaited<ReturnType<typeof b.again>> | undefined;
   void b.again(61).then((r) => { again = r; });
   await quiet();
-  b.release("analysis", 61, 3584);
+  b.release("analysis", 61, 3376);
   await until(() => again !== undefined);
   expect(again).toMatchObject({ more: true });
   expect(b.counts[61]!.ocr).toBeGreaterThanOrEqual(6); // the old job's windows were read, then the new job's
@@ -958,7 +982,7 @@ test("a slow asker keeps the parts of the translation it was given, also after t
   await until(() => cacheWrites(b).length > 0);
   await quiet();
   b.replyEn[62] = "second wording";
-  b.hold("patch", 62, 10752); // the new job stays unfinished: its row is not written
+  b.hold("patch", 62, 10128); // the new job stays unfinished: its row is not written
   const next = await b.again(62);
   if (!("units" in next)) throw new Error(next.error);
   expect(next.units[0]!.en).toBe("second wording");
@@ -966,19 +990,151 @@ test("a slow asker keeps the parts of the translation it was given, also after t
   if ("error" in late) throw new Error(late.error);
   expect(late.units.length).toBeGreaterThan(0);
   expect(late.units.map((u) => u.en)).not.toContain("second wording"); // the first translation's rest, not the new job's part 1
-  b.release("patch", 62, 10752);
+  b.release("patch", 62, 10128);
 });
 
 test("a foreground requester joining a prefetched strip still adopts the text of every window into the series story", async () => {
   const b = background();
   b.tall[63] = strip14000();
-  b.hold("analysis", 63, 3584); // the first part is out while later windows are unread
+  b.hold("analysis", 63, 3376); // the first part is out while later windows are unread
   expect(await b.prefetch(63)).toBe(true);
   await until(() => b.counts[63]?.ocr === 2);
   const joined = await b.translate(63);
   expect(joined).toMatchObject({ more: true });
-  b.release("analysis", 63, 3584);
+  b.release("analysis", 63, 3376);
   await until(() => b.counts[63]?.ocr === 4);
   const story = () => (Object.entries(b.data).find(([k, v]) => k.startsWith("ctx") && v && typeof v === "object" && "previous" in v)?.[1] as { previous: string[] } | undefined)?.previous ?? [];
   await until(() => story().includes("source 63"));
+});
+
+// A strip the site sliced into images (content.ts sends what touches the page): the rows of a neighbour are read with the page only where the art runs through the join.
+test("a page is read with its neighbours' rows at a join that is not blank, its own rows marked and its units placed in its own coordinates", async () => {
+  const b = background();
+  b.tall[71] = { height: 200, units: () => [] };
+  const reply = await b.beside(70, 71, 72);
+  if (!("units" in reply)) throw new Error(reply.error);
+  // half a page width (360) of each neighbour, at most its height: all 200 rows of the one above
+  expect(b.reads).toEqual([{ id: 70, height: 200 + 1000 + 360, own: [200, 1200], page: [200, 1200], draws: [[71, 0, 200, 0], [70, 0, 1000, 200], [72, 0, 360, 1200]] }]);
+  expect(reply.units).toMatchObject([{ box: { y1: -200, y2: -190 } }]); // moved up by the rows read above the page
+});
+
+test("a blank join adds no rows: nothing crosses a flat row on either side", async () => {
+  const b = background();
+  b.blank.add(71); // the image above ends flat
+  await b.beside(70, 71, 72);
+  expect(b.reads[0]).toEqual({ id: 70, height: 1360, own: [0, 1000], page: [0, 1000], draws: [[70, 0, 1000, 0], [72, 0, 360, 1000]] });
+  b.blank.add(73); // this page's own edges are flat
+  await b.beside(73, 74, 75);
+  expect(b.reads[1]).toEqual({ id: 73, height: 1000, own: [0, 1000], page: [0, 1000], draws: [[73, 0, 1000, 0]] });
+});
+
+test("a neighbour that fails or has another pixel width is left out; a failed one leaves the page uncached, to be read with it on a later visit", async () => {
+  const b = background();
+  b.replies["https://images.test/71"] = () => ({ status: 404 });
+  expect("units" in await b.beside(70, 71)).toBe(true);
+  expect(b.reads[0]).toMatchObject({ height: 1000, draws: [[70, 0, 1000, 0]] });
+  b.widths[76] = 800;
+  const reply = await b.beside(75, undefined, 76);
+  if (!("units" in reply)) throw new Error(reply.error);
+  expect(b.reads[1]).toMatchObject({ height: 1000, draws: [[75, 0, 1000, 0]] });
+  await quiet();
+  expect(cacheWrites(b)).toEqual([reply.key]); // the width is the page's last word, the failed download is not
+  await b.beside(77, "http://192.168.0.1/page.png");
+  expect(b.fetched).not.toContain("http://192.168.0.1/page.png");
+});
+
+test("a page read with a neighbour is not the cached page read without", async () => {
+  const b = background();
+  const alone = await b.translate(70);
+  await quiet();
+  const joined = await b.beside(70, undefined, 72);
+  await quiet();
+  expect(b.counts[70]!.ocr).toBe(2);
+  expect("key" in alone && "key" in joined && alone.key !== joined.key).toBe(true);
+  await b.beside(70, undefined, 72);
+  await b.translate(70);
+  expect(b.counts[70]!.ocr).toBe(2); // each is cached
+});
+
+test("a page that is no strip is one window whatever its size, so a balloon is read once", async () => {
+  const b = background();
+  b.widths[80] = 4102; // a 4102x5800 book page: taller than one window, not three widths tall
+  b.tall[80] = { height: 5800, units: () => [3900] };
+  const reply = await b.translate(80);
+  if (!("units" in reply)) throw new Error(reply.error);
+  expect(reply.units).toHaveLength(1);
+  expect(b.reads).toHaveLength(1);
+  expect(b.reads[0]).toMatchObject({ height: 5800 });
+});
+
+// ---- neighbours: found by an outside review
+test("a neighbour that redirects is left out without the redirect being followed", async () => {
+  const b = background();
+  b.replies["https://images.test/71"] = () => ({ status: 200, url: "http://192.168.0.1/page.png" });
+  expect("units" in await b.beside(70, 71)).toBe(true);
+  expect(b.followed).toEqual([]);
+  expect(b.reads[0]).toMatchObject({ draws: [[70, 0, 1000, 0]] });
+});
+
+test("no neighbour is fetched past a flat edge of the page, and one that hangs is given up after 5 s", async () => {
+  const b = background();
+  b.blank.add(70);
+  await b.beside(70, 71, 72);
+  expect(b.fetched).toEqual(["https://images.test/70"]);
+  b.stalls["https://images.test/74"] = ["headers"];
+  let reply: Awaited<ReturnType<typeof b.beside>> | undefined;
+  void b.beside(73, 74).then((r) => { reply = r; });
+  await until(() => b.timeouts.at(-1)?.ms === 5000);
+  b.expire();
+  await until(() => reply !== undefined);
+  expect(reply).toHaveProperty("units");
+  expect(b.fetched.filter((u) => u.endsWith("/74"))).toHaveLength(1); // one try
+});
+
+test("the later parts and patches of a strip that is not cached stay for its reader, for a while", async () => {
+  const b = background();
+  b.tall[90] = strip14000();
+  b.replies["https://images.test/91"] = () => ({ status: 404 });
+  const first = await b.beside(90, 91);
+  if (!("units" in first)) throw new Error(first.error);
+  await until(() => b.counts[90]?.inpaint === 4);
+  await quiet(); // every window is done and the job is gone
+  expect(cacheWrites(b)).toEqual([]);
+  for (const part of [1, 2, 3]) expect(await b.more(90, first.key, part, 2 * part)).toHaveProperty("units");
+  expect(await b.patchKeys(first.key, 1)).toEqual([2, 3]);
+  b.expire();
+  expect(await b.more(90, first.key, 1, 2)).toHaveProperty("error");
+});
+
+test("abandon drops the request it names, not another one for the same image read with other neighbours", async () => {
+  const b = background(), ask = (id: string, side: "above" | "below", other: number) => b.send({ type: "translate", src: "https://images.test/7", page: "https://reader.test/g/123/7", ask: id, [side]: `https://images.test/${other}` }, undefined, 1) as Promise<TranslateReply>;
+  b.hold("analysis", 1);
+  const busy = b.translate(1);
+  await until(() => b.counts[1]?.ocr === 1);
+  const mine = ask("mine", "above", 8), other = ask("other", "below", 9);
+  await quiet();
+  await b.send({ type: "abandon", ask: "mine" });
+  b.release("analysis", 1);
+  await busy;
+  expect(await mine).toEqual({ error: "Prefetch cancelled" });
+  expect(await other).toHaveProperty("units");
+});
+
+test("the cache key keeps the two neighbour addresses apart, whatever they hold", async () => {
+  const b = background(), at = (n: number) => `https://images.test/${n}`;
+  const one = await b.beside(70, `${at(1)} ${at(2)}`, at(3)), two = await b.beside(70, at(1), `${at(2)} ${at(3)}`);
+  expect("key" in one && "key" in two && one.key !== two.key).toBe(true);
+});
+
+test("the reply names the edges a later neighbour could change the page at, also when it comes from the cache", async () => {
+  const b = background();
+  b.ends[70] = { above: true, below: true };
+  expect(await b.translate(70)).toMatchObject({ open: ["above", "below"] });
+  await until(() => cacheWrites(b).length > 0);
+  await quiet();
+  expect(await b.translate(70)).toMatchObject({ open: ["above", "below"] });
+  expect(b.counts[70]!.ocr).toBe(1);
+  b.blank.add(71); // nothing crosses a flat row
+  b.ends[71] = { above: true, below: true };
+  expect(await b.translate(71)).not.toHaveProperty("open");
 });

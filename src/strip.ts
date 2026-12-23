@@ -13,21 +13,23 @@ const GUTTER_TOL = 12;
 /** A flat run is a gutter from this many rows: a thin white rule or an outline's own rows are not. THIN. */
 const GUTTER_MIN_RUN = 8;
 
+/** Whether row `y` is visually flat: nothing is drawn across it. */
+export function flatRow(rgba: Pixels, width: number, y: number, tol = GUTTER_TOL): boolean {
+  let lo = 255, hi = 0;
+  for (let x = 0, i = y * width * 4; x < width; x += 2, i += 8) {
+    const l = luma(rgba[i]!, rgba[i + 1]!, rgba[i + 2]!);
+    if (l < lo) lo = l;
+    if (l > hi) hi = l;
+  }
+  return hi - lo <= tol;
+}
+
 /** Middle rows of runs of visually flat rows (panel gutters). */
 export function gutterRows(rgba: Pixels, width: number, height: number, minRun = GUTTER_MIN_RUN, tol = GUTTER_TOL): number[] {
   const out: number[] = [];
   let runStart = -1;
   for (let y = 0; y <= height; y++) {
-    let flat = false;
-    if (y < height) {
-      let lo = 255, hi = 0;
-      for (let x = 0, i = y * width * 4; x < width; x += 2, i += 8) {
-        const l = luma(rgba[i]!, rgba[i + 1]!, rgba[i + 2]!);
-        if (l < lo) lo = l;
-        if (l > hi) hi = l;
-      }
-      flat = hi - lo <= tol;
-    }
+    const flat = y < height && flatRow(rgba, width, y, tol);
     if (flat && runStart < 0) runStart = y;
     if (!flat && runStart >= 0) {
       if (y - runStart >= minRun) out.push((runStart + y) >> 1);

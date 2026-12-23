@@ -271,7 +271,7 @@ test("parts that must shrink to clear each other stop on the readable minimum in
 const column = (contained: boolean): Unit => ({ ...unit(400, 400, "Why am I doing something like this", undefined), box: box(340, 250, 460, 550), area: box(342, 200, 458, 600), text: box(345, 255, 455, 545), ...(contained && { contained: true as const }) });
 
 test("free text without a container may run past its narrow source column, a validated container bounds it", async () => {
-  const free = hook.newLayer(img, [column(false)]), held = hook.newLayer(img, [column(true)]);
+  const free = hook.newLayer({ ...img }, [column(false)]), held = hook.newLayer({ ...img }, [column(true)]);
   await hook.show(free, ok(0));
   await hook.show(held, ok(0));
   expect(sizeOf(free)[0]!.size).toBeGreaterThan(1.1 * sizeOf(held)[0]!.size);
@@ -286,7 +286,7 @@ const sizeOf = (layer: El) => layer.querySelectorAll(".tl-text").map((t) => ({ s
 test("lettering that ran over the art beside its room lets the English run as wide as that lettering stood", async () => {
   // a shout drawn 240 px wide over a strip of paper 60 px wide: the strip is no wall (the lettering crossed it)
   const shout = (text: Unit["text"]): Unit => ({ ...tallUnit("Got it!", 105, 165, text), kind: "speech" });
-  const held = hook.newLayer(img, [shout({ x1: 120, y1: 280, x2: 150, y2: 360 })]), over = hook.newLayer(img, [shout({ x1: 15, y1: 280, x2: 255, y2: 360 })]);
+  const held = hook.newLayer({ ...img }, [shout({ x1: 120, y1: 280, x2: 150, y2: 360 })]), over = hook.newLayer({ ...img }, [shout({ x1: 15, y1: 280, x2: 255, y2: 360 })]);
   await hook.show(held, ok(0));
   await hook.show(over, ok(0));
   expect(sizeOf(over)[0]!.size).toBeGreaterThan(1.3 * sizeOf(held)[0]!.size);
@@ -567,4 +567,13 @@ test("the next strip is a candidate however far down it starts, once it has a so
   second.src = second.currentSrc = "https://images.test/2"; // encoded: the next tick takes it
   expect(hook.candidates()).toEqual([first, second]);
   site.els = [];
+});
+
+test("a unit that reaches past the image's edge (read with the neighbour's rows) is lettered where it is, not squeezed inside", () => {
+  const caption: Unit = { box: { x1: 200, y1: 1150, x2: 600, y2: 1330 }, area: { x1: 200, y1: 1150, x2: 600, y2: 1330 }, bg: [255, 255, 255], fg: [0, 0, 0], en: "Meanwhile, far away", src: "一方その頃", kind: "narration", chat: false, glyphH: 30, patch: "data:image/png;base64,AA" };
+  const layer = hook.newLayer({ ...img }, [caption]);
+  return hook.show(layer, [[0, caption.patch]]).then(() => {
+    const text = layer.querySelector(".tl-text")!;
+    expect(parseFloat(text.style.top as string)).toBeCloseTo((1240 / H) * 100, 0); // the middle of the caption, past the edge
+  });
 });

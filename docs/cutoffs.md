@@ -289,6 +289,10 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | HISTORY | src/glossary.ts | 1000 lines | unmeasured | n/a |
 | HOLE_MIN | src/style.ts | 24 (px) | -16.7% / +8.3% THIN | rules/HOLE_MIN/ |
 | HOLLOW_MIN | src/style.ts | 0.75 | -58.7% / +25% | rules/HOLLOW_MIN/ |
+| JOIN_EDGE | src/pipeline.ts | 0.02 page widths | pass 0.003 W; misses only two sound effects (0.45 W, none) | synthetic test |
+| JOIN_MARGIN | src/background.ts | 0.5 page widths | farthest reach 0.30 W of 130 (-40%) | synthetic test |
+| NEIGHBOUR_TIMEOUT | src/background.ts | 5 000 ms | unmeasured | synthetic test |
+| STRIP_KEEP | src/background.ts | 5 minutes | unmeasured | synthetic test |
 | IMAGE_TRIES, IMAGE_BACKOFF | src/background.ts | 6 tries, 1 000 ms x 2^i, 75-125% jitter | unmeasured | n/a |
 | INK | src/pixels.ts | 60 (L1 levels) | continuum: 1.6 of 43 M decisions within 10% THIN | rules/INK/ |
 | INK_FLOOR.min | src/pixels.ts | 2 px | - | rules/INK_FLOOR_MIN/ |
@@ -525,6 +529,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | SURFACE_P95 (tile median, pixels/SURFACE_P95.tile) | src/pixels.ts | 2.5 (ΔE76) | - / -5.8% THIN (a tile never reaches the cut-off: the pass… | rules/SURFACE_P95_TILE/ |
 | SURFACE_P95 | src/pixels.ts | 2.5 (ΔE76) | -3.0% / +1.6% THIN; ja-fix -72% / +10.7% | rules/SURFACE_P95/ |
 | SURFACE_P99 | src/pixels.ts | 5 (ΔE76) | -1.3% / +4.2% THIN | rules/SURFACE_P99/ |
+| TOUCH | src/content.ts | skew 1 px, gap 2 px, over 1 px | unmeasured | synthetic test |
 | TALL | src/content.ts | 2.6 x the half-width (1.3 x the width) | +2.9% (+3.5% by the doc) / -5.4%: THIN on the pass side | rules/TALL/ |
 | TALL_AIR.long | src/content.ts | 0.04 | - | rules/TALL_AIR_LONG/ |
 | TALL_AIR.short | src/content.ts | 0.06 | - | rules/TALL_AIR_SHORT/ |
@@ -571,7 +576,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | WEAK_VOTES | src/pipeline.ts | 3 | +33% / -33%; THIN, one pass example | rules/WEAK_VOTES/ |
 | WEAK_WIDE | src/pipeline.ts | 0.08 of the page width | +57% pass; plateau: ±10% (0.072 / 0.088) and off change 0 o… | rules/WEAK_WIDE/ |
 | WHOLE_FROM | src/typeset.ts | 1.16 x the readable minimum | +2.6% / -1.4% THIN | rules/WHOLE_FROM/ |
-| WINDOW, OVERLAP | src/background.ts | 4096 px, 512 px | unmeasured | n/a |
+| WINDOW, OVERLAP | src/background.ts | 4096 px, 512 px (at least a page width) | unmeasured | n/a |
 | WM_REPEAT.edge | src/pipeline.ts | 3 | 0% / 33% | rules/WM_REPEAT_EDGE/ |
 | WM_REPEAT.inner | src/pipeline.ts | 4 | - / 50% | rules/WM_REPEAT_INNER/ |
 | WM_REPEAT.tall | src/pipeline.ts | 1 | 0% / - | rules/WM_REPEAT_TALL/ |
@@ -590,13 +595,37 @@ Japanese OCR (charspot.ts). The 13 MB model downloads at every background start 
 
 Tries to download an image (network error, 5xx, 408) and the first wait between them (IMAGE_BACKOFF x 2^i, 75-125% jitter: 1 s, 2 s, 4 s, 8 s, 16 s). Chosen for the manhwa site's Cloudflare 520s, otherwise unmeasured. Test: reader-flow.test.ts "an image that always answers 5xx is tried 6 times, 1, 2, 4, 8 and 16 s apart".
 
+### `JOIN_MARGIN`
+
+A site that slices one long strip into images cuts it at blind rows. Where the art runs through a join, this many page widths of the image above or below (at most its height) may be read with the page; a balloon belongs to the image holding the centre of its lettering, so it is read, erased and lettered once, and it reaches past the join by at most about half its height: half a width covers balloons up to a width tall. Measured with the detector on the 20 strip folders of the fixtures (stop-smoking, es-strip, chinese, korean): of 114 lettered balloons and 16 free texts that cross a join, the farthest reaches 0.30 W past it (stop-smoking/en-114 147|148), 3 reach over 0.25 W, none over 0.5 W; the median is 0.07 W. A balloon reaching further is cut.
+
+A join with a flat row (`GUTTER_TOL`) on either side is blank and costs nothing: in seven fixture works from 25 of 205 joins to 4 of 6 are blank. THIN (a continuum: rows of a plain gradient spread 9 to 15 levels, `GUTTER_TOL` is 12), but nine viewed joins with one side within or near it cut no balloon (a balloon's outline spreads over 100). Tests: reader-flow.test.ts "a page is read with its neighbours' rows", "a blank join adds no rows"; pipeline.test.ts "a balloon on a join is translated by exactly one of the two images".
+
+### `JOIN_EDGE`
+
+A neighbour's rows are looked at (and can be painted) only across a join that a detection of the page's own rows ends at, within this many page widths; the page's own rows are detected as without neighbours, so those change no other reading. Then one square detector tile across the join finds the balloon whole. Why: analysing the margins as part of the page tripled the detection of a 700 px slice, moved its own readings (a stamp the page alone does not show was found, translated and erased; two joined lobes became one unit), and let an erase flood on through a joined balloon into the neighbour's lettering. Measured on the 58 images beside a crossing balloon of stop-smoking/en-114, es-113 and kuaikan-853722: of 51 balloons and texts the page owns, the detector's piece of 48 ends 0 to 2 px (up to 0.003 W) from the edge; the other 3 are free lettering the page's own rows do not show: one page has another detection at the edge, so its tile runs; two are drawn sound effects with no detection within 320 px (0.45 W) or none at all, which stay as drawn, as without neighbours. Tests: pipeline.test.ts "a balloon on a join is translated by exactly one of the two images" (no tile and no neighbour rows where nothing is at the edge).
+
+Known limits of a strip sliced into images:
+
+- A balloon is lettered only by the image whose own rows show it: where that image's detector sees nothing at the join but the other image's does, nobody letters it (3 of the 51 above, two of them sound effects; those stay as drawn, as without neighbours).
+- Pages read ahead (`prefetch`) and the pill's `ready` query know no neighbours: a hidden page has no layout. On screen it is read again with them where something ends at a join (below), except when what was read ahead came from a next-page link, which shows it on a new document: there it is sent with what touches it then.
+- A neighbour that shows up after a page was sent has the page read again only where the page's own detections end at that edge (content.ts `joinLate`, once per side).
+
+### `NEIGHBOUR_TIMEOUT`, `STRIP_KEEP`
+
+A neighbour is optional and on screen beside the page, so normally in the HTTP cache: one try, no redirect followed, given up after `NEIGHBOUR_TIMEOUT` (test: reader-flow.test.ts "no neighbour is fetched past a flat edge"). A tall page that is not cached (a neighbour failed, an erase was refused or left to a later visit) keeps its finished units and patches for `STRIP_KEEP`, for the reader still asking for its later parts (test: "the later parts and patches of a strip that is not cached stay for its reader"). Guesses.
+
+### `TOUCH`
+
+Which images are slices of one strip (content.ts): the same shown width and left edge within `skew` css px, the lower starting at most `gap` px under the upper ends, or `over` px above (fractional layout). Unmeasured: tolerances for rounding; spaced readers (24 px) and spreads pass neither. Test: page-change.test.ts "only the images that touch a page are sent as its neighbours".
+
 ### `IMAGE_TIMEOUT`
 
 Longest one image download (response headers and body together) may take before it is aborted and tried again like a network error. A hung fetch otherwise holds a foreground slot or the serial speculative-download queue forever. A guess, never measured. Test: reader-flow.test.ts "an image download that hangs is aborted after IMAGE_TIMEOUT and retried".
 
 ### `WINDOW`, `OVERLAP`
 
-WINDOW: tallest slice (px) of an image analysed and translated in one call (a taller strip is cut into windows, top first, and its parts reach the page one by one); OVERLAP: what consecutive windows share (a unit belongs to the window holding its centre, half the overlap each side). A webtoon page is one 14000 px strip (about ten phone screens): as one window nothing was lettered until the whole strip was read and translated (17 s on a desktop, far longer on a phone); as four, its top is up after about a quarter of that. An image no taller than one window is one analysis and one translate call. 4096 is a guess (the size a 9000 px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured. Tests: reader-flow.test.ts "a strip taller than one window is cut in overlapping windows and each unit is kept once", "the first part of a strip arrives before its later windows are analysed".
+WINDOW: tallest slice (px) of an image analysed and translated in one call (a taller strip is cut into windows, top first, and its parts reach the page one by one); OVERLAP: the least consecutive windows share, raised to a page width (a unit belongs to the window holding its centre, half the overlap each side), so a balloon one window cuts is whole in the next. Only a strip (taller than `STRIP` widths) is cut: at 4096 px a 4102x5800 book page was two windows, and a balloon cut by one and whole in the other was lettered twice (test: reader-flow.test.ts "a page that is no strip is one window"). A webtoon page is one 14000 px strip (about ten phone screens): as one window nothing was lettered until the whole strip was read and translated (17 s on a desktop, far longer on a phone); as four, its top is up after about a quarter of that. An image no taller than one window is one analysis and one translate call. 4096 is a guess (the size a 9000 px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured. Tests: reader-flow.test.ts "a strip taller than one window is cut in overlapping windows and each unit is kept once", "the first part of a strip arrives before its later windows are analysed".
 
 ### `NETWORK_CALLS`
 

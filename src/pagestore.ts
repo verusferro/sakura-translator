@@ -1,12 +1,13 @@
 // The translated pages kept on the device: one IndexedDB row per page with its units, its erase patches as PNG bytes and the page's story. The least recently read
 // pages go once the rows hold more than PAGES_LIMIT. Dropping a page costs no provider call: its reply (`rp:` rows, storage.local) stays, so it is only rendered again.
+import type { Side } from "./ext";
 import { fromBase64, toBase64 } from "./fontfile";
 import type { Context, Unit } from "./pipeline";
 
 /** What a page adds to its series' context. */
 export type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
-export type PageRow = { units: Unit[]; story: PageStory };
-type Stored = { units: (Omit<Unit, "patch"> & { patch?: Uint8Array })[]; story: PageStory };
+export type PageRow = { units: Unit[]; story: PageStory; /** `TranslateReply.open` */ open?: Side[] };
+type Stored = Omit<PageRow, "units"> & { units: (Omit<Unit, "patch"> & { patch?: Uint8Array })[] };
 /** Kept apart from the rows, so sizes and ages are read without loading a page. `at`: when the page was last read or written. */
 type Meta = { at: number; bytes: number };
 
@@ -55,12 +56,12 @@ export async function getPage(key: string): Promise<PageRow | undefined> {
     if (m) meta.put({ ...m, at: Date.now() } satisfies Meta, key);
     return row;
   }).catch(broken("reading"));
-  return row && { story: row.story, units: row.units.map(({ patch, ...u }) => (patch ? { ...u, patch: PNG + toBase64(patch) } : u)) };
+  return row && { ...row, units: row.units.map(({ patch, ...u }) => (patch ? { ...u, patch: PNG + toBase64(patch) } : u)) };
 }
 
 /** Stores a page, then drops the least recently read others until at most `limit` bytes are held. */
-export async function putPage(key: string, { units, story }: PageRow, limit = PAGES_LIMIT): Promise<void> {
-  const row: Stored = { story, units: units.map(({ patch, ...u }) => (patch ? { ...u, patch: fromBase64(patch.slice(PNG.length)) } : u)) };
+export async function putPage(key: string, { units, story, open }: PageRow, limit = PAGES_LIMIT): Promise<void> {
+  const row: Stored = { story, ...(open && { open }), units: units.map(({ patch, ...u }) => (patch ? { ...u, patch: fromBase64(patch.slice(PNG.length)) } : u)) };
   // the patches' bytes and the rest as JSON: what the page holds, not the database's own overhead
   const bytes = row.units.reduce((n, u) => n + (u.patch?.byteLength ?? 0), new TextEncoder().encode(JSON.stringify([key, story, units.map(({ patch: _, ...u }) => u)])).length);
   unsaved.delete(key);
@@ -77,7 +78,7 @@ export async function putPage(key: string, { units, story }: PageRow, limit = PA
     }
   }).catch((e) => {
     broken("writing")(e);
-    unsaved.set(key, structuredClone({ units, story }));
+    unsaved.set(key, structuredClone({ units, story, ...(open && { open }) }));
     if (unsaved.size > UNSAVED) unsaved.delete(unsaved.keys().next().value!);
   });
 }

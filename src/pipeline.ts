@@ -25,6 +25,7 @@ export type Context = { previous: string[]; glossary: Record<string, string>; pi
  * `regions` are the detector's text boxes (image px) with what OCR read in each, before merging into parts. */
 export type Analysis = {
   /** `lang`: the page language (see `languageVote`); undefined when nothing was read and none was known, which a caller must not keep as the series language */
+  /** whether something in the image's own rows ends at its top / bottom edge (`JOIN_EDGE`) */ ends: { above: boolean; below: boolean };
   lang: Lang | undefined; /** some text stands outside every balloon: its erase may need the art models */ overArt: boolean; sources: string[]; regions: { box: Box; src: string }[];
   /** the units, cleaned except those marked `pending` (text over art, still being inpainted) */
   /** `early` is given balloons whose English is whole before the reply is (see `earlyUnits`): a preview, the units returned at the end hold them again. Without a unit it takes back all it gave: that reply failed and another is asked for */
@@ -63,7 +64,7 @@ export interface Env {
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
   /** AOT inpainting for text over art; absent: such text gets a solid box */
   inpaint?: Inpainter;
-  /** called when a unit was left as drawn only because the glyph net was busy: these units are not the page's last word, so they are not worth caching */
+  /** called when a unit was left as drawn only because the glyph net was busy, or a neighbour image could not be fetched: these units are not the page's last word, so they are not worth caching */
   partial?: () => void;
   /** diagnostics: receives every mask the cleaning paints */
   trace?: Mask[];
@@ -97,8 +98,8 @@ const FAINT_SCRIBBLE = 0.03;
  * `BALLOON_WALL`: bubbles are one balloon (a layout and erase decision).
  */
 const SENTENCE_WALL = 3, BALLOON_WALL = 4;
-/** A page taller than this many widths is a webtoon strip: its edge stamps are dropped (`watermarks`, `inEdgeStrip`). Was written twice as `3 * W`. */
-const STRIP = 3;
+/** A page taller than this many widths is a webtoon strip: its edge stamps are dropped (`watermarks`, `inEdgeStrip`), and a tall one is analysed in windows (background.ts). Was written twice as `3 * W`. */
+export const STRIP = 3;
 /**
  * Where a caption run stops: a box whose reading ends in one of these ends its sentence, and the next box starts a new run (`runsOf`). `COLUMN_END`: where the
  * column read first in one balloon ends an utterance, so the next column is a new utterance and not the rest of the sentence (`balloonSets`).
@@ -293,11 +294,44 @@ async function detectChunks(env: Env, img: Img, chunks: Box[]): Promise<Det[][]>
     if (c.y2 - c.y1 >= side) return own;
     const top = Math.min(c.y1, img.height - side), seen = await (windows.get(top) ?? windows.set(top, detectChunk(env, img, top, top + side)).get(top)!);
     const view = seen.filter((d) => centre(d.box)[1] >= c.y1 && (centre(d.box)[1] < c.y2 || c.y2 === img.height));
-    const same = (a: Det, b: Det) => (a.cls === 0) === (b.cls === 0) && (iou(a.box, b.box) > DUP_IOU || overlap(a.box, b.box) >= DUP_CONTAIN * Math.min(area(a.box), area(b.box)));
     const cut = (d: Det) => (c.y1 > 0 && Math.abs(d.box.y1 - c.y1) <= SEAM_TOL) || (c.y2 < img.height && Math.abs(d.box.y2 - c.y2) <= SEAM_TOL);
-    const kept = own.filter((d) => !(cut(d) && seen.some((w) => same(w, d))));
-    return [...kept, ...view.filter((w) => !kept.some((d) => same(w, d)))];
+    const kept = own.filter((d) => !(cut(d) && seen.some((w) => sameDet(w, d))));
+    return [...kept, ...view.filter((w) => !kept.some((d) => sameDet(w, d)))];
   }));
+}
+/** The rows [from, to) of `img`, as a view (no copy). */
+const rowsOf = (img: Img, from: number, to: number): Img => from === 0 && to === img.height ? img : { data: img.data.subarray(from * img.width * 4, to * img.width * 4), width: img.width, height: to - from };
+/** One detection seen in two views of the image. */
+const sameDet = (a: Det, b: Det) => (a.cls === 0) === (b.cls === 0) && (iou(a.box, b.box) > DUP_IOU || overlap(a.box, b.box) >= DUP_CONTAIN * Math.min(area(a.box), area(b.box)));
+
+/**
+ * A join is looked at only where a box of the page's own rows ends within this many page widths of it: the detector's box of a balloon the join cuts ends on it, and
+ * a page holding the centre of a balloon's lettering holds enough of the balloon for that. The other joins cost no detection (`analyzeImage`).
+ */
+const JOIN_EDGE = 0.02;
+/**
+ * The balloons a join of the page with a neighbour's rows cuts, found whole by a square tile across the join; `from`, `to`: the page's own rows of
+ * `img`, `chunks`: their detections. Only what straddles the join counts, with the lettering inside such a balloon: it joins the piece of it the page's rows showed
+ * (their chunk at that edge gets what they did not show at all). The page's own rows are detected as without neighbours, so those change no other reading; a box of
+ * the tile that is two of the page's own (two joined lobes) is dropped, as `detectChunk` does. Returns the neighbours' lettering on that tile that stays theirs: not
+ * read, never erased.
+ */
+async function detectJoins(env: Env, img: Img, from: number, to: number, chunks: Det[][]): Promise<Box[]> {
+  const side = Math.min(img.width, img.height), theirs: Box[] = [];
+  for (const [join, edge] of [[from, 0], [to, chunks.length - 1]] as const) {
+    if (join <= 0 || join >= img.height) continue;
+    const top = Math.max(0, Math.min(join - (side >> 1), img.height - side));
+    const tile = withoutLogos(img)(await detectChunk(env, img, top, top + side));
+    const across = tile.filter((d) => d.box.y1 < join && d.box.y2 > join), balloons = across.filter((d) => d.cls === 0);
+    for (const d of tile) {
+      if (across.includes(d) || (d.cls !== 0 && bubbleOf(d.box, balloons))) {
+        const pieces = chunks.flat().filter((o) => sameDet(o, d));
+        if (!pieces.length) chunks[edge]!.push(d);
+        else if (pieces.length === 1 && across.includes(d)) pieces[0]!.box = union(pieces[0]!.box, d.box); // lettering the join does not cut keeps the page's own box (and reading)
+      } else if (d.cls !== 0 && (d.box.y2 <= from || d.box.y1 >= to)) theirs.push(round(d.box));
+    }
+  }
+  return theirs;
 }
 
 /**
@@ -820,7 +854,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
 }
 
 /** `frames`: the page's panels, found on first use and shared by every chunk (a long strip has many chunks, `panelFrames` reads the whole image). */
-type Page = { img: Img; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
+type Page = { img: Img; /** the page's own rows are a webtoon strip's (`STRIP`; a neighbour's rows make no page one) */ strip: boolean; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
 
 const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
@@ -1068,7 +1102,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
   });
   const parts: Part[] = [], byUtterance: Record<number, Part> = {};
   const add = (idx: number, text: Box, src: string, ruby: Box[]) => {
-    if (!src.trim() || isCredit(src) || (img.height > STRIP * img.width && inEdgeStrip(text, img.width))) return;
+    if (!src.trim() || isCredit(src) || (pg.strip && inEdgeStrip(text, img.width))) return;
     // `unsure` (ocr.ts): outside a bubble it is as good as scribble (nothing says what the text should be); in a bubble the translator is told it is dialogue and reads it from the story
     const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = utterance.root(idx), bad = garbled.has(key(text)) || (own < 0 && unsure.has(key(text)));
     if (own >= 0 && byUtterance[bi]) {
@@ -1259,15 +1293,15 @@ const outside = (k: Box, t: Box): Box[] => (k.x1 >= t.x2 || k.x2 <= t.x1 || k.y1
 /** How far (px) past its lettering, its balloon and what it paints an erase reads the page (the most is the 32 px the trace looks past a text box). A size, twice that. */
 const PLAN_LOOKS = 64;
 type Planned = { ps: Part[]; plan: Plan; floods?: (Interior | undefined)[] };
-/** The page's cleaner with the plans made so far. A plan needs no English, only which parts are erased together, so `ahead` makes them while the translator answers and `unitsOf` finds them made. */
-function planner(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore: Box[]) {
+/** The page's cleaner with the plans made so far. A plan needs no English, only which parts are erased together, so `ahead` makes them while the translator answers and `unitsOf` finds them made. `theirs`: lettering of the images or windows beside, never this erase's to take. */
+function planner(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore: Box[], theirs: Box[]) {
   const painted: Mask[] = [], cleaner = makeCleaner(img, { bubbles: bubbles.map(round), ignore, net: env.inpaint, log: env.log, trace: painted }), plans = new Map<string, Plan>();
   const jobOf = (ps: Part[], keeps: Box[]): Job => {
     const balloon = ps[0]!.balloon, members = balloon && [...new Set(ps.flatMap((p) => [...p.members!]))].map((i) => balloon.members.get(i)!), text = round(ps.map((p) => p.text).reduce(union));
     // `bubble` is the balloon's box: its detector boxes and its lettering (a tall balloon the detector boxed only in part has lettering, grown over the glyphs the box cut, in the rest, and
     // its room is flooded over all of it); `detected` is the detector's boxes alone, where the flood is seeded
     const detected = members && round(members.map((m) => m.box).reduce(union)), bubble = detected && round(union(detected, text));
-    return { text, keep: keeps.flatMap((k) => outside(k, text)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble, detected, columns: members.flatMap((m) => m.owned).map(round) }) };
+    return { text, keep: [...theirs, ...keeps].flatMap((k) => outside(k, text)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble, detected, columns: members.flatMap((m) => m.owned).map(round) }) };
   };
   // Text that stays as drawn is known only from the reply, and only takes away from what a plan paints: the plan made without it stands unless some of it lies where that plan may paint or look.
   const planOf = (ps: Part[], keeps: Box[]): Plan => {
@@ -1408,35 +1442,60 @@ async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jo
  * Detect and read the text of one image (no story context needed, so callers run this ahead for the next images and
  * windows). `translate` then translates it with `ctx`: pages don't wait for each other's translations, because the
  * context is original text, not English. The translator's new glossary entries are added to `ctx.glossary`.
+ *
+ * `rows` (background.ts): `page`, the rows [from, to) of `img` that are the image read, where the rest are rows of the images
+ * drawn above and below it (absent: all of it); `own`, the rows that are this call's (the neighbours, or the windows beside
+ * this one, have the rest). A balloon (or a part outside every balloon) belongs to the one that holds the centre of its
+ * lettering; the others are neither sent to the translator nor erased.
  */
-export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
-  const chunks = chunksOf(img);
-  const raw = await detectChunks(env, img, chunks), dets = raw.map(withoutLogos(img));
+export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: number, to: number]; page: [from: number, to: number] }): Promise<Analysis> {
+  const [start, end] = rows?.page ?? [0, whole.height];
+  // the page's rows read as without neighbours, then moved down to where they are in `img`
+  const page = rowsOf(whole, start, end);
+  const chunks = chunksOf(page);
+  const raw = await detectChunks(env, page, chunks), kept = raw.map(withoutLogos(page));
   // a logo is kept as drawn, not forgotten: its boxes are no erase's to take (the stamps' `ignore`), and stamps repeat over every detection, so dropping a coloured one leaves its group a stamp
-  const logos = raw.flat().filter((d) => d.cls !== 0 && !dets.some((ds) => ds.includes(d))).map((d) => d.box);
-  const wm = watermarks(raw.flat(), img.width, img.height), { isWatermark } = wm, ignore = [...wm.ignore, ...logos.map(round)], texts = wm.texts.filter((t) => !logos.includes(t));
+  const logos = raw.flat().filter((d) => d.cls !== 0 && !kept.some((ds) => ds.includes(d))).map((d) => d.box);
+  const wm = watermarks(raw.flat(), page.width, page.height), { isWatermark } = wm;
+  // A neighbour's rows stay only across a join the page's own rows show something at (`JOIN_EDGE`). The others go unread and unpainted: with them an erase
+  // flooded on through a joined balloon into the neighbour's lettering, and needed a net where the page alone had a flat fill.
+  const reaches = (gap: (b: Box) => number) => kept.some((ds) => ds.some((d) => gap(d.box) <= JOIN_EDGE * page.width));
+  const ends = { above: reaches((b) => b.y1), below: reaches((b) => page.height - b.y2) };
+  const top = start && ends.above ? 0 : start, bottom = end < whole.height && ends.below ? whole.height : end;
+  const img = rowsOf(whole, top, bottom), from = start - top, to = end - top, own = rows && ([rows.own[0] - top, rows.own[1] - top] as const);
+  const down = (b: Box): Box => ({ ...b, y1: b.y1 + from, y2: b.y2 + from });
+  const dets = from ? kept.map((ds) => ds.map((d): Det => ({ ...d, box: down(d.box) }))) : kept;
+  const theirs = await detectJoins(env, img, from, to, dets);
+  const ignore = [...wm.ignore, ...logos.map(round)].map(down), texts = dets.flat().filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
   const regions = dets.map((ds) => regionsOf(img, ds, isWatermark, ignore));
   const { lang, final, read, ruby, garbled, unsure } = await readPage(env, img, dets, regions);
   let framed: Box[] | undefined;
-  const rtl = env.dir !== "ltr", pg: Page = { img, dets, regions, read, final, ruby, garbled, unsure, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
+  const rtl = env.dir !== "ltr", pg: Page = { img, strip: page.height > STRIP * page.width, dets, regions, read, final, ruby, garbled, unsure, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flatMap((b) => b.parts), bubbles = built.flatMap((b) => b.bubbles);
-  const desk = planner(env, img, parts, bubbles, ignore);
+  const others = new Set(own && [...Map.groupBy(parts, (p) => p.balloon ?? p).values()].flatMap((ps) => {
+    const y = centre(ps.map((p) => p.text).reduce(union))[1];
+    return y >= own[0] && y < own[1] ? [] : ps;
+  }));
+  const mine = parts.filter((p) => !others.has(p));
+  const desk = planner(env, img, mine, bubbles, ignore, [...theirs, ...[...others].map((p) => round(p.text))]);
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
   return {
+    ends,
     lang,
-    overArt: parts.some((p) => p.free),
-    sources: parts.map((p) => p.src),
-    regions: regions.flatMap((rs, k) => rs.map((d, i) => ({ box: round(d.box), src: read[k]![i]! }))),
+    overArt: mine.some((p) => p.free),
+    sources: mine.map((p) => p.src),
+    regions: regions.flatMap((rs, k) => rs.map((d, i) => ({ box: round({ ...d.box, y1: d.box.y1 + top, y2: d.box.y2 + top }), src: read[k]![i]! }))),
     patches: () => later,
     translate: async (ctx, early) => {
       let over = false;
+      const down = (u: Unit) => (top ? shifted(u, top) : u); // from the rows of `img` to those of the caller's image
       void desk.ahead(() => over).catch(() => undefined); // a plan that fails here fails again, and is reported, in `unitsOf`
-      try { await settle(env, parts, ctx, early && earlyUnits(env, img, parts, desk, (u) => { if (!over) early(u); }, () => over)); } finally { over = true; }
-      const out = await unitsOf(env, img, parts, desk);
+      try { await settle(env, mine, ctx, early && earlyUnits(env, img, mine, desk, (u) => { if (!over) early(u && down(u)); }, () => over)); } finally { over = true; }
+      const out = await unitsOf(env, img, mine, desk);
       later = out.patches;
-      return out.units;
+      return out.units.map(down);
     },
   };
 }

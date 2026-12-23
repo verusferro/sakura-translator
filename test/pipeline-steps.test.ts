@@ -294,3 +294,33 @@ test("text that stays as drawn is not repainted with a wide glow that reaches it
   };
   try { expect(await run("credit")).toBe(0); expect(await run("narration")).toBeGreaterThan(0); } finally { globalThis.fetch = real; }
 });
+
+test("a balloon of the rows beside this image's own is not handed out early, and one of its own is, before the reply is whole and where it stands", async () => {
+  // 300 rows of the image above, then this image's 600: two balloons, of which the rows from 600 on are its own. Nothing ends at the join, so the rows above go unread and every unit moves down by them.
+  const at = [[40, 40], [40, 340]] as const, paint: [number, number, number, number, number][] = [[0, 0, 600, 900, 150]], real = globalThis.fetch;
+  for (const [x, y] of at.map(([x, y]) => [x, y + 300])) { paint.push([x!, y!, x! + 200, y! + 200, 0], [x! + 3, y! + 3, x! + 197, y! + 197, 255]); for (let k = 0; k < 5; k++) paint.push([x! + 60 + k * 16, y! + 80, x! + 68 + k * 16, y! + 110, 0]); }
+  const env: Env = { settings, log() {}, detect: async () => ({ labels: [0, 0, 1, 1], boxes: [...at.flatMap(([x, y]) => [x, y, x + 200, y + 200]), ...at.flatMap(([x, y]) => [x + 56, y + 76, x + 136, y + 114])], scores: [0.9, 0.9, 0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==" };
+  const asked: number[] = [], early: Unit[] = [], rest = Promise.withResolvers<void>();
+  globalThis.fetch = asFetch(async (_u: unknown, init?: RequestInit) => {
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };
+    asked.push(items.length);
+    const event = (delta: string, finish_reason: string | null) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: delta }, finish_reason }] })}\n\n`);
+    const reply = JSON.stringify({ items: items.map(({ id }) => ({ id, kind: "speech", en: `Line ${id}`, same_as: null })), glossary_add: {} }), cut = reply.indexOf('],"glossary_add"');
+    return new Response(new ReadableStream({ async start(c) {
+      c.enqueue(event(reply.slice(0, cut), null));
+      await rest.promise;
+      c.enqueue(event(reply.slice(cut), "stop"));
+      c.close();
+    } }), { headers: { "content-type": "text/event-stream" } });
+  });
+  try {
+    let done = false;
+    const units = (await analyzeImage(env, page(600, 900, paint), { own: [600, 900], page: [300, 900] })).translate({ previous: [], glossary: {} }, (u) => { if (u) early.push(u); }).finally(() => { done = true; });
+    for (let i = 0; i < 200 && !early.length; i++) await Bun.sleep(10);
+    expect(done).toBe(false);
+    expect(early.map((u) => u.text!.y1)).toEqual([716]);
+    rest.resolve();
+    expect((await units).map((u) => u.text!.y1)).toEqual([716]);
+    expect(asked).toEqual([1]);
+  } finally { rest.resolve(); globalThis.fetch = real; }
+});

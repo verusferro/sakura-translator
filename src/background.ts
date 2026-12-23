@@ -1,8 +1,9 @@
 // Persistent background: fetch and translate images, cache results, and keep per-series context.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import "./ext";
-import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, TranslateReply } from "./ext";
-import { analyzeImage, PROMPT_ID, shifted, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
+import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, Side, TranslateReply } from "./ext";
+import { analyzeImage, PROMPT_ID, shifted, STRIP, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
+import { flatRow } from "./strip";
 import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, respellUnit, type Glossary, type Rename } from "./glossary";
 import { ping } from "./providers";
 import { dirKey, dirOf, normalize, PROVIDERS, siteKey, tryOrder, type Dir } from "./settings";
@@ -19,7 +20,7 @@ import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 75; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 76; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -172,22 +173,25 @@ const RETRY_AFTER_CAP = 10_000;
  * a foreground slot or the serial speculative-download queue forever. A guess, never measured.
  */
 const IMAGE_TIMEOUT = 30_000;
+/** The same for a neighbour image (one try): the page waits for it, and it is optional. A guess: it is on screen beside the page, so normally in the HTTP cache. */
+const NEIGHBOUR_TIMEOUT = 5000;
 /**
  * Downloads an image (the body read inside the attempt, so a stall there is retried too): fetch with exponential backoff + jitter on network errors, timeouts, 5xx and 408 (the manhwa site's Cloudflare 520s). A 429 gets one retry after its
  * Retry-After (at most 10 s). Any other 4xx (hotlink 403, expired 404…) and a redirect to a non-public address fail at once.
+ * `redirect` "error": not even the request to the redirect's target is made (a followed one is only checked once it was).
  */
-async function get(url: string, tries = IMAGE_TRIES): Promise<Blob> {
+async function get(url: string, tries = IMAGE_TRIES, timeout = IMAGE_TIMEOUT, redirect: "follow" | "error" = "follow"): Promise<Blob> {
   let limited = false;
   for (let i = 0; ; i++) {
     let wait = IMAGE_BACKOFF * 2 ** i * (0.75 + Math.random() / 2), failure: unknown, final = false;
-    const abort = new AbortController(), timer = setTimeout(() => abort.abort(), IMAGE_TIMEOUT);
+    const abort = new AbortController(), timer = setTimeout(() => abort.abort(), timeout);
     try {
-      const r = await fetch(url, { signal: abort.signal });
+      const r = await fetch(url, { signal: abort.signal, redirect });
       if (r.ok && publicUrl(r.url || url)) return await r.blob();
       failure = new Error(r.ok ? "The image redirected to a non-public address" : `HTTP ${r.status}`);
       if (r.status === 429 && !limited) { limited = true; wait = Math.min(RETRY_AFTER_CAP, Number(r.headers.get("Retry-After")) * 1000 || wait); } // not tuned: HTTP status 429
       else final = r.ok || (r.status < 500 && r.status !== 408); // not tuned: HTTP status (a 4xx fails at once, 5xx and 408 are retried)
-    } catch (e) { failure = abort.signal.aborted ? new Error(`The image took longer than ${IMAGE_TIMEOUT / 1000} s to download`) : e; } finally { clearTimeout(timer); }
+    } catch (e) { failure = abort.signal.aborted ? new Error(`The image took longer than ${timeout / 1000} s to download`) : e; } finally { clearTimeout(timer); }
     if (final || i >= tries - 1) throw failure;
     await new Promise((res) => setTimeout(res, wait));
   }
@@ -197,10 +201,13 @@ async function get(url: string, tries = IMAGE_TRIES): Promise<Blob> {
  * WINDOW: tallest slice (px) of an image analysed and translated in one call (a taller strip is cut into windows, top first, and its parts reach the page one by
  * one); OVERLAP: what consecutive windows share (a unit belongs to the window holding its centre, half the overlap each side). A webtoon page is one 14000 px
  * strip (about ten phone screens): as one window nothing was lettered until the whole strip was read and translated (17 s on a desktop, far longer on a phone); as
- * four, its top is up after about a quarter of that. An image no taller than one window is one analysis and one translate call. 4096 is a guess (the size a 9000
- * px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured.
+ * four, its top is up after about a quarter of that. Only a strip (taller than `STRIP` widths) is cut: any other image is one window whatever its size. Windows
+ * overlap by at least a page width, so a balloon one window cuts is whole in the next. An image no taller than one window is one analysis and one translate call.
+ * 4096 is a guess (the size a 9000 px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured.
  */
 const WINDOW = 4096, OVERLAP = 512;
+/** Rows of the image above or below that may be read with a page where the art runs through their join (content.ts `neighbour`; pipeline.ts `JOIN_EDGE`): this many page widths, at most the neighbour's height. A balloon reaching further past the join is cut; the farthest measured reaches 0.3. */
+const JOIN_MARGIN = 0.5;
 /**
  * Provider (translate) calls at once, one per analysed window; unmeasured. The analyses and speculative-download queues are serial by design (`queue(1)`: local
  * analyses one at a time, foreground first).
@@ -212,36 +219,60 @@ let foregroundPreparing = 0;
  * One window's worth of a page's units: `units` in page order, `from` the index of its first unit in the whole page's unit list (earlier parts' units come first, so an index never changes
  * once a part has been delivered), and `patches()`: the inpainted patch of each `pending` unit of this part by index in the page (null = it failed).
  */
-type Part = { from: number; units: Unit[]; patches: () => Promise<Record<number, string | null>> };
+type Part = { from: number; units: Unit[]; open: Side[]; patches: () => Promise<Record<number, string | null>> };
+/** How long (ms) the parts of a tall page that was not cached are kept for a reader still asking for them. A guess, a memory bound. */
+const STRIP_KEEP = 5 * 60_000;
+/** The images drawn directly above and below the one being translated (content.ts), when it is a slice of a longer strip. */
+type Beside = { above?: string; below?: string };
 /**
  * Fetch, decode, analyse every window, and translate each window as soon as it is analysed. The context a window gets
  * is the original text of everything analysed before it (analyses finish in request order), so translations run in
  * parallel instead of waiting for the previous page's English.
  * Returns once the windows are queued: one promise per window, top first, resolving when that window and every one before it is translated (a failed window fails its own part and the later ones). An image no taller than one window is one part.
  */
-async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation, pixels?: Pixels): Promise<Promise<Part>[]> {
+async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation, pixels?: Pixels, beside: Beside = {}): Promise<Promise<Part>[]> {
   // A page's logo, spinner or ad may be an SVG or broken image: that failure belongs to the image, not the whole page.
-  const download = () => (pixels ? createImageBitmap(new Blob([pixels.png])) : get(url).then((b) => createImageBitmap(b)))
+  const page = () => (pixels ? createImageBitmap(new Blob([pixels.png])) : get(url).then((b) => createImageBitmap(b)))
     .catch((e: unknown) => { throw Object.assign(new Error(e instanceof Error ? e.message : String(e)), { image: true }); });
-  const bmp = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
-  const H = bmp.height; // read after close() below would be 0
-  // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
-  const windows: { top: number; holds: (u: Unit) => boolean; units: Promise<Unit[]>; sources: Promise<string[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
+  // A neighbour that can't be read is left out, never the page's error; the page is then not cached, so a later visit reads the join. One try: it is on screen beside the page, so it is normally in the HTTP cache.
+  const neighbour = (src?: string) => src === undefined ? undefined : get(src, 1, NEIGHBOUR_TIMEOUT, "error").then((b) => createImageBitmap(b)).catch((e: unknown) => { env.log(`neighbour image not read: ${e}`); env.partial?.(); return undefined; });
+  const flat = (b: ImageBitmap, y: number) => {
+    const cx = new OffscreenCanvas(b.width, 1).getContext("2d")!;
+    cx.drawImage(b, 0, y, b.width, 1, 0, 0, b.width, 1);
+    return flatRow(cx.getImageData(0, 0, b.width, 1).data, b.width, 0);
+  };
+  // The page's own edge rows are looked at first: nothing crosses a flat one, and the neighbour past it is not even fetched.
+  const download = async () => {
+    const bmp = await page(), flatTop = flat(bmp, 0), flatBottom = flat(bmp, bmp.height - 1);
+    const [above, below] = await Promise.all([flatTop ? undefined : neighbour(beside.above), flatBottom ? undefined : neighbour(beside.below)]);
+    return { bmp, above, below, flatTop, flatBottom };
+  };
+  const { bmp, above, below, flatTop, flatBottom } = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
+  const W = bmp.width, H = bmp.height; // read after close() below would be 0
+  // ponytail: all windows' pixels live at once (a 15k px strip ≈ 5 × 12 MB); window-at-a-time if phones run out of memory
+  const windows: { top: number; units: Promise<Unit[]>; sources: Promise<string[]>; open: () => Promise<Side[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
   try {
-    for (let top = 0; ; top += WINDOW - OVERLAP) {
-      const height = Math.min(WINDOW, bmp.height - top), last = top + height >= bmp.height;
-      const cv = new OffscreenCanvas(bmp.width, height);
+    // Rows of a neighbour that may be read with this image, where the art runs through the join. A join with a flat row on either side is blank: nothing crosses it.
+    const margin = (n: ImageBitmap, y: number) => n.width === W && !flat(n, y) ? Math.min(Math.round(JOIN_MARGIN * W), n.height) : 0;
+    const top = above ? margin(above, above.height - 1) : 0, bottom = below ? margin(below, 0) : 0;
+    const overlap = Math.max(OVERLAP, W), size = H > STRIP * W ? Math.max(WINDOW, 2 * overlap) : H;
+    for (let y0 = 0; ; y0 += size - overlap) {
+      const end = Math.min(y0 + size, H), last = end === H;
+      const from = y0 || -top, to = last ? H + bottom : end; // the window's rows, in this image's coordinates: the neighbours' rows are before 0 and from H on
+      const cv = new OffscreenCanvas(W, to - from);
       const cx = cv.getContext("2d")!;
-      cx.drawImage(bmp, 0, top, bmp.width, height, 0, 0, bmp.width, height);
-      const data = cx.getImageData(0, 0, bmp.width, height);
+      if (from < 0) cx.drawImage(above!, 0, above!.height - top, W, top, 0, 0, W, top);
+      cx.drawImage(bmp, 0, y0, W, end - y0, 0, y0 - from, W, end - y0);
+      if (to > H) cx.drawImage(below!, 0, 0, W, bottom, 0, H - from, W, bottom);
+      const data = cx.getImageData(0, 0, W, to - from);
       cv.width = cv.height = 1;
-      // A unit belongs to the window whose middle part (not the overlap with its neighbours) holds its centre.
-      const holds = (u: Unit) => { const y = (u.box.y1 + u.box.y2) / 2; return y >= (top ? OVERLAP / 2 : 0) && y < (last ? height : height - OVERLAP / 2); }; // not tuned: a box's centre is the midpoint of its y range
+      // `page`: this image's rows of the window. `own`: a balloon belongs to the window whose middle part (not the overlap with the windows beside it) holds its centre, of this image's rows only.
+      const rows: Parameters<typeof analyzeImage>[2] = { page: [Math.max(0, -from), Math.min(to, H) - from], own: [y0 ? overlap / 2 : top, last ? H - from : to - from - overlap / 2] };
       const analysis = analyses(async () => {
         if (last) job.started = true; // work still queued can be cancelled (`abandon`, `cancel-prefetch`): for a strip until its last window starts
         const ctx = await context();
         if (ctx.lang === "japanese") void charspotWorkers.start(CHARSPOT_WORKERS, true).catch(() => undefined); // it loads while the balloons are being found
-        const a = await analyzeImage({ ...env, lang: ctx.lang }, data);
+        const a = await analyzeImage({ ...env, lang: ctx.lang }, data, rows);
         warmInpainter(a.overArt);
         if (a.lang) { // a page that read nothing and knew no language says nothing of the series'
           ctx.lang = a.lang;
@@ -256,25 +287,27 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
           if (typeof name === "string") job.story.glossary[name] = value;
           return Reflect.set(target, name, value);
         } });
-        return { sources: a.sources, translate: () => a.translate({ previous, glossary, pinned: ctx.pinned }, top ? undefined : (u) => {
-          if (u && !holds(u)) return; // the next window's
-          if (u) job.early.push(u); else job.early.length = 0;
-          for (const watch of job.watchers) watch(u);
+        const open: Side[] = [];
+        if (!y0 && !flatTop && a.ends.above) open.push("above");
+        if (last && !flatBottom && a.ends.below) open.push("below");
+        return { open, sources: a.sources, translate: () => a.translate({ previous, glossary, pinned: ctx.pinned }, y0 ? undefined : (u) => { // only the first window's: a reader waits for the top
+          const unit = u && shifted(u, from);
+          if (unit) job.early.push(unit); else job.early.length = 0;
+          for (const watch of job.watchers) watch(unit);
         }), patches: () => a.patches() };
       }, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
       const units = analysis.then((a) => network(a.translate, () => !job.foreground, () => job.cancelled));
       void units.catch(() => undefined); // a window behind a failed one is never awaited (its part never starts)
-      windows.push({ top, holds, sources: analysis.then((a) => a.sources), units, patches: () => analysis.then((a) => a.patches()) });
+      windows.push({ top: from, sources: analysis.then((a) => a.sources), open: () => analysis.then((a) => a.open), units, patches: () => analysis.then((a) => a.patches()) });
       if (last) break;
     }
-  } finally { bmp.close(); }
+  } finally { bmp.close(); above?.close(); below?.close(); }
   void Promise.all(windows.map((w) => w.sources)).then((sources) => job.sourceReady(sources.flat()), () => job.sourceReady([]));
   let upto: Promise<number> = Promise.resolve(0); // the page's units so far: part n starts where parts 0..n-1 end
-  return windows.map(({ top, holds, units: local, patches: windowPatches }) => {
+  return windows.map(({ top, units: local, open, patches: windowPatches }) => {
     const part = upto.then(async (from): Promise<Part> => {
-      const kept: [Unit, number][] = []; // each kept unit and its index among its window's own
-      for (const [i, u] of (await local).entries()) if (holds(u)) kept.push([shifted(u, top), i]);
-      return { from, units: kept.map(([u]) => u), patches: () => windowPatches().then((byWindow) => Object.fromEntries(kept.flatMap(([u, i], c) => u.pending ? [[from + c, byWindow[i] ?? null]] : []))) };
+      const units = (await local).map((u) => shifted(u, top));
+      return { from, units, open: await open(), patches: () => windowPatches().then((byWindow) => Object.fromEntries(units.flatMap((u, i) => u.pending ? [[from + i, byWindow[i] ?? null]] : []))) };
     });
     upto = part.then((p) => p.from + p.units.length);
     void upto.catch(() => undefined); // a part nobody asks for (the page was abandoned, or an earlier one failed) is not an unhandled rejection
@@ -325,8 +358,8 @@ const loadSettings = async () => normalize((await browser.storage.local.get("set
 /** The page's reading direction the user set for its site (absent: inferred), read from storage on every translation, so a change applies to the next page without a reload. */
 const siteDir = async (url: string | undefined): Promise<Dir | undefined> => { if (!url) return undefined; const key = dirKey(url); return dirOf((await browser.storage.local.get(key))[key]); };
 /** A page's cache row: its units as rendered by this CACHE_VERSION. Not keyed by the model: another model keeps the pages read so far ("translate again" asks
- * the new one). A forced direction changes the units, so it is part of the key; Auto has none. */
-const pageKey = (dir: Dir | undefined, src: string) => `tl${CACHE_VERSION}:${dir ? `${dir}:` : ""}${src}`;
+ * the new one). A forced direction changes the units, so it is part of the key; Auto has none. So are the neighbours a page is read with: a balloon on a join is in one reading and not the other. */
+const pageKey = (dir: Dir | undefined, src: string, { above, below }: Beside = {}) => `tl${CACHE_VERSION}:${dir ? `${dir}:` : ""}${above || below ? `join${JSON.stringify([above ?? null, below ?? null])}` : ""}${src}`; // as JSON: an address may hold any delimiter
 /** A page's provider replies (pipeline.ts `replyKey`), `rp:<prompt>:<image>:<items>`: kept across CACHE_VERSIONs, so a page rendered again by an update reuses its
  * English; scoped to the page, so another page with the same text asks with its own context, and "translate again" changes this page only. */
 const repliesOf = (src: string): Env["replies"] => {
@@ -343,6 +376,8 @@ type Translation = { src: string; waiters: number; promise: Promise<TranslateRep
 /** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
 const RETRANSLATE_TEMPERATURE = 0.7;
 const translations = new Map<string, Translation>();
+/** The job each foreground request (`ask`) waits for, until the page is whole or the request is abandoned. */
+const asks = new Map<string, Translation>();
 /**
  * Speculative pre-translations running at once; a further `prefetch` is refused and the page asks again on its next tick. "Three speculative pipelines overlap
  * network waits" (comment at the use), unmeasured.
@@ -355,8 +390,10 @@ const inFlight = new Map<string, number>();
 const leave = (src: string) => { const left = inFlight.get(src)! - 1; if (left) inFlight.set(src, left); else inFlight.delete(src); };
 /** The user's pinned spellings (glossary.ts) also correct the English of a reply; the job's own units and the cached rows stay as they are. */
 const respelled = async (gKey: string, units: Unit[]) => { const fixes = pinnedFixes((await glossaryOf(gKey)).pinned); return fixes.length ? units.map((u) => respellUnit(u, fixes)) : units; };
-async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }): Promise<TranslateReply> {
+async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }, asked: Beside & { ask?: string } = {}): Promise<TranslateReply> {
   if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
+  const reachable = (s?: string) => (s && publicUrl(s) ? s : undefined); // the neighbours' addresses come from the page too
+  const beside: Beside = { above: reachable(asked.above), below: reachable(asked.below) };
   const ahead = owner !== undefined;
   let preparing = !ahead;
   if (preparing) foregroundPreparing++;
@@ -365,7 +402,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     const settings = await loadSettings();
     if (owner?.cancelled) return { error: "Prefetch cancelled" };
     const dir = await siteDir(page);
-    const key = pageKey(dir, src), ctxKey = `ctx:${series(page)}`, gKey = glossaryKey(series(page));
+    const key = pageKey(dir, src, beside), ctxKey = `ctx:${series(page)}`, gKey = glossaryKey(series(page));
     if (again) {
       // An earlier job still writing its inpainted row must not land after the new one. A speculative strip has windows still queued behind the foreground (this request): it is waited for as foreground work, or neither would move.
       const running = translations.get(key);
@@ -411,6 +448,11 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         job.watchers.push(watch);
       }
       job.waiters++; // released by `abandon` (nothing awaits between joining the job here and this line)
+      const { ask } = asked, joined = job;
+      if (ask !== undefined) {
+        asks.set(ask, joined);
+        void joined.promise.then(() => joined.whole).finally(() => asks.delete(ask));
+      }
       // Navigation adopts already-read OCR immediately, without waiting for its provider or importing future pages. The adoption holds the foreground's priority
       // (`foregroundPreparing`) until every window of the page is read, which for a tall strip is after the reply with its first part.
       adopted = (async () => {
@@ -460,38 +502,47 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
           mergeGlossary(ctx, entry.story.glossary);
           if (entry.story.lang) ctx.lang = entry.story.lang;
         }, () => !entry.foreground, () => entry.cancelled);
-        return { units: hit.units, key };
+        return { units: hit.units, key, ...(hit.open && { open: hit.open }) };
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       let whole = true;
       const env: Env = { partial: () => { whole = false; }, detect, ocr: withCharspot(ocr, readChars), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
-        const parts = await translateUrl(src, env, context, entry, pixels), first = await parts[0]!, tall = parts.length > 1;
+        const parts = await translateUrl(src, env, context, entry, pixels, beside), first = await parts[0]!, tall = parts.length > 1;
         const job = tall ? ++strips.last : 0;
         if (tall) strips.parts.set(job, parts);
         // A tall page is replied part by part (`more`); it is whole, and counts for the pill, once every part is translated.
         if (tall) entry.whole = Promise.all(parts).then(() => { replied.add(key); return true; }, () => false);
         // The page's one cache row is written after its last part (and its inpainting), as for a page of one part; a page with a failed part is never cached.
         const stored = Promise.all(parts).then(async (done) => {
+          // A page that is not cached is all its reader's later parts can come from: the finished units and patches stay a while (not the windows, which hold the pixels).
+          const keep = () => {
+            if (!job) return patched;
+            strips.parts.set(job, done.map(({ from, units, open }) => Promise.resolve({ from, units, open, patches: () => Promise.resolve(Object.fromEntries(units.flatMap((u, i) => u.pending ? [[from + i, patched[from + i] ?? null]] : []))) }))); // not `p.patches`: it holds the window
+            setTimeout(() => strips.parts.delete(job), STRIP_KEEP);
+            return patched;
+          };
           const units = done.flatMap((p) => p.units), pending = units.some((u) => u.pending);
           const patched: Record<number, string | null> = pending ? Object.assign({}, ...await Promise.all(done.map((p) => p.patches()))) : {};
           if (units.some((u, i) => u.pending && !patched[i])) {
             console.warn("[translator] Inpainting failed; incomplete translation was not cached");
-            return patched;
+            return keep();
           }
-          if (!whole) return patched; // the next visit renders it again from the stored reply
-          await putPage(key, { units: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: patched[i] ?? undefined } : u; }), story: entry.story });
+          if (!whole) return keep(); // the next visit renders it again from the stored reply
+          const open = done.flatMap((p) => p.open);
+          await putPage(key, { units: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: patched[i] ?? undefined } : u; }), story: entry.story, ...(open.length && { open }) });
+          strips.parts.delete(job);
           return patched;
         });
-        void stored.catch(() => undefined).finally(() => strips.parts.delete(job));
+        void stored.catch(() => strips.parts.delete(job));
         if (!tall && !first.units.some((u) => u.pending)) await stored;
         else {
           // Keep both single-flight and patches alive through the final cache write, not just through inpainting.
           patchJobs.set(key, stored);
           void stored.catch(() => undefined).finally(() => patchJobs.delete(key));
         }
-        return { units: first.units, key, ...(tall ? { more: true as const, job } : {}) };
+        return { units: first.units, key, ...(first.open.length && { open: first.open }), ...(tall ? { more: true as const, job } : {}) };
       } catch (e) {
         return { error: String(e instanceof Error ? e.message : e), ...(e instanceof Error && "image" in e ? { image: true as const } : {}) };
       }
@@ -569,9 +620,9 @@ async function partOf(key: string, job: number, part: number, from: number, page
   if (!key.startsWith(`tl${CACHE_VERSION}:`)) return { error: "Unknown page" };
   try {
     const parts = strips.parts.get(job), got = await parts?.[part];
-    const row = got ? undefined : (await getPage(key))?.units;
+    const cached = got ? undefined : await getPage(key), row = cached?.units, open = got ? got.open : cached?.open;
     if (!got && !row) return { error: "The translation of this page is no longer available" };
-    return { units: await respelled(glossaryKey(series(page)), got?.units ?? row!.slice(from)), ...(got && part < parts!.length - 1 ? { more: true as const } : {}) }; // the rest of a cached page may be no units at all (its last windows held no text)
+    return { units: await respelled(glossaryKey(series(page)), got?.units ?? row!.slice(from)), ...(open?.length && { open }), ...(got && part < parts!.length - 1 ? { more: true as const } : {}) }; // the rest of a cached page may be no units at all (its last windows held no text)
   } catch (e) { return { error: String(e instanceof Error ? e.message : e) }; }
 }
 
@@ -623,7 +674,7 @@ void (async () => {
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
 
 browser.runtime.onMessage.addListener((msg, sender) => {
-  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels, msg.again === true, msg.ask !== undefined && sender.tab?.id !== undefined ? { tab: sender.tab.id, ask: msg.ask } : undefined);
+  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels, msg.again === true, msg.early && msg.ask !== undefined && sender.tab?.id !== undefined ? { tab: sender.tab.id, ask: msg.ask } : undefined, msg);
   if (msg.type === "units") return partOf(msg.key, msg.job, msg.part, msg.from, msg.page);
   if (msg.type === "patches") return patchesOf(msg.key, msg.part, msg.job);
   if (msg.type === "clear-pages") return clearPages();
@@ -651,7 +702,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "abandon") {
     // The reader moved past this image. Work not yet started is dropped (a started provider call may finish); a job another page still waits for stays.
     // ponytail: only a job already registered is reached (a few ms after `translate` arrives). A strip is cancelled while any of its windows is still queued; a window already analysing finishes.
-    for (const job of translations.values()) if (job.src === msg.src && job.foreground && !job.started && --job.waiters <= 0) job.cancelled = true;
+    const job = asks.get(msg.ask);
+    asks.delete(msg.ask);
+    if (job && job.foreground && !job.started && --job.waiters <= 0) job.cancelled = true;
     analyses.wake(); upcomingDownloads.wake();
     return Promise.resolve();
   }

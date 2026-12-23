@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Sakura Translator",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "In-place manga, manhwa, and manhua translator with on-device OCR, cleaning, and English typesetting; only extracted text is sent to your own AI or local model.",
   "browser_specific_settings": {
     "gecko": {

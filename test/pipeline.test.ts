@@ -686,3 +686,54 @@ test("a stored reply is reused for the same prompt and OCR text, whatever the mo
     expect([...store.keys()].every((k) => /^[0-9a-f]{64}$/.test(k))).toBe(true); // the items hash: the store adds page and prompt
   } finally { globalThis.fetch = realFetch; }
 });
+
+// Two images of one sliced strip are each analysed with the other's rows (background.ts): a balloon on their join is found whole by both and the centre of its
+// lettering decides, once. The page's own rows are detected as without neighbours: what a tile holding a neighbour's rows sees only there changes nothing (a stamp
+// that was found once the margins made the tiles taller was translated and erased).
+test("a balloon on a join is translated by exactly one of the two images, at any offset, and a neighbour's rows change no other reading", async () => {
+  const realFetch = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async () => { asked++; return response({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hey!", same_as: null }], glossary_add: {} }) } }] } }); }) as unknown as typeof fetch;
+  try {
+    // finds black ink; a tile holding the neighbour's mark (mid grey) also reports a faint second block, which a tile of the page alone misses
+    const detect: Env["detect"] = async (chw, w, h) => {
+      let x1 = 640, y1 = 640, x2 = 0, y2 = 0, mark = false;
+      for (let y = 0, i = 0; y < 640; y++) for (let x = 0; x < 640; x++, i++) {
+        if (chw[i] === 0) { x1 = Math.min(x1, x); y1 = Math.min(y1, y); x2 = Math.max(x2, x + 1); y2 = Math.max(y2, y + 1); }
+        else if (Math.abs(chw[i]! - 128 / 255) < 0.001) mark = true;
+      }
+      const boxes = [...(x2 ? [x1 * w / 640, y1 * h / 640, x2 * w / 640, y2 * h / 640] : []), ...(mark ? [100, 600, 200, 640] : [])];
+      return { labels: Array(boxes.length / 4).fill(2), boxes, scores: Array(boxes.length / 4).fill(0.9) };
+    };
+    let tiles = 0, painted: number[] = [];
+    const env: Env = { settings, log() {}, ocr: async () => ({ text: "안녕하세요", ruby: [] }), patch: async (img) => (painted.push(img.height), "AA=="), detect: (chw, w, h) => (tiles++, detect(chw, w, h)) };
+    // 720 rows both images are read with: the join is row 360, the lettering a block of ink centred on row `at`, the neighbour's mark at the far edge of its rows
+    const stacked = (at: number, mark: number): Img => {
+      const data = new Uint8ClampedArray(720 * 720 * 4).fill(255);
+      const paint = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) data.fill(v, (y * 720 + x) * 4, (y * 720 + x) * 4 + 3); };
+      paint(320, at - 20, 400, at + 20, 0);
+      paint(100, 600, 200, 640, 8);
+      paint(0, mark, 720, mark + 8, 128);
+      return { data, width: 720, height: 720 };
+    };
+    for (const centre of [200, 290, 359, 360, 361, 430]) {
+      asked = tiles = 0;
+      painted = [];
+      const units = [];
+      for (const [page, mark] of [[[0, 360], 712], [[360, 720], 0]] as [[number, number], number][]) { // the upper image with the lower's rows, the lower with the upper's
+        const analysis = await analyzeImage(env, stacked(centre, mark), { page, own: page });
+        const mine = page[0] <= centre && centre < page[1];
+        const atJoin = centre >= 359 && centre <= 361; // the lettering ends at the join: what a later neighbour could change (content.ts `joinLate`)
+        expect(analysis.ends).toEqual({ above: page[0] > 0 && atJoin, below: page[1] < 720 && atJoin });
+        expect(analysis.sources).toHaveLength(mine ? 1 : 0); // the story gets the line once
+        units.push(...await analysis.translate({ previous: [], glossary: {} }));
+      }
+      expect(units).toHaveLength(1);
+      expect(asked).toBe(1); // the other one is not sent to the translator
+      // a tile across the join, and the neighbour's rows at all, only where the page shows something at it
+      const touching = centre >= 359 && centre <= 361;
+      expect(tiles).toBe(touching ? 4 : 2);
+      expect(painted).toEqual([touching ? 720 : 360]);
+    }
+  } finally { globalThis.fetch = realFetch; }
+});

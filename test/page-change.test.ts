@@ -19,13 +19,17 @@ class El {
   setAttribute() {}
   addEventListener() {}
   replaceChildren() { this.children = []; }
+  get isConnected() { return !!this.parent; }
+  after(n: El) { this.parent?.append(n); }
+  cloneNode(): El { const copy = Object.assign(new El(this.localName), { className: this.className, textContent: this.textContent }); Object.assign(copy.style, this.style); copy.append(...this.children.map((c) => c.cloneNode())); return copy; }
   getContext() { return { font: "", measureText(s: string) { return { width: s.length * 50 }; } }; }
   toDataURL() { return ""; }
 }
-type Hook = { tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El } };
+type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El } };
 let hook: Hook, early: (m: { type: "early"; ask: string; unit?: Unit }) => void;
-const sent: { type: string; src?: string; ask?: string; again?: true }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
-const world = { page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false, fails: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined, decodeGate: undefined as Promise<void> | undefined };
+const beside = new El("body"); // what the script puts next to the images
+const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
+const world = { open: undefined as string[] | undefined, page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false, fails: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined, decodeGate: undefined as Promise<void> | undefined };
 const leftovers = new El("body"), oldLayer = new El("div"); // what a dead script of the version before an update left in the page
 oldLayer.className = "tl-layer"; leftovers.append(oldLayer);
 type Img = ReturnType<typeof image>;
@@ -41,7 +45,7 @@ beforeAll(async () => {
   const built = await Bun.build({
     entrypoints: [file], target: "browser", format: "iife",
     plugins: [{ name: "expose-content", setup(b) {
-      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__content = { tick, sync, renames, respell, glossary };` }));
+      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__content = { work, tick, sync, renames, respell, glossary };` }));
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
@@ -51,17 +55,17 @@ beforeAll(async () => {
   // Firefox content scripts see the page's URL through Xrays: searchParams.keys() there returns an iterator that is not iterable (spreading it throws).
   class XrayURL extends URL { constructor(url: string | URL, base?: string | URL) { super(url, base); const sp = this.searchParams, keys = sp.keys.bind(sp); Object.defineProperty(sp, "keys", { value: () => { const it = keys(); return { next: () => it.next() }; } }); } }
   const sandbox: Record<string, unknown> = {
-    console, Promise, URL: XrayURL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
+    console, crypto, Promise, URL: XrayURL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image: Picture, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     get location() { return { href: world.page }; }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
-    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.startsWith("img") ? world.images.filter((i) => i.isConnected) : leftovers.querySelectorAll(sel.slice(0, sel.indexOf("["))), images: [] },
+    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.startsWith("img") ? world.images.filter((i) => i.isConnected) : leftovers.querySelectorAll(sel.slice(0, sel.indexOf("["))), get images() { return world.images.filter((i) => i.isConnected); } },
     browser: {
       runtime: { getURL: (p: string) => p, onMessage: { addListener: (fn: typeof early) => { early = fn; } }, sendMessage: async (m: { type: string; src?: string }) => {
         sent.push(m);
         if (m.type === "patches") { await world.patchGate; return { patches: Object.fromEntries((world.units ?? []).flatMap((u, i) => u.pending ? [[i, "data:image/png;base64,AA"]] : [])) }; }
         if (m.type !== "translate") return {};
         if (world.holdReplies) { const gate = Promise.withResolvers<void>(); held.push(gate); await gate.promise; }
-        return world.fails ? { error: "no usable reply" } : { units: structuredClone(world.units ?? [unit]), key: "tl:k" };
+        return world.fails ? { error: "no usable reply" } : { units: structuredClone(world.units ?? [unit]), key: "tl:k", ...(world.open && { open: world.open }) };
       } },
       storage: { local: { get: async (keys: string | string[]) => Object.fromEntries([keys].flat().map((k) => [k, k.startsWith("site:") || k === "editGlossary" ? true : undefined])), set: async () => {} }, onChanged: { addListener: nothing } },
     },
@@ -100,7 +104,7 @@ test("an image that leaves the page and is put back with the same source is tran
   expect(translations(running.src)).toBe(1); // its reply is still awaited
   running.isConnected = false;
   hook.sync();
-  expect(sent.some((m) => m.type === "abandon" && m.src === running.src)).toBe(true);
+  expect(sent.findLast((m) => m.type === "abandon")!.ask).toBe(sent.findLast((m) => m.type === "translate" && m.src === running.src)!.ask);
   running.isConnected = true;
   hook.tick();
   await flush();
@@ -129,6 +133,18 @@ test("spelling fixes and the glossary panel belong to the series on screen: kept
   expect(hook.glossary.panel.hidden).toBe(true); // the rows it shows are the old series' and a save would be refused
 });
 
+test("a lazy image that names its page only in data-src is lettered once the reader gives it its source", async () => {
+  const src = "https://img.test/datasrc.jpg", loaded: (() => void)[] = [], img = Object.assign(image(""), { naturalWidth: 0, dataset: { src }, addEventListener: (type: string, f: () => void) => { if (type === "load") loaded.push(f); } });
+  world.page = "https://reader.test/g/8/1"; world.images = [img];
+  const before = created.filter((e) => e.withClass("tl-layer")).length, layers = () => created.filter((e) => e.withClass("tl-layer")).length - before;
+  hook.tick(); hook.tick();
+  await flush(50);
+  expect([translations(src), layers()]).toEqual([1, 0]); // translated ahead, and waiting for the image
+  img.src = img.currentSrc = src; img.naturalWidth = 800;
+  for (const f of loaded) f();
+  await flush(50);
+  expect([translations(src), layers()]).toEqual([1, 1]);
+});
 test("text over art follows when it is erased; the bubbles on plain ground do not wait for it", async () => {
   const gate = Promise.withResolvers<void>();
   world.units = [{ ...unit, patch: "data:image/png;base64,AA" }, { ...unit, box: { x1: 300, y1: 600, x2: 400, y2: 700 }, area: { x1: 250, y1: 550, x2: 450, y2: 750 }, pending: true }];
@@ -219,4 +235,146 @@ test("the early balloons go with their page when the reader turns it while the r
   held.pop()?.resolve();
   await flush(50);
   world.units = undefined; world.holdReplies = false;
+});
+
+// A strip the site sliced into images: the image shown right above and below a page is sent with it, so a balloon cut by the join is read whole.
+const slice = (src: string, top: number, { left = 0, width = 800, height = 1200, complete = true } = {}) => Object.assign(image(src), {
+  offsetTop: top, offsetLeft: left, offsetWidth: width, offsetHeight: height, clientWidth: width, complete, getAttribute: () => src, after: (n: El) => beside.append(n),
+  getBoundingClientRect: () => ({ left, top, right: left + width, bottom: top + height, width, height }),
+});
+const sentFor = (src: string) => sent.findLast((m) => m.type === "translate" && m.src === src);
+async function read(page: string, images: Img[]) {
+  world.page = page;
+  world.images = images;
+  hook.tick(); // the new page
+  for (let i = 0; i < 4; i++) { hook.tick(); await flush(50); }
+}
+
+test("only the images that touch a page are sent as its neighbours", async () => {
+  const u = (n: string) => `https://img.test/strip/${n}.jpg`;
+  await read("https://reader.test/g/4/1", [slice(u("a"), 0), slice(u("b"), 1201), slice(u("spaced"), 2425), slice(u("aside"), 1201, { left: 800 }), slice(u("narrow"), 3625, { width: 700 })]);
+  expect(sentFor(u("a"))).toMatchObject({ below: u("b") });
+  expect(sentFor(u("a"))!.above).toBeUndefined();
+  expect(sentFor(u("b"))).toMatchObject({ above: u("a") });
+  expect(sentFor(u("b"))!.below).toBeUndefined(); // 24 px of space
+  expect(sentFor(u("spaced"))).toBeDefined();
+  expect([sentFor(u("spaced"))!.above, sentFor(u("spaced"))!.below]).toEqual([undefined, undefined]); // and the next one is narrower
+});
+
+test("an image off screen waits for the one under it to load, so it is read with it", async () => {
+  const u = (n: string) => `https://img.test/lazy/${n}.jpg`, next = slice(u("next"), 2400, { height: 0, complete: false });
+  await read("https://reader.test/g/5/1", [slice(u("shown"), 0), slice(u("ahead"), 1200), next]);
+  expect(sentFor(u("shown"))).toMatchObject({ below: u("ahead") });
+  expect(sentFor(u("ahead"))).toBeUndefined();
+  expect(next.loading).toBe("eager");
+  world.images[2] = slice(u("next"), 2400);
+  hook.tick();
+  await flush(50);
+  expect(sentFor(u("ahead"))).toMatchObject({ above: u("shown"), below: u("next") });
+});
+
+test("a balloon past the join is shown over the neighbour too, until the neighbour shows another image", async () => {
+  const below = slice("https://img.test/join/2.jpg", 1201);
+  world.units = [{ ...unit, box: { x1: 100, y1: 1150, x2: 300, y2: 1260 }, area: { x1: 100, y1: 1150, x2: 300, y2: 1260 }, patch: "data:image/png;base64,AA" }];
+  const copies = () => beside.children.filter((c) => c.style.clipPath);
+  await read("https://reader.test/g/6/1", [slice("https://img.test/join/1.jpg", 0), below]);
+  // the second image's balloon reaches past its own bottom edge too, but nothing is under it
+  expect(copies()).toHaveLength(1);
+  expect(copies()[0]!.style).toMatchObject({ top: "1px", left: "0px", clipPath: "inset(100% 0 -1200px 0)" }); // where the first would stand if they met exactly, cut to the second
+  expect(copies()[0]!.children.map((c) => c.className)).toEqual(["tl-patch", "tl-text"]);
+  below.src = below.currentSrc = "https://img.test/join/other.jpg";
+  hook.tick();
+  expect(copies()).toHaveLength(0);
+  world.units = undefined;
+});
+
+const atJoin: Unit = { ...unit, box: { x1: 100, y1: 1150, x2: 300, y2: 1260 }, area: { x1: 100, y1: 1150, x2: 300, y2: 1260 }, patch: "data:image/png;base64,AA" };
+const copies = () => beside.children.filter((c) => c.style.clipPath), overlays = () => beside.children.filter((c) => c.withClass("tl-layer") && !c.style.clipPath);
+
+test("an erase that arrives for an overlay already taken down leaves no copy on the neighbour", async () => {
+  const gate = Promise.withResolvers<void>(), above = slice("https://img.test/late/1.jpg", 0);
+  world.units = [{ ...atJoin, patch: undefined, pending: true }];
+  world.patchGate = gate.promise;
+  await read("https://reader.test/g/7/1", [above, slice("https://img.test/late/2.jpg", 1201)]);
+  above.src = above.currentSrc = "https://img.test/late/other.jpg"; // the element shows something else before the inpainting is done,
+  above.clientWidth = 100; // and no page at that
+  hook.sync();
+  gate.resolve();
+  await flush(50);
+  expect(copies()).toHaveLength(0);
+  world.units = world.patchGate = undefined;
+});
+
+test("an overlay keeps the neighbour it was made with while the page is translated again", async () => {
+  const above = slice("https://img.test/again/1.jpg", 0), below = slice("https://img.test/again/2.jpg", 1201);
+  world.units = [atJoin];
+  await read("https://reader.test/g/8/1", [above, below]);
+  expect(copies()).toHaveLength(1);
+  below.isConnected = false; // out of the page for a moment, as readers do around the screen
+  world.holdReplies = true;
+  void hook.work(above, true);
+  below.isConnected = true;
+  above.offsetWidth = 799; // a resize: copies are made afresh
+  hook.tick();
+  expect(copies()).toHaveLength(1);
+  world.holdReplies = false;
+  for (const g of held.splice(0)) g.resolve();
+  await flush(50);
+  world.units = undefined;
+});
+
+test("a neighbour that shows up later has a page with something at that edge read again with it, once, the old lettering up meanwhile", async () => {
+  const first = slice("https://img.test/later/1.jpg", 0), next = slice("https://img.test/later/2.jpg", 1201, { height: 0, complete: false });
+  const asked = () => sent.filter((m) => m.type === "translate" && m.src === first.src);
+  world.units = [{ ...atJoin }];
+  world.open = ["below"];
+  await read("https://reader.test/g/9/1", [first]);
+  expect(asked()).toHaveLength(1);
+  const old = overlays()[0]!;
+  world.holdReplies = true;
+  world.images = [first, slice(next.src, 1201)];
+  hook.tick();
+  await flush(20);
+  expect(asked().at(-1)).toMatchObject({ below: next.src });
+  expect(asked().at(-1)).not.toHaveProperty("again");
+  expect(old.parent).toBe(beside); // still up
+  world.holdReplies = false;
+  for (const g of held.splice(0)) g.resolve();
+  await flush(50);
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(old.parent).toBeUndefined();
+  expect(asked()).toHaveLength(2);
+  expect(copies()).toHaveLength(1);
+  // nothing at the edge: the neighbour changes nothing
+  world.open = undefined;
+  const alone = slice("https://img.test/later/3.jpg", 0);
+  await read("https://reader.test/g/9/2", [alone]);
+  world.images = [alone, slice("https://img.test/later/4.jpg", 1201)];
+  hook.tick();
+  await flush(20);
+  expect(translations(alone.src)).toBe(1);
+  world.units = undefined;
+});
+
+test("a page read again with its late neighbour keeps the old lettering when the new one lost an erase, or when the neighbour is another image by then, which is tried in its turn", async () => {
+  const run = async (n: number, during: (next: Img) => void, units: Unit[]) => {
+    const first = slice(`https://img.test/kept${n}/1.jpg`, 0), next = slice(`https://img.test/kept${n}/2.jpg`, 1201);
+    world.units = [{ ...atJoin }]; world.open = ["below"];
+    await read(`https://reader.test/g/1${n}/1`, [first]);
+    const old = overlays().at(-1)!;
+    world.holdReplies = true; world.images = [first, next];
+    hook.tick(); await flush(20);
+    world.units = units; world.holdReplies = false;
+    during(next);
+    for (const g of held.splice(0)) g.resolve();
+    await flush(50);
+    return { up: old.parent === beside, asked: () => sent.filter((m) => m.type === "translate" && m.src === first.src).map((m) => m.below) };
+  };
+  const lost = await run(1, () => {}, [{ ...atJoin, patch: undefined }]);
+  expect(lost.up).toBe(true);
+  const other = "https://img.test/kept2/other.jpg", swapped = await run(2, (next) => { next.src = next.currentSrc = other; }, [{ ...atJoin }]);
+  expect(swapped.up).toBe(false); // by now read again with the image that took its place
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(50); }
+  expect(swapped.asked()).toEqual([undefined, "https://img.test/kept2/2.jpg", other]);
+  world.units = undefined; world.open = undefined;
 });

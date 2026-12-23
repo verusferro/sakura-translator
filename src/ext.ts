@@ -5,12 +5,14 @@ import type { ProviderId } from "./settings";
 /** A page the background cannot fetch (a canvas, a blob: image): its PNG bytes, made by the content script; `src` is then `px:` + size and hash of them. */
 export type Pixels = { png: ArrayBuffer };
 /** Background to page, for the `translate` message that carried `ask`: a balloon whose English came before the rest of the page's (a preview; the reply holds it again), or, without `unit`, that all of them so far are void. */
+/** A side of a page image where a strip sliced into images goes on. */
+export type Side = "above" | "below";
 export type EarlyMsg = { type: "early"; ask: string; unit?: Unit };
 export type Msg =
-  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** wants `EarlyMsg`s under this id */ ask?: string }
+  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** this request's own id: `abandon` names it, and its `EarlyMsg`s come under it */ ask?: string; /** wants `EarlyMsg`s */ early?: true; /** the images drawn directly above and below this one (a strip sliced into images) */ above?: string; below?: string }
   | { type: "prefetch"; src: string; page: string; owner: string; pixels?: Pixels }
   | { type: "cancel-prefetch"; owner: string }
-  | { type: "abandon"; src: string }
+  | { type: "abandon"; ask: string }
   | { type: "ready"; srcs: string[] }
   | { type: "units"; key: string; /** the strip's job, from the `translate` reply */ job: number; part: number; from: number; page: string }
   | { type: "patches"; key: string; part?: number; job?: number }
@@ -23,9 +25,10 @@ export type Msg =
 /** The units of a translated image in page order (those still `pending` get their patches from a `patches` message), or why it failed.
  * `more`: a tall image is translated top first and these are only its first part: the next ones come one at a time from `units` messages (`MoreReply`), their units follow these in the page's unit order.
  * `image`: only this image could not be fetched or decoded (a logo, spinner or ad); other images on the page still translate. */
-export type TranslateReply = { units: Unit[]; key: string; more?: true; /** with `more`: this translation of the page (another one of the same page, "translate again", has other units) */ job?: number } | { error: string; image?: true };
+/** `open`: the sides of the page whose own edge row is not blank and where something on the page ends (`JOIN_EDGE`): with a neighbour there, the page may read differently. A tall page's later parts add theirs. */
+export type TranslateReply = { units: Unit[]; key: string; open?: Side[]; more?: true; /** with `more`: this translation of the page (another one of the same page, "translate again", has other units) */ job?: number } | { error: string; image?: true };
 /** Reply to a `units` message: part `part` of a page (`from`: how many units the asker already holds, for the case the running job is gone and the page is read from the cache whole); `more` while another part follows; or why the page failed after its first part. */
-export type MoreReply = { units: Unit[]; more?: true } | { error: string };
+export type MoreReply = { units: Unit[]; more?: true; open?: Side[] } | { error: string };
 /** Inpainted patches (data URLs) of the `pending` units of a translated image, by unit index; null where inpainting failed. A `patches` message with `part` asks for that part's units only (indexes stay those of the whole page). */
 export type PatchReply = { patches: Record<number, string | null> };
 /** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */

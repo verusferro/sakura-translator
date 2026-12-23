@@ -12,6 +12,8 @@ beforeEach(() => dropPages(() => true));
 test("a stored page comes back as it was, patches included; an unknown one is undefined", async () => {
   await putPage("tl1:a", page("Hello"));
   expect(await getPage("tl1:a")).toEqual(page("Hello"));
+  await putPage("tl1:open", { ...page("Hello"), open: ["below"] });
+  expect((await getPage("tl1:open"))!.open).toEqual(["below"]);
   expect(await getPage("tl1:b")).toBeUndefined();
 });
 
