@@ -15,14 +15,6 @@ export const LAMA_MODEL: ModelFile = {
   sha256: "502ce98fbd8d030501040d4505daea0616003266f4eb82b1d27fd4fca5b55f4a",
   size: 59809275,
 };
-/** The model that says which pixels are lettering (seg.ts; MIT, never packaged). */
-export const SEG_MODEL: ModelFile = {
-  name: "ctm",
-  url: "https://huggingface.co/DeWoke/comic-text-mask-onnx/resolve/5ca918781da8ebfecacb4fa6f515138c898d7f94/model.onnx",
-  sha256: "39bc654215441407f2df02177af0143c176af338770ae0da6cd9fad3197dc853",
-  size: 57312337,
-};
-
 /** How a net wants its crops: real pixels kept around the masked ones (the net rebuilds the art from them), the smallest
  * side (AOT's reflection padding fails on 64 px crops: 72 works, inpainters in other tools use 128; LaMa's cost grows
  * with the window, so it stays small), the side multiple, and whether a group wider than a crop is always tiled (else one window,

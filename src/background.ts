@@ -15,12 +15,12 @@ import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
 import { CHARSPOT_FILES, reader, withCharspot } from "./charspot";
 import { cachedModel, dropOtherModels, hasModel, type ModelFile, type ModelStatus } from "./models";
-import { LAMA_MODEL, SEG_MODEL } from "./inpaint";
+import { LAMA_MODEL } from "./inpaint";
 import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 76; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 77; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -90,31 +90,30 @@ const INPAINT_DEADLINE = 120_000;
 const inpainters = pool("inpaint-worker.js", "inpaint/aot.onnx", INPAINT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/") }), 0, 0, INPAINT_DEADLINE);
 const inpaint: Env["inpaint"] = { maxSide: INPAINT_SIDE, run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out) };
 // "Better erase over art" (inpaint.ts, clean.ts): the glyph net says which pixels of a unit over art are lettering, LaMa repaints the large ones, which AOT smears.
-// Both models download once (models.ts) at background start, never in a page's way; until they are there such units use the traced mask and AOT. Each runs in its own
-// worker (one, as the AOT session is already ~400 MB), terminated after a minute (glyphs: 20 s) without a job, and restarted when a job gets no
-// answer for 120 s. A call that fails or takes too long falls back, so a broken model changes nothing for a page.
+// The glyph net is packaged; LaMa downloads once (models.ts) at background start, never in a page's way, and until it is there such units use AOT. Each runs in workers
+// of its own, terminated after a minute without a job, and restarted when a job gets no answer for 120 s. A call that fails or takes too long falls back, so a broken model changes nothing for a page.
 const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
 const ort = async () => ({ wasmPaths: browser.runtime.getURL("ort/") });
-/** LaMa worker: ended after LAMA_IDLE ms without a job, restarted after LAMA_DEADLINE ms silent; glyph-segmentation worker: SEG_IDLE / SEG_DEADLINE (comment above). Guesses, unmeasured. */
-const LAMA_IDLE = 60_000, LAMA_DEADLINE = 120_000, SEG_IDLE = 20_000, SEG_DEADLINE = 120_000;
-const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), INPAINT_WORKERS, async () => ({ ...(await ort()), kind: "lama" }), 0, LAMA_IDLE, LAMA_DEADLINE);
-const segWorkers = pool("inpaint-worker.js", () => modelBytes(SEG_MODEL), 1, async () => ({ ...(await ort()), kind: "seg" }), 0, SEG_IDLE, SEG_DEADLINE);
-// what the options page shows for the erase models (erase-status.ts)
-const eraseStatus = throttled((s) => void browser.storage.local.set({ erase: s })), ERASE_MODELS = [LAMA_MODEL, SEG_MODEL];
-const fetchEraseModels = () => prefetch(ERASE_MODELS, eraseStatus);
-/** Resolves when `f` is stored; else starts its download and rejects (with why, once it failed): its units use AOT / the traced mask meanwhile. */
-async function present(f: ModelFile) {
-  if (await hasModel(f)) return;
-  const why = failed.get(ERASE_MODELS[0]!.name);
+/** The LaMa and glyph workers: ended after ERASE_IDLE ms without a job, restarted after ERASE_DEADLINE ms silent. Guesses, unmeasured. */
+const ERASE_IDLE = 60_000, ERASE_DEADLINE = 120_000;
+const lamaWorkers = pool("inpaint-worker.js", () => modelBytes(LAMA_MODEL), INPAINT_WORKERS, async () => ({ ...(await ort()), kind: "lama" }), 0, ERASE_IDLE, ERASE_DEADLINE);
+const segWorkers = pool("inpaint-worker.js", "inpaint/glyph.onnx", 1, async () => ({ ...(await ort()), kind: "seg" }), 0, ERASE_IDLE, ERASE_DEADLINE);
+// what the options page shows for LaMa (erase-status.ts)
+const eraseStatus = throttled((s) => void browser.storage.local.set({ erase: s }));
+const fetchLama = () => prefetch([LAMA_MODEL], eraseStatus);
+/** Resolves when LaMa is stored; else starts its download and rejects (with why, once it failed): its units use AOT meanwhile. */
+async function lamaStored() {
+  if (await hasModel(LAMA_MODEL)) return;
+  const why = failed.get(LAMA_MODEL.name);
   if (why) throw new Error(why);
-  fetchEraseModels();
-  throw new Error(`${f.name} model is not downloaded yet`);
+  fetchLama();
+  throw new Error("lama model is not downloaded yet");
 }
-// Android: at most one big inpaint model (AOT, LaMa or glyph segmentation, 340-400 MB each) is resident. A job of one kind waits for
-// the others' jobs, stops their workers (they boot again on demand) and runs; the glyph model is released right after its last job.
-const active = { aot: 0, lama: 0, seg: 0 }, waiting: (() => void)[] = [];
+// Android: at most one of the big inpaint models (AOT and LaMa, 340-400 MB each) is resident. A job of one waits for
+// the other's jobs, stops its workers (they boot again on demand) and runs.
+const active = { aot: 0, lama: 0 }, waiting: (() => void)[] = [];
 type Model = keyof typeof active;
-const stops: Record<Model, () => void> = { aot: inpainters.stop, lama: lamaWorkers.stop, seg: segWorkers.stop };
+const stops: Record<Model, () => void> = { aot: inpainters.stop, lama: lamaWorkers.stop };
 async function resident<T>(kind: Model, job: () => Promise<T>): Promise<T> {
   if (!android) return job();
   const others = (Object.keys(active) as Model[]).filter((k) => k !== kind);
@@ -124,26 +123,27 @@ async function resident<T>(kind: Model, job: () => Promise<T>): Promise<T> {
   try { return await job(); }
   finally {
     active[kind]--;
-    if (kind === "seg" && !active.seg) stops.seg();
     for (const wake of waiting.splice(0)) wake();
   }
 }
-/** The AOT worker boots ahead of need, except on Android while LaMa or glyph segmentation holds the memory. A page with text outside balloons (`overArt`) also boots those two while the translator answers (LaMa takes 4 s to load); a phone keeps one big model at a time. */
+/** The AOT worker boots ahead of need, except on Android while LaMa holds the memory. A page with text outside balloons (`overArt`) also boots the glyph net and LaMa (4 s to load) while the translator answers; a phone keeps one big model at a time. */
 const warmInpainter = (overArt = false) => {
-  if (!(android && (active.lama || active.seg))) void inpainters.start(1, true).catch(() => undefined);
-  if (overArt && !android) for (const [f, workers] of [[SEG_MODEL, segWorkers], [LAMA_MODEL, lamaWorkers]] as const) void hasModel(f).then((stored) => (stored ? workers.start(1, true) : undefined)).catch(() => undefined);
+  if (!(android && active.lama)) void inpainters.start(1, true).catch(() => undefined);
+  if (!overArt) return;
+  void segWorkers.start(1, true).catch(() => undefined);
+  if (!android) void hasModel(LAMA_MODEL).then((stored) => (stored ? lamaWorkers.start(1, true) : undefined)).catch(() => undefined);
 };
 const betterInpaint: Env["inpaint"] = {
   maxSide: inpaint.maxSide,
   run: (job) => resident("aot", () => inpaint.run(job)),
   lama: {
     maxSide: INPAINT_SIDE,
-    run: async (job) => { await present(LAMA_MODEL); return resident("lama", () => lamaWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out)); },
-    seg: async (job) => { await present(SEG_MODEL); return resident("seg", () => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out)); },
+    run: async (job) => { await lamaStored(); return resident("lama", () => lamaWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out)); },
+    seg: (job) => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out),
   },
 };
-fetchEraseModels(); // at every background start, while one is not stored
-void dropOtherModels([...CHARSPOT_FILES, ...ERASE_MODELS]).catch((e: unknown) => console.warn("[translator] dropping old models failed:", e));
+fetchLama(); // at every background start, while it is not stored
+void dropOtherModels([...CHARSPOT_FILES, LAMA_MODEL]).catch((e: unknown) => console.warn("[translator] dropping old models failed:", e));
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved

@@ -49,7 +49,7 @@ Needs Bun 1.3 and network access: the build downloads the text detector (Hugging
 
 ## Credits
 
-Detector by [ogkalu](https://huggingface.co/ogkalu/comic-text-and-bubble-detector), OCR by [RapidOCR](https://github.com/RapidAI/RapidOCR) (PP-OCRv5) and [CharSpot](https://huggingface.co/muscgab/manga-ocr-charspot), inpainting by [zyddnys](https://github.com/zyddnys/manga-image-translator) (AOT) and LaMa-manga, letter masks by [DeWoke](https://huggingface.co/DeWoke/comic-text-mask-onnx). Fonts are SIL OFL. Model notices are in `licenses/`.
+Detector by [ogkalu](https://huggingface.co/ogkalu/comic-text-and-bubble-detector), OCR by [RapidOCR](https://github.com/RapidAI/RapidOCR) (PP-OCRv5) and [CharSpot](https://huggingface.co/muscgab/manga-ocr-charspot), inpainting by [zyddnys](https://github.com/zyddnys/manga-image-translator) (AOT) and LaMa-manga. Fonts are SIL OFL. Model notices are in `licenses/`.
 
 ## Licence
 

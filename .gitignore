@@ -6,7 +6,8 @@ out
 dist
 *.tgz
 *.xpi
-models/
+models/*
+!models/glyph-net.onnx
 
 # commercial fonts (personal copy)
 fonts/WildWords-*

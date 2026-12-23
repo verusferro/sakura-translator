@@ -10,7 +10,7 @@ import { asFetch } from "./fetch-mock";
 
 // ---- the windows of the glyph net ----
 /** A net that calls the dark pixels of the picture it is given lettering, as the real one would for black letters on white. */
-const darkNet = (seen: number[] = []) => segmenter(async (planes) => { seen.push(planes.length); return Float32Array.from({ length: 384 * 384 }, (_, i) => 1 - planes[i]! / 255); });
+const darkNet = (seen: number[] = []) => segmenter(async (planes) => { seen.push(planes.length); return Float32Array.from({ length: 256 * 256 }, (_, i) => 0.5 - planes[i]!); });
 const region = (width: number, height: number, dark: Box[]) => {
   const rgb = new Uint8Array(width * height * 3).fill(255);
   for (const b of dark) for (let y = b.y1; y < b.y2; y++) rgb.fill(0, (y * width + b.x1) * 3, (y * width + b.x2) * 3);
@@ -24,14 +24,14 @@ test("the glyph net reads a region of any shape in square windows and its letter
     const seen: number[] = [], letters: Box[] = [{ x1: 8, y1: 8, x2: 28, y2: 28 }, { x1: w - 28, y1: h - 28, x2: w - 8, y2: h - 8 }], j = region(w, h, letters);
     const m = await darkNet(seen)(j), got = set(m, w);
     expect([w, h, seen.length]).toEqual([w, h, windows]);
-    expect(seen.every((n) => n === 3 * 384 * 384)).toBe(true);
+    expect(seen.every((n) => n === 3 * 256 * 256)).toBe(true);
     for (const [k, v] of Object.entries({ x1: 8, y1: 8, x2: w - 8, y2: h - 8 })) expect(Math.abs(got[k as "x1"] - v)).toBeLessThanOrEqual(1); // within a pixel of resampling
     expect(Math.abs(got.n - 800)).toBeLessThan(100);
   }
 });
 
 test("a region shrunk to the net's size comes back without a shift at its far edge", async () => {
-  const w = 2000, h = 1998, got = set(await darkNet()(region(w, h, [{ x1: 400, y1: 1700, x2: 1600, y2: 1900 }])), w); // 1998 px become 384, not 383.6
+  const w = 2000, h = 1998, got = set(await darkNet()(region(w, h, [{ x1: 400, y1: 1700, x2: 1600, y2: 1900 }])), w); // 1998 px become 256, not 255.7
   expect(Math.abs(got.y1 - 1700)).toBeLessThanOrEqual(1); expect(Math.abs(got.y2 - 1900)).toBeLessThanOrEqual(1);
 });
 
@@ -168,10 +168,10 @@ test("furigana the OCR found beside the lettering stays in the hole when the gly
 
 test("without the glyph net's answer (absent, failing, or seeing nothing) the traced mask is repainted", async () => {
   const absent = await run(true, undefined);
-  const failing = await run(true, async () => { throw new Error("ctm model is not downloaded yet"); });
+  const failing = await run(true, async () => { throw new Error("the worker died"); });
   const blind = await run(true, async (j) => new Uint8Array(j.width * j.height));
   for (const r of [absent, failing, blind]) { expect(r.ok).toEqual([true]); expect(r.changed.n).toBe(absent.changed.n); expect(r.changed.n).toBeGreaterThan(letters); }
-  expect(failing.log).toContain("inpaint: seg failed, traced mask kept: ctm model is not downloaded yet"); // the harness calls such a render invalid
+  expect(failing.log).toContain("inpaint: seg failed, traced mask kept: the worker died"); // the harness calls such a render invalid
   expect(blind.log.some((l) => l.includes("failed"))).toBe(false);
 });
 

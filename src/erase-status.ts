@@ -1,4 +1,4 @@
-// What the options page shows for the downloaded models: CharSpot's (`jocr`) and the erase models' (`erase`: LaMa and the glyph net, one progress over both).
+// What the options page shows for the downloaded models: CharSpot's (`jocr`) and LaMa's (`erase`).
 import { cachedModel, hasModel, type ModelFile, type ModelStatus, type Store } from "./models";
 
 /** `write` receives every status change; download progress is passed on at most 4 times a second (`now`: the clock). */

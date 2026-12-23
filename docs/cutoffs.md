@@ -165,6 +165,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | ENCLOSED.min | src/style.ts | 24 (px) | -4.2% / 0.0% THIN (whole px) | rules/ENCLOSED_MIN/ |
 | ENCLOSED.share | src/style.ts | 0.3 | -28.8% (ja-fix) / -0.6%; +0.6% THIN | rules/ENCLOSED_SHARE/ |
 | ENCLOSED.shareMask | src/style.ts | 0.2 | -33% / -4.2%; +9.7% THIN | rules/ENCLOSED_SHAREMASK/ |
+| ERASE_IDLE, ERASE_DEADLINE | src/background.ts | 60 000, 120 000 ms | unmeasured | n/a |
 | ERROR_DETAIL, LOG_TEXT | src/providers.ts | 200, 80 characters | unmeasured | n/a |
 | EXTREMES_MIN, EXTREMES_SHARE | src/pixels.ts | 24 px, 0.02 | - | none |
 | FACE_AGREE.share | src/style.ts | 0.7 | -2.4% / +6.3% THIN | rules/FACE_AGREE_SHARE/ |
@@ -303,7 +304,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | INPAINT_WORKERS, INPAINT_SIDE | src/background.ts | android ? 1 : 2, android ? 384 : 512 px | unmeasured | n/a |
 | KANJI_AS_LARGE | src/ocr.ts | 0.9 * widest kanji (width) and 0.9 * ta… | 2.2%: within 10%, a continuum (see the doc) | rules/KANJI_AS_LARGE/ |
 | KANJI_AS_LARGE.column | src/ocr.ts | 0.9 * cw | 6.3%: within 10%, a continuum (see the doc) | rules/KANJI_AS_LARGE.column/ |
-| LAMA_IDLE, LAMA_DEADLINE, SEG_IDLE, SEG_DEADLINE | src/background.ts | 60 000, 120 000, 20 000, 30 000 ms | unmeasured | n/a |
 | LAMA_MIN | src/inpaint.ts | 3000 px | not THIN | rules/LAMA_MIN/ |
 | LAMA.context | src/inpaint.ts | 48 px | - | rules/LAMA_CONTEXT/ |
 | LAMA.minSide | src/inpaint.ts | 192 px | - | rules/LAMA_MINSIDE/ |
@@ -881,8 +881,9 @@ Mask pixels from which a mask counts as large. Measured on the 46 bake-off cases
 
 ### The glyph net
 
-Which pixels of a unit over art are lettering: the trace of `clean.ts` united with the glyph net's mask (comic-text-mask, MIT, `seg.ts`), and its glow, instead of the trace alone grown by a stroke. It replaced comic-text-detector's glyph head, which only trimmed see-through captions (`SEE_THROUGH`, `SEG_SHARE`, removed).
+Which pixels of a unit over art are lettering: the trace of `clean.ts` united with the glyph net's mask (`seg.ts`), and its glow, instead of the trace alone grown by a stroke. It replaced comic-text-detector's glyph head, which only trimmed see-through captions (`SEE_THROUGH`, `SEG_SHARE`, removed).
 
+- **The net since 0.6.6:** our own U-Net (4 MB, packaged, 256 px windows) in place of comic-text-mask (57 MB, downloaded, 384 px), its erase channel: ink, outline and glow. 63 pages of works not tuned on, real AOT and LaMa: 129 of 425 units differ, 85 visibly; of the 30 largest differences, judged blind by the main agent alone, 8 are better, 5 worse, 17 even. Better: rests of brush lettering gone (ja-b1 p72, es-114 p16). Worse: a piece of a letter left (ja-dandadan-1 p002, zh-b2 p023), a pale strip on dot screentone (zh-soshiki-2 p017), a smear beside a red title (ja-chainsaw-man-1 p002), a credits page. 93 ms a unit against 1,650; `translate()` 2.35 s -> 1.53 s a page on these pages. The measurements below are comic-text-mask's; what they decided (both masks, the glow) stands. `SEG_GROW` 0 against 1 with the new net: 4 of 45 ja-fix pages' units differ, none better or worse, so it stays 1.
 - **Synthetic, exact truth** (lettering drawn on real art, 359 cases of works not tuned on; leftover lettering / art damage / share clean): trace alone 0.31 / 0.31 / 0.33, glyph net 0.04 / 0.11 / 0.80. The trace kept 42 of the 359 as drawn.
 - **Real pages, whole pipeline, the code as it ships** (138 pages of works not tuned on; 110 units over art or with no trace, on 60 of them; each scored 0 bad / 1 minor marks / 2 clean from shuffled unlabelled renders, by the main agent alone): 18 come out identical, the other 92:
 

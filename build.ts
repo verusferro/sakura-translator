@@ -58,6 +58,11 @@ const aotGot = new Bun.CryptoHasher("sha256").update(await Bun.file(aot).arrayBu
 if (aotGot !== aotSha) throw new Error(`${aot}: sha256 ${aotGot}, expected ${aotSha}`);
 await mkdir(`${out}/inpaint`, { recursive: true });
 await cp(aot, `${out}/inpaint/aot.onnx`);
+// which pixels are lettering (our own, src/seg.ts): the committed file and its SHA-256, the only place a new version is named
+const glyph = "models/glyph-net.onnx", glyphSha = "f48c6521cb544c985299902dd29322002e3bed6774b4402532f7526707a6ab9b";
+const glyphGot = new Bun.CryptoHasher("sha256").update(await Bun.file(glyph).arrayBuffer()).digest("hex");
+if (glyphGot !== glyphSha) throw new Error(`${glyph}: sha256 ${glyphGot}, expected ${glyphSha}`);
+await cp(glyph, `${out}/inpaint/glyph.onnx`);
 for (const f of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) await cp(`node_modules/onnxruntime-web/dist/${f}`, `${out}/ort/${f}`);
 
 await mkdir(`${out}/fonts`, { recursive: true });
