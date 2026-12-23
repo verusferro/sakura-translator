@@ -1,7 +1,10 @@
 // The steps of analyzeImage that stand alone: language vote, watermark columns, the paper test of one balloon, the one "same box" rule, the rooms of a balloon's utterances. Synthetic images only.
 import { expect, test } from "bun:test";
-import { analyzeImage, languageVote, letterRooms, lobesRtl, lineStrips, sharePaper, watermarks, type Env, type Img, type Lettering, type Unit } from "../src/pipeline";
+import { analyzeImage, itemReader, languageVote, letterRooms, lobesRtl, lineStrips, sharePaper, watermarks, type Env, type Img, type Lettering, type Unit } from "../src/pipeline";
 import { mergeGlossary } from "../src/glossary";
+import { patchPixels } from "../src/clean";
+import { dilate, distance } from "../src/pixels";
+import { asFetch } from "./fetch-mock";
 import { DEFAULTS, PROVIDER_IDS, PROVIDERS, type Settings } from "../src/settings";
 
 const settings: Settings = {
@@ -205,4 +208,89 @@ test("the room of a balloon reaches the whole of its lettering, even where the d
     expect(unit!.interior!.y0).toBeLessThan(140); // the detector's box starts at 300
     expect(unit!.interior!.spans.length * unit!.interior!.step).toBeGreaterThan(500);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("the items of a reply are read as they become whole, once each, whatever their text holds and wherever the pieces are cut", () => {
+  const items = [{ id: 1, en: 'a "quoted" } brace', same_as: null }, { id: 2, en: "back\\slash]", same_as: null }, { id: 3, en: "last", same_as: 2 }];
+  const text = JSON.stringify({ glossary_add: { a: "{" }, items, note: { id: 9, en: "not an item" } }), read = itemReader(), got: object[] = [];
+  let first = 0;
+  for (let n = 1; n <= text.length; n++) { got.push(...read(text.slice(0, n))); if (got.length === 1 && !first) first = n; }
+  expect(got).toEqual(items);
+  expect(first).toBe(text.indexOf('{"id":2') - 1); // as soon as its brace closes
+  // the list the whole reply is judged by, whatever stands before it, and its line breaks as they are read there
+  expect(itemReader()('{"it\\u0065ms":' + " ".repeat(60) + '[{"id":1,"en":"a"}')).toEqual([{ id: 1, en: "a" }]);
+  expect(itemReader()('Here: {"note":{"items":[{"id":1,"en":"an example"}]},"items":[{"id":1,"en":"one<br/>two"}')).toEqual([{ id: 1, en: "one\ntwo" }]);
+});
+
+// Two balloons apart from each other, one with free lettering over art hard against its outline (that repaint takes the balloon's edge along), one that stays as drawn.
+test("a balloon is handed out as soon as its own item is whole, as the page will hold it; one that the rest of the reply may change waits", async () => {
+  const at = [[40, 40], [500, 40], [40, 400], [186, 400], [500, 400]] as const, paint: [number, number, number, number, number][] = [[0, 0, 800, 700, 150]];
+  for (let k = 0; k < 600; k++) { const x = 240 + (k * 37) % 180, y = 440 + (k * 53) % 110; paint.push([x, y, x + 9, y + 3 + k % 9, (k * 97) % 256]); } // the art
+  for (const [i, [x, y]] of at.entries()) { if (i !== 3) paint.push([x, y, x + 200, y + 200, 0], [x + 3, y + 3, x + 197, y + 197, 255]); for (let k = 0; k < 5; k++) paint.push([x + 60 + k * 16, y + 80, x + 68 + k * 16, y + 110, 0]); }
+  const img = () => page(800, 700, paint), texts = at.map(([x, y]) => [x + 56, y + 76, x + 136, y + 114]);
+   const items = at.map((_, i) => ({ id: i + 1, kind: i === 4 ? "credit" : "speech", en: `Line ${i + 1}`, same_as: null })), real = globalThis.fetch, gate = Promise.withResolvers<void>();
+  let open = Promise.withResolvers<void>();
+  const env: Env = { settings, log() {}, inpaint: { maxSide: 384, run: async ({ rgb }) => new Uint8Array(rgb.length).fill(120) }, detect: async () => ({ labels: [0, 0, 0, 0, 1, 1, 1, 2, 1], boxes: [...at.flatMap(([x, y], i) => i === 3 ? [] : [x, y, x + 200, y + 200]), ...texts.flat()], scores: Array(9).fill(0.9) }),
+    ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async (i, b, masks) => Bun.hash(patchPixels(i, b, masks).data).toString(36) };
+  const sse = (content: string, last = false) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content }, ...(last ? { finish_reason: "stop" } : {}) }] })}\n\n`);
+  try {
+    globalThis.fetch = asFetch(async () => new Response(new ReadableStream({ async start(c) {
+      const text = JSON.stringify({ items, glossary_add: {} }), cut = text.indexOf('{"id":5') + 20;
+      c.enqueue(sse(text.slice(0, cut))); open.resolve();
+      await gate.promise;
+      c.enqueue(sse(text.slice(cut), true)); c.close();
+    } }), { headers: { "content-type": "text/event-stream" } }));
+    const early: Unit[] = [], whole = (await analyzeImage(env, img())).translate({ previous: [], glossary: {} }, (u) => { if (u) early.push(u); });
+    await open.promise;
+    for (let i = 0; i < 100 && early.length < 2; i++) await Bun.sleep(5);
+    await Bun.sleep(20);
+    expect(early.map((u) => u.en)).toEqual(["Line 1", "Line 2"]);
+    gate.resolve();
+    const units = await whole;
+    expect(units.map((u) => u.en)).toEqual(["Line 1", "Line 2", "Line 3", "Line 4"]);
+    expect(early).toEqual(units.slice(0, 2)); // the same erase, room and lettering
+    await Bun.sleep(20);
+    expect(early).toHaveLength(2);
+    // the page asked for without previews is the same page
+    globalThis.fetch = asFetch(async () => Response.json({ choices: [{ message: { content: JSON.stringify({ items, glossary_add: {} }) } }] }));
+    expect(await (await analyzeImage(env, img())).translate({ previous: [], glossary: {} })).toEqual(units);
+  } finally { globalThis.fetch = real; }
+});
+
+test("a reply that breaks off takes its early balloons back, and only the next attempt's are shown", async () => {
+  const [x, y] = [40, 40], img = page(400, 400, [[0, 0, 400, 400, 150], [x, y, x + 200, y + 200, 0], [x + 3, y + 3, x + 197, y + 197, 255], ...[0, 1, 2, 3, 4].map((k): [number, number, number, number, number] => [x + 60 + k * 16, y + 80, x + 68 + k * 16, y + 110, 0])]), real = globalThis.fetch;
+  const env: Env = { settings, log() {}, detect: async () => ({ labels: [0, 1], boxes: [x, y, x + 200, y + 200, x + 56, y + 76, x + 136, y + 114], scores: [0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==" };
+  const chunk = (content: string, end = false) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content }, ...(end ? { finish_reason: "stop" } : {}) }] })}\n\n`), told: (string | undefined)[] = [];
+  let calls = 0;
+  try {
+    globalThis.fetch = asFetch(async () => { const first = !calls++; return new Response(new ReadableStream({ async start(c) {
+      c.enqueue(chunk(`{"items":[{"id":1,"kind":"speech","en":"${first ? "Broken" : "Whole"}","same_as":null}`));
+      await Bun.sleep(30);
+      if (!first) c.enqueue(chunk('],"glossary_add":{}}', true));
+      c.close(); // the first ends without its finish
+    } }), { headers: { "content-type": "text/event-stream" } }); });
+    const units = await (await analyzeImage(env, img)).translate({ previous: [], glossary: {} }, (u) => { told.push(u?.en); });
+    expect(units.map((u) => u.en)).toEqual(["Whole"]);
+    expect(told).toEqual(["Broken", undefined, "Whole"]);
+  } finally { globalThis.fetch = real; }
+});
+
+// A stroke with a glow that fades over 80 px; 66 px from its box stands text the translator leaves as drawn (a credit). The erase is planned before that is known.
+test("text that stays as drawn is not repainted with a wide glow that reaches it", async () => {
+  const width = 340, height = 340, glyph = new Uint8Array(width * height), real = globalThis.fetch;
+  for (let y = 95; y < 245; y++) glyph.fill(1, y * width + 144, y * width + 158);
+  const shells = distance(dilate({ x: 0, y: 0, w: width, h: height, m: glyph }, 4).m, width, height, 1), data = new Uint8ClampedArray(width * height * 4).fill(255);
+  glyph.forEach((g, q) => { const x = q % width, y = (q / width) | 0; data.fill(g ? 0 : 82 + 2 * Math.ceil(shells[q]!) - (x % 17 === 0 && y % 7 < 3 ? 18 : 0), q * 4, q * 4 + 3); });
+  const ink = Array.from({ length: 22 }, (_, r) => [231, 234].map((x) => ((r + 160) * width + x) * 4)).flat();
+  for (const i of ink) data.fill(20, i, i + 3);
+  const reply = (kind: string) => asFetch(async () => Response.json({ choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "narration", en: "Glow", same_as: null }, { id: 2, kind, en: "Kept", same_as: null }], glossary_add: {} }) } }] }));
+  const run = async (kind: string) => {
+    const img = { data: data.slice(), width, height }, env: Env = { settings, log() {}, detect: async () => ({ labels: [2, 2], boxes: [139, 91, 163, 249, 229, 160, 235, 182], scores: [0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==",
+      inpaint: { maxSide: 384, run: async ({ rgb }) => new Uint8Array(rgb.length).fill(175) } };
+    globalThis.fetch = reply(kind);
+    const a = await analyzeImage(env, img);
+    await a.translate({ previous: [], glossary: {} }); await a.patches();
+    return ink.filter((i) => img.data[i] !== data[i]).length;
+  };
+  try { expect(await run("credit")).toBe(0); expect(await run("narration")).toBeGreaterThan(0); } finally { globalThis.fetch = real; }
 });

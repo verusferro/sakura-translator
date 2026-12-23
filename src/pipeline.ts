@@ -7,7 +7,8 @@ import { cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Pla
 import { foreignHan, kanaPoor } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, without, type Rows } from "./typeset";
 import { panelFrames } from "./panels";
-import { components, dilate, growBlock, growColumn, growGlyphs, median, paperRoom, ringStats, type Box, type Mask, type Rgb } from "./pixels";
+import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, median, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
+import { cut as copyOf } from "./resample";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
 import { complete } from "./providers";
@@ -26,7 +27,8 @@ export type Analysis = {
   /** `lang`: the page language (see `languageVote`); undefined when nothing was read and none was known, which a caller must not keep as the series language */
   lang: Lang | undefined; /** some text stands outside every balloon: its erase may need the art models */ overArt: boolean; sources: string[]; regions: { box: Box; src: string }[];
   /** the units, cleaned except those marked `pending` (text over art, still being inpainted) */
-  translate(ctx: Context): Promise<Unit[]>;
+  /** `early` is given balloons whose English is whole before the reply is (see `earlyUnits`): a preview, the units returned at the end hold them again. Without a unit it takes back all it gave: that reply failed and another is asked for */
+  translate(ctx: Context, early?: (u?: Unit) => void): Promise<Unit[]>;
   /** after `translate`: the patch of each pending unit by index (data URL), or null where inpainting failed (draw a solid box) */
   patches(): Promise<Record<number, string | null>>;
 };
@@ -112,6 +114,8 @@ type TlItem = { id: number; kind?: string; en: string; same_as?: number | null }
 /** A provider's parsed reply. */
 export type Reply = { items: TlItem[]; glossary_add: Record<string, string> };
 
+/** Whether two boxes overlap, or lie less than `near` px apart on both axes. */
+const touch = (a: Box, b: Box, near = 0) => a.x1 < b.x2 + near && a.x2 > b.x1 - near && a.y1 < b.y2 + near && a.y2 > b.y1 - near;
 const overlap = (a: Box, b: Box) => Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
 const area = (a: Box) => (a.x2 - a.x1) * (a.y2 - a.y1);
 const iou = (a: Box, b: Box) => overlap(a, b) / (area(a) + area(b) - overlap(a, b) || 1);
@@ -130,8 +134,10 @@ const LANGS = ["korean", "latin", "japanese", "chinese"]; // what env.ocr(…, "
 const cjk = (l: Lang) => l === "japanese" || l === "chinese";
 // the translator sometimes writes HTML line breaks inside strings ("time to <br/>be brave!") or follows its object
 // with more text: parse the longest prefix that is valid JSON
+/** A reply's text with the HTML line breaks some models write inside strings as JSON ones. */
+const unbroken = (s: string) => s.replace(/<br\s*\/?>/gi, "\\n");
 function json(s: string) {
-  const t = s.replace(/<br\s*\/?>/gi, "\\n"), start = t.indexOf("{");
+  const t = unbroken(s), start = t.indexOf("{");
   for (let end = t.lastIndexOf("}"); start >= 0 && end > start; end = t.lastIndexOf("}", end - 1)) {
     try { return JSON.parse(t.slice(start, end + 1)); } catch { /* try a shorter prefix */ }
   }
@@ -482,10 +488,31 @@ export const PROMPT_ID = [...SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointA
 /** The key of a window's stored reply within its page (sha256 of the request items, the OCR text): never the model, the context or the extension version, so a new
  * model, a re-render or an update keeps the English and a changed reading asks again. */
 const replyKey = async (parts: Part[]) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(itemsOf(parts)))))].map((b) => b.toString(16).padStart(2, "0")).join("");
-async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = []): Promise<Reply> {
+/** Reads the items of a reply still arriving: given the text so far, the items of its own `items` list that became whole since the last call. */
+export function itemReader(): (soFar: string) => TlItem[] {
+  let at = 0, from = 0, depth = 0, quoted = false, listed = false, name = 0, key = ""; // `key`: the last string of the reply's own object as written, before a list its key
+  return (soFar) => {
+    const out: TlItem[] = [];
+    for (; at < soFar.length; at++) {
+      const c = soFar[at]!;
+      if (quoted) { if (c === "\\") { if (at + 1 === soFar.length) break; at++; } else if (c === '"') { quoted = false; if (depth === 1) key = soFar.slice(name, at + 1); } }
+      else if (c === '"') { quoted = depth > 0; name = at; } // prose before the reply's object may hold a stray quote
+      else if (c === "{" || c === "[") {
+        if (depth === 1) try { listed = c === "[" && JSON.parse(key || '""') === "items"; } catch { listed = false; }
+        if (depth++ === 2 && listed) from = at;
+      } else if ((c === "}" || c === "]") && depth) {
+        depth--;
+        if (depth === 1) listed = false;
+        else if (depth === 2 && listed) try { out.push(JSON.parse(unbroken(soFar.slice(from, at + 1)))); } catch { /* the whole reply is judged at the end */ }
+      }
+    }
+    return out;
+  };
+}
+async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = [], lead?: (soFar: string) => void): Promise<Reply> {
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-SENT_LINES).map(cutRuns), items: itemsOf(parts), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
-  return complete(env.settings, SYSTEM, user, reply, env.log, env.temperature);
+  return complete(env.settings, SYSTEM, user, reply, env.log, env.temperature, lead);
 }
 
 /** The page cut into full-width chunks at gutters (or quiet rows), so a chunk never slices a bubble. */
@@ -1146,17 +1173,17 @@ function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, m
 /** Translate the parts and settle the reply onto them. A defective reply is retried once; after that every valid item is kept and a
  * defective one stays untranslated (omitted, unusable en) or independent (invalid same_as). A shifted reply (an id the request never had)
  * fails the window instead: its ids no longer say which balloon a line belongs to. */
-async function settle(env: Env, parts: Part[], ctx: Context) {
+async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: string) => void) {
   let redo: string[] = [];
   const run = runsOf(parts), key = env.replies && parts.length ? await replyKey(parts) : undefined;
   for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
     // "translate again" (a temperature) skips the stored reply and replaces it
     const stored = attempt === 0 && key && env.temperature === undefined ? await env.replies!.get(key) : undefined;
-    const tl = stored ?? await translate(env, parts, ctx, redo);
+    const tl = stored ?? await translate(env, parts, ctx, redo, lead);
     const { byId, issues, merges, shifted } = checkReply(parts, tl.items, run);
     if (key && !stored && !issues.length) await env.replies!.set(key, tl); // only a clean reply is kept: a defective one is asked again next time
     if (issues.length) {
-      if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; continue; }
+      if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; lead?.(""); continue; }
       // a shifted reply's items are not "valid": lettering them would put each balloon's neighbour's line in it, so the window fails explicitly, as an empty reply does
       if (shifted) throw new Error(`Translation reply does not match the page (${issues.join(", ")})`);
       env.log(`translation reply still defective (${issues.join(", ")}): keeping the valid items`);
@@ -1229,38 +1256,127 @@ const outside = (k: Box, t: Box): Box[] => (k.x1 >= t.x2 || k.x2 <= t.x1 || k.y1
   { x1: k.x1, y1: k.y1, x2: k.x2, y2: Math.min(k.y2, t.y1) }, { x1: k.x1, y1: Math.max(k.y1, t.y2), x2: k.x2, y2: k.y2 },
   { x1: k.x1, y1: Math.max(k.y1, t.y1), x2: Math.min(k.x2, t.x1), y2: Math.min(k.y2, t.y2) }, { x1: Math.max(k.x1, t.x2), y1: Math.max(k.y1, t.y1), x2: k.x2, y2: Math.min(k.y2, t.y2) },
 ].filter((b) => b.x2 > b.x1 && b.y2 > b.y1));
+/** How far (px) past its lettering, its balloon and what it paints an erase reads the page (the most is the 32 px the trace looks past a text box). A size, twice that. */
+const PLAN_LOOKS = 64;
+type Planned = { ps: Part[]; plan: Plan; floods?: (Interior | undefined)[] };
+/** The page's cleaner with the plans made so far. A plan needs no English, only which parts are erased together, so `ahead` makes them while the translator answers and `unitsOf` finds them made. */
+function planner(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore: Box[]) {
+  const painted: Mask[] = [], cleaner = makeCleaner(img, { bubbles: bubbles.map(round), ignore, net: env.inpaint, log: env.log, trace: painted }), plans = new Map<string, Plan>();
+  const jobOf = (ps: Part[], keeps: Box[]): Job => {
+    const balloon = ps[0]!.balloon, members = balloon && [...new Set(ps.flatMap((p) => [...p.members!]))].map((i) => balloon.members.get(i)!), text = round(ps.map((p) => p.text).reduce(union));
+    // `bubble` is the balloon's box: its detector boxes and its lettering (a tall balloon the detector boxed only in part has lettering, grown over the glyphs the box cut, in the rest, and
+    // its room is flooded over all of it); `detected` is the detector's boxes alone, where the flood is seeded
+    const detected = members && round(members.map((m) => m.box).reduce(union)), bubble = detected && round(union(detected, text));
+    return { text, keep: keeps.flatMap((k) => outside(k, text)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble, detected, columns: members.flatMap((m) => m.owned).map(round) }) };
+  };
+  // Text that stays as drawn is known only from the reply, and only takes away from what a plan paints: the plan made without it stands unless some of it lies where that plan may paint or look.
+  const planOf = (ps: Part[], keeps: Box[]): Plan => {
+    const at = (kept: Box[]) => {
+      const job = jobOf(ps, kept), key = JSON.stringify([ps.map((p) => p.id), job.text, job.keep]), plan = plans.get(key) ?? cleaner.plan(job);
+      plans.set(key, plan);
+      return { job, plan };
+    };
+    const { job, plan } = at([]), seen = [job.text, job.bubble, plan.out.area, ...(job.ruby ?? [])].reduce<Box>((a, b) => (b ? union(a, b) : a), plan.out.box);
+    return keeps.some((k) => touch(k, seen, PLAN_LOOKS)) ? at(keeps).plan : plan;
+  };
+  // `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own: the
+  // flood from its own lettering inside its own detector box, measured before anything is painted (the neighbours' erase changes the pixels).
+  /** The erase of the parts `ps` of one balloon (or one free part), in one plan or one per utterance; `keeps`: text that stays as drawn. */
+  const planned = (ps: Part[], keeps: Box[]): Planned[] => {
+    const plan = planOf(ps, keeps), split = ps.length > 1 && (!plan.out.interior || plan.art);
+    return split ? ps.map((p) => ({ ps: [p], plan: planOf([p], keeps) })) : [{ ps, plan, floods: ps.length > 1 && !plan.out.interior!.lobes ? ps.map((p) => planOf([p], keeps).out.interior) : undefined }];
+  };
+  /** Plans every balloon and free text as if all of it gets English, one at a time with a pause between them, until `over`. */
+  const ahead = async (over: () => boolean) => {
+    for (const ps of Map.groupBy(parts, (p) => p.balloon ?? p).values()) {
+      const pause = Promise.withResolvers<void>();
+      setTimeout(pause.resolve);
+      await pause.promise;
+      if (over()) return;
+      planned(ps, []);
+    }
+  };
+  return { painted, cleaner, jobOf, planned, ahead };
+}
+
+/** The unit of the translated parts `ps` that `c` erases together, and how it may be lettered (`letterRooms`). */
+function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior | undefined)[]): { unit: Unit; letters: Lettering } {
+  const W = img.width, H = img.height, p = ps[0]!, chatKind = p.kind === "chat";
+  if (chatKind) p.en = p.en!.replace(CHAT_BREAK, "\n");
+  const lines = p.en!.split("\n");
+  // left-aligned rows only for text that is actually "name: message" lines (the translator sometimes calls an ordinary bubble "chat": seen, a gasp in a speech
+  // bubble rendered left-aligned and overflowing) or a bulleted/numbered list
+  const marked = lines.filter((l) => LIST_LINE.test(l)).length, list = marked >= LIST_ITEMS && marked >= LIST_MARKED * lines.length;
+  const chat = ps.length === 1 && ((chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length || list);
+  const said = ps.map((q) => (chat ? (list ? lines.map((l) => l.replace(LIST_MARK, "• ")).join("\n") : q.en!) : q.en!.replace(/\s*\n\s*/g, " ")));
+  const layout = ps.map((q) => q.layout).reduce(union), lw = layout.x2 - layout.x1, lh = layout.y2 - layout.y1;
+  // Validated caption containers bound the lettering; only erased free text on a flat surround may grow: the room its paper leaves. Where the ring is not flat (a white caption box on black ground) the English would grow onto the ground.
+  const grown = p.free && !c.area && c.erased && c.flat && !chat
+    ? round({ x1: Math.max(0, layout.x1 - lw * FREE_GROW_X), y1: Math.max(0, layout.y1 - lh * FREE_GROW_Y), x2: Math.min(W, layout.x2 + lw * FREE_GROW_X), y2: Math.min(H, layout.y2 + lh * FREE_GROW_Y) }) : undefined;
+  const room = p.free && c.area ? c.area : grown ? round(paperRoom(img.data, W, H, layout, grown, c.bg, ART_ROW, airFor(AIR_DEFAULT, Math.min(lw, lh), lw))) : p.free ? c.box : round(layout);
+  // Lettering with a glow (`LetterStyle.ink`: the face's own box) is centred on its face: the detector box and the block growth reach over the glow's tail, which is no lettering. It never moves past a side the art ended.
+  const a = p.free && !c.area && c.style?.ink ? centreOn(room, c.style.ink, grown && room.y1 > grown.y1 ? room.y1 : 0, grown && room.y2 < grown.y2 ? room.y2 : H) : room;
+  // the patch covers whatever was painted, which can poke past the text box
+  const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
+  const text = round(ps.map((q) => q.text).reduce(union));
+  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style };
+  return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src) } };
+}
+/** The erase of a text reaches at most this many px past its box (the tracing margins, the growth, the seam), and further only where it glows: `GLOW_REACH` lines of text, here its box's longer side. A size. */
+const EARLY_CLEAR = 40;
+/**
+ * Balloons whose English is whole before the reply is, each handed to `show` as a unit once. Only a balloon nothing later in the reply can change: one utterance on flat paper, no item of a run or
+ * a chain, its erase clear of its neighbours'. Nothing is painted on `img` (the erase of the page plans on untouched pixels): the patch is cut from a copy.
+ */
+function earlyUnits(env: Env, img: Img, parts: Part[], { planned }: ReturnType<typeof planner>, show: (u?: Unit) => void, over: () => boolean) {
+  const run = runsOf(parts), seen = new Set<number>();
+  let read = itemReader(), attempt = 0, shown = false, turn = Promise.resolve();
+  /** Whether the erase of `o` shares ground with `b`: the two are cut together, once both are painted. Planned only where it can reach. */
+  const beside = (o: Part, b: Box) => touch([...(o.balloon?.members.values() ?? [])].map((m) => m.box).reduce(union, o.text), b, EARLY_CLEAR + GLOW_REACH * Math.max(o.text.x2 - o.text.x1, o.text.y2 - o.text.y1))
+    && planned(o.balloon ? parts.filter((q) => q.balloon === o.balloon) : [o], []).some((g) => touch(g.plan.out.box, b));
+  const early = async (t: TlItem, mine: number) => {
+    const i = parts.findIndex((p) => p.id === t?.id), p = parts[i];
+    if (over() || mine !== attempt || !p?.balloon || seen.has(p.id) || typeof t.en !== "string" || t.same_as != null || run[p.id] != null || p.continues || parts[i + 1]?.continues || parts.some((o) => o !== p && o.balloon === p.balloon)) return;
+    seen.add(p.id);
+    const said = { ...p };
+    applyReply([said], { [p.id]: t });
+    if (!said.en?.trim()) return;
+    const [{ plan }] = planned([p], []) as [Planned], c = plan.out;
+    if (c.rejected || !c.interior || c.interior.shape || plan.art || plan.planes.length || parts.some((o) => o !== p && beside(o, c.box))) return;
+    const { unit, letters } = unitOf(env, img, [said], c), { x1, y1, x2, y2 } = unit.box, width = x2 - x1, height = y2 - y1, copy = copyOf({ d: img.data, w: img.width, h: img.height }, x1, y1, x2, y2).d;
+    letterRooms([unit], [letters], [c]);
+    const fills = plan.fills.map(([m, colour]): [Mask, Rgb] => [{ ...m, x: m.x - x1, y: m.y - y1 }, colour]);
+    for (const [m, colour] of fills) paint(copy, width, m, colour);
+    const png = await env.patch({ data: new Uint8ClampedArray(copy.buffer, copy.byteOffset, copy.length), width, height }, { x1: 0, y1: 0, x2: width, y2: height }, fills.map(([m]) => m));
+    if (mine !== attempt) return;
+    shown = true;
+    show({ ...unit, patch: `data:image/png;base64,${png}` });
+  };
+  return (soFar: string) => {
+    if (!soFar) { // a reply starts: what an earlier one that failed gave is void
+      attempt++; read = itemReader(); seen.clear();
+      if (shown) { shown = false; show(); }
+      return;
+    }
+    const mine = attempt;
+    for (const t of read(soFar)) turn = turn.then(() => early(t, mine)).catch((e: unknown) => env.log(`early balloon failed: ${e instanceof Error ? e.message : e}`));
+  };
+}
 /**
  * One unit per balloon (its translated parts together, in reading order: one erase, one block of lettering) and per free part. A
  * balloon the erase cannot flood as one room (a lobe with no validated interior, or glyphs left to rebuild as art: that is inpainted with
  * the lobes beside it, which then smear) is erased and lettered one utterance at a time. Free text that is already English (a game UI
  * line) stays as drawn; a bubble is always redrawn, so a laugh the translator echoes ("JUJU ♥") isn't left untranslated.
  */
-async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore: Box[]) {
+async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jobOf, planned }: ReturnType<typeof planner>) {
   const W = img.width, H = img.height;
   const todo = parts.filter((p) => p.en?.trim() && (!p.free || p.en.trim().toLowerCase() !== p.src.replace(/\s+/g, " ").trim().toLowerCase()));
-  const painted: Mask[] = [], cleaner = makeCleaner(img, { bubbles: bubbles.map(round), ignore, net: env.inpaint, log: env.log, trace: painted });
   // Text that stays as drawn (a credit, a watermark, noise, free English) is no erase's to take, wherever a neighbouring unit's trace or flood reaches: a job keeps the boxes of
   // every such part but those of its own balloons (the leftovers of its own lettering) and of parts merged into it, minus its own text box (what lies inside that is its to erase).
   const balloons = new Set(todo.flatMap((p) => p.balloon ?? [])), keeps = parts.filter((p) => !todo.includes(p) && !p.merged && !(p.balloon && balloons.has(p.balloon))).map((p) => round(p.text));
-  const jobOf = (ps: Part[]): Job => {
-    const balloon = ps[0]!.balloon, members = balloon && [...new Set(ps.flatMap((p) => [...p.members!]))].map((i) => balloon.members.get(i)!), text = round(ps.map((p) => p.text).reduce(union));
-    // `bubble` is the balloon's box: its detector boxes and its lettering (a tall balloon the detector boxed only in part has lettering, grown over the glyphs the box cut, in the rest, and
-    // its room is flooded over all of it); `detected` is the detector's boxes alone, where the flood is seeded
-    const detected = members && round(members.map((m) => m.box).reduce(union));
-    return { text, keep: keeps.flatMap((k) => outside(k, text)), free: !balloon, ruby: ps.flatMap((p) => p.ruby).map(round), ...(members && { bubble: round(union(detected!, text)), detected, columns: members.flatMap((m) => m.owned).map(round) }) };
-  };
-  // `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own: the
-  // flood from its own lettering inside its own detector box, measured before anything is painted (the neighbours' erase changes the pixels).
-  const groups: Part[][] = [], plans: Plan[] = [], floods: ((Interior | undefined)[] | undefined)[] = [];
-  for (const ps of Map.groupBy(todo, (p) => p.balloon ?? p).values()) {
-    const plan = cleaner.plan(jobOf(ps)), split = ps.length > 1 && (!plan.out.interior || plan.art);
-    for (const sub of split ? ps.map((p) => [p]) : [ps]) {
-      groups.push(sub); plans.push(sub === ps ? plan : cleaner.plan(jobOf(sub)));
-      floods.push(sub === ps && ps.length > 1 && !plan.out.interior!.lobes ? ps.map((p) => cleaner.plan(jobOf([p])).out.interior) : undefined);
-    }
-  }
+  const made = [...Map.groupBy(todo, (p) => p.balloon ?? p).values()].flatMap((ps) => planned(ps, keeps)), groups = made.map((g) => g.ps), plans = made.map((g) => g.plan), floods = made.map((g) => g.floods);
   // lettering the tracing did not find: the glyph net may (nothing is painted yet)
-  await Promise.all(plans.map(async (p, i) => { if (p.out.rejected) plans[i] = await cleaner.rescue(jobOf(groups[i]!), p); }));
+  await Promise.all(plans.map(async (p, i) => { if (p.out.rejected) plans[i] = await cleaner.rescue(jobOf(groups[i]!, keeps), p); }));
   if (plans.some((p) => p.late)) env.partial?.();
   cleaner.paint(plans);
   const cleaned = plans.map((p) => p.out), finished = cleaner.finish(plans);
@@ -1270,33 +1386,14 @@ async function unitsOf(env: Env, img: Img, parts: Part[], bubbles: Box[], ignore
   const kept = groups.flatMap((_, i) => cleaned[i]!.rejected ? [] : [i]), cs = kept.map((i) => cleaned[i]!);
   const units: Unit[] = [], lettering: Lettering[] = [];
   for (const [k, i] of kept.entries()) {
-    const ps = groups[i]!, p = ps[0]!, c = cs[k]!, chatKind = p.kind === "chat";
-    if (chatKind) p.en = p.en!.replace(CHAT_BREAK, "\n");
-    const lines = p.en!.split("\n");
-    // left-aligned rows only for text that is actually "name: message" lines (the translator sometimes calls an ordinary bubble "chat": seen, a gasp in a speech
-    // bubble rendered left-aligned and overflowing) or a bulleted/numbered list
-    const marked = lines.filter((l) => LIST_LINE.test(l)).length, list = marked >= LIST_ITEMS && marked >= LIST_MARKED * lines.length;
-    const chat = ps.length === 1 && ((chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length || list);
-    const said = ps.map((q) => (chat ? (list ? lines.map((l) => l.replace(LIST_MARK, "• ")).join("\n") : q.en!) : q.en!.replace(/\s*\n\s*/g, " ")));
-    const layout = ps.map((q) => q.layout).reduce(union), lw = layout.x2 - layout.x1, lh = layout.y2 - layout.y1;
-    // Validated caption containers bound the lettering; only erased free text on a flat surround may grow: the room its paper leaves. Where the ring is not flat (a white caption box on black ground) the English would grow onto the ground.
-    const grown = p.free && !c.area && c.erased && c.flat && !chat
-      ? round({ x1: Math.max(0, layout.x1 - lw * FREE_GROW_X), y1: Math.max(0, layout.y1 - lh * FREE_GROW_Y), x2: Math.min(W, layout.x2 + lw * FREE_GROW_X), y2: Math.min(H, layout.y2 + lh * FREE_GROW_Y) }) : undefined;
-    const room = p.free && c.area ? c.area : grown ? round(paperRoom(img.data, W, H, layout, grown, c.bg, ART_ROW, airFor(AIR_DEFAULT, Math.min(lw, lh), lw))) : p.free ? c.box : round(layout);
-    // Lettering with a glow (`LetterStyle.ink`: the face's own box) is centred on its face: the detector box and the block growth reach over the glow's tail, which is no lettering. It never moves past a side the art ended.
-    const a = p.free && !c.area && c.style?.ink ? centreOn(room, c.style.ink, grown && room.y1 > grown.y1 ? room.y1 : 0, grown && room.y2 < grown.y2 ? room.y2 : H) : room;
-    // the patch covers whatever was painted, which can poke past the text box
-    const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
-    const text = round(ps.map((q) => q.text).reduce(union));
-    units.push({ box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style });
-    lettering.push({ said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods: floods[i], bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src) });
+    const { unit, letters } = unitOf(env, img, groups[i]!, cs[k]!, floods[i]);
+    units.push(unit); lettering.push(letters);
   }
   letterRooms(units, lettering, cs);
   // Patches of neighbouring units overlap, so a patch cut before its neighbour was erased would bring the neighbour's
   // original glyphs back on top. Units whose box touches a pending one wait for the inpainting too; the rest are cut now.
   const cut = async (u: Unit) => `data:image/png;base64,${await env.patch(img, u.box, painted)}`;
-  const touches = (a: Box, b: Box) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
-  const waiting = units.flatMap((u, i) => (u.patch && (cs[i]!.pending || units.some((o, j) => cs[j]!.pending && j !== i && touches(u.box, o.box))) ? [i] : []));
+  const waiting = units.flatMap((u, i) => (u.patch && (cs[i]!.pending || units.some((o, j) => cs[j]!.pending && j !== i && touch(u.box, o.box))) ? [i] : []));
   for (const i of waiting) { units[i]!.pending = true; units[i]!.patch = undefined; }
   for (const u of units) if (u.patch) u.patch = await cut(u);
   const patches = finished.then(async (ok) => {
@@ -1325,6 +1422,7 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flatMap((b) => b.parts), bubbles = built.flatMap((b) => b.bubbles);
+  const desk = planner(env, img, parts, bubbles, ignore);
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
   return {
     lang,
@@ -1332,9 +1430,11 @@ export async function analyzeImage(env: Env, img: Img): Promise<Analysis> {
     sources: parts.map((p) => p.src),
     regions: regions.flatMap((rs, k) => rs.map((d, i) => ({ box: round(d.box), src: read[k]![i]! }))),
     patches: () => later,
-    translate: async (ctx) => {
-      await settle(env, parts, ctx);
-      const out = await unitsOf(env, img, parts, bubbles, ignore);
+    translate: async (ctx, early) => {
+      let over = false;
+      void desk.ahead(() => over).catch(() => undefined); // a plan that fails here fails again, and is reported, in `unitsOf`
+      try { await settle(env, parts, ctx, early && earlyUnits(env, img, parts, desk, (u) => { if (!over) early(u); }, () => over)); } finally { over = true; }
+      const out = await unitsOf(env, img, parts, desk);
       later = out.patches;
       return out.units;
     },

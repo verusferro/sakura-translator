@@ -740,18 +740,22 @@ const decoded = (url: string) => { const i = new Image(); i.src = url; return i.
  * Reveal lettering only with a decoded erase patch. Missing or failed patches leave the original visible.
  * Patches stay below every text, including lettering revealed by an earlier batch.
  */
-async function show(layer: HTMLDivElement, units: [index: number, patch: string | undefined][]): Promise<boolean> {
-  units = await Promise.all(units.map(async ([i, url]): Promise<[number, string | undefined]> => [i, url ? await decoded(url) : undefined]));
+async function show(layer: HTMLDivElement, units: Patches): Promise<boolean> { return put(layer, await decodeAll(units)); }
+type Patches = [index: number, patch: string | undefined][];
+/** `units` with the patches that decode. */
+const decodeAll = (units: Patches): Promise<Patches> => Promise.all(units.map(async ([i, url]): Promise<Patches[number]> => [i, url ? await decoded(url) : undefined]));
+/** `show` for decoded patches: whether some unit has none. */
+function put(layer: HTMLDivElement, units: Patches): boolean {
   const s = layerUnits.get(layer)!;
   for (const [i, url] of units) s.erase.set(i, url ?? null);
   reveal(layer, s, units.flatMap(([i, url]) => (url ? [i] : [])));
   return units.some(([, url]) => !url);
 }
-/** Pending lettering follows the same erase-before-English rule as the initial batch. `part`: which part of a tall page (strip `job`) they belong to (its patches come before the others'). `with_`: units ready before, shown together with these. */
-async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string, part?: number, job?: number, with_: [number, string | undefined][] = []): Promise<boolean> {
+/** Pending lettering follows the same erase-before-English rule as the initial batch. `part`: which part of a tall page (strip `job`) they belong to (its patches come before the others'). */
+async function showInpainted(activePage: string, layer: HTMLDivElement, pending: number[], key: string, part?: number, job?: number): Promise<boolean> {
   const { patches } = (await browser.runtime.sendMessage({ type: "patches", key, ...(part !== undefined && { part, job }) })) as PatchReply;
   if (currentPage !== activePage) return false;
-  return show(layer, [...with_, ...pending.map((i): [number, string | undefined] => [i, patches[i] ?? undefined])]);
+  return show(layer, pending.map((i): Patches[number] => [i, patches[i] ?? undefined]));
 }
 
 // --- pixel sources: a <canvas>, or an <img> showing a blob:/data: URL. The background has nothing to fetch for them: the page is encoded to a PNG here and
@@ -962,6 +966,9 @@ function abandon(img: PageEl) {
   void browser.runtime.sendMessage({ type: "abandon", src: flight.src }).catch(() => undefined);
   paint();
 }
+/** By `translate` request (`ask`): takes the balloons that come before its reply (`EarlyMsg`). */
+const previews = new Map<string, (u?: Unit) => Promise<void>>();
+browser.runtime.onMessage.addListener((m) => { if (m.type === "early") previews.get(m.ask)?.(m.unit).catch((e) => console.warn("[translator] early balloon not shown:", e)); return undefined; });
 async function work(img: PageEl, again = false) {
   const page = location.href, activePage = currentPage, activeErrorKey = errorKey, src = srcOf(img);
   const png = src.startsWith("px:") ? seen.get(img)?.png : undefined; // set together with the id
@@ -971,7 +978,9 @@ async function work(img: PageEl, again = false) {
   working.set(img, flight);
   state.set(img, "working");
   if (!isCanvas(img)) img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
-  let later = false, redoOpen = again;
+  let later = false, redoOpen = again, draft: HTMLDivElement | undefined; // the overlay of the balloons that came before the reply, the image's own until the page's takes its place
+  const dropDraft = () => { if (draft && layers.get(img) === draft) dropLayer(img); draft = undefined; };
+  const ask = again ? undefined : `${Date.now()}.${Math.random()}`; // asked again: the old lettering stays up until the new is whole
   const endRedo = (ok: boolean) => { if (redoOpen) { redoOpen = false; settleRedo(ok); } };
   paint();
   try {
@@ -986,11 +995,23 @@ async function work(img: PageEl, again = false) {
       await fontReady();
     })();
     void ready.catch(() => undefined); // a translation error need not wait for image readiness
-    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }) });
+    let voided = 0;
+    if (ask) previews.set(ask, async (u) => {
+      if (!u) { voided++; return dropDraft(); }
+      const mine = voided;
+      await ready;
+      const patch = await decoded(u.patch!);
+      if (stale() || mine !== voided || !previews.has(ask)) return; // taken back, or the page is whole, while it decoded
+      respell([u]);
+      if (draft) addUnits(draft, [u]); else draft = newLayer(img, [u]);
+      put(draft, [[layerUnits.get(draft)!.units.length - 1, patch]]);
+    });
+    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }), ...(ask && { ask }) });
     if (!candidates().length) void pretranslateReader();
-    const r = (await translation) as TranslateReply;
+    const r = (await translation.finally(() => { if (ask) previews.delete(ask); })) as TranslateReply;
     if (stale()) return;
     if ("error" in r) {
+      dropDraft(); // a reply that failed vouches for none of its items
       state.set(img, "error");
       if (r.image) { console.warn(`[translator] skipped unreadable image ${src}: ${r.error}`); return; }
       lastError = r.error;
@@ -1000,20 +1021,18 @@ async function work(img: PageEl, again = false) {
     await ready;
     if (stale()) return;
     // The overlay starts with the first part's units. The later parts of a tall strip (`more`) are asked for one at a time and join it: the page is lettered afresh from all units so far,
-    // each part shows as it comes, and the page is done (counted, `layer.dataset.done`) only after the last part. A unit is never up without its erase. A page of one part appears whole:
-    // text over art waits for its inpainting and the rest waits with it (bubbles appearing one batch at a time read as slow).
+    // each part shows as it comes, and the page is done (counted, `layer.dataset.done`) only after the last part. A unit is never up without its erase: text over art follows once it is inpainted.
     let layer!: HTMLDivElement, failed = false, held = 0;
     const inpainting: Promise<boolean>[] = []; // one per part with text over art: true = something could not be erased safely
     for (let part = 0, units = r.units, more = r.more === true; ; part++) {
       respell(units); // spellings fixed in the glossary panel this visit also reach pages that were translated or cached before
-      if (part) addUnits(layer, units); else layer = newLayer(img, units);
-      const now: [number, string | undefined][] = [], pending: number[] = [];
+      const now: Patches = [], pending: number[] = [];
       for (const [i, u] of units.entries()) if (u.pending) pending.push(held + i); else now.push([held + i, u.patch]);
-      if (!part && !more && pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, undefined, undefined, now).catch(async (e) => { console.error("[translator] inpainting failed:", e); await show(layer, now); return true; }));
-      else {
-        failed = (await show(layer, now)) || failed;
-        if (pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, r.more ? part : undefined, r.job).catch((e) => { console.error("[translator] inpainting failed:", e); return true; }));
-      }
+      const patches = await decodeAll(now); // before the overlay changes: a draft stays up until the page can take its place
+      if (stale() || (part && layers.get(img) !== layer)) return;
+      if (part) addUnits(layer, units); else layer = newLayer(img, units);
+      failed = put(layer, patches) || failed;
+      if (pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, r.more ? part : undefined, r.job).catch((e) => { console.error("[translator] inpainting failed:", e); return true; }));
       held += units.length;
       if (!more) break;
       const next = (await browser.runtime.sendMessage({ type: "units", key: r.key, job: r.job!, part: part + 1, from: held, page })) as MoreReply;
@@ -1045,6 +1064,7 @@ async function work(img: PageEl, again = false) {
     else await finish(failed);
   } catch (e) {
     if (stale()) return;
+    dropDraft();
     state.set(img, "error");
     if (e === unreadable) { console.warn(`[translator] skipped unreadable image ${src}`); return; }
     lastError = String(e);

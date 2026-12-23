@@ -41,3 +41,16 @@ test("OpenCode Go steps reasoning down to 'low' when a model refuses 'none', and
     expect(efforts).toEqual(["none", "low", "low"]);
   } finally { globalThis.fetch = real; }
 });
+
+test("who listens to a reply hears that it starts anew when the provider is asked again without a field it refused half way", async () => {
+  const real = globalThis.fetch, heard: string[] = [], text = '{"items":[]}';
+  const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  let calls = 0;
+  globalThis.fetch = (async () => calls++
+    ? sse({ choices: [{ delta: { content: "{" } }] }, { choices: [{ delta: { content: text.slice(1) }, finish_reason: "stop" }] })
+    : sse({ choices: [{ delta: { content: '{"old' } }] }, { error: { code: 400, message: "reasoning_effort is not supported" } })) as unknown as typeof fetch;
+  try {
+    expect(await complete(configured("half-way-model"), "s", "u", (t) => t, () => {}, undefined, (soFar) => { heard.push(soFar); })).toBe(text);
+    expect(heard).toEqual(['{"old', "", "{", text]);
+  } finally { globalThis.fetch = real; }
+});

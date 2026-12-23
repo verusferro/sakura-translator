@@ -226,7 +226,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
   const bmp = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
   const H = bmp.height; // read after close() below would be 0
   // ponytail: all windows' pixels live at once (a 15k px strip ≈ 4 × 12 MB); window-at-a-time if phones run out of memory
-  const windows: { top: number; height: number; units: Promise<Unit[]>; sources: Promise<string[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
+  const windows: { top: number; holds: (u: Unit) => boolean; units: Promise<Unit[]>; sources: Promise<string[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
   try {
     for (let top = 0; ; top += WINDOW - OVERLAP) {
       const height = Math.min(WINDOW, bmp.height - top), last = top + height >= bmp.height;
@@ -235,6 +235,8 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
       cx.drawImage(bmp, 0, top, bmp.width, height, 0, 0, bmp.width, height);
       const data = cx.getImageData(0, 0, bmp.width, height);
       cv.width = cv.height = 1;
+      // A unit belongs to the window whose middle part (not the overlap with its neighbours) holds its centre.
+      const holds = (u: Unit) => { const y = (u.box.y1 + u.box.y2) / 2; return y >= (top ? OVERLAP / 2 : 0) && y < (last ? height : height - OVERLAP / 2); }; // not tuned: a box's centre is the midpoint of its y range
       const analysis = analyses(async () => {
         if (last) job.started = true; // work still queued can be cancelled (`abandon`, `cancel-prefetch`): for a strip until its last window starts
         const ctx = await context();
@@ -254,23 +256,24 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
           if (typeof name === "string") job.story.glossary[name] = value;
           return Reflect.set(target, name, value);
         } });
-        return { sources: a.sources, translate: () => a.translate({ previous, glossary, pinned: ctx.pinned }), patches: () => a.patches() };
+        return { sources: a.sources, translate: () => a.translate({ previous, glossary, pinned: ctx.pinned }, top ? undefined : (u) => {
+          if (u && !holds(u)) return; // the next window's
+          if (u) job.early.push(u); else job.early.length = 0;
+          for (const watch of job.watchers) watch(u);
+        }), patches: () => a.patches() };
       }, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
       const units = analysis.then((a) => network(a.translate, () => !job.foreground, () => job.cancelled));
       void units.catch(() => undefined); // a window behind a failed one is never awaited (its part never starts)
-      windows.push({ top, height, sources: analysis.then((a) => a.sources), units, patches: () => analysis.then((a) => a.patches()) });
+      windows.push({ top, holds, sources: analysis.then((a) => a.sources), units, patches: () => analysis.then((a) => a.patches()) });
       if (last) break;
     }
   } finally { bmp.close(); }
   void Promise.all(windows.map((w) => w.sources)).then((sources) => job.sourceReady(sources.flat()), () => job.sourceReady([]));
   let upto: Promise<number> = Promise.resolve(0); // the page's units so far: part n starts where parts 0..n-1 end
-  return windows.map(({ top, height, units: local, patches: windowPatches }) => {
-    // A unit belongs to the window whose middle part (not the overlap with its neighbours) holds its centre.
-    const lo = top ? OVERLAP / 2 : 0, hi = top + height < H ? height - OVERLAP / 2 : height;
+  return windows.map(({ top, holds, units: local, patches: windowPatches }) => {
     const part = upto.then(async (from): Promise<Part> => {
       const kept: [Unit, number][] = []; // each kept unit and its index among its window's own
-      for (const [i, u] of (await local).entries()) // not tuned: a box's centre is the midpoint of its y range
-        if ((u.box.y1 + u.box.y2) / 2 >= lo && (u.box.y1 + u.box.y2) / 2 < hi) kept.push([shifted(u, top), i]);
+      for (const [i, u] of (await local).entries()) if (holds(u)) kept.push([shifted(u, top), i]);
       return { from, units: kept.map(([u]) => u), patches: () => windowPatches().then((byWindow) => Object.fromEntries(kept.flatMap(([u, i], c) => u.pending ? [[from + c, byWindow[i] ?? null]] : []))) };
     });
     upto = part.then((p) => p.from + p.units.length);
@@ -336,7 +339,7 @@ const strips = { last: 0, parts: new Map<number, Promise<Part>[]>() };
 /** Keys of images whose translation returned all its units (a page still inpainting counts; a tall strip counts once every part is translated): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 /** `whole`: settles when every part of the page is translated (true), or one failed (false): a one-part job is whole at once. */
-type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean };
+type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
 /** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
 const RETRANSLATE_TEMPERATURE = 0.7;
 const translations = new Map<string, Translation>();
@@ -352,7 +355,7 @@ const inFlight = new Map<string, number>();
 const leave = (src: string) => { const left = inFlight.get(src)! - 1; if (left) inFlight.set(src, left); else inFlight.delete(src); };
 /** The user's pinned spellings (glossary.ts) also correct the English of a reply; the job's own units and the cached rows stay as they are. */
 const respelled = async (gKey: string, units: Unit[]) => { const fixes = pinnedFixes((await glossaryOf(gKey)).pinned); return fixes.length ? units.map((u) => respellUnit(u, fixes)) : units; };
-async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false): Promise<TranslateReply> {
+async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }): Promise<TranslateReply> {
   if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const ahead = owner !== undefined;
   let preparing = !ahead;
@@ -372,7 +375,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     let job = translations.get(key);
     if (again || !job || job.cancelled) { // "translate again" never joins a running or finished job
       const sources = Promise.withResolvers<string[]>();
-      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again };
+      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, early: [], watchers: [] };
       job = entry;
       // `sources` is settled by translateUrl once every window is read (a strip's reply comes before that); a job that failed before its windows has none
       entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).then((r) => { if (!("units" in r)) entry.sourceReady([]); else if (!r.more) replied.add(key); return r; });
@@ -401,6 +404,12 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     }
     let adopted: Promise<void> | undefined;
     if (!ahead) {
+      if (watcher) {
+        let last = Promise.resolve(); // one after another: taking balloons back must not overtake them
+        const watch = (u?: Unit) => { last = last.then(async () => { await browser.tabs.sendMessage(watcher.tab, { type: "early", ask: watcher.ask, ...(u && { unit: (await respelled(gKey, [u]))[0] }) }); }).catch(() => undefined); }; // the tab is gone, or shows another page
+        for (const u of job.early) watch(u);
+        job.watchers.push(watch);
+      }
       job.waiters++; // released by `abandon` (nothing awaits between joining the job here and this line)
       // Navigation adopts already-read OCR immediately, without waiting for its provider or importing future pages. The adoption holds the foreground's priority
       // (`foregroundPreparing`) until every window of the page is read, which for a tall strip is after the reply with its first part.
@@ -613,8 +622,8 @@ void (async () => {
   await dropPages((k) => !k.startsWith(`tl${CACHE_VERSION}:`));
 })().catch((e) => console.warn("[translator] cache cleanup failed:", e));
 
-browser.runtime.onMessage.addListener((msg: Msg, sender) => {
-  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels, msg.again === true);
+browser.runtime.onMessage.addListener((msg, sender) => {
+  if (msg.type === "translate") return translate(msg.src, msg.page, undefined, msg.pixels, msg.again === true, msg.ask !== undefined && sender.tab?.id !== undefined ? { tab: sender.tab.id, ask: msg.ask } : undefined);
   if (msg.type === "units") return partOf(msg.key, msg.job, msg.part, msg.from, msg.page);
   if (msg.type === "patches") return patchesOf(msg.key, msg.part, msg.job);
   if (msg.type === "clear-pages") return clearPages();

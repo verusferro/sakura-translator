@@ -4,8 +4,10 @@ import type { ProviderId } from "./settings";
 
 /** A page the background cannot fetch (a canvas, a blob: image): its PNG bytes, made by the content script; `src` is then `px:` + size and hash of them. */
 export type Pixels = { png: ArrayBuffer };
+/** Background to page, for the `translate` message that carried `ask`: a balloon whose English came before the rest of the page's (a preview; the reply holds it again), or, without `unit`, that all of them so far are void. */
+export type EarlyMsg = { type: "early"; ask: string; unit?: Unit };
 export type Msg =
-  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true }
+  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** wants `EarlyMsg`s under this id */ ask?: string }
   | { type: "prefetch"; src: string; page: string; owner: string; pixels?: Pixels }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; src: string }
@@ -29,14 +31,14 @@ export type PatchReply = { patches: Record<number, string | null> };
 /** Replies of the options-page messages: `error` is text for the UI, the other fields depend on the request. */
 export type OptionsReply = { error?: string; ms?: number; text?: string };
 
-type Listener = (msg: Msg, sender: { tab?: { url?: string } }) => Promise<unknown> | undefined;
+type Listener = (msg: Msg | EarlyMsg, sender: { tab?: { id?: number; url?: string } }) => Promise<unknown> | undefined;
 type Event<F> = { addListener(fn: F): void; removeListener(fn: F): void };
 declare global {
   const browser: {
     runtime: {
       getURL(path: string): string;
       sendMessage(msg: Msg): Promise<unknown>;
-      onMessage: { addListener(fn: Listener): void };
+      onMessage: { addListener(fn: Listener): void }; // the page gets `EarlyMsg`, the background `Msg`
       openOptionsPage(): Promise<void>;
       getPlatformInfo(): Promise<{ os: string }>;
     };
@@ -53,6 +55,7 @@ declare global {
     contentScripts: { register(script: { matches: string[]; js: { file: string }[]; runAt: "document_idle" }): Promise<{ unregister(): Promise<void> }> };
     tabs: {
       query(query: { active?: boolean; currentWindow?: boolean; url?: string[] }): Promise<{ id?: number; url?: string }[]>;
+      sendMessage(tab: number, msg: EarlyMsg): Promise<unknown>;
       executeScript(tab: number, script: { file: string; runAt: "document_idle" }): Promise<unknown>;
       onUpdated: Event<(id: number, info: { status?: string; url?: string; title?: string }, tab: { url?: string }) => void>;
     };

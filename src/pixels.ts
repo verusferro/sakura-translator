@@ -1125,7 +1125,7 @@ export function soak(px: Pixels, w: number, s: Mask, c: Rgb, tol = PAPER): Mask 
  * How far past the lettering `glowMask` looks for the end of a glow, in lines of its text (`lineH`): 1.5. The last three shells inside it stand for the surface
  * the fade ends in, so a fade still running there (`end > last - 3`) is no glow of the lettering.
  */
-const GLOW_REACH = 1.5;
+export const GLOW_REACH = 1.5;
 /** The deepest shell of a glow is at least this many luma levels off the surface (pass = glow). */
 const GLOW_MIN = 16;
 /**

@@ -36,10 +36,11 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
   const replies: Record<string, (nth: number) => { status: number; retryAfter?: string; url?: string } | undefined> = {}; // scripted HTTP answers per image URL; undefined = the normal image
   const glossaryAdds: Record<number, Record<string, string>> = {}, langs: Record<number, string | undefined> = {};
   const glossSeen: Record<number, Record<string, string>> = {}, temps: Record<number, (number | undefined)[]> = {}, replyEn: Record<number, string> = {}, dirs: (string | undefined)[] = [];
+  const earlies: Record<number, [en: string, y: number][]> = {}, told: [tab: number, ask: string, en?: string][] = []; // earlies[id]: the balloons ready before the reply ("": those so far are void); what each asker was told early
   const removals: number[] = [], sleeps: number[] = []; // rows per storage `remove`; every wait under 20 s (image retries), run at once
   const stalls: Record<string, ("headers" | "body")[]> = {}, timeouts: { ms: number; fn: () => void; handle: Timer }[] = []; // stalls[url]: how each next fetch of it hangs until its signal aborts; timeouts: the pending waits of 20 s or more (the image download limit), run out by hand
   const tall: Record<number, { height: number; units: (top: number, height: number) => number[] }> = {}; // tall[id]: a strip of that height; units(): centre row (window coordinates) of each unit a window of it returns
-  let listener: (m: Msg, sender: { tab?: { url?: string } }) => Promise<unknown>;
+  let listener: (m: Msg, sender: { tab?: { id?: number; url?: string } }) => Promise<unknown>;
   const failuresAt = new Set<string>(), writes: string[] = []; // a provider failure of one window (`id@top`); the keys of every storage write
   const wait = async (stage: string, id: number | string) => { await gates.get(`${stage}:${id}`)?.promise; }; // `id@top`: the window of a strip starting at `top`
   const fixture = { async analyze(env: { settings: { providers: { opencode: { model: string } } }; temperature?: number; partial?: () => void }, img: { id: number; data: Uint8ClampedArray; top?: number; height?: number }) {
@@ -51,7 +52,8 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     if (analysisFailures.delete(id)) throw new Error("ocr worker died");
     await wait("analysis", id); await wait("analysis", at);
     return { lang: id in langs ? langs[id] : "spanish", sources: [`source ${id}`],
-      translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }) => {
+      translate: async (ctx: { previous: string[]; glossary: Record<string, string>; pinned?: Pins }, early?: (u?: { en: string; box: object }) => void) => {
+        for (const [en, y] of earlies[id] ?? []) early?.(en ? { en, box: { x1: 0, y1: y - 5, x2: 10, y2: y + 5 } } : undefined);
         count.provider++; previous[id] = ctx.previous;
         await wait("provider", id); await wait("provider", at);
         if (failures.delete(id) || failuresAt.delete(at)) throw new Error("controlled provider failure");
@@ -106,11 +108,11 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
         remove: async (keys: string | string[]) => { removals.push([keys].flat().length); for (const k of [keys].flat()) delete data[k]; },
       }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } },
       contentScripts: { register: async ({ matches }: { matches: string[] }) => { scripts.push(...matches); return { unregister: async () => { for (const m of matches) scripts.splice(scripts.indexOf(m), 1); } }; } },
-      tabs: { onUpdated: { addListener: (fn: typeof updated) => { updated = fn; } }, executeScript: async (id: number) => { injected.push(id); },
+      tabs: { onUpdated: { addListener: (fn: typeof updated) => { updated = fn; } }, executeScript: async (id: number) => { injected.push(id); }, sendMessage: async (tab: number, m: { ask: string; unit?: { en: string } }) => { told.push([tab, m.ask, m.unit?.en]); },
         query: async ({ url }: { url: string[] }) => tabs.filter((t) => url.some((m) => t.url.startsWith(m.replace("*", "https").slice(0, -1)))) },
     },
   });
-  const send = (m: Msg, url?: string) => listener(m, url ? { tab: { url } } : {});
+  const send = (m: Msg, url?: string, id?: number) => listener(m, url || id !== undefined ? { tab: { url, id } } : {});
   const expire = () => { const t = timeouts.pop()!; clearTimeout(t.handle); t.fn(); }; // the newest pending long wait runs out
   /** The `units` message for part `part` of image `id` (the asker holds `from` units), and the patch indexes of a part of a page. */
   const page = (id: number) => `https://reader.test/g/123/${id}`;
@@ -135,7 +137,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     site: (host: string, on: boolean) => { data[`site:${host}`] = on; for (const fn of changed) fn({ [`site:${host}`]: { newValue: on } }, "local"); }, // the popup's switch
     counts, previous, glossSeen, temps, dirs, replyEn, failures, failuresAt, writes, strip, more, patchKeys, patchFailures, busy, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall, stalls, timeouts, expire,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
-    translate: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}` }) as Promise<TranslateReply>),
+    earlies, told, translate: (id: number, tab?: number, ask = `ask${id}`) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, ...(tab !== undefined && { ask }) }, undefined, tab) as Promise<TranslateReply>),
     again: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>),
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
     hold: (stage: string, id: number, top?: number) => { gates.set(`${stage}:${top === undefined ? id : `${id}@${top}`}`, Promise.withResolvers<void>()); },
@@ -348,6 +350,30 @@ test("promoted reader navigation escapes a blocked unread speculative download w
   await flush();
 });
 
+test("balloons ready before the reply go to every request that waits for the page, void ones are taken back, and a page read ahead tells the reader who gets there", async () => {
+  const b = background({ "gloss:https://reader.test/g/123": { glossary: { "名": "Aiko" }, pinned: { Eiko: "Aiko" } } });
+  b.earlies[1] = [["first", 500], ["", 0], ["Eiko!", 500]]; b.earlies[2] = [["ahead", 500]];
+  for (const id of [1, 2]) b.hold("provider", id);
+  const pages = [b.translate(1, 7, "a"), b.translate(1, 7, "b")]; // two images of one page with the same source
+  await until(() => b.told.length === 6);
+  for (const ask of ["a", "b"]) expect(b.told.filter((t) => t[1] === ask)).toEqual([[7, ask, "first"], [7, ask, undefined], [7, ask, "Aiko!"]]); // in the user's pinned spelling
+  await b.prefetch(2);
+  await until(() => b.counts[2]?.provider === 1);
+  expect(b.told).toHaveLength(6); // nobody looks at page 2 yet
+  const next = b.translate(2, 7);
+  await until(() => b.told.length === 7);
+  expect(b.told[6]).toEqual([7, "ask2", "ahead"]);
+  for (const id of [1, 2]) b.release("provider", id);
+  await Promise.all([...pages, next]);
+});
+test("a strip shows early only what its first window will keep: no balloon of the next one, whose own reply brings it", async () => {
+  const b = background();
+  b.tall[3] = { height: 9000, units: () => [100] };
+  b.earlies[3] = [["top", 100], ["last of the first window", 3839], ["next window's", 3841]];
+  await b.translate(3, 7);
+  await until(() => b.counts[3]!.provider === 3);
+  expect(b.told.map((t) => t[2])).toEqual(["top", "last of the first window"]);
+});
 test("running prefetch adoption imports only that page's glossary and language, not the unread future", async () => {
   const b = background();
   await b.translate(1);
