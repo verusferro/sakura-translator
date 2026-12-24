@@ -20,7 +20,7 @@ import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 81; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 82; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {

@@ -205,14 +205,17 @@ test("a balloon is one block only where its parts cannot both reach the readable
   expect(texts(narrow)).toHaveLength(1);
 });
 
-test("a balloon whose parts would letter far smaller than one block is one block", async () => {
+test("a balloon stays parts, each at its own place, where one block would letter far bigger", async () => {
   // the right utterance has a column 50 wide for a long text, so both parts are held to its size; the balloon as a whole is 300 wide
   const u = columns(400);
   u.rooms![0]!.room = strip(350, 400, 200, 800)!;
   u.rooms![1]!.room = strip(100, 350, 200, 800)!;
   const layer = hook.newLayer(img, [u]);
   await hook.show(layer, ok(0));
-  expect(texts(layer)).toHaveLength(1);
+  const [first, second] = extents(layer);
+  expect(extents(layer)).toHaveLength(2);
+  expect(first!.x1).toBeGreaterThan(second!.x2); // the first utterance on the right, as in the original
+  expect(Math.min(first!.size, second!.size)).toBeGreaterThanOrEqual(Math.max(6, W * 0.011) - 0.01);
 });
 
 // Three utterances in two touching balloons (a drawn sound effect on the edge of one, in a sliver of paper, and a long text in each balloon): the balloons are lettered as parts at their
@@ -263,7 +266,7 @@ test("parts that must shrink to clear each other stop on the readable minimum in
   const u: Unit = { ...unit(200, 400, "Hello there my friend how are you today Not much and you my dear old friend today", room), text: box(120, 364, 280, 436), rooms: [{ en: "Hello there my friend how are you today", src: "あ", box: box(120, 364, 280, 400), room: half(room, 0, 420) }, { en: "Not much and you my dear old friend today", src: "あ", box: box(120, 400, 280, 436), room: half(room, 380, 9999) }] };
   const layer = hook.newLayer(img, [u]);
   await hook.show(layer, ok(0));
-  // the balloon is a block where that letters 1.23 times bigger than the smallest part (this one does); either way nothing falls under the minimum
+  // parts or, where they cannot clear each other, one block: either way nothing falls under the minimum
   expect(Math.min(...extents(layer).map((e) => e.size))).toBeGreaterThanOrEqual(Math.max(6, W * 0.011) - 0.01);
 });
 

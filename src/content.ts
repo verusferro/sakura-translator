@@ -4,7 +4,7 @@ import "./ext";
 import type { MoreReply, PatchReply, Side, TranslateReply } from "./ext";
 import { series } from "./series";
 import type { Unit } from "./pipeline";
-import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, tightest, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
@@ -354,11 +354,6 @@ const NARROW_W = 0.08;
  */
 const PART_GAP = 0.3;
 /**
- * A balloon of several utterances is one block, not parts, where the block would letter this many times bigger than its smallest part (the size each part ends at,
- * shared and cleared: a part has only its own room, narrow for a long text). THIN.
- */
-const BLOCK_OVER = 1.23;
-/**
  * The readable minimum (`layOut`: below it a layout is impossible at readable size; `WHOLE_FROM` and every shrink loop are multiples of it) is at least `px` and
  * `share` of the page's width (14 px at 1280).
  */
@@ -577,14 +572,13 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       best = letter((scale = Math.max(scale * SHRINK, floor)));
       ok = clear(best);
     }
-    // The balloon is one block where its parts cannot clear each other at the readable minimum, or where the block would be `BLOCK_OVER` times bigger than its tightest part (`tightest`: a fragment in a sliver of paper is none).
-    const one = plan(block, false, rest, false);
-    if (ok && place([one], 0).lay.size < BLOCK_OVER * tightest(best.laid.map((q) => q.lay.size))) {
+    // The balloon is one block only where its parts cannot clear each other at the readable minimum.
+    if (ok) {
       const list = rooms.map((p) => ({ en: p.en, room: p.room }));
       list.forEach((p, k) => planned.set(p, best.its[k]!));
       return { ...block, parts: list, spread: true };
     }
-    known.set(block, one);
+    known.set(block, plan(block, false, rest, false));
     return block;
   });
   const own = chosen.slice(), count = chosen.length, home: number[] = [];
