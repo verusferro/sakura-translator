@@ -37,6 +37,33 @@ test("a detection below its class floor is dropped: bubbles need 0.5, text 0.4",
   expect(await detected([one(0, [100, 100, 300, 200], 0.49)])).toHaveLength(0);
 });
 
+test("a bubble box its text spans by more than 97.5% both ways is loose text, not a balloon", async () => {
+  const realFetch = globalThis.fetch;
+  const where = async (text: number[], also: [number, number[]][] = []) => {
+    let seen = "", tile = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number; where: string }[] };
+      seen = items.map((i) => i.where).join();
+      return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((i) => ({ id: i.id, kind: "speech", en: "Yes", same_as: null })) }) } }] } }));
+    }) as typeof fetch;
+    const env: Env = {
+      settings: { ...DEFAULTS, provider: "clinepass", fallback: false, providers: { ...DEFAULTS.providers, clinepass: { key: "test", model: "test" } } }, log() {}, patch: async () => "AA==",
+      detect: async () => tile++ ? { labels: [], boxes: [], scores: [] }
+        : { labels: [0, 2, ...also.map(([l]) => l)], boxes: [100, 100, 300, 200, ...text, ...also.flatMap(([, b]) => b)], scores: [0.9, 0.9, ...also.map(() => 0.9)] },
+      ocr: async (_img, l) => ({ text: l === "auto" ? "japanese\nそもそも" : "そもそも", ruby: [] }),
+    };
+    await (await analyzeImage(env, page(600))).translate({ previous: [], glossary: {} });
+    return seen;
+  };
+  try {
+    expect(await where([101, 100, 299, 200])).toBe("free"); // 99% and 100%
+    expect(await where([103, 100, 297, 200])).toBe("bubble"); // 97% of the width
+    expect(await where([100, 102, 300, 198])).toBe("bubble"); // 96% of the height
+    // two lobes whose boxes overlap: the upper lobe's text has its centre in the lower box too, but is not the lower one's (together they span more than it)
+    expect(await where([120, 120, 200, 190], [[0, [220, 30, 420, 150]], [2, [240, 50, 340, 158]]])).toBe("bubble,bubble");
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test("two same-class boxes with an IoU above 0.4 are one detection", async () => {
   // two 200 x 100 boxes shifted by dx: IoU = (200 - dx) / (200 + dx)
   const pair = (dx: number) => detected([two([2, [100, 100, 300, 200], 0.9], [2, [100 + dx, 100, 300 + dx, 200], 0.8])]);

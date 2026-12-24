@@ -66,6 +66,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | BREAK_WORD | src/typeset.ts | 7 letters | whole number | rules/BREAK_WORD/ |
 | BRIDGE | src/pixels.ts | 8 px | 12.5% (31,025 gaps at exactly 8) | rules/BRIDGE/ |
 | BUBBLE_FLOOR | src/pipeline.ts | 0.5 | 0.2% / 0.1% THIN | rules/BUBBLE_FLOOR/ |
+| HUGGED | src/pipeline.ts | 0.975 | 0.6% / 0.8% THIN | rules/HUGGED/ |
 | BUBBLE_INSET | src/pipeline.ts | 0.1 | - | rules/BUBBLE_INSET/ |
 | BULLET_LEAD | src/ocr.ts | 0.25 | 12% / -40%; one case, user-requested | none |
 | CAP.cjk | src/content.ts | 1.4 | - | rules/CAP_CJK/ |
@@ -1275,6 +1276,10 @@ Two seam-cut boxes are the halves of one box when their x extents (|dx1| + |dx2|
 ### `BUBBLE_FLOOR`, `TEXT_FLOOR`
 
 Score floors of the detector's detections: a bubble below 0.5 (a 0.44 false bubble swallowed narration) and text below 0.4 (real narration scored 0.47) is dropped. Scores are continuous, so many lie close to both: bubble nearest pass 0.5009 (ja-fix p1, 0.2% above), nearest fail 0.4995 (es-116 p11, 0.1% below); text nearest pass 0.4000 (ko-strip-116 p3, under 0.01%), nearest fail 0.3996 (es-114 p15, 0.1%; ja-fix 0.3991 on p68, 0.2%): THIN. Tuning (ja-fix): bubbles 856 kept / 6521 dropped, 4 / 14 within 10%; text 896 / 45727, 10 / 10 within 10%. Validation (corpus): bubbles 92 / 88, text 262 / 314 within 10%. Mutation (truth gate, 40 pages): no move of 10% is significantly worse, no floor at all is (bubble: precision -21, text: recall -8 to -11), so the floors stay. Mis-set candidate L196.text -10% (0.36): 41+ of 210 pages in band change, 2 better examples (an accent PUÉS, a banner しーめ先生 partly read), 2 neutral, all on validation pages. ja-fix has 10 text detections scored 0.36 to 0.40 on 9 pages (crops: `TEXT_FLOOR/candidate-*`): 5 are drawn sound effects or art, 5 lettering; the mutant changes readings on only 3 of those pages, all junk or nothing (p68 sends '本是', p13 trades 'ッ' for '化ツ', p3 an empty crop). Not moved.
+
+### `HUGGED`
+
+A detected bubble whose own text spans more than this share of both its width and its height is loose text, not a balloon: the detector boxed the lettering itself. 13,020 detected bubbles on about 2,300 pages in English, Spanish, Japanese, Chinese and Korean (the cut-off was read off all of them, so there is no held-out result): every one above the cut-off is loose narration, a caption without a frame, a credit or a site's line; nearest pass 0.981, nearest fail 0.967, real balloons end at 0.96: THIN, because it lies near 1 by nature. Effect: such narration was lettered in a box smaller than the original (half its size on a Spanish manhwa) and the translator was told it is dialogue, so site lines were translated. Old against new on 322 pages: 11 change, all of them such lines. A text counts only for the bubble it belongs to (`bubbleOf`): in two overlapping lobes (ja-chainsaw-man-1 p53) the neighbour's text made the lower balloon look hugged. Test: rules-detect.test.ts.
 
 ### `DUP_IOU`
 

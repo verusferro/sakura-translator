@@ -186,6 +186,12 @@ const SEAM_TOL = 4;
 const CLIP_PAIR = 0.25;
 /** Score floors of the detector's detections: a bubble below 0.5 (a 0.44 false bubble swallowed narration) and text below 0.4 (real narration scored 0.47) is dropped. THIN. */
 const BUBBLE_FLOOR = 0.5, TEXT_FLOOR = 0.4;
+/**
+ * A detected bubble is no balloon when the text in it spans more than this share of its width and of its height: the detector boxed the lettering itself (loose
+ * narration, a caption without a frame, a site's line). A balloon keeps air around its text. Kept as one, the English got a box smaller than the original
+ * lettering and the translator was told it is dialogue. THIN.
+ */
+const HUGGED = 0.975;
 /** Same-class detections with an IoU above this are one detection (the lower score is dropped). THIN. */
 const DUP_IOU = 0.4;
 /** A same-class box with at least this share of its area inside another is a duplicate (not for a seam pair). THIN. */
@@ -279,7 +285,14 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
     kept.push(d);
   }
   const columns = weakColumns(img, raw, kept);
-  return [...kept.filter((k) => k.cls === 0 || !columns.some((c) => overlap(k.box, c.box) >= DUP_CONTAIN * area(k.box) && k.box.x2 - k.box.x1 <= WEAK_RUBY * (c.box.x2 - c.box.x1))), ...columns];
+  const bubbles = kept.filter((k) => k.cls === 0);
+  const hugged = (k: Det) => {
+    const own = kept.filter((t) => t.cls !== 0 && bubbleOf(t.box, bubbles) === k).map((t) => t.box);
+    if (!own.length) return false;
+    const t = own.reduce(union), b = k.box;
+    return t.x2 - t.x1 > HUGGED * (b.x2 - b.x1) && t.y2 - t.y1 > HUGGED * (b.y2 - b.y1);
+  };
+  return [...kept.filter((k) => k.cls === 0 ? !hugged(k) : !columns.some((c) => overlap(k.box, c.box) >= DUP_CONTAIN * area(k.box) && k.box.x2 - k.box.x1 <= WEAK_RUBY * (c.box.x2 - c.box.x1))), ...columns];
 }
 
 /**
