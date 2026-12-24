@@ -1,10 +1,15 @@
 Models that erase lettering over art
 
-LaMa-manga inpainting (int8), downloaded once from Hugging Face, checked against a pinned SHA-256, never packaged in the extension
-  https://huggingface.co/Liiesl/lama-manga-onnx-quant  (lama-manga_int8.onnx, SHA-256 502ce98fbd8d030501040d4505daea0616003266f4eb82b1d27fd4fca5b55f4a, Apache-2.0)
-  <- https://huggingface.co/mayocream/lama-manga-onnx (Apache-2.0)
-  <- https://github.com/dreMaz/AnimeMangaInpainting (MIT): big-lama (https://github.com/advimman/lama, Apache-2.0) fine-tuned on manga/anime images.
-  The extension declares the input height and width symbolic in memory before loading; the weights are not changed.
+Eraser (inpaint/eraser.onnx, packaged in the extension): repaints the art under lettering
+  https://huggingface.co/dreMaz/AnimeMangaInpainting (lama_large_512px.ckpt by dreMaz, MIT, text below): big-lama fine-tuned on manga/anime images.
+  <- https://github.com/advimman/lama (Copyright 2021 Samsung Research, Apache-2.0: LAMA-APACHE-2.0.txt)
+  Changed for this extension: pruned from 18 to 9 blocks and from 512 to 384 channels, retrained after each cut to match the original's output, weights stored as 16-bit floats.
+  Retraining images: crops without lettering from mayocream/manga-layout, the western and danbooru subsets (sources and licences: see the glyph net below).
+
+  MIT License (AnimeMangaInpainting, dreMaz)
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Glyph net (inpaint/glyph.onnx, packaged in the extension): which pixels are lettering, outline and glow included
   A MobileNetV3-small U-Net trained for this extension.

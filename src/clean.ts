@@ -1,9 +1,9 @@
 // Take the translated lettering off the page. Speech bubbles get their whole flat interior painted in one colour; text on
-// an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
+// an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by the eraser (inpaint.ts).
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import type { ShapeFn } from "./bubble-net";
-import { glyphsIn, inpaint, SEG_GROW, SEG_REACH, type Inpainter, type Route } from "./inpaint";
+import { glyphsIn, inpaint, SEG_GROW, SEG_REACH, type Inpainter } from "./inpaint";
 import { cut } from "./resample";
 import { artMask, bounds, bubbleInterior, components, count, dilate, drawings, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, keepOwn, lineHeight, luma, maskRing, openSurface, outlinedLetters, ownHue, ownInk, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
@@ -25,7 +25,7 @@ export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: nu
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 /** A job analysed, not yet painted (see `cleaner`). */
 /** `art`: the pixels a net repaints; `traced`: the lettering traced there, not grown; `seen`: the glyph net's mask of a unit no trace found (`rescue`); `glow`: of lettering that has one, a mask of it taken to the end of the glow (told here, on the grown trace: beside a tight mask a balloon's outline would pass for one); `undo`: puts back what `refine` filled in, for a unit the net fails on; `text`: the job's text box; `ignore`: what is never painted (stamps, kept text, a caption's surround and frame, drawings). */
-export type Plan = { out: Cleaned; text: Box; bubble?: Box; ignore: Box[]; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; traced?: Mask; seen?: Mask; glow?: (m: Mask) => Mask; snap?: Rgb; route?: Route; frame?: Box[]; late?: true; undo?: () => void };
+export type Plan = { out: Cleaned; text: Box; bubble?: Box; ignore: Box[]; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; traced?: Mask; seen?: Mask; glow?: (m: Mask) => Mask; snap?: Rgb; overArt?: boolean; frame?: Box[]; late?: true; undo?: () => void };
 
 /** The context round the detector box the balloon net was trained with, a share of the box's side on every side (a net contract, bubble-net/HANDOFF.md). */
 const NET_CONTEXT = 0.16;
@@ -366,7 +366,7 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
       out.box = { x1: Math.max(0, b.x1 - SEAM), y1: Math.max(0, b.y1 - SEAM), x2: Math.min(W, b.x2 + SEAM), y2: Math.min(H, b.y2 + SEAM) };
     }
     if (art) out.pending = true;
-    return { out, text, bubble, ignore, padded, fills, planes, art, traced: art && core, seen, glow, snap, route: art ? { interior: !!interior } : undefined, frame: caption?.frame };
+    return { out, text, bubble, ignore, padded, fills, planes, art, traced: art && core, seen, glow, snap, overArt: !!art && !interior, frame: caption?.frame };
   };
   const plan = (job: Job): Plan => {
     const t = performance.now();
@@ -379,7 +379,7 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
   };
   /** The lettering of `p` within `region` as the glyph net sees it, grown by `SEG_GROW`; null (and the traced mask stays) without the net, when it fails, or when it sees none. */
   const glyphs = async (p: Plan, region: Box, bubble?: Box): Promise<Mask | null> => {
-    const seg = net?.lama?.seg;
+    const seg = net?.seg;
     if (!seg) return null;
     try {
       const m = uncut(exclude(await glyphsIn(data, W, region, seg), p.ignore), p.text, W, H, p.traced); // before it grows: a stamp's ink must not leave a rim round the stamp's box
@@ -405,7 +405,7 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
    * patch and the layout to. Without that growth it may stand on a plain surface after all: then it is painted, not inpainted.
    */
   const refine = async (plans: Plan[]) => {
-    const arts = plans.filter((p) => p.art && !p.route!.interior);
+    const arts = plans.filter((p) => p.art && p.overArt);
     const masks = await Promise.all(arts.map((p) => {
       const r = reach(p.text), b = p.out.box;
       return p.seen ?? glyphs(p, { x1: Math.max(r.x1, b.x1), y1: Math.max(r.y1, b.y1), x2: Math.min(r.x2, b.x2), y2: Math.min(r.y2, b.y2) }, p.bubble);
@@ -429,7 +429,6 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
       p.undo = () => fill(drawn);
       const rest = { ...hole, m: hole.m.map((v, q) => v && !open.m[q] ? 1 : 0) };
       p.art = bounds(rest) ? rest : undefined; // the net gets what is left
-      p.route!.size = count(hole.m);
     }
   };
   const paintAll = (plans: Plan[]) => {
@@ -454,19 +453,18 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
   const finish = async (plans: Plan[]): Promise<boolean[]> => {
     const t = performance.now();
     if (net) await refine(plans);
-    const arts: Mask[] = [], routes: Route[] = [], id = new Map<Plan, number>();
-    for (const p of plans) if (p.art) { id.set(p, arts.length); arts.push(p.art); routes.push(p.route!); }
+    const arts: Mask[] = [], id = new Map<Plan, number>();
+    for (const p of plans) if (p.art) { id.set(p, arts.length); arts.push(p.art); }
     log(`clean: ${plans.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => p.out.rejected).length} kept original; analyse+paint ${Math.round(spent)} ms`);
     if (!arts.length || !net) return plans.map(() => true);
     try {
-      const { crops, lama, failed, errors, fell } = await inpaint(data, W, H, arts, net, routes);
+      const { crops, failed, errors } = await inpaint(data, W, H, arts, net);
       for (const e of errors) log(`inpaint failed: ${e}`);
-      for (const f of fell) log(`inpaint: ${f}`);
       const ok = (p: Plan) => !p.art || !failed.has(id.get(p)!);
       for (const p of plans) if (!ok(p)) p.undo?.(); // it stays as drawn, all of it: a neighbour's patch may be cut over it
       // The net returns the flat surface it repaints as 252-254 instead of 255: pixels within 3 levels of that surface go back to it
       for (const p of plans) if (p.art && p.snap && ok(p)) snapToSurface(data, W, p.art, p.snap);
-      log(`inpainted ${arts.length - failed.size} of ${arts.length} masks in ${crops} crops${lama ? ` (${lama} by LaMa)` : ""}, ${Math.round(performance.now() - t)} ms`);
+      log(`inpainted ${arts.length - failed.size} of ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
       return plans.map(ok);
     } catch (e) {
       log(`inpaint failed: ${e}`);

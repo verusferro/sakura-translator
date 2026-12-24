@@ -1,121 +1,49 @@
 import { expect, test } from "bun:test";
-import { inpaint, wantsLama, type Inpainter, type Route } from "../src/inpaint";
+import { inpaint } from "../src/inpaint";
 import { createPool, type PoolHost } from "../src/pool";
 import { ensureModel, throttled } from "../src/erase-status";
 import type { ModelFile, ModelStatus, Store } from "../src/models";
-import { unfix } from "../src/lama";
-import type { Box, Mask } from "../src/pixels";
+import type { Mask } from "../src/pixels";
 import { asFetch } from "./fetch-mock";
 
-// ---- a tiny protobuf encoder for synthetic ONNX graphs ----
-const varint = (n: number) => { const o: number[] = []; for (; n > 127; n = Math.floor(n / 128)) o.push((n % 128) | 128); o.push(n); return o; };
-const ld = (field: number, p: number[]) => [...varint(field * 8 + 2), ...varint(p.length), ...p];
-const str = (field: number, s: string) => ld(field, [...new TextEncoder().encode(s)]);
-const dims = (d: (number | string)[]) => d.flatMap((x) => ld(1, typeof x === "number" ? [0x08, ...varint(x)] : str(2, x)));
-const info = (name: string, d: (number | string)[]) => [...str(1, name), ...ld(2, ld(1, [0x08, 1, ...ld(2, dims(d))]))];
-const node = (name: string, inputs: string[], outputs: string[]) => [...inputs.flatMap((i) => str(1, i)), ...outputs.flatMap((o) => str(2, o)), ...str(3, name), ...str(4, "Op")];
-const tensor = (name: string, bytes: number) => [...str(8, name), ...ld(9, new Array(bytes).fill(7))];
-
-test("unfix turns the fixed height and width of the input into symbols in place, same length, and leaves everything else", () => {
-  const graph = [
-    ...ld(1, node("n", ["input"], ["output"])), ...ld(5, tensor("w", 50)),
-    ...ld(11, info("input", [1, 4, 512, 512])), ...ld(12, info("output", ["batch", 3, "batch", "w"])),
-  ];
-  const model = Uint8Array.from([0x08, 7, ...ld(7, graph), ...str(2, "producer")]);
-  const before = model.slice(), out = unfix(model);
-  expect(out).toBe(model);
-  expect(out.length).toBe(before.length);
-  const diff = [...out].flatMap((v, i) => (v !== before[i] ? [i] : []));
-  expect(diff.length).toBeLessThanOrEqual(6); // two 3-byte dims (`08 80 04` -> `12 01 h`): at most 3 changed bytes each
-  // the patched dims read back as dim_param "h" and "w"; the input's batch and channel and the output's symbols stay
-  const text = new TextDecoder("latin1").decode(out);
-  expect(text.includes("\x12\x01h\x0a\x03\x12\x01w")).toBe(true);
-  expect(text.includes("batch")).toBe(true);
-  expect(() => unfix(out)).toThrow(/found 0/); // nothing fixed left: not the model we expect
-});
-
-// ---- routing ----
+// ---- the windows of the eraser ----
 const rect = (x: number, y: number, w: number, h: number): Mask => ({ x, y, w, h, m: new Uint8Array(w * h).fill(1) });
 const page = (w: number, h: number) => new Uint8ClampedArray(w * h * 4).fill(200);
-const box = (x: number, y: number, w: number, h: number) => ({ x1: x, y1: y, x2: x + w, y2: y + h });
 
-test("routing sends AOT-bad units to LaMa and keeps white-bubble thin lettering and bubble fills with AOT (bake-off cases)", () => {
-  // [mask px, free, interior] of the units the bake-off measured: n from inpaint-bakeoff.md (per unit), flags from the working-tree cleaner log
-  const bad: [string, number, boolean, boolean][] = [
-    ["p13-1 SFX on hair (bubble, interior rejected)", 3680, false, false], ["p10-0 SFX in small bubble", 5956, false, false], ["p80-0 large SFX", 51205, false, false],
-    ["p90-0 logo (free)", 27332, true, false], ["p90-1 label (free)", 40194, true, false], ["ss115p3-1 watermark (free)", 53185, true, false],
-    ["x001pipe cover title (free)", 13087, true, false], ["p68-1 speed lines (free)", 14484, true, false],
-  ];
-  const thin: [string, number, boolean, boolean][] = [
-    ["p4-0 heart in white bubble", 1295, false, false], ["p17 unit 1 (two bubbles on hair)", 1705, false, false], ["p17 unit 2", 2050, false, false],
-    ["p68-2", 1163, false, false], ["p36-0 outline specks", 78, false, true], ["bubble fill leftovers", 2039, false, true], ["big mask but flat-filled bubble", 8000, false, true],
-  ];
-  for (const [name, n, , interior] of bad) expect([name, wantsLama({ interior }, n)]).toEqual([name, true]);
-  for (const [name, n, , interior] of thin) expect([name, wantsLama({ interior }, n)]).toEqual([name, false]);
+test("inpaint changes every pixel of the masks and none outside them, small masks and large ones alike", async () => {
+  const w = 300, h = 300, px = page(w, h);
+  const r = await inpaint(px, w, h, [rect(20, 20, 70, 70), rect(250, 250, 6, 6)], { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(99) });
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) expect(px[(y * w + x) * 4]).toBe((x >= 20 && x < 90 && y >= 20 && y < 90) || (x >= 250 && x < 256 && y >= 250 && y < 256) ? 99 : 200);
+  expect(r.crops).toBe(2);
 });
 
-const route = (interior = false): Route => ({ interior });
-
-test("without LaMa every mask goes to AOT, and LaMa routing never changes a pixel outside the masks", async () => {
-  const w = 300, h = 300, px = page(w, h), before = px.slice(), calls: string[] = [];
-  const net: Inpainter = { maxSide: 512, run: async (j) => { calls.push(`aot ${j.width}x${j.height}`); return new Uint8Array(j.width * j.height * 3).fill(10); } };
-  const r = await inpaint(px, w, h, [rect(20, 20, 70, 70)], net, [route()]);
-  expect(calls.length).toBe(1);
-  expect(r.fell).toEqual([]);
-  net.lama = { maxSide: 512, run: async (j) => { calls.push(`lama ${j.width}x${j.height}`); return new Uint8Array(j.width * j.height * 3).fill(99); } };
-  const px2 = before.slice(), r2 = await inpaint(px2, w, h, [rect(20, 20, 70, 70)], net, [route()]);
-  expect(calls[1]).toMatch(/^lama /);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = (y * w + x) * 4, inside = x >= 20 && x < 90 && y >= 20 && y < 90;
-    expect(px2[i]).toBe(inside ? 99 : 200);
-  }
-  expect(r2.crops).toBe(1);
-});
-
-test("LaMa windows are multiples of 16, at least 192, inside the page, with 48 px of context", async () => {
+test("windows are multiples of 16, at least 192, inside the page, with 48 px of context", async () => {
   const w = 600, h = 500, sizes: [number, number][] = [];
-  const net: Inpainter = { maxSide: 512, run: async (j) => j.rgb, lama: { maxSide: 512, run: async (j) => { sizes.push([j.width, j.height]); return j.rgb; } } };
-  await inpaint(page(w, h), w, h, [rect(100, 100, 61, 70), rect(0, 400, 90, 100)], net, [route(), route()]);
+  await inpaint(page(w, h), w, h, [rect(100, 100, 61, 70), rect(0, 400, 90, 100)], { maxSide: 512, run: async (j) => { sizes.push([j.width, j.height]); return j.rgb; } });
   for (const [cw, ch] of sizes) { expect(cw % 16).toBe(0); expect(ch % 16).toBe(0); expect(cw).toBeGreaterThanOrEqual(192); expect(cw).toBeLessThanOrEqual(w); expect(ch).toBeLessThanOrEqual(h); }
   expect(sizes.sort((a, b) => a[1] - b[1])).toEqual([[192, 192], [192, 208]]);
 });
 
-test("a LaMa window up to 3× the cap is shrunk to fit and enlarged back; a longer mask is tiled at full resolution, not refused", async () => {
+test("a window up to 3× the cap is shrunk to fit and enlarged back; a longer mask is tiled at full resolution, not refused", async () => {
   const w = 500, h = 2600;
-  // 600 and 1100 px tall: 1.4× and 2.3× windows, shrunk (one call each); 1900 px tall: 3.9×, the free column of b2 p29 (refused before: "432×1984 window is more than 3× the 512 px cap", the group went to AOT)
+  // 600 and 1100 px tall: 1.4× and 2.3× windows, shrunk (one call each); 1900 px tall: 3.9×, the free column of b2 p29
   for (const [mh, calls] of [[600, 1], [1100, 1], [1900, 5]] as const) {
-    const seen: [number, number][] = [], aot: number[] = [];
-    const net: Inpainter = { maxSide: 512, run: async (j) => { aot.push(j.width); return new Uint8Array(j.width * j.height * 3).fill(5); }, lama: { maxSide: 512, run: async (j) => { seen.push([j.width, j.height]); return new Uint8Array(j.width * j.height * 3).fill(77); } } };
-    const px = page(w, h), r = await inpaint(px, w, h, [rect(100, 300, 320, mh)], net, [route()]);
-    expect(r.fell).toEqual([]);
-    expect(aot).toEqual([]);
-    expect(r.lama).toBe(calls);
+    const seen: [number, number][] = [], px = page(w, h);
+    const r = await inpaint(px, w, h, [rect(100, 300, 320, mh)], { maxSide: 512, run: async (j) => { seen.push([j.width, j.height]); return new Uint8Array(j.width * j.height * 3).fill(77); } });
+    expect(r.failed.size).toBe(0);
+    expect(r.crops).toBe(calls);
     for (const [cw, ch] of seen) { expect(cw).toBeLessThanOrEqual(512); expect(ch).toBeLessThanOrEqual(512); }
     if (calls > 1) expect(seen.every(([cw]) => cw === 320 + 96)).toBe(true); // tiles keep their full width: no shrinking
     for (let y = 280; y < 320 + mh; y++) for (const x of [99, 100, 260, 419, 420]) expect(px[(y * w + x) * 4]).toBe(x >= 100 && x < 420 && y >= 300 && y < 300 + mh ? 77 : 200); // every masked pixel painted, none beside
   }
 });
 
-test("a LaMa error or a missing model repaints the unit with AOT, restores nothing it did not paint, and reports why", async () => {
-  const w = 300, h = 300, px = page(w, h), notes: string[] = [];
-  const net: Inpainter = { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(10), lama: { maxSide: 512, run: async () => { throw new Error("lama model is not downloaded yet"); } } };
-  const r = await inpaint(px, w, h, [rect(20, 20, 70, 70), rect(200, 200, 20, 20)], net, [route(), route(true)]);
-  notes.push(...r.fell);
-  expect(r.failed.size).toBe(0);
-  expect(notes).toEqual(["LaMa failed, AOT used: lama model is not downloaded yet"]);
-  expect(px[(50 * w + 50) * 4]).toBe(10);
-  expect(px[(210 * w + 210) * 4]).toBe(10);
-});
-
-test("a LaMa group pastes only its own masks: a small AOT mask inside a hollow LaMa mask's box stays AOT's", async () => {
-  const w = 400, h = 400, ring: Mask = { x: 100, y: 100, w: 200, h: 200, m: new Uint8Array(200 * 200) };
-  for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) if (x < 12 || y < 12 || x >= 188 || y >= 188) ring.m[y * 200 + x] = 1;
-  const inner = rect(190, 190, 20, 20), px = page(w, h);
-  const net: Inpainter = { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(10), lama: { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(99) } };
-  await inpaint(px, w, h, [ring, inner], net, [route(), route(true)]);
-  expect(px[(150 * w + 105) * 4]).toBe(99); // the ring: LaMa
-  expect(px[(200 * w + 200) * 4]).toBe(10); // the small mask inside it: AOT, not overwritten by LaMa's window
-  expect(px[(200 * w + 150) * 4]).toBe(200); // untouched between them
+test("lettering that spans a page whose width is no multiple of 16 is erased up to both edges", async () => {
+  for (const w of [190, 494, 700]) { // the largest windows are 176, 480 and 688 px wide
+    const h = 300, px = page(w, h);
+    await inpaint(px, w, h, [rect(0, 100, w, 40)], { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(77) });
+    expect([0, w >> 1, w - 1].map((x) => px[(120 * w + x) * 4])).toEqual([77, 77, 77]);
+  }
 });
 
 test("pool.stop while a boot is loading rejects the job waiting for it, spawns no worker, and a prewarm just gives up", async () => {

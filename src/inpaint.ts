@@ -1,48 +1,15 @@
-// Inpainting planner: crops around the masked pixels, runs the net on each crop, pastes back only the masked pixels.
-// AOT is the default net; masks flagged for it go to LaMa instead once its model is stored (see lama.ts).
+// Inpainting planner: crops around the masked pixels, runs the net (eraser.ts) on each crop, pastes back only the masked pixels.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
-import type { InpaintFn } from "./aot";
-import type { ModelFile } from "./models";
-import { bounds, count, type Box, type Mask } from "./pixels";
+import type { InpaintFn } from "./eraser";
+import { bounds, type Box, type Mask } from "./pixels";
 import type { SegFn } from "./seg";
-/** LaMa's windows are multiples of 16 (its strided stages fail on others: a 264×200 input breaks with a broadcast error). */
+/** The net's windows are multiples of 16 px (its strided stages fail on others), and a page under 16 px in either direction cannot be inpainted. A net contract, not a score. */
 export const ALIGN = 16;
 
-/** The LaMa-manga model of "Better erase over art" (never packaged: downloaded once and checked, see models.ts). */
-export const LAMA_MODEL: ModelFile = {
-  name: "lama",
-  url: "https://huggingface.co/Liiesl/lama-manga-onnx-quant/resolve/51d07e18caf9b1258585d3706fec8986ccbb8cfb/lama-manga_int8.onnx",
-  sha256: "502ce98fbd8d030501040d4505daea0616003266f4eb82b1d27fd4fca5b55f4a",
-  size: 59809275,
-};
-/** How a net wants its crops: real pixels kept around the masked ones (the net rebuilds the art from them), the smallest
- * side (AOT's reflection padding fails on 64 px crops: 72 works, inpainters in other tools use 128; LaMa's cost grows
- * with the window, so it stays small), the side multiple, and whether a group wider than a crop is always tiled (else one window,
- * shrunk to fit by `fitted` up to `FIT_MAX` times the cap, tiled beyond that). */
-type Tune = { context: number; minSide: number; align: number; tile: boolean };
-/**
- * AOT's crops: `context` 32 px of real pixels around the masked ones, `minSide` 128 px (the other inpainting tools use 128; AOT itself runs from `MIN_CROP`),
- * `align` 8 (the net's stride: a net contract) and `tile` (a group wider than a crop is tiled).
- */
-const AOT: Tune = { context: 32, minSide: 128, align: 8, tile: true };
-/**
- * LaMa's crops: `context` 48 px, `minSide` 192 px, `align` `ALIGN` 16 (a net contract), one window per group (`tile` false: shrunk by `fitted` up to `FIT_MAX`
- * times the cap, tiled beyond it). Sizes, not pass/fail.
- */
-const LAMA: Tune = { context: 48, minSide: 192, align: ALIGN, tile: false };
+/** Real pixels (px) kept around the masked ones, from which the net rebuilds the art, and the smallest side (px) of a window (its cost grows with the window, so it stays small). Sizes, not pass/fail. */
+const CONTEXT = 48, MIN_SIDE = 192;
 export type Net = { run: InpaintFn; /** longest crop side: 512 on desktop, less where memory is tight */ maxSide: number };
-export type Inpainter = Net & { /** LaMa ("Better erase over art"): used for the units `inpaint` is given routes for; `seg`: which pixels are lettering, for the units over art (`cleaner`) */ lama?: Net & { seg?: SegFn } };
-
-/** What the cleaner knows of a unit's erase: whether the bubble's flat interior was validated (`interior`: only the outline specks beyond the fill are left to inpaint; `size`: the pixels of the whole hole, where a part of it is filled in already and the mask is only the rest). */
-export type Route = { interior: boolean; size?: number };
-/**
- * Mask pixels from which a mask counts as large: over it LaMa repaints lettering on art that AOT smears, under it LaMa regrows faint ink. ponytail: a hard line
- * with little margin; with more cases, fit a rule on mask density and the ring's flatness too. THIN.
- */
-export const LAMA_MIN = 3000;
-/** LaMa is for lettering over art: a unit whose bubble interior was not validated (free text, or a bubble over art) with a
- * large mask. Bubble fills (`interior`) leave only outline specks and stay with AOT, as does every small mask. */
-export const wantsLama = (r: Route, n: number) => !r.interior && n >= LAMA_MIN;
+export type Inpainter = Net & { /** which pixels are lettering, for the units over art (`cleaner`) */ seg?: SegFn };
 /**
  * How far (px) past a unit's text box its lettering is looked for with the glyph net: the part of an outline or a glow the box cuts off. A size, not pass/fail.
  */
@@ -57,9 +24,9 @@ export async function glyphsIn(px: Uint8Array | Uint8ClampedArray, w: number, re
 }
 
 /**
- * How far past `maxSide` a LaMa window may be shrunk (`fitted`) before the group is tiled instead: a window up to this many times the cap is shrunk and enlarged
+ * How far past `maxSide` a window may be shrunk (`fitted`) before the group is tiled instead: a window up to this many times the cap is shrunk and enlarged
  * back (one pass over the whole mask; at 3× the net sees a third of the resolution); a larger one is cut into tiles of at most the cap, each run at full
- * resolution (`paint`). It used to be refused and the group went to AOT. Pass = tiled (`k > FIT_MAX`, k = the longer window side over the cap).
+ * resolution (`paint`). Pass = tiled (`k > FIT_MAX`, k = the longer window side over the cap).
  */
 const FIT_MAX = 3;
 /**
@@ -99,10 +66,10 @@ export function fitted(run: InpaintFn, maxSide: number): InpaintFn {
 }
 
 type Group = Box & { ids: number[] };
-/** Masks within `context` of each other share their crops: merge their boxes until none are near. */
-function merge(groups: Group[], context: number): Group[] {
-  // not tuned: masks whose crops would overlap (each reaches `context` px, so their boxes are `context` apart at most) share one group
-  const near = (a: Box, b: Box) => a.x1 - context / 2 < b.x2 + context / 2 && a.x2 + context / 2 > b.x1 - context / 2 && a.y1 - context / 2 < b.y2 + context / 2 && a.y2 + context / 2 > b.y1 - context / 2;
+/** Masks within `CONTEXT` of each other share their crops: merge their boxes until none are near. */
+function merge(groups: Group[]): Group[] {
+  // not tuned: masks whose crops would overlap (their boxes are `CONTEXT` apart at most) share one group
+  const near = (a: Box, b: Box) => a.x1 - CONTEXT < b.x2 && a.x2 + CONTEXT > b.x1 && a.y1 - CONTEXT < b.y2 && a.y2 + CONTEXT > b.y1;
   for (let merged = true; merged; ) {
     merged = false;
     for (let i = 0; i < groups.length && !merged; i++)
@@ -118,48 +85,32 @@ function merge(groups: Group[], context: number): Group[] {
 }
 
 /**
- * The smallest crop side (px) the nets take: AOT's reflection padding fails on a 64 px crop, 72 works (see `Tune`); a page smaller than this in either direction
- * cannot be inpainted and the group fails (`page too small to inpaint`). A net contract and a guard against a degenerate page, not a score: pass = fits.
- */
-const MIN_CROP = 72;
-/**
- * Repaint every set pixel of `masks` in `px` (RGBA, w × h, changed in place). Masks within `context` / 2 of each other
- * share their crops; a group wider than a crop is tiled with AOT, each tile repainting only its own core (the next tile
- * then sees the finished one as context); with LaMa a group is one window, shrunk to fit up to `FIT_MAX` times the cap (see `fitted`) and
- * tiled the same way beyond it. Crops stay inside the page, so context is always real pixels. Sides are
- * multiples of the net's `align`, at least its `minSide` and at most `maxSide` (a LaMa window up to `FIT_MAX` times that). Groups run concurrently: a worker pool takes them in turn. Every group runs to completion before the result is
+ * Repaint every set pixel of `masks` in `px` (RGBA, w × h, changed in place). Masks within `CONTEXT` of each other share a
+ * group, and a group is one window, shrunk to fit up to `FIT_MAX` times the cap (see `fitted`); beyond that it is tiled, each tile
+ * repainting only its own core (the next tile then sees the finished one as context). Windows stay inside the page, so context is
+ * always real pixels. Groups run concurrently: a worker pool takes them in turn. Every group runs to completion before the result is
  * returned, and a failed group (a net error on any of its crops) restores the pixels it had pasted and fails only its own
- * masks: `failed` holds their indices in `masks`, `errors` the messages. `crops`: the number of crops run, `lama` how many of them LaMa ran.
- * `routes[i]` is what the cleaner knows of `masks[i]`'s unit: with `net.lama`, a unit `wantsLama` goes to LaMa; if LaMa fails on a group (not downloaded yet, out of
- * memory) the group is repainted by AOT instead and the reason is in `fell`.
+ * masks: `failed` holds their indices in `masks`, `errors` the messages. `crops`: the number of crops run.
  */
-export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: number, masks: Mask[], net: Inpainter, routes: (Route | undefined)[] = []): Promise<{ crops: number; lama: number; failed: Set<number>; errors: string[]; fell: string[] }> {
-  const fell: string[] = [];
-  const toLama = masks.map((m, i) => !!net.lama && !!routes[i] && wantsLama(routes[i]!, routes[i]!.size ?? count(m.m)));
-  // the two nets run at the same time: a pixel both a LaMa and an AOT mask hold is LaMa's alone, or the last one to answer would decide it
-  masks = masks.map((m, i) => {
-    if (toLama[i]) return m;
-    const over = masks.filter((o, j) => toLama[j] && o.x < m.x + m.w && o.x + o.w > m.x && o.y < m.y + m.h && o.y + o.h > m.y);
-    if (!over.length) return m;
-    return { ...m, m: m.m.map((v, p) => { const x = m.x + (p % m.w), y = m.y + ((p / m.w) | 0); return v && !over.some((o) => x >= o.x && x < o.x + o.w && y >= o.y && y < o.y + o.h && o.m[(y - o.y) * o.w + x - o.x]) ? 1 : 0; }) };
-  });
-  const boxes = masks.flatMap((m, id) => { const b = bounds(m); return b ? [{ ...b, ids: [id] }] : []; });
-  const art = (g: Group) => toLama[g.ids[0]!]!;
-  const groups = [...merge(boxes.filter((b) => !art(b)), AOT.context), ...merge(boxes.filter(art), LAMA.context)];
-  // paint group `g` crop by crop with `run`; a failure restores the pixels pasted so far and throws
-  const paint = async (g: Group, t: Tune, maxSide: number, run: InpaintFn): Promise<number> => {
+export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: number, masks: Mask[], net: Net): Promise<{ crops: number; failed: Set<number>; errors: string[] }> {
+  const groups = merge(masks.flatMap((m, id) => { const b = bounds(m); return b ? [{ ...b, ids: [id] }] : []; }));
+  const run = fitted(net.run, net.maxSide);
+  // paint group `g` crop by crop; a failure restores the pixels pasted so far and throws
+  const paint = async (g: Group): Promise<number> => {
     let crops = 0;
     const before = new Map<number, [number, number, number]>(); // original RGB of every pasted pixel, to undo a failed group
-    // a side of `len` around the span [a, b), at least minSide, a multiple of `align`, inside the page of size `max`
+    // a side of `len` around the span [a, b), at least MIN_SIDE, a multiple of ALIGN, inside the page of size `max`
     const side = (a: number, b: number, max: number) => {
-      const len = Math.min(Math.floor(max / t.align) * t.align, Math.max(t.minSide, Math.ceil((b - a + 2 * t.context) / t.align) * t.align));
+      const len = Math.min(Math.floor(max / ALIGN) * ALIGN, Math.max(MIN_SIDE, Math.ceil((b - a + 2 * CONTEXT) / ALIGN) * ALIGN));
       return [Math.max(0, Math.min(max - len, Math.round((a + b) / 2 - len / 2))), len] as const;
     };
     try {
-      const cap = maxSide - 2 * t.context;
-      // a LaMa group whose window would be past FIT_MAX caps is cut into tiles instead of shrunk
-      const tile = t.tile || Math.max(side(g.x1, g.x2, w)[1], side(g.y1, g.y2, h)[1]) > FIT_MAX * maxSide;
-      const nx = tile ? Math.ceil((g.x2 - g.x1) / cap) : 1, ny = tile ? Math.ceil((g.y2 - g.y1) / cap) : 1;
+      const cap = net.maxSide - 2 * CONTEXT;
+      // a group whose window would be past FIT_MAX caps is cut into tiles instead of shrunk
+      const tile = Math.max(side(g.x1, g.x2, w)[1], side(g.y1, g.y2, h)[1]) > FIT_MAX * net.maxSide;
+      // at least two along a side the window cannot span: a page's largest window is a multiple of ALIGN, so up to 15 px short of the page
+      const tiles = (a: number, b: number, max: number) => Math.max(tile ? Math.ceil((b - a) / cap) : 1, b - a > side(a, b, max)[1] ? 2 : 1);
+      const nx = tiles(g.x1, g.x2, w), ny = tiles(g.y1, g.y2, h);
       for (let ty = 0; ty < ny; ty++)
         for (let tx = 0; tx < nx; tx++) {
           const core: Box = {
@@ -167,7 +118,7 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
             y1: g.y1 + Math.round(((g.y2 - g.y1) * ty) / ny), y2: g.y1 + Math.round(((g.y2 - g.y1) * (ty + 1)) / ny),
           };
           const [cx, cw] = side(core.x1, core.x2, w), [cy, ch] = side(core.y1, core.y2, h);
-          if (cw < MIN_CROP || ch < MIN_CROP) throw new Error(`page too small to inpaint (${w}×${h})`);
+          if (!cw || !ch) throw new Error(`page too small to inpaint (${w}×${h})`);
           // every masked pixel of the crop is a hole for the net (a neighbour's too), but only this core's pixels of this group's own masks get pasted
           const mask = new Uint8Array(cw * ch), pasted = new Uint8Array(cw * ch), paste: number[] = [];
           masks.forEach((m, id) => {
@@ -198,17 +149,12 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
     }
     return crops;
   };
-  let lama = 0; // crops LaMa painted
-  const settled = await Promise.allSettled(groups.map(async (g) => {
-    if (!art(g)) return paint(g, AOT, net.maxSide, net.run);
-    try { const n = await paint(g, LAMA, net.lama!.maxSide, fitted(net.lama!.run, net.lama!.maxSide)); lama += n; return n; }
-    catch (e) { fell.push(`LaMa failed, AOT used: ${e instanceof Error ? e.message : e}`); return paint(g, AOT, net.maxSide, net.run); }
-  }));
+  const settled = await Promise.allSettled(groups.map(paint));
   const failed = new Set<number>(), errors: string[] = [];
   let crops = 0;
   settled.forEach((r, k) => {
     if (r.status === "fulfilled") crops += r.value;
     else { for (const id of groups[k]!.ids) failed.add(id); errors.push(String(r.reason)); }
   });
-  return { crops, lama, failed, errors, fell };
+  return { crops, failed, errors };
 }

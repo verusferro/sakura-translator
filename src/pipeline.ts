@@ -63,7 +63,7 @@ export interface Env {
   ocr(img: Img, lang: Lang | "auto", series?: Lang): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
-  /** AOT inpainting for text over art; absent: such text gets a solid box */
+  /** the eraser for text over art; absent: such text gets a solid box */
   inpaint?: Inpainter;
   /** the balloon shape net (bubble-net.ts); absent (and for a box it sees no balloon in): a bubble has no measured interior, its lettering is erased as over art and the English set where it stood */
   shape?: ShapeFn;

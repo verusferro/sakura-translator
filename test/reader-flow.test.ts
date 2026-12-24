@@ -178,11 +178,10 @@ async function until(condition: () => boolean) {
   expect(condition()).toBe(true);
 }
 
-test("the background start checks the downloaded models and reports them under the options page's keys", async () => {
+test("the background start checks the downloaded model and reports it under the options page's key", async () => {
   const b = background();
-  await until(() => !!b.data.jocr && !!b.data.erase);
+  await until(() => !!b.data.jocr);
   expect(b.data.jocr).toEqual({ state: "ready" });
-  expect(b.data.erase).toEqual({ state: "ready" }); // LaMa and the glyph net together
 });
 
 test("three future pages overlap providers, retain chronological context, and reuse running/final image and patch jobs whatever the model", async () => {

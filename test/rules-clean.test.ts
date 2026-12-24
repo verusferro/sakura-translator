@@ -75,22 +75,20 @@ test("the erase mask grows by a tenth of the lettering's height, rounded, at lea
 });
 
 // ---- inpaint.ts ----
-test("an AOT crop keeps 32 px of real context and is at least 128 px, a multiple of 8; a LaMa crop 48 px and 192 px, a multiple of 16", async () => {
-  const w = 700, h = 700, sizes: string[] = [], mk = (tag: string) => async (j: { width: number; height: number; rgb: Uint8Array }) => { sizes.push(`${tag} ${j.width}x${j.height}`); return j.rgb; };
-  const net: Inpainter = { maxSide: 512, run: mk("aot"), lama: { maxSide: 512, run: mk("lama") } };
-  await inpaint(page(w, h), w, h, [rect(300, 300, 20, 20)], net, [{ interior: true }]); // 20 + 2 x 32 = 84: the 128 floor
-  await inpaint(page(w, h), w, h, [rect(300, 300, 100, 100)], net, [{ interior: true }]); // 100 + 64 = 164 -> 168
-  await inpaint(page(w, h), w, h, [rect(300, 300, 60, 60)], net, [{ interior: false }]); // 60 + 96 = 156: the 192 floor
-  await inpaint(page(w, h), w, h, [rect(300, 300, 105, 105)], net, [{ interior: false }]); // 105 + 96 = 201 -> 208
-  expect(sizes).toEqual(["aot 128x128", "aot 168x168", "lama 192x192", "lama 208x208"]);
+test("a crop keeps 48 px of real context and is at least 192 px, a multiple of 16", async () => {
+  const w = 700, h = 700, sizes: string[] = [];
+  const net: Inpainter = { maxSide: 512, run: async (j) => { sizes.push(`${j.width}x${j.height}`); return j.rgb; } };
+  await inpaint(page(w, h), w, h, [rect(300, 300, 60, 60)], net); // 60 + 96 = 156: the 192 floor
+  await inpaint(page(w, h), w, h, [rect(300, 300, 105, 105)], net); // 105 + 96 = 201 -> 208
+  expect(sizes).toEqual(["192x192", "208x208"]);
 });
 
-test("a page narrower than 72 px cannot be inpainted, one 72 px wide can", async () => {
+test("a page narrower than 16 px cannot be inpainted, one 16 px wide can", async () => {
   const net: Inpainter = { maxSide: 512, run: async (j) => j.rgb };
-  const tight = await inpaint(page(71, 200), 71, 200, [rect(10, 10, 20, 20)], net); // the crop is the page, floored to a multiple of 8: 64
+  const tight = await inpaint(page(15, 200), 15, 200, [rect(2, 10, 10, 20)], net); // the crop is the page, floored to a multiple of 16: 0
   expect([...tight.failed]).toEqual([0]);
   expect(tight.errors[0]).toMatch(/page too small/);
-  const ok = await inpaint(page(72, 200), 72, 200, [rect(10, 10, 20, 20)], net);
+  const ok = await inpaint(page(16, 200), 16, 200, [rect(2, 10, 10, 20)], net);
   expect(ok.failed.size).toBe(0);
 });
 

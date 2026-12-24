@@ -48,16 +48,12 @@ for (const [file, url, sha] of modelFiles) {
   if (got !== sha) throw new Error(`${local}: sha256 ${got}, expected ${sha} (delete it to re-download)`);
   await cp(local, file === "detector.onnx" ? `${out}/models/${file}` : `${out}/${file}`);
 }
-// on-device inpainting (AOT-GAN, manga-trained: ogkalu/aot-inpainting aot.onnx, sha256 ffd39ed8…eada, 23 MB) with the
-// weights stored as fp16 (11.7 MB; ORT folds the casts away at load, so outputs differ by ≤ 2/255). models/ is gitignored
-// and this file is not downloaded: make it once with `python3 tools/aot-fp16.py aot.onnx models/inpaint/aot_f16w.onnx`
-// (needs onnx + numpy), then build.
-const aot = "models/inpaint/aot_f16w.onnx", aotSha = "a2d1d4cd9bd96c046affc19f13d4a8258df18024fe9567226fe486ce5aa8b8f8";
-if (!(await exists(aot))) throw new Error(`${aot} is missing: download https://huggingface.co/ogkalu/aot-inpainting/resolve/main/aot.onnx and run python3 tools/aot-fp16.py aot.onnx ${aot}`);
-const aotGot = new Bun.CryptoHasher("sha256").update(await Bun.file(aot).arrayBuffer()).digest("hex");
-if (aotGot !== aotSha) throw new Error(`${aot}: sha256 ${aotGot}, expected ${aotSha}`);
+// the eraser (LaMa-manga pruned for this extension, src/eraser.ts): the committed file and its SHA-256, the only place a new version is named
+const eraser = "models/eraser.onnx", eraserSha = "687bd7dba0d8bfdb64bc54694eef119569daad555042b8ae0595d6d637008856";
+const eraserGot = new Bun.CryptoHasher("sha256").update(await Bun.file(eraser).arrayBuffer()).digest("hex");
+if (eraserGot !== eraserSha) throw new Error(`${eraser}: sha256 ${eraserGot}, expected ${eraserSha}`);
 await mkdir(`${out}/inpaint`, { recursive: true });
-await cp(aot, `${out}/inpaint/aot.onnx`);
+await cp(eraser, `${out}/inpaint/eraser.onnx`);
 // which pixels are lettering (our own, src/seg.ts): the committed file and its SHA-256, the only place a new version is named
 const glyph = "models/glyph-net.onnx", glyphSha = "9743d0c3eba6019294713bcabc97a55c2a293b75b1d60f172114e6c5dd3d6411";
 const glyphGot = new Bun.CryptoHasher("sha256").update(await Bun.file(glyph).arrayBuffer()).digest("hex");
@@ -76,7 +72,7 @@ await mkdir(`${out}/licenses`, { recursive: true });
 for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
-for (const f of ["AOT-MODIFIED-MIT.txt", "ERASE-MODELS-NOTICE.txt", "BUBBLE-NET-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("LICENSE", `${out}/LICENSE`);
 await cp("src/options.html", `${out}/options.html`);

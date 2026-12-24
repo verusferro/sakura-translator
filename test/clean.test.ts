@@ -94,23 +94,6 @@ test("smooth fill reconstructs a held-out gradient only inside glyph masks and r
   expect(smoothSurface(data, w, mask, [])).toBeNull();
 });
 
-test("inpainting keeps real context, tiles large masks and pastes only holes", async () => {
-  const w = 720, h = 256, px = new Uint8Array(w * h * 4).fill(99);
-  const m = new Uint8Array(620 * 30).fill(1);
-  let calls = 0;
-  await inpaint(px, w, h, [{ x: 50, y: 100, w: 620, h: 30, m }], { maxSide: 512, run: async (j) => {
-    calls++;
-    expect(j.width % 8).toBe(0); expect(j.height % 8).toBe(0);
-    expect(j.width).toBeGreaterThanOrEqual(128); expect(j.width).toBeLessThanOrEqual(512);
-    expect(j.rgb[0]).toBe(99);
-    return new Uint8Array(j.rgb.length).fill(200);
-  } });
-  expect(calls).toBe(2);
-  expect(px[(110 * w + 60) * 4]).toBe(200);
-  expect(px[(110 * w + 49) * 4]).toBe(99);
-  expect(px[(99 * w + 60) * 4]).toBe(99);
-});
-
 test("edge-clipped jagged bubbles retain white, black and gray surfaces and never change unmasked art", async () => {
   const width = 220, height = 420, text = { x1: 62, y1: 60, x2: 105, y2: 360 };
   for (const bg of [255, 0, 185]) {
@@ -256,13 +239,13 @@ test("black lettering with a white halo over mixed-tone art is traced against it
 });
 
 test("a failed inpaint group restores its own pastes and fails only its own masks; a slower sibling has finished before the call returns", async () => {
-  const w = 720, h = 128, px = new Uint8Array(w * h * 4).fill(99);
-  const wide: Mask = { x: 20, y: 10, w: 620, h: 20, m: new Uint8Array(620 * 20).fill(1) }; // two crops: the second fails after the first pasted
-  const small: Mask = { x: 300, y: 90, w: 40, h: 20, m: new Uint8Array(40 * 20).fill(1) }; // its own group: it only finishes after the other one failed
+  const w = 2000, h = 256, px = new Uint8Array(w * h * 4).fill(99);
+  const wide: Mask = { x: 20, y: 10, w: 1900, h: 20, m: new Uint8Array(1900 * 20).fill(1) }; // over 3 times the cap, so tiled: the second tile fails after the first pasted
+  const small: Mask = { x: 300, y: 190, w: 40, h: 20, m: new Uint8Array(40 * 20).fill(1) }; // its own group: it only finishes after the other one failed
   const gate = Promise.withResolvers<void>();
   let wideCalls = 0;
   const result = await inpaint(px, w, h, [wide, small], { maxSide: 512, run: async (j) => {
-    if (j.width === 128) { await gate.promise; return new Uint8Array(j.rgb.length).fill(150); }
+    if (j.width === 192) { await gate.promise; return new Uint8Array(j.rgb.length).fill(150); }
     if (++wideCalls === 2) { gate.resolve(); throw new Error("net failed"); }
     return new Uint8Array(j.rgb.length).fill(200);
   } });
@@ -271,7 +254,7 @@ test("a failed inpaint group restores its own pastes and fails only its own mask
   expect(wideCalls).toBe(2);
   expect(px[(20 * w + 40) * 4]).toBe(99); // first tile's paste undone
   expect(px[(20 * w + 500) * 4]).toBe(99);
-  expect(px[(100 * w + 320) * 4]).toBe(150); // the sibling finished and pasted before the call returned
+  expect(px[(200 * w + 320) * 4]).toBe(150); // the sibling finished and pasted before the call returned
 });
 
 test("watermark stamps inside a bubble are not painted by the interior fill", async () => {
