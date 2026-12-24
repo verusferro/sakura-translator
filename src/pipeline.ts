@@ -1210,20 +1210,21 @@ function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, m
     q.en = words.slice(0, cut).join(" "); p.en = words.slice(cut).join(" ");
   }
 }
-/** Translate the parts and settle the reply onto them. A defective reply is retried once; after that every valid item is kept and a
+/** Translate the parts and settle the reply onto them. A defective reply is retried once, and an item only the first reply has is kept (a model may
+ * answer nothing but the item it was told to correct); after that every valid item is kept and a
  * defective one stays untranslated (omitted, unusable en) or independent (invalid same_as). A shifted reply (an id the request never had)
  * fails the window instead: its ids no longer say which balloon a line belongs to. */
 async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: string) => void) {
-  let redo: string[] = [];
+  let redo: string[] = [], first: TlItem[] = [];
   const run = runsOf(parts), key = env.replies && parts.length ? await replyKey(parts) : undefined;
   for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
     // "translate again" (a temperature) skips the stored reply and replaces it
     const stored = attempt === 0 && key && env.temperature === undefined ? await env.replies!.get(key) : undefined;
-    const tl = stored ?? await translate(env, parts, ctx, redo, lead);
+    const reply = stored ?? await translate(env, parts, ctx, redo, lead), tl = { ...reply, items: [...reply.items, ...first.filter((f) => !reply.items.some((t) => t?.id === f.id))] };
     const { byId, issues, merges, shifted } = checkReply(parts, tl.items, run);
     if (key && !stored && !issues.length) await env.replies!.set(key, tl); // only a clean reply is kept: a defective one is asked again next time
     if (issues.length) {
-      if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; lead?.(""); continue; }
+      if (attempt === 0) { env.log(`translation reply defective (${issues.join(", ")}), retranslating`); redo = issues; if (!shifted) first = Object.values(byId); lead?.(""); continue; }
       // a shifted reply's items are not "valid": lettering them would put each balloon's neighbour's line in it, so the window fails explicitly, as an empty reply does
       if (shifted) throw new Error(`Translation reply does not match the page (${issues.join(", ")})`);
       env.log(`translation reply still defective (${issues.join(", ")}): keeping the valid items`);

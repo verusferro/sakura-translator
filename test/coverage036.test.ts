@@ -112,6 +112,19 @@ test('an omitted ID is recovered by the existing bounded second request', async 
     expect(calls).toBe(2);
   } finally { globalThis.fetch = realFetch; }
 });
+test('a second reply with only the corrected item keeps the good items of the first', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] }, first = ++calls === 1;
+    return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: (first ? items.slice(0, 3) : items.slice(3)).map((p) => ({ id: p.id, kind: 'speech', en: `${first ? 'First' : 'Second'} ${p.id}`, same_as: null })) }) } }] } }));
+  }) as typeof fetch;
+  try {
+    const { env, img } = fixture(), units = await (await analyzeImage(env, img)).translate({ previous: [], glossary: {} });
+    expect(units.map((u) => u.en).sort()).toEqual(['First 1', 'First 2', 'First 3', 'Second 4']);
+    expect(calls).toBe(2);
+  } finally { globalThis.fetch = realFetch; }
+});
 // Gemini 3.1 Flash Lite on 7 items answered 8: it split item 1 in two and numbered everything after it one higher, so every balloon got its neighbour's line.
 const shifted = (items: { id: number }[]) => items.flatMap((p, i) => i ? [{ id: p.id + 1, kind: 'speech', en: `Line ${i + 1}`, same_as: null }] : [{ id: p.id, kind: 'speech', en: 'Line 1', same_as: null }, { id: p.id + 1, kind: 'speech', en: 'Line 1 again', same_as: null }]);
 test('a reply with an id the request never had is retried, and a shifted retry fails the window before any erase', async () => {
