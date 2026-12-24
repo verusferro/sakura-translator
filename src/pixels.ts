@@ -108,8 +108,7 @@ const inAny = (x: number, y: number, boxes: Box[]) => boxes.some((g) => x >= g.x
 export const FLAT_SURROUND = 0.8;
 /**
  * How far (px) the faint halo and JPEG ringing of lettering on a flat surface reach: `soak` takes the paper-coloured pixels within it into the erase, `haloMask`
- * judges a surface flat by the pixels beyond it, and the `glow` retry of `flatInterior` lets the flood cross the tint of lettering that far beyond a lettering
- * box. It was two separate 8s.
+ * judges a surface flat by the pixels beyond it. It was two separate 8s.
  */
 export const HALO = 8;
 /**
@@ -926,9 +925,10 @@ const FLAT_EVIDENCE = { samples: 32, tile: 4, tiles: 2 } as const;
 /** Constant fill needs distributed evidence, not just a majority colour: the samples (`idx`, RGBA offsets in a `w`-wide image, taken
  * round or inside the box `b`) must agree with their median, and so must the median of each 3×3 tile of `b` holding samples; gradients
  * and translucent art go to inpainting. The evidence guards are `FLAT_EVIDENCE`; the tile medians are held to `SURFACE_P95` of the
- * global one (996 white samples and 4 black ones that are another tile's whole evidence pass the global percentiles). */
-function flatSurface(px: Pixels, w: number, idx: number[], b: Box): Rgb | null {
-  if (idx.length < FLAT_EVIDENCE.samples) return null;
+ * global one (996 white samples and 4 black ones that are another tile's whole evidence pass the global percentiles). Undefined: the samples are too few or too
+ * close together to say. */
+function flatSurface(px: Pixels, w: number, idx: number[], b: Box): Rgb | null | undefined {
+  if (idx.length < FLAT_EVIDENCE.samples) return undefined;
   const color = medianRgb(px, idx), base = lab(color), off = (c: Rgb) => delta(lab(c), base);
   const errors: number[] = [], tiles = Array.from({ length: 9 }, () => [] as number[]);
   for (const i of idx) {
@@ -937,7 +937,8 @@ function flatSurface(px: Pixels, w: number, idx: number[], b: Box): Rgb | null {
     tiles[ty * 3 + tx]!.push(i);
   }
   const occupied = tiles.filter((t) => t.length >= FLAT_EVIDENCE.tile);
-  return occupied.length >= FLAT_EVIDENCE.tiles && withinBudget(errors) && !occupied.some((t) => off(medianRgb(px, t)) > SURFACE_P95) ? color : null;
+  if (occupied.length < FLAT_EVIDENCE.tiles) return undefined;
+  return withinBudget(errors) && !occupied.some((t) => off(medianRgb(px, t)) > SURFACE_P95) ? color : null;
 }
 
 /** Smooth RGB surface in mask-local normalised (u, v): coefficients of 1, u, v, uv, u², v² per channel. */
@@ -1058,7 +1059,7 @@ export function maskRing(px: Pixels, w: number, s: Mask, ignore: Box[] = []): Rg
     idx.push(((s.y + ((p / s.w) | 0)) * w + s.x + (p % s.w)) * 4);
   }
   const b = bounds(s);
-  return b ? flatSurface(px, w, idx, b) : null;
+  return (b && flatSurface(px, w, idx, b)) ?? null;
 }
 
 /** In how many directions `openSurface` looks: 32 rays lie 3 px apart at 15 px, so no straight line that runs under the lettering slips between two of them, and a set of them is one number. Not tuned. */
@@ -1205,7 +1206,7 @@ export function flatCaption(px: Pixels, w: number, h: number, text: Box): { area
   // ponytail: search one text-sized margin; captions with more empty space keep the normal art layout.
   const mx = Math.max(CAPTION_SEARCH.min, (text.x2 - text.x1) * CAPTION_SEARCH.share), my = Math.max(CAPTION_SEARCH.min, (text.y2 - text.y1) * CAPTION_SEARCH.share);
   const search = { x1: Math.max(0, Math.floor(text.x1 - mx)), y1: Math.max(0, Math.floor(text.y1 - my)), x2: Math.min(w, Math.ceil(text.x2 + mx)), y2: Math.min(h, Math.ceil(text.y2 + my)) };
-  const interior = flatInterior(px, w, h, search, [text], [], PAPER, true), area = interior && bounds(interior.mask);
+  const interior = flatInterior(px, w, h, search, [text], true), area = interior && bounds(interior.mask);
   if (!interior || !area) return null;
   const { x, y, w: mw, m } = interior.mask, outside: Box[] = [{ x1: 0, y1: 0, x2: w, y2: area.y1 }, { x1: 0, y1: area.y2, x2: w, y2: h }, { x1: 0, y1: area.y1, x2: area.x1, y2: area.y2 }, { x1: area.x2, y1: area.y1, x2: w, y2: area.y2 }];
   // inside its bounds, each row's runs the container leaves out (the arcs of a rounded frame), equal runs of consecutive rows one box
@@ -1284,72 +1285,45 @@ const BRIDGE = 8;
 
 /**
  * The largest per-channel difference (levels) from a flat colour that is still the same paper: JPEG noise and a gradient's slope, not an outline or lettering.
- * Sites: the strict flood of `flatInterior` (`<=`) and the caption flood of `flatCaption`, the `dark` ink of `detach` and the `inkPixels` of `INK_SHARE` (`>`),
+ * Sites: the strict flood of `flatInterior` (`<=`) and the caption flood of `flatCaption`, the `dark` ink of `detach` (`>`),
  * and `soak`'s faint halo (`>`, slice B). Fifth site, `layoutRoom`'s shade (`PAPER.shade`, `<=`): a run of unset pixels in a column is the same paper as the
  * interior pixel at its end when none is over this from it. THIN.
  */
 const PAPER = 25;
 
-/**
- * The share of the detector box (its area) that the flooded interior may hold inside the box of a bubble: `[min, max]`. A flood of under a quarter of the box is a
- * sliver (a closed pocket of the lettering, a counter) and the rest of the box is not paper; over 1.1 times the box the interior is another region than the
- * detection (a 40×40 box in a closed 44×44 paper region, ratio 1.21, would repaint the strip round it).
- */
-const BOX_FILL = [0.25, 1.1] as const;
-
 /** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. */
 export type Interior = { mask: Mask; color: Rgb; shape?: true };
 
 /**
- * How many tries `bubbleInterior` makes when the flood leaks: try `gap` 1..LEAK_CLOSE, each time with the outline thickened by `gap - 1` more px (closing a gap up
- * to 2×gap px wide), so at most 3 extra px. THIN.
+ * The inside of a speech bubble. `inside` is the balloon net's mask (bubble-net.ts) of the balloon the lettering boxes `texts` are in; without it (the net sees no
+ * balloon in the detector box, or its session failed) there is no interior (null): nothing is painted flat, the lettering traced in the box is erased as
+ * lettering over art and the English is set where it stood.
+ * Where the paper is flat the interior is what `flatInterior` floods within that mask, to be painted over in one colour. Else (a dark, gradient, screentone or
+ * see-through balloon, lettering joined to its outline) it is the mask itself, 1 px in from its rim, as `shape`: lettering may be laid out in it, nothing may be
+ * painted over it.
  */
-const LEAK_CLOSE = 4;
+export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], inside?: Mask, detected: Box = bubble): Interior | null {
+  if (!inside) return null;
+  const found = flatInterior(px, w, h, bubble, texts, false, detected, inside);
+  if (found && !found.shape) return found;
+  const idx: number[] = [];
+  for (const t of texts) for (let y = Math.max(t.y1, inside.y); y < Math.min(t.y2, inside.y + inside.h); y++)
+    for (let x = Math.max(t.x1, inside.x); x < Math.min(t.x2, inside.x + inside.w); x++) if (inside.m[(y - inside.y) * inside.w + x - inside.x]) idx.push((y * w + x) * 4);
+  if (!idx.length) return found; // no lettering inside the net's balloon: not its balloon
+  const rim = distance(inside.m, inside.w, inside.h, 0);
+  return { mask: { ...inside, m: inside.m.map((v, p) => +(v && rim[p]! > 1)) }, color: paperColor(px, idx), shape: true };
+}
 
-/**
- * The flat interior of a speech bubble, to be painted over in one colour: the bubble's colour is the commonest in
- * its lettering boxes `texts` (glyphs are the minority), flooded 4-connected from them within `tol` per channel and
- * bounded by the outline (a crop `CROP` px wider than the detector box; the page edge is a wall too, so a bubble cut by
- * it still closes). Whatever the flood can't reach but the outside can't either (glyphs, counters) is interior
- * too; glyphs touching the outline stay (they're joined to the outside), and so does the outline. Null, and the
- * caller inpaints the glyphs instead, unless the interior is plainly one flat colour in a closed outline:
- * - the flood leaks far past the box (outline gap) or fills a sliver of it, or more than the box (`BOX_FILL`);
- * - a much looser flood (`SOFT`) finds a lot more (`LOOSE_GROW`): a gradient, screentone or soft edge, not a crisp outline (unless that flood got
- *   out past the box: a hatched or dotted outline, which leaves only the `shape`, see below; or the glow of the lettering walled the strict flood
- *   in, which the last retry crosses, see `glow` in `flatInterior`);
- * - crisp ink (over `SOFT`) is over `INK_SHARE` of it, or a lettering box barely lies inside it (`COVER`).
- * The interior is eroded by 1 px so the outline's anti-aliasing is never touched. `color`: median of that sample.
- * Where only the flat-colour test fails, or the ink is over `INK_SHARE` only by its tint (everything about the shape held), the interior comes
- * back as `shape`: lettering may be laid out in it, nothing may be painted over it. So it does where lettering joined to the outline walls the
- * paper between its strokes off, so that no flat interior is found (`COVER`): the last try floods again through the lettering's own boxes
- * (`cross`, see `flatInterior`), every other check as before, and what it finds is only ever a `shape` (the strokes in the boxes are no paper to paint).
- */
-export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[] = [], tol = PAPER, detected: Box = bubble): Interior | null {
-  // An outline with gaps (dotted, sketchy, a broken corner) lets the flood out into the panel. When the flood leaked, try
-  // again with the outline thickened by 1-3 more px (closing gaps up to 2×gap px wide); every check still has to pass.
-  const leak = { leaked: false };
-  const crossed = () => {
-    for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
-      leak.leaked = false;
-      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, false, false, true, detected);
-      if (found || !leak.leaked) return found;
-    }
-    return null;
-  };
-  for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
-    leak.leaked = false;
-    const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, false, false, false, detected);
-    if (found) return found;
-    if (!leak.leaked) return crossed();
+/** The colour of the paper among the pixels `idx` (byte offsets) of `px`, where lettering is the minority: the median of the commonest colour, to 16 levels a channel. */
+function paperColor(px: Pixels, idx: number[]): Rgb {
+  const buckets = new Map<number, number[]>();
+  for (const i of idx) {
+    const k = ((px[i]! >> 4) << 8) | ((px[i + 1]! >> 4) << 4) | (px[i + 2]! >> 4);
+    (buckets.get(k) ?? buckets.set(k, []).get(k)!).push(i);
   }
-  // Still no interior: the loose flood found much more, because of a soft outline (`soft` in `flatInterior`) or because the glow of the lettering walled the
-  // strict flood in (`glow`).
-  for (const [soft, glow] of [[true, false], [false, true]] as const)
-    for (let gap = 1; gap <= LEAK_CLOSE; gap++) {
-      const found = flatInterior(px, w, h, bubble, texts, others, tol, false, gap, leak, soft, glow, false, detected);
-      if (found) return found;
-    }
-  return crossed();
+  let top: number[] = [];
+  for (const v of buckets.values()) if (v.length > top.length) top = v;
+  return medianRgb(px, top);
 }
 
 /**
@@ -1541,18 +1515,6 @@ const CROP = 24;
 const MIN_CROP = 16;
 
 /**
- * Where the flood is seeded, as a share of a lettering box's side from each edge: a box poking past a curved outline must not seed the panel outside it, so seeds
- * lie on a grid of 3 px within the middle (1 - 2×SEED_INSET) of the box.
- */
-const SEED_INSET = 0.15;
-
-/**
- * The slack (px) round the detector box inside which a flooded pixel counts as the balloon's own (`bx`, and the boxes of joined balloons `os`): what the flood
- * holds beyond it is a tail or a neck at best (`BEYOND`), and the gain of the loose flood is measured inside it (`LOOSE_GROW`). THIN.
- */
-const BOX_SLACK = 2;
-
-/**
  * How much looser than the paper tolerance the caption flood is: `flatCaption` floods a caption's rectangle within `PAPER + 10`, and what that finds beyond the
  * strict flood (`LOOSE_GROW`) is shading, where a bubble uses `SOFT` (a caption's edge can have less than SOFT of contrast, so only a modestly looser flood
  * rejects a tone step inside the rectangle).
@@ -1560,23 +1522,10 @@ const BOX_SLACK = 2;
 const CAPTION_LOOSE = 10;
 
 /**
- * How much more the loose flood may hold than the strict one, inside the box: over this multiple of the strict area (`area`, in the detector box and the joined
- * balloons' boxes) the extra is shading, a gradient, a screentone or a soft edge, not a crisp outline, and the balloon is not flat (null; or the `shape` when the
- * extra is a soft outline, `BEYOND`). Separates a crisp-outlined balloon (loose ≈ strict) from a shaded or airbrushed one. THIN.
+ * How much more the loose flood (`SOFT`) may hold than the strict one: over this multiple of the strict area the extra is shading, a gradient, a screentone or a
+ * soft edge, not paper, and the interior is not flat (null: a bubble is then the balloon net's `shape`). THIN.
  */
 const LOOSE_GROW = 1.2;
-
-/** The share of the detector box (its area) that a flood may hold outside the box and the joined balloons' boxes. */
-const BEYOND = 0.12;
-
-/**
- * The share of the flooded interior (`area`) that may be ink (glyph pixels over `PAPER` from the paper, inside the eroded interior): over it the balloon holds a
- * drawing or heavy lettering, not paper with some glyphs, and painting it flat would erase them. Two readings of one number: when the ink over `SOFT` (crisp:
- * strokes, outlines, art) is over it, the interior is none (`null`, the glyphs are inpainted and the English is set in the lettering's box); when only the tint
- * between `PAPER` and `SOFT` takes it over (the glow of lettering: it is no drawing, but the paper under it is not flat) the balloon is still where the English
- * goes, so it comes back as the layout-only `shape` and the lettering is erased as before. THIN.
- */
-const INK_SHARE = 0.35;
 
 /**
  * The margin (px) at the search or page edge that a caption rectangle's bounds must clear (`flatCaption`): a component that reaches the edge of the search box is
@@ -1600,12 +1549,14 @@ const COVER = 0.6;
 const NEAR_TEXT = 6;
 
 /**
- * The fewest text-free samples (px) a paper colour is taken from: lettering that fills its balloon leaves none beyond `NEAR_TEXT`, so the flood 3 px clear of any
- * ink is sampled instead (the same flatness test still has to pass).
+ * Where a caption's flood is seeded, as a share of a lettering box's side from each edge: a box poking out over the frame must not seed the panel beyond it. A balloon needs none: its flood
+ * stays in the net's mask.
  */
-const SAMPLE_MIN = 32;
+const SEED_INSET = 0.15;
+/** Side (px) of the balloon net's square input and output, a net contract (bubble-net.ts): its mask of a crop is no finer than that. */
+export const SHAPE_SIDE = 256;
 
-function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], others: Box[], tol: number, rectangle = false, gap = 1, leak?: { leaked: boolean }, allowSoft = false, glow = false, cross = false, detected: Box = bubble): Interior | null {
+function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[], rectangle = false, detected: Box = bubble, wall?: Mask): Interior | null {
   const x1 = Math.max(0, bubble.x1 - CROP), y1 = Math.max(0, bubble.y1 - CROP), x2 = Math.min(w, bubble.x2 + CROP), y2 = Math.min(h, bubble.y2 + CROP);
   const cw = x2 - x1, ch = y2 - y1, n = cw * ch;
   // the crop side must reach `MIN_CROP` (an isolated mark on a thin page is no bubble)
@@ -1618,16 +1569,13 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   const seedFrom = { x1: detected.x1 - CROP, y1: detected.y1 - CROP, x2: detected.x2 + CROP, y2: detected.y2 + CROP };
   const ts = texts.map((t) => inCrop({ x1: Math.max(t.x1, seedFrom.x1), y1: Math.max(t.y1, seedFrom.y1), x2: Math.min(t.x2, seedFrom.x2), y2: Math.min(t.y2, seedFrom.y2) })).filter((t) => t.x2 > t.x1 && t.y2 > t.y1);
   if (!ts.length) return null;
-  const buckets = new Map<number, number[]>();
-  for (const t of ts)
-    for (let y = t.y1; y < t.y2; y++)
-      for (let x = t.x1; x < t.x2; x++) {
-        const o = (y * cw + x) * 3, k = ((rgb[o]! >> 4) << 8) | ((rgb[o + 1]! >> 4) << 4) | (rgb[o + 2]! >> 4);
-        (buckets.get(k) ?? buckets.set(k, []).get(k)!).push(o);
-      }
-  let top: number[] = [];
-  for (const v of buckets.values()) if (v.length > top.length) top = v;
-  const bg = medianRgb(rgb, top);
+  const lettered: number[] = [];
+  for (const t of ts) for (let y = t.y1; y < t.y2; y++) for (let x = t.x1; x < t.x2; x++) lettered.push(((y1 + y) * w + x1 + x) * 4);
+  const bg = paperColor(px, lettered);
+  // what the flood may hold when there is a balloon net mask (`wall`)
+  const open = wall && new Uint8Array(n), rim = wall && distance(wall.m, wall.w, wall.h, 1), px1 = wall && Math.ceil(Math.max(wall.w, wall.h) / SHAPE_SIDE); // the mask is no finer than one pixel of the net: the balloon may go on that far, to its outline
+  if (wall && open) for (let y = Math.max(y1, wall.y); y < Math.min(y2, wall.y + wall.h); y++)
+    for (let x = Math.max(x1, wall.x); x < Math.min(x2, wall.x + wall.w); x++) open[(y - y1) * cw + x - x1] = +(rim![(y - wall.y) * wall.w + x - wall.x]! <= px1!);
   // beyond the crop: `outside`, else set along the page edge (the bubble is cut there) and unset elsewhere
   const erode = (m: Uint8Array, r: number, outside?: 0 | 1) => {
     const get = (a: Uint8Array, x: number, y: number) => x < 0 ? outside ?? +(x1 === 0) : x >= cw ? outside ?? +(x2 === w) : y < 0 ? outside ?? +(y1 === 0) : y >= ch ? outside ?? +(y2 === h) : a[y * cw + x]!;
@@ -1636,79 +1584,22 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { let v = 1; for (let k = -r; k <= r && v; k++) v = get(t, x, y + k); o[y * cw + x] = v; }
     return o;
   };
-  // within `t` of the bubble colour, and not within `gap` px of a pixel beyond it: a gap in the outline of up to 2×gap px
-  // stays shut (the flooded region is then grown back by gap-1 px, within the colour, to the outline)
+  // from the lettering boxes, within `t` of the bubble colour and not within 1 px of a pixel beyond it
   const flood = (t: number) => {
     const near = new Uint8Array(n), start = new Uint8Array(n);
-    for (let p = 0; p < n; p++) near[p] = +(Math.abs(rgb[p * 3]! - bg[0]) <= t && Math.abs(rgb[p * 3 + 1]! - bg[1]) <= t && Math.abs(rgb[p * 3 + 2]! - bg[2]) <= t);
-    // `glow`: the pale tint of lettering (past `t`, within SOFT, up to `HALO` px beyond a lettering box) may be crossed, so that the glow of lines
-    // set close together does not wall the seeds in; the flood still only holds the pixels within `t` (it is sampled for the paper colour)
-    const pass = glow || cross ? near.slice() : near;
-    if (cross) for (const b of ts) for (let y = b.y1; y < b.y2; y++) for (let x = b.x1; x < b.x2; x++) pass[y * cw + x] = 1; // the lettering's own boxes are crossed whatever is in them: ink joined to the outline walls the paper between its strokes off
-    if (glow) for (const b of ts)
-      for (let y = Math.max(0, b.y1 - HALO); y < Math.min(ch, b.y2 + HALO); y++)
-        for (let x = Math.max(0, b.x1 - HALO); x < Math.min(cw, b.x2 + HALO); x++) { const o = (y * cw + x) * 3; if (Math.abs(rgb[o]! - bg[0]) <= SOFT && Math.abs(rgb[o + 1]! - bg[1]) <= SOFT && Math.abs(rgb[o + 2]! - bg[2]) <= SOFT) pass[y * cw + x] = 1; }
-    // seeds from the middle of each box: a box poking past a curved outline must not seed the panel outside
+    for (let p = 0; p < n; p++) near[p] = +((!open || open[p]!) && Math.abs(rgb[p * 3]! - bg[0]) <= t && Math.abs(rgb[p * 3 + 1]! - bg[1]) <= t && Math.abs(rgb[p * 3 + 2]! - bg[2]) <= t);
     for (const b of ts) {
-      const mx = (b.x2 - b.x1) * SEED_INSET, my = (b.y2 - b.y1) * SEED_INSET;
-      for (let y = Math.ceil(b.y1 + my); y < b.y2 - my; y += 3) for (let x = Math.ceil(b.x1 + mx); x < b.x2 - mx; x += 3) start[y * cw + x] = 1;
+      const mx = wall ? 0 : (b.x2 - b.x1) * SEED_INSET, my = wall ? 0 : (b.y2 - b.y1) * SEED_INSET;
+      for (let y = Math.ceil(b.y1 + my); y < b.y2 - my; y += 3) for (let x = Math.ceil(b.x1 + mx); x < b.x2 - mx; x += 3) start[y * cw + x] = 1; // not tuned: a seed every 3 px
     }
-    const m = connected(erode(pass, gap, 1), cw, ch, start);
-    if (glow) for (let p = 0; p < n; p++) m[p] = m[p]! & near[p]!;
-    for (let k = 1; k < gap; k++) {
-      const grown = m.slice();
-      for (let p = 0; p < n; p++) {
-        if (m[p] || !near[p]) continue;
-        const x = p % cw;
-        if ((x > 0 && m[p - 1]) || (x < cw - 1 && m[p + 1]) || (p >= cw && m[p - cw]) || (p < n - cw && m[p + cw])) grown[p] = 1;
-      }
-      m.set(grown);
-    }
-    return m;
+    return connected(erode(near, 1, 1), cw, ch, start);
   };
-  const reach = flood(tol), shut = detach(rgb, bg, tol, ts, cw, ch, filled(reach, cw, ch));
-  const bx = inCrop({ x1: bubble.x1 - BOX_SLACK, y1: bubble.y1 - BOX_SLACK, x2: bubble.x2 + BOX_SLACK, y2: bubble.y2 + BOX_SLACK }), os = others.map((o) => inCrop({ x1: o.x1 - BOX_SLACK, y1: o.y1 - BOX_SLACK, x2: o.x2 + BOX_SLACK, y2: o.y2 + BOX_SLACK }));
-  const hit = (b: Box, x: number, y: number) => x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2;
-  // Caption boundaries can have less than 70 levels of contrast; their strict rectangular/flatness checks below
-  // provide the shape evidence, while a modestly looser flood still rejects shading within that shape.
-  // A balloon's own box (and its joined neighbours') is where a gradient or soft edge shows as more interior; a soft or
-  // dotted outline lets the loose flood out into the panel beyond it while the strict one stays shut, and that extra is
-  // not shading (what the strict flood paints beyond the box is bounded below).
-  const looseShut = filled(flood(rectangle ? tol + CAPTION_LOOSE : SOFT), cw, ch);
-  let loose = 0, area = 0;
-  for (let p = 0; p < n; p++) {
-    const x = p % cw, y = (p - x) / cw;
-    if (rectangle || hit(bx, x, y) || os.some((o) => hit(o, x, y))) { loose += looseShut[p]!; area += shut[p]!; }
-  }
-  // The extra is not shading when the loose flood got out past the box: an oval with a soft, hatched or dotted outline lets it
-  // over the panel through the corners of the detector box, while the strict one stays shut. Every other check still has to
-  // pass, but such an outline says nothing about the paper, so the interior is `shape` only (never painted).
-  let soft = false;
-  if (loose > area * LOOSE_GROW) {
-    let out = 0;
-    for (let p = 0; p < n; p++) { const x = p % cw, y = (p - x) / cw; if (looseShut[p] && !hit(bx, x, y) && !os.some((o) => hit(o, x, y))) out++; }
-    if (!allowSoft || rectangle || out <= (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1)) * BEYOND) { if (leak) leak.leaked = true; return null; }
-    soft = true;
-  }
-  // beyond the detector box the flood may only follow a tail, or the neck into a joined bubble (`others`); much more
-  // is a gap in the outline, and the panel outside would be painted (with the outline's faint stretches, closed in
-  // between, painted over too). `left`: what the flood holds inside the box, see `BOX_FILL`.
-  let beyond = 0, left = 0;
-  for (let p = 0; p < n; p++) {
-    if (!shut[p]) continue;
-    const x = p % cw, y = (p - x) / cw;
-    if (hit(bx, x, y)) left++; else if (!os.some((o) => hit(o, x, y))) beyond++;
-  }
-  const inner = erode(shut, 1), box = (Math.min(w, bubble.x2) - Math.max(0, bubble.x1)) * (Math.min(h, bubble.y2) - Math.max(0, bubble.y1));
-  let inkPixels = 0, crisp = 0;
-  for (let p = 0; p < n; p++) {
-    if (!inner[p]) continue;
-    if (cross && ts.some((t) => p % cw >= t.x1 && p % cw < t.x2 && ((p / cw) | 0) >= t.y1 && ((p / cw) | 0) < t.y2)) continue; // the lettering is no drawing
-    const d = Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2]));
-    if (d > tol) { inkPixels++; if (d > SOFT) crisp++; }
-  }
-  if (!rectangle && beyond > box * BEYOND && leak) leak.leaked = true;
-  if ((!rectangle && (beyond > box * BEYOND || left < box * BOX_FILL[0] || left > box * BOX_FILL[1])) || crisp > area * INK_SHARE) return null;
+  const reach = flood(PAPER), held = detach(rgb, bg, PAPER, ts, cw, ch, filled(reach, cw, ch)), shut = open ? held.map((v, p) => v & open[p]!) : held;
+  // Caption boundaries can have less than SOFT levels of contrast; their strict rectangular/flatness checks below provide the shape evidence, while a modestly looser
+  // flood still rejects shading within that shape.
+  const loose = filled(flood(rectangle ? PAPER + CAPTION_LOOSE : SOFT), cw, ch);
+  if (count(open ? loose.map((v, p) => v & open[p]!) : loose) > count(shut) * LOOSE_GROW) return null;
+  const inner = erode(shut, 1);
   if (rectangle) {
     const b = bounds({ x: x1, y: y1, w: cw, h: ch, m: inner });
     // Closure at the search/page edge is not evidence of a caption boundary. A rectangular component must fill its
@@ -1728,20 +1619,23 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
   for (const piece of components(inner, cw, ch, 1).comps) if (!piece.some((p) => reach[p])) for (const p of piece) inner[p] = 0;
   // A rectangle (`flatCaption`) is laid out in, never painted: the flood within the paper tolerance (the interior is one paper to `PAPER` + `CAPTION_LOOSE` levels, shading beyond that is refused above)
   // and the closed, filled rectangle above are its evidence. The paint-grade tests below (one constant colour to the ΔE budget, which halftone paper or a faint gradient fails; text-free samples, which lettering
-  // that fills the frame leaves none; the lettering's tint under `INK_SHARE`) say what may be painted over, not where the English may go, and refused a frame round textured paper or large lettering.
+  // that fills the frame leaves none) say what may be painted over, not where the English may go, and refused a frame round textured paper or large lettering.
   if (rectangle) return { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg };
   // text-free evidence only: lettering and its glow (pink/black halos pass the flood tolerance) are not the background
   const sample = erode(reach, 2), idx: number[] = [];
   const nearText = (x: number, y: number) => ts.some((t) => x >= t.x1 - NEAR_TEXT && x < t.x2 + NEAR_TEXT && y >= t.y1 - NEAR_TEXT && y < t.y2 + NEAR_TEXT);
   const at = (p: number) => ((y1 + Math.floor(p / cw)) * w + x1 + p % cw) * 4;
   for (let p = 0; p < n; p++) if (sample[p] && !nearText(p % cw, Math.floor(p / cw))) idx.push(at(p));
-  // lettering that fills its bubble leaves no text-free margin: take the flood 3 px clear of any ink instead (the same
-  // flatness test still has to pass, so a glow around the lettering fails it)
-  if (idx.length < SAMPLE_MIN) { const clear = erode(reach, 3); for (let p = 0; p < n; p++) if (clear[p]) idx.push(at(p)); }
-  const color = flatSurface(px, w, idx, bubble);
-  // The outline closed and the flood agrees with the box, but the paper is not one flat colour (a faint gradient, noise) or its ink is over `INK_SHARE` only
-  // by its tint (the glow of lettering): nothing may be painted over it, yet the bubble's shape is still where the lettering goes (`shape`).
-  return color && !soft && !cross && inkPixels <= area * INK_SHARE ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
+  // lettering that fills its bubble leaves too little text-free margin to judge (none, or a strip on one side): take the flood 3 px clear of any ink as well (the
+  // same flatness test still has to pass, so a glow around the lettering fails it)
+  let color = flatSurface(px, w, idx, bubble);
+  if (color === undefined) {
+    const clear = erode(reach, 3);
+    for (let p = 0; p < n; p++) if (clear[p] && nearText(p % cw, Math.floor(p / cw))) idx.push(at(p)); // the rest is in it already
+    color = flatSurface(px, w, idx, bubble);
+  }
+  // the paper is not one flat colour (a faint gradient, noise): nothing may be painted over it, yet the shape is still where the lettering goes
+  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
 }
 
 /**

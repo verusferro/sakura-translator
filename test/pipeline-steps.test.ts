@@ -7,6 +7,9 @@ import { dilate, distance } from "../src/pixels";
 import { asFetch } from "./fetch-mock";
 import { DEFAULTS, PROVIDER_IDS, PROVIDERS, type Settings } from "../src/settings";
 
+/** A balloon net that walls nothing: the balloons' own outlines bound the flood. */
+const WHOLE: Env["shape"] = async ({ crop }) => new Uint8Array(crop.w * crop.h).fill(1);
+
 const settings: Settings = {
   ...DEFAULTS, provider: "clinepass", fallback: false,
   providers: Object.fromEntries(PROVIDER_IDS.map((id) => [id, { key: id === "clinepass" ? "test" : "", model: PROVIDERS[id].model }])) as Settings["providers"],
@@ -152,22 +155,21 @@ test("each text of a peanut balloon is lettered in the lobe it sits in, in whate
   expect(lettered(["left", "right"], [[150, 500], [350, 500]])).toEqual([["right", 280], ["left", 100]]); // read left first
 });
 
-// One utterance across the two lobes of a peanut: its English is cut and the first part goes in the right lobe when the lettering reads right to left. Auto
-// takes that from kana alone, so a Chinese or all-kanji balloon fills the left lobe first; the site's direction decides when set.
-test("the first words of a balloon go in the lobe its reading direction starts in: the site's direction, else kana means right first", () => {
+// One utterance across the two lobes of a peanut: its English is cut and the first part goes in the right lobe when the lettering reads right to left.
+test("the first words of a balloon go in the lobe its reading direction starts in: the site's direction, else right first on a page in columns or with kana", () => {
   const lobes = [rows(100, 220), rows(280, 400)]; // left, right
-  const firstLobe = (dir: Parameters<typeof lobesRtl>[0], src: string) => {
+  const firstLobe = (dir: Parameters<typeof lobesRtl>[0], src: string, columns = false) => {
     const u: Unit = { box: cell(0), area: cell(0), bg: [255, 255, 255], fg: [0, 0, 0], en: "", src, kind: "speech", chat: false, interior: rows(100, 400) };
-    letterRooms([u], [{ said: ["one two three four five six"], seeds: [[250, 500]], texts: [cell(250)], srcs: [src], bubble: true, rtl: lobesRtl(dir, src) }], [{ interior: { ...rows(100, 400), lobes } }]);
+    letterRooms([u], [{ said: ["one two three four five six"], seeds: [[250, 500]], texts: [cell(250)], srcs: [src], bubble: true, rtl: lobesRtl(dir, src, columns) }], [{ interior: { ...rows(100, 400), lobes } }]);
     expect(u.parts!.map((p) => p.en).join(" ")).toBe("one two three four five six");
     return u.parts![0]!.room.spans[0]![0] === 280 ? "right" : "left";
   };
   expect(firstLobe(undefined, "こんにちは")).toBe("right"); // Auto, kana: unchanged
-  expect(firstLobe(undefined, "你好吗")).toBe("left"); // Auto, Chinese: the guess is left first
-  expect(firstLobe(undefined, "漢字")).toBe("left"); // Auto, all-kanji Japanese
+  expect(firstLobe(undefined, "你好吗", true)).toBe("right"); // Auto, a page lettered in columns, in any language
+  expect(firstLobe(undefined, "你好吗")).toBe("left"); // Auto, Chinese in rows: may be a webtoon
   expect(firstLobe("rtl", "你好吗")).toBe("right");
   expect(firstLobe("rtl", "漢字")).toBe("right");
-  expect(firstLobe("ltr", "こんにちは")).toBe("left");
+  expect(firstLobe("ltr", "こんにちは", true)).toBe("left");
 });
 
 // A text the translator leaves as drawn (a credit) is no neighbouring erase's to take: the erase of a line just below it traced its glyphs, which lie in the 8 px the trace grows past the text box.
@@ -202,7 +204,7 @@ test("the room of a balloon reaches the whole of its lettering, even where the d
   try {
     const strokes = Array.from({ length: 6 }, (_, i): [number, number, number, number, number] => [300 + (i % 3) * 40, 130 + i * 70, 306 + (i % 3) * 40, 180 + i * 70, 0]);
     const img = page(720, 700, [[250, 80, 450, 660, 0], [254, 84, 446, 656, 255], ...strokes]); // an outlined balloon 200 wide and 580 tall, six strokes down it
-    const e: Env = { settings, lang: "latin", log() {}, patch: async () => "AA==", detect: async () => ({ labels: [0, 1], boxes: [250, 300, 450, 660, 290, 120, 410, 560], scores: [0.9, 0.9] }), ocr: async () => ({ text: "UGH", ruby: [] }) };
+    const e: Env = { settings, lang: "latin", log() {}, patch: async () => "AA==", shape: WHOLE, detect: async () => ({ labels: [0, 1], boxes: [250, 300, 450, 660, 290, 120, 410, 560], scores: [0.9, 0.9] }), ocr: async () => ({ text: "UGH", ruby: [] }) };
     const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
     const [unit] = units;
     expect(unit!.interior!.y0).toBeLessThan(140); // the detector's box starts at 300
@@ -230,7 +232,7 @@ test("a balloon is handed out as soon as its own item is whole, as the page will
   const img = () => page(800, 700, paint), texts = at.map(([x, y]) => [x + 56, y + 76, x + 136, y + 114]);
    const items = at.map((_, i) => ({ id: i + 1, kind: i === 4 ? "credit" : "speech", en: `Line ${i + 1}`, same_as: null })), real = globalThis.fetch, gate = Promise.withResolvers<void>();
   let open = Promise.withResolvers<void>();
-  const env: Env = { settings, log() {}, inpaint: { maxSide: 384, run: async ({ rgb }) => new Uint8Array(rgb.length).fill(120) }, detect: async () => ({ labels: [0, 0, 0, 0, 1, 1, 1, 2, 1], boxes: [...at.flatMap(([x, y], i) => i === 3 ? [] : [x, y, x + 200, y + 200]), ...texts.flat()], scores: Array(9).fill(0.9) }),
+  const env: Env = { shape: WHOLE, settings, log() {}, inpaint: { maxSide: 384, run: async ({ rgb }) => new Uint8Array(rgb.length).fill(120) }, detect: async () => ({ labels: [0, 0, 0, 0, 1, 1, 1, 2, 1], boxes: [...at.flatMap(([x, y], i) => i === 3 ? [] : [x, y, x + 200, y + 200]), ...texts.flat()], scores: Array(9).fill(0.9) }),
     ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async (i, b, masks) => Bun.hash(patchPixels(i, b, masks).data).toString(36) };
   const sse = (content: string, last = false) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content }, ...(last ? { finish_reason: "stop" } : {}) }] })}\n\n`);
   try {
@@ -257,9 +259,55 @@ test("a balloon is handed out as soon as its own item is whole, as the page will
   } finally { globalThis.fetch = real; }
 });
 
+// The balloon net runs beside the translation: a balloon is planned with its own mask, and one still being looked at holds up no other.
+test("an early balloon waits for its own balloon mask and is the page's; a slow mask holds up no other balloon", async () => {
+  const at = [[40, 40], [500, 40]] as const, paint: [number, number, number, number, number][] = [[0, 0, 800, 300, 150], [20, 20, 24, 24, 77]]; // the speck marks the first balloon's crop for the stub
+  for (const [x, y] of at) { paint.push([x, y, x + 200, y + 200, 0], [x + 3, y + 3, x + 197, y + 197, 255]); for (let k = 0; k < 5; k++) paint.push([x + 60 + k * 16, y + 80, x + 68 + k * 16, y + 110, 0]); }
+  const items = at.map((_, i) => ({ id: i + 1, kind: "speech", en: `Line ${i + 1}`, same_as: null })), real = globalThis.fetch, mask = Promise.withResolvers<void>(), rest = Promise.withResolvers<void>();
+  const env: Env = { settings, log() {}, detect: async () => ({ labels: [0, 0, 1, 1], boxes: [...at.flatMap(([x, y]) => [x, y, x + 200, y + 200]), ...at.flatMap(([x, y]) => [x + 56, y + 76, x + 136, y + 114])], scores: Array(4).fill(0.9) }),
+    ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async (i, b, masks) => Bun.hash(patchPixels(i, b, masks).data).toString(36),
+    shape: async ({ crop }) => { if (crop.d.includes(77)) await mask.promise; return new Uint8Array(crop.w * crop.h).fill(1); } };
+  const sse = (content: string, last = false) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content }, ...(last ? { finish_reason: "stop" } : {}) }] })}\n\n`);
+  try {
+    globalThis.fetch = asFetch(async () => new Response(new ReadableStream({ async start(c) {
+      const text = JSON.stringify({ items, glossary_add: {} }), cut = text.indexOf('"glossary_add"');
+      c.enqueue(sse(text.slice(0, cut)));
+      await rest.promise;
+      c.enqueue(sse(text.slice(cut), true)); c.close();
+    } }), { headers: { "content-type": "text/event-stream" } }));
+    const early: Unit[] = [], whole = (await analyzeImage(env, page(800, 300, paint))).translate({ previous: [], glossary: {} }, (u) => { if (u) early.push(u); });
+    for (let i = 0; i < 100 && !early.length; i++) await Bun.sleep(5);
+    await Bun.sleep(20);
+    expect(early.map((u) => u.en)).toEqual(["Line 2"]); // the first balloon's mask is not there yet
+    mask.resolve();
+    for (let i = 0; i < 100 && early.length < 2; i++) await Bun.sleep(5);
+    rest.resolve();
+    const units = await whole;
+    expect(early).toEqual([units.find((u) => u.en === "Line 2")!, units.find((u) => u.en === "Line 1")!]);
+  } finally { globalThis.fetch = real; }
+});
+
+// Two balloons whose boxes overlap: the left one is painted flat, the right one stands on a gradient, so only its letters are repainted, far from the left one. Their rooms share a strip all the same.
+test("a balloon whose room a neighbour shares is not shown early: the finished page cuts the two rooms apart", async () => {
+  const img = page(700, 300, [[0, 0, 700, 300, 150], [40, 40, 240, 240, 0], [43, 43, 240, 237, 255]]), real = globalThis.fetch, items = [1, 2].map((id) => ({ id, kind: "speech", en: `Line ${id}`, same_as: null }));
+  for (let y = 40; y < 240; y++) for (let x = 240; x < 460; x++) img.data.fill(x < 243 ? 0 : 90 + ((x - 240) >> 1), (y * 700 + x) * 4, (y * 700 + x) * 4 + 3);
+  for (const x0 of [100, 370]) for (let k = 0; k < 5; k++) for (let y = 120; y < 150; y++) img.data.fill(0, (y * 700 + x0 + k * 12) * 4, (y * 700 + x0 + k * 12 + 6) * 4);
+  for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;
+  const env: Env = { shape: WHOLE, settings, log() {}, inpaint: { maxSide: 384, run: async ({ rgb }) => rgb }, detect: async () => ({ labels: [0, 0, 1, 1], boxes: [40, 40, 242, 240, 236, 40, 460, 240, 96, 116, 158, 154, 366, 116, 428, 154], scores: Array(4).fill(0.9) }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async (i, b, masks) => Bun.hash(patchPixels(i, b, masks).data).toString(36) };
+  try {
+    const text = JSON.stringify({ items, glossary_add: {} }), cut = text.indexOf('"glossary_add"'), sse = (content: string, last = false) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content }, ...(last ? { finish_reason: "stop" } : {}) }] })}\n\n`);
+    globalThis.fetch = asFetch(async () => new Response(new ReadableStream({ async start(c) { c.enqueue(sse(text.slice(0, cut))); await Bun.sleep(300); c.enqueue(sse(text.slice(cut), true)); c.close(); } }), { headers: { "content-type": "text/event-stream" } }));
+    const early: Unit[] = [], units = await (await analyzeImage(env, img)).translate({ previous: [], glossary: {} }, (u) => { if (u) early.push(u); });
+    await Bun.sleep(20);
+    for (const e of early) expect(units).toContainEqual(e);
+    expect(units).toHaveLength(2);
+    expect(early).toHaveLength(0);
+  } finally { globalThis.fetch = real; }
+});
+
 test("a reply that breaks off takes its early balloons back, and only the next attempt's are shown", async () => {
   const [x, y] = [40, 40], img = page(400, 400, [[0, 0, 400, 400, 150], [x, y, x + 200, y + 200, 0], [x + 3, y + 3, x + 197, y + 197, 255], ...[0, 1, 2, 3, 4].map((k): [number, number, number, number, number] => [x + 60 + k * 16, y + 80, x + 68 + k * 16, y + 110, 0])]), real = globalThis.fetch;
-  const env: Env = { settings, log() {}, detect: async () => ({ labels: [0, 1], boxes: [x, y, x + 200, y + 200, x + 56, y + 76, x + 136, y + 114], scores: [0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==" };
+  const env: Env = { shape: WHOLE, settings, log() {}, detect: async () => ({ labels: [0, 1], boxes: [x, y, x + 200, y + 200, x + 56, y + 76, x + 136, y + 114], scores: [0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==" };
   const chunk = (content: string, end = false) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content }, ...(end ? { finish_reason: "stop" } : {}) }] })}\n\n`), told: (string | undefined)[] = [];
   let calls = 0;
   try {
@@ -299,7 +347,7 @@ test("a balloon of the rows beside this image's own is not handed out early, and
   // 300 rows of the image above, then this image's 600: two balloons, of which the rows from 600 on are its own. Nothing ends at the join, so the rows above go unread and every unit moves down by them.
   const at = [[40, 40], [40, 340]] as const, paint: [number, number, number, number, number][] = [[0, 0, 600, 900, 150]], real = globalThis.fetch;
   for (const [x, y] of at.map(([x, y]) => [x, y + 300])) { paint.push([x!, y!, x! + 200, y! + 200, 0], [x! + 3, y! + 3, x! + 197, y! + 197, 255]); for (let k = 0; k < 5; k++) paint.push([x! + 60 + k * 16, y! + 80, x! + 68 + k * 16, y! + 110, 0]); }
-  const env: Env = { settings, log() {}, detect: async () => ({ labels: [0, 0, 1, 1], boxes: [...at.flatMap(([x, y]) => [x, y, x + 200, y + 200]), ...at.flatMap(([x, y]) => [x + 56, y + 76, x + 136, y + 114])], scores: [0.9, 0.9, 0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==" };
+  const env: Env = { shape: WHOLE, settings, log() {}, detect: async () => ({ labels: [0, 0, 1, 1], boxes: [...at.flatMap(([x, y]) => [x, y, x + 200, y + 200]), ...at.flatMap(([x, y]) => [x + 56, y + 76, x + 136, y + 114])], scores: [0.9, 0.9, 0.9, 0.9] }), ocr: async () => ({ text: "안녕하세요.", ruby: [] }), patch: async () => "AA==" };
   const asked: number[] = [], early: Unit[] = [], rest = Promise.withResolvers<void>();
   globalThis.fetch = asFetch(async (_u: unknown, init?: RequestInit) => {
     const { items } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number }[] };

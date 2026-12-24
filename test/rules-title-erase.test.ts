@@ -15,7 +15,7 @@ const page = () => {
 const text = { x1: 20, y1: 24, x2: 100, y2: 176 };
 const erase = async (data: Uint8ClampedArray) => {
   const traced: Mask[] = [];
-  const result = await clean({ data, width: W, height: H }, [{ text, free: true }], { bubbles: [], ignore: [], log: () => {}, trace: traced, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
+  const result = await clean({ data, width: W, height: H }, [{ text, free: true }], { ignore: [], log: () => {}, trace: traced, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
   await result.finished;
   return { cleaned: result.cleaned[0]!, painted: (x: number, y: number) => traced.some((m) => m.m[(y - m.y) * m.w + x - m.x] && x >= m.x && y >= m.y && x < m.x + m.w && y < m.y + m.h) };
 };

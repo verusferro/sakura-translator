@@ -19,7 +19,7 @@ const det = (...rows: [number, number, number, number, number][]): Det => ({ lab
 /** An env whose OCR answers `text(crop)`; `lang` is the series language (absent: the page's own probe decides). */
 const env = (d: Det, text: (img: Img, lang: string) => string, lang?: Env["lang"]): Env => ({
   settings, lang, log() {}, patch: async () => "AA==",
-  detect: async () => d,
+  shape: async (j) => new Uint8Array(j.crop.w * j.crop.h).fill(1), detect: async () => d,
   ocr: async (img, l) => { const t = text(img, l); return { text: l === "auto" ? `${lang ?? "japanese"}\n${t}` : t, ruby: [] }; },
 });
 /** Runs `fn` with the translator answering every item with `say(src)` (kind `kind`; English with CJK letters is no English, so the default spells each glyph's code point); returns what the requests carried. */

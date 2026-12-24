@@ -1,0 +1,12 @@
+Balloon shape net (models/bubble-net.onnx, packaged in the extension): which pixels of a detected speech balloon are its inside.
+A MobileNetV3-small U-Net trained for this extension.
+
+Training data: mayocream/manga-layout, the western and danbooru subsets
+  https://huggingface.co/datasets/mayocream/manga-layout
+  Annotations: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+
+Western images: Pepper&Carrot and artworks by David Revoy (https://www.peppercarrot.com), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/);
+Golden Age comics, public domain.
+
+Backbone: mobilenetv3_small_100 pretrained weights from timm (https://github.com/huggingface/pytorch-image-models), Apache-2.0
+  (https://www.apache.org/licenses/LICENSE-2.0).

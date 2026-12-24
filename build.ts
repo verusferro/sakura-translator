@@ -63,6 +63,11 @@ const glyph = "models/glyph-net.onnx", glyphSha = "f48c6521cb544c985299902dd2932
 const glyphGot = new Bun.CryptoHasher("sha256").update(await Bun.file(glyph).arrayBuffer()).digest("hex");
 if (glyphGot !== glyphSha) throw new Error(`${glyph}: sha256 ${glyphGot}, expected ${glyphSha}`);
 await cp(glyph, `${out}/inpaint/glyph.onnx`);
+// the balloon shape net (our own, src/bubble-net.ts): the committed file and its SHA-256, the only place a new version is named
+const bubble = "models/bubble-net.onnx", bubbleSha = "4c91ab686e5bda5a776541fe95d4a0e2501a2715d688cf7b74901156b939b417";
+const bubbleGot = new Bun.CryptoHasher("sha256").update(await Bun.file(bubble).arrayBuffer()).digest("hex");
+if (bubbleGot !== bubbleSha) throw new Error(`${bubble}: sha256 ${bubbleGot}, expected ${bubbleSha}`);
+await cp(bubble, `${out}/${bubble}`);
 for (const f of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) await cp(`node_modules/onnxruntime-web/dist/${f}`, `${out}/ort/${f}`);
 
 await mkdir(`${out}/fonts`, { recursive: true });
@@ -71,7 +76,7 @@ await mkdir(`${out}/licenses`, { recursive: true });
 for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
-for (const f of ["AOT-MODIFIED-MIT.txt", "ERASE-MODELS-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["AOT-MODIFIED-MIT.txt", "ERASE-MODELS-NOTICE.txt", "BUBBLE-NET-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("LICENSE", `${out}/LICENSE`);
 await cp("src/options.html", `${out}/options.html`);

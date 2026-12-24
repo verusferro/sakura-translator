@@ -20,7 +20,7 @@ import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 77; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 78; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -52,6 +52,8 @@ const DETECTOR_DEADLINE = 60_000;
 // the language of the last page read (persisted by translateUrl) says which recognizer each worker loads at boot
 const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), ocrBase: browser.runtime.getURL("ocr/"), warm: (await browser.storage.local.get("lang")).lang as string | undefined }), WORKERS, 0, DETECTOR_DEADLINE);
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
+// the balloon shape net (bubble-net.ts) runs in the detector workers
+const shape: Env["shape"] = (job) => detectors.run<{ out: Uint8Array }>({ balloon: job }, [job.crop.d.buffer as ArrayBuffer]).then((r) => r.out);
 const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
 // Models that are not in the XPI (models.ts) download once, never in a page's way: one download per model at a time, and a failed one
 // is shown in the options page (`failed`: why) and not retried until the next background start.
@@ -506,7 +508,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       let whole = true;
-      const env: Env = { partial: () => { whole = false; }, detect, ocr: withCharspot(ocr, readChars), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { partial: () => { whole = false; }, detect, shape, ocr: withCharspot(ocr, readChars), patch, inpaint: betterInpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const parts = await translateUrl(src, env, context, entry, pixels, beside), first = await parts[0]!, tall = parts.length > 1;

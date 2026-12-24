@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { everywhere } from "./erase";
 import { artMask, bubbleInterior, components, connected, exterior, filled, glyphMask, maskRing, smoothSurface, type Box, type Mask } from "../src/pixels";
 
 const grid = (rows: string[]) => Uint8Array.from(rows.join("").split("").map((c) => (c === "#" ? 1 : 0)));
@@ -124,28 +125,10 @@ test("a solid black art patch inside a larger white component on grey is no halo
   expect(g!.ink).toEqual([255, 255, 255]);
 });
 
-test("a detection holding only a closed 20×30 pocket of paper is no bubble: the pocket is a sliver of its box", () => {
-  const w = 200, px = solid(w, w, 100);
-  fillRect(px, w, 87, 82, 113, 118, 0);
-  fillRect(px, w, 90, 85, 110, 115, 255);
-  expect(bubbleInterior(px, w, w, { x1: 50, y1: 50, x2: 150, y2: 150 }, [{ x1: 94, y1: 90, x2: 106, y2: 110 }])).toBeNull();
-  // the same pocket as the whole of a box that fits it is a bubble
-  expect(bubbleInterior(px, w, w, { x1: 87, y1: 82, x2: 113, y2: 118 }, [{ x1: 94, y1: 90, x2: 106, y2: 110 }])).not.toBeNull();
-});
-
-test("a 40×40 box in a closed 44×44 paper region is no bubble: the flood holds 1.21 times the box and would repaint the strip round it", () => {
-  const w = 200, q = solid(w, w, 100);
-  fillRect(q, w, 75, 75, 125, 125, 0);
-  fillRect(q, w, 78, 78, 122, 122, 255);
-  expect(bubbleInterior(q, w, w, { x1: 80, y1: 80, x2: 120, y2: 120 }, [{ x1: 90, y1: 90, x2: 110, y2: 110 }])).toBeNull();
-  // the box and its paper agree: a bubble
-  expect(bubbleInterior(q, w, w, { x1: 78, y1: 78, x2: 122, y2: 122 }, [{ x1: 90, y1: 90, x2: 110, y2: 110 }])).not.toBeNull();
-});
-
-test("a 10×80 page with a whole-page detection is no bubble: the page edge is not an outline, and an isolated mark is left alone", () => {
+test("a 10×80 page with a whole-page detection is never painted flat: the page edge is not an outline, and an isolated mark is left alone", () => {
   const px = solid(10, 80);
   fillRect(px, 10, 4, 38, 6, 42, 0);
-  expect(bubbleInterior(px, 10, 80, { x1: 0, y1: 0, x2: 10, y2: 80 }, [{ x1: 1, y1: 30, x2: 9, y2: 50 }])).toBeNull();
+  expect(bubbleInterior(px, 10, 80, { x1: 0, y1: 0, x2: 10, y2: 80 }, [{ x1: 1, y1: 30, x2: 9, y2: 50 }], everywhere(10, 80))?.shape).toBe(true);
 });
 
 test("local contrast finds nothing in a strip under 4 px wide: three 1 px bars across a 3×100 page are not lettering", () => {

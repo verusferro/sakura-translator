@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, rectRegion, settle, sharedSizes, spanRegion, splitWords, tightest, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
+import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, REACH, rectRegion, settle, sharedSizes, spanRegion, splitWords, tightest, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -90,7 +90,6 @@ test("rows take the width of the band of rows they stand in, not of the narrowes
   expect(layoutChat("·Pads", m, thin, 20)).toBeNull(); // a word wider than the room
 });
 
-
 test("a tall bubble's block is centred on its midline at the block's rows, near the middle of its height", () => {
   // 100 px wide rows from y 0 to 300, leaning right at the top (x 60..160) and left at the bottom (x 0..100). A tail has
   // pulled the starting axis to x 50, 30 px off the midline (80) at the middle.
@@ -98,7 +97,7 @@ test("a tall bubble's block is centred on its midline at the block's rows, near 
   const r = spanRegion(0, 10, spans, 50, 150, 0);
   const text = "Please stop pushing me around like this every single day";
   const fit = (reg: typeof r) => largest((s) => layoutAt(text, m, reg, s), 6, 60);
-  const c = centred(r, fit)!;
+  const c = centred(r, fit, REACH)!;
   expect(c).not.toBeNull();
   expect(Math.abs(c.region.cy - 150)).toBeLessThanOrEqual(0.05 * 300);
   // the midline at row y is 110 - y/5: the axis is its mean over the rows the block covers, not the 50 px start
@@ -108,36 +107,18 @@ test("a tall bubble's block is centred on its midline at the block's rows, near 
   c.fit.lines.forEach((l, k) => expect(width(l, c.fit.size) / 2).toBeLessThanOrEqual(c.region.half(top + k * line, top + (k + 1) * line)));
 });
 
-test("centred() centres a block in the body of a room with a roof step and a leg step, but an egg-shaped room at the middle of its height", () => {
-  const text = "Please stop pushing me around like this every single day", fit = (reg: Region) => largest((s) => layoutAt(text, m, reg, s), 6, 60);
-  // y 0-32 the peak of the roof (40 px wide), y 32-224 the body (260 wide), y 224-400 a leg under a notch (100 wide): the middle of the outline is 200, the body's 128
-  const notched: [number, number][] = Array.from({ length: 100 }, (_, i) => (i < 8 ? [110, 150] : i < 56 ? [0, 260] : [0, 100]));
-  const c = centred(spanRegion(0, 4, notched, 130, 200, 10), fit)!;
-  expect(c.region.cy).toBeGreaterThan(128 - 0.05 * 400);
-  expect(c.region.cy).toBeLessThan(128 + 0.05 * 400);
-  // an egg (the width grows by 6 px a row to the 5th of the room, then shrinks gradually): its widest rows are off the middle, but nothing steps: the middle of its height
-  const egg: [number, number][] = Array.from({ length: 100 }, (_, i) => { const half = Math.max(2, i < 30 ? 20 + 3 * i : 110 - 1.1 * (i - 30)); return [130 - half, 130 + half]; });
-  expect(Math.abs(centred(spanRegion(0, 4, egg, 130, 200, 10), fit)!.region.cy - 200)).toBeLessThanOrEqual(0.05 * 400);
-  // a lone wide row (a spike of the flood) between two steps is no body
-  const spike: [number, number][] = Array.from({ length: 100 }, (_, i) => (i === 70 ? [0, 260] : [90, 170]));
-  expect(Math.abs(centred(spanRegion(0, 4, spike, 130, 200, 10), fit)!.region.cy - 200)).toBeLessThanOrEqual(0.05 * 400);
-  // a body only 5% off the middle of its height is left where it was (the room's own tolerance)
-  const stub: [number, number][] = Array.from({ length: 100 }, (_, i) => (i < 4 ? [110, 150] : i < 95 ? [0, 260] : [0, 100]));
-  expect(Math.abs(centred(spanRegion(0, 4, stub, 130, 200, 10), fit)!.region.cy - 200)).toBeLessThan(0.05 * 400 + 0.01);
-});
-
 test("centred() maximises size inside a 5% window, prefers the middle on near ties, and gives up when nothing fits", () => {
   const oval = ellipseRegion(100, 150, 100, 150, 0);
   const text = "Please stop pushing me around like this every single day";
   const fit = (reg: typeof oval) => largest((s) => layoutAt(text, m, reg, s), 6, 60);
   // Discrete line counts need not be optimal exactly at the middle, even in a symmetric oval.
-  expect(Math.abs(centred(oval, fit)!.region.cy - 150)).toBeLessThanOrEqual(15);
-  expect(centred(oval, () => null)).toBeNull();
+  expect(Math.abs(centred(oval, fit, REACH)!.region.cy - 150)).toBeLessThanOrEqual(15);
+  expect(centred(oval, () => null, REACH)).toBeNull();
   // The room grows upward, but the block may not chase it beyond 5% of the height.
   const lopsided = (reg: typeof oval) => ({ size: 40 - 0.4 * (reg.cy - 105), lines: ["x"], w: 1, h: 10, cost: 0 });
-  expect(centred(oval, lopsided)!.region.cy).toBe(135);
+  expect(centred(oval, lopsided, REACH)!.region.cy).toBe(135);
   const nearlyFlat = (reg: typeof oval) => ({ ...lopsided(reg), size: 40 - 0.01 * (reg.cy - 135) });
-  expect(centred(oval, nearlyFlat)!.region.cy).toBe(150);
+  expect(centred(oval, nearlyFlat, REACH)!.region.cy).toBe(150);
 });
 
 test("at the size a block ends up with, centred() lands in the middle, not where the largest size would have fit", () => {
@@ -431,7 +412,7 @@ test("lettering that stood past the interior lets the English run as far past it
 test("a balloon the page edge cuts is never lettered past the edge, keeps its air from it, and takes the room on its free side", () => {
   const W = 100, spans: [number, number][] = [[0, 0], ...Array.from({ length: 30 }, (): [number, number] => [20, W]), [0, 0]]; // the interior runs on to the edge: no outline there
   const r = spanRegion(0, 10, spans, 65, 150, 4), reach = OUTLINE * 1280, text = "Catch your breath, quickly.";
-  const edges = (q: typeof r) => { const c = centred(q, (z) => largest((s) => layoutAt(text, m, z, s), 6, 80))!, h = c.region.half(c.region.cy - c.fit.h / 2, c.region.cy + c.fit.h / 2); return { size: c.fit.size, left: c.region.cx - h, right: c.region.cx + h }; }; // the room's two limits at the block's rows
+  const edges = (q: typeof r) => { const c = centred(q, (z) => largest((s) => layoutAt(text, m, z, s), 6, 80), REACH)!, h = c.region.half(c.region.cy - c.fit.h / 2, c.region.cy + c.fit.h / 2); return { size: c.fit.size, left: c.region.cx - h, right: c.region.cx + h }; }; // the room's two limits at the block's rows
   const extra = overflowBy(2 * r.half(10, 39), r.air!, reach, Infinity, Infinity);
   const sym = edges(widen(r, 0)), wide = edges(widen(r, extra, W)), unclamped = edges(widen(r, extra));
   expect(unclamped.right).toBeGreaterThan(W - r.air! + 1); // the page's edge is what stops it: the interior alone would let it run on
@@ -484,7 +465,6 @@ test("a peanut balloon's English goes one part per lobe: the utterances when as 
   expect(balloonParts(peanut, ["Hmph"], false)).toBeUndefined(); // fewer words than lobes
   expect(balloonParts(room(() => 200), ["One.", "Two."], false)).toBeUndefined(); // no lobes: one block or `Unit.rooms`
 });
-
 
 test("a long word with an accent breaks like any other, and keeps three letters on each side", () => {
   const broken = englishBreaks("the déshabillé arrived");

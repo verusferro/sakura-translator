@@ -53,7 +53,7 @@ export function englishBreaks(text: string): string {
 /** The room a block of text has, centred on (cx, cy). `half(y0, y1)` = the largest half-width available to a line whose
  * ink covers image rows y0..y1 (0 when the shape has no room there). A measured interior (`spanRegion`) can also say
  * where its midline runs over some rows (`mid`) and give the same shape with the lines' common axis moved (`axis`). */
-export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region; air?: number; body?: number };
+export type Region = { cx: number; cy: number; top: number; bottom: number; half(y0: number, y1: number): number; mid?(y0: number, y1: number): number; axis?(cx: number): Region; air?: number };
 /** `ws`: the width of each line. `cost`: how unlike a well-balanced stack the breaks are (0 = ideal); comparable across sizes. `cut`: a word is hyphenated (a run of hearts dropped to the next line is not a cut: it splits no word). `edge`: a left-aligned rows layout's room, half its width: the block starts at the region's `cx - edge`. */
 export type Layout = { size: number; lines: string[]; w: number; h: number; cost: number; cut?: boolean; ws?: number[]; edge?: number };
 export type Measure = (word: string) => number;
@@ -78,15 +78,6 @@ export function ellipseRegion(cx: number, cy: number, a: number, b: number, air:
  * its room for lettering (`spanRegion`). A guard of a degenerate case: in the band on no page, so no pair exists.
  */
 const SPAN_AIR_SHARE = 0.5;
-/**
- * A notched room's body (`spanRegion`'s `body`): the rows around the widest whose width is at least `BODY` of it, when the outline steps in by at least `NOTCH` of
- * the widest width between the body's edge row and the row outside it, on both sides (a roof that steps up to the body and a leg that steps in under it: two lobes
- * joined by a neck, or a body with a head and a tail). A room that narrows gradually (an egg, an oval, a tail's tip) has no notch and no body: the middle of its
- * height is its centre. THIN.
- */
-const BODY = 0.75, NOTCH = 0.25;
-/** The share of a room's rows (first to last row with room) its body must take: a lone wide row (a spike of the flood, a gap in the art) is no body. */
-const BODY_SHARE = 0.25;
 /** A bubble's real interior: one [x1, x2) span per sampled row (`step` px apart from y0). Lines share one centre
  * (Koharu): per row the room is the nearer side of that centre. */
 export function spanRegion(y0: number, step: number, spans: [number, number][], cx: number, cy: number, air: number): Region {
@@ -99,15 +90,9 @@ export function spanRegion(y0: number, step: number, spans: [number, number][], 
   let room = 0;
   for (const [l, r] of spans) if (r > l) room = Math.max(room, Math.min(cx - l, r - cx));
   air = Math.min(air, room * SPAN_AIR_SHARE);
-  const w = spans.map(([l, r]) => Math.max(0, r - l)), widest = Math.max(0, ...w);
-  let from = w.indexOf(widest), to = from;
-  while (from > 0 && w[from - 1]! >= BODY * widest) from--;
-  while (to < rows - 1 && w[to + 1]! >= BODY * widest) to++;
-  const notched = from > first && to < last && to - from + 1 >= BODY_SHARE * (last - first + 1) && w[from]! - w[from - 1]! >= NOTCH * widest && w[to]! - w[to + 1]! >= NOTCH * widest;
   return {
     air,
     cx, cy, top: y0 + first * step, bottom: y0 + (last + 1) * step,
-    ...(notched && { body: y0 + ((from + to + 1) / 2) * step }),
     half(a, b) {
       const i0 = Math.floor((a - y0) / step), i1 = Math.floor((b - y0) / step);
       if (i0 < 0 || i1 >= rows) return 0;
@@ -166,8 +151,8 @@ export const overflowBy = (width: number, air: number, reach: number, left: numb
   Math.max(0, Math.min(Math.max(Math.min(OVERFLOW_SHARE * (width + 2 * air), air + reach), overhang), left, right));
 
 /**
- * How far a block may sit off the middle of its usable height, as a share of it, when the room is not shared (a tall narrow bubble: still reads as centred) and
- * the default of `centred`. Size, no pass or fail.
+ * How far a block may sit off the middle of its usable height, as a share of it, when the room is not shared (a tall narrow bubble: still reads as centred).
+ * Size, no pass or fail.
  */
 export const REACH = 0.05;
 /**
@@ -180,12 +165,11 @@ const CENTRED = { steps: 5, tie: 0.03, h0: 0.4, passes: 3, shrink: 0.8 };
  * height (5% of it either way: the block still reads as centred) and, on a measured interior, are centred horizontally
  * on its midline over the rows each one covers (a tail or occluding art skews the centroid axis). Art over a bubble's
  * lower right pinches the rows there, so the size climbs steeply as the block rises: the largest candidate wins, and
- * of those within `tie` of its size the one nearest the middle. `fit` is the largest layout for a region (null: none
+ * of those within `CENTRED.tie` of its size the one nearest the middle. `fit` is the largest layout for a region (null: none
  * fits). Candidates whose layout cuts no word (`Layout.cut`) are all that count while there is one. */
-export function centred(r: Region, fit: (r: Region) => Layout | null, reach = REACH, tie = CENTRED.tie): { region: Region; fit: Layout } | null {
+export function centred(r: Region, fit: (r: Region) => Layout | null, reach: number): { region: Region; fit: Layout } | null {
   const room = r.bottom - r.top, steps = CENTRED.steps;
-  // the middle of the room's whole height, unless a notched room's body (`spanRegion`) lies further off than a block may sit
-  const middle = r.body !== undefined && Math.abs(r.body - (r.top + r.bottom) / 2) > reach * room ? r.body : (r.top + r.bottom) / 2;
+  const middle = (r.top + r.bottom) / 2;
   // 0, -1, +1, -2, +2 ... steps: nearest the middle first
   const tries = Array.from({ length: 2 * steps + 1 }, (_, i) => (((i + 1) >> 1) * (i % 2 ? -1 : 1) * reach) / steps).flatMap((shift) => {
     const cy = middle + shift * room;
@@ -200,7 +184,7 @@ export function centred(r: Region, fit: (r: Region) => Layout | null, reach = RE
   // a candidate whose layout cuts no word beats any that does, whatever their sizes: a hyphen is for where no centring reads whole
   const pool = tries.some((t) => !t.fit.cut) ? tries.filter((t) => !t.fit.cut) : tries;
   const best = Math.max(0, ...pool.map((t) => t.fit.size));
-  return pool.find((t) => t.fit.size >= best * (1 - tie)) ?? null;
+  return pool.find((t) => t.fit.size >= best * (1 - CENTRED.tie)) ?? null;
 }
 
 const CONJ = /^(?:and|but|or|so|that|because|then|when|if|while|which|who|as)$/i;
@@ -282,7 +266,7 @@ function breakLines(w: number[], sp: number, limits: number[], words: string[], 
         if (joined[j]) c += LINE.joined; // prefer whole words whenever they fit at the same size
         if (j - i === 1 && joined[i] === 3 && words[i]!.length === 1) continue; // a heart never stands alone (not tuned: 3 is the `joined` code of a heart run)
         // a lone short word on a line ("time", "to") reads as an orphan unless the whole text is that short; so does one in the middle
-        if (j - i === 1 && n > 1 && words[i]!.replace(/\W/g, "").length < ORPHAN.len) c += ORPHAN.cost;
+        if (j - i === 1 && words[i]!.replace(/\W/g, "").length < ORPHAN.len) c += ORPHAN.cost;
         else if (j - i === 1 && n > ORPHAN.words && k === L - 1) c += ORPHAN.last;
         if (j - i === 1 && k > 0 && k < L - 1 && n > L) c += ORPHAN.mid;
         if (c < cur[j]!) { cur[j] = c; back[j] = i; }
@@ -336,7 +320,7 @@ function stack(text: string, m: Metrics, r: Region, size: number, breaks: 0 | 1 
   const words: string[] = [], joined: number[] = []; // 0: space, 1: discretionary dash, 2: existing dash, 3: heart run (no mark), 4: run of marks dropped below its word (no mark)
   for (const word of text.trim().split(/\s+/).filter(Boolean)) {
     // Existing compound/name hyphens and dashes are safe breaks, but a stutter's one-letter prefix stays attached.
-    const parts = word.replace(/(\p{L}{2,})-(?=\p{L}{2})/gu, "$1-\u200b").replace(/([—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/); // not tuned: a stutter's one-letter prefix stays attached, a compound has two letters each side (0 pages move at ±1; off 2+5)
+    const parts = word.replace(/(\p{L}{2}-|[—–])(?=\p{L})/gu, "$1\u200b").split(/([\u00ad\u200b])/); // not tuned: a stutter's one-letter prefix stays attached (a hyphen needs two letters before it)
     for (let i = 0; i < parts.length; i += 2) {
       const hearts = breaks ? heartParts(parts[i]!) : [parts[i]!], pieces = hearts.length === 1 && breaks === 2 ? markParts(parts[i]!) : hearts; // a run of hearts breaks as it always did; only a word without one drops its marks
       pieces.forEach((piece, k) => { words.push(piece); joined.push(k ? (hearts.length > 1 ? 3 : 4) : i ? parts[i - 1] === "\u00ad" ? 1 : 2 : 0); });
@@ -561,12 +545,13 @@ export function without(r: Rows, others: Rows[]): Rows {
   return roomArea({ ...r, spans }) > 0 ? { ...r, spans } : r;
 }
 
+/** Whether two rooms share pixels, so that `apart` cuts them. */
+export const meet = (a: Rows, b: Rows) => a.spans.some(([l, x], i) => { const s = l < x ? spanAt(b, a.y0 + (i + 0.5) * a.step) : undefined; return !!s && Math.min(x, s[1]) > Math.max(l, s[0]); });
 /** `rooms` (a unit each, `undefined`: none) with the rooms that share pixels cut apart between their units' seeds (`partition`): the
  * flood of one balloon runs through a neck into its neighbour's box, and their lettering must not meet. */
 export function apart(rooms: (Rows | undefined)[], seeds: [number, number][]): (Rows | undefined)[] {
   const group = rooms.map((_, i) => i), root = (i: number): number => (group[i] === i ? i : (group[i] = root(group[i]!)));
-  const touch = (a: Rows, b: Rows) => a.spans.some(([l, x], i) => { const s = l < x ? spanAt(b, a.y0 + (i + 0.5) * a.step) : undefined; return !!s && Math.min(x, s[1]) > Math.max(l, s[0]); });
-  rooms.forEach((a, i) => rooms.forEach((b, j) => { if (j > i && a && b && root(i) !== root(j) && touch(a, b)) group[root(j)] = root(i); }));
+  rooms.forEach((a, i) => rooms.forEach((b, j) => { if (j > i && a && b && root(i) !== root(j) && meet(a, b)) group[root(j)] = root(i); }));
   const out = rooms.slice();
   for (const g of new Set(rooms.map((_, i) => root(i)))) {
     const ids = rooms.flatMap((r, i) => (r && root(i) === g ? [i] : []));

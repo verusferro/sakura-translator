@@ -1,4 +1,5 @@
 import "fake-indexeddb/auto";
+import { everywhere } from "./erase";
 import { expect, jest, test } from "bun:test";
 import { cleaner } from "../src/clean";
 import { inpaint, type Inpainter } from "../src/inpaint";
@@ -57,7 +58,7 @@ const run = async (art: boolean, seg: SegFn | undefined) => {
   const data = scene(art), before = data.slice(), log: string[] = [], asked: [number, number][] = [], trace: Mask[] = [];
   const paint = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
   const net: Inpainter = { maxSide: 512, run: paint, lama: { maxSide: 512, run: paint, ...(seg && { seg: (j) => { asked.push([j.width, j.height]); return seg(j); } }) } };
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net, trace, log: (m) => log.push(m) }), job = { text: TEXT, free: true };
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net, trace, log: (m) => log.push(m) }), job = { text: TEXT, free: true };
   const traced = c.plan(job), plan = traced.out.rejected ? await c.rescue(job, traced) : traced, wanted = plan.art && plan.art.m.reduce((a, v) => a + v, 0);
   c.paint([plan]);
   const ok = await c.finish([plan]);
@@ -122,7 +123,7 @@ test("the net repaints only the lettering that stands on art; the rest of the un
   const data = scene(false), art = LETTERS[3]!.x2 + 6, asked: string[] = []; // hatching under the last two bars and past them
   for (let y = 90; y < 190; y++) for (let x = art; x < 340; x++) if (data[(y * W + x) * 4]) data.fill((x * 5 + y * 3) % 23 < 9 ? 90 : 200, (y * W + x) * 4, (y * W + x) * 4 + 3);
   const as = (name: string, v: number) => async (j: { width: number; height: number }) => { asked.push(name); return new Uint8Array(j.width * j.height * 3).fill(v); };
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run: as("aot", 98), lama: { maxSide: 512, run: as("lama", 99), seg: exact } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run: as("aot", 98), lama: { maxSide: 512, run: as("lama", 99), seg: exact } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
   expect(plan.art).toBeTruthy();
   c.paint([plan]);
   expect(await c.finish([plan])).toEqual([true]);
@@ -137,7 +138,7 @@ test("a unit the net fails on is as it was drawn, the part already filled includ
   const data = scene(false), art = LETTERS[3]!.x2 + 6;
   for (let y = 90; y < 190; y++) for (let x = art; x < 340; x++) if (data[(y * W + x) * 4]) data.fill((x * 5 + y * 3) % 23 < 9 ? 90 : 200, (y * W + x) * 4, (y * W + x) * 4 + 3);
   const before = data.slice(), down = async () => { throw new Error("out of memory"); };
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run: down, lama: { maxSide: 512, run: down, seg: exact } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run: down, lama: { maxSide: 512, run: down, seg: exact } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
   c.paint([plan]);
   expect(await c.finish([plan])).toEqual([false]);
   expect(data).toEqual(before);
@@ -147,7 +148,7 @@ test("a stamp in the text box does not make the art behind it lettering", async 
   // the net marks one strip from inside the stamp to the crop's right edge: most of what is not the stamp's lies outside the text box
   const stamp: Box = { x1: 240, y1: 100, x2: 297, y2: 180 }, strip: Box = { x1: 250, y1: 172, x2: 330, y2: 180 }, page = async (seg: SegFn) => {
     const data = scene(true), paint = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-    const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [stamp], net: { maxSide: 512, run: paint, lama: { maxSide: 512, run: paint, seg } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
+    const c = cleaner({ data, width: W, height: H }, { ignore: [stamp], net: { maxSide: 512, run: paint, lama: { maxSide: 512, run: paint, seg } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
     c.paint([plan]); await c.finish([plan]);
     return data;
   };
@@ -159,7 +160,7 @@ test("furigana the OCR found beside the lettering stays in the hole when the gly
   const data = scene(true), ruby: Box = { x1: 336, y1: 112, x2: 342, y2: 118 }; // further from the text than the trace looks
   for (let y = ruby.y1; y < ruby.y2; y++) data.fill(120, (y * W + ruby.x1) * 4, (y * W + ruby.x2) * 4);
   const paint = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run: paint, lama: { maxSide: 512, run: paint, seg: exact } }, log() {} });
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run: paint, lama: { maxSide: 512, run: paint, seg: exact } }, log() {} });
   const plan = c.plan({ text: TEXT, free: true, ruby: [ruby] });
   c.paint([plan]);
   await c.finish([plan]);
@@ -180,7 +181,7 @@ test("where the trace misses the pale half of the lettering, the glyph net compl
   for (const b of shade) for (let y = b.y1; y < b.y2; y++) for (let x = b.x1; x < b.x2; x++) data.fill(y % 12 < 6 ? 238 : 246, (y * W + x) * 4, (y * W + x) * 4 + 3);
   const inked: SegFn = async ({ rgb, width, height }) => Uint8Array.from({ length: width * height }, (_, i) => (rgb[i * 3]! < 250 ? 1 : 0));
   const same = async (j: { rgb: Uint8Array }) => { throw new Error(`not for the inpainter: ${j.rgb.length}`); };
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run: same, lama: { maxSide: 512, run: same, seg: inked } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run: same, lama: { maxSide: 512, run: same, seg: inked } }, log() {} }), plan = c.plan({ text: TEXT, free: true });
   expect(plan.art).toBeTruthy(); // the trace alone leaves the shadow in the ring round it: no plain surface
   c.paint([plan]);
   expect(await c.finish([plan])).toEqual([true]);
@@ -195,7 +196,7 @@ test("a plain fill takes the haze round the lettering up to the unit's box, neve
     return data;
   };
   const run = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99), seg = boxNet(TEXT, PADDED); // letters up to the edge of the box
-  const over = (data: Uint8ClampedArray) => cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg } }, log() {} }), job = { text: TEXT, free: true };
+  const over = (data: Uint8ClampedArray) => cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg } }, log() {} }), job = { text: TEXT, free: true };
   const box = over(scenery()).plan(job).out.box, data = scenery(box), before = data.slice(), c = over(data), plan = c.plan(job);
   expect(plan.art).toBeTruthy(); expect(plan.out.box).toEqual(box);
   c.paint([plan]);
@@ -207,14 +208,14 @@ test("a plain fill takes the haze round the lettering up to the unit's box, neve
 test("a stamp's ink that touches the edge of its box is no lettering: nothing is erased round it", async () => {
   const stamp: Box = { x1: 30, y1: 222, x2: 50, y2: 238 }, data = new Uint8ClampedArray(W * H * 4).fill(255), blank = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
   const seg = boxNet({ x1: 20, y1: 220, x2: 60, y2: 240 }, stamp, 12);
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [stamp], net: { maxSide: 512, run: blank, lama: { maxSide: 512, run: blank, seg } }, log() {} }), job = { text: { x1: 20, y1: 220, x2: 60, y2: 240 }, free: true };
+  const c = cleaner({ data, width: W, height: H }, { ignore: [stamp], net: { maxSide: 512, run: blank, lama: { maxSide: 512, run: blank, seg } }, log() {} }), job = { text: { x1: 20, y1: 220, x2: 60, y2: 240 }, free: true };
   expect((await c.rescue(job, c.plan(job))).out.rejected).toBeTruthy();
 });
 
 test("a glyph net that is busy too long leaves the unit as drawn instead of holding the page", async () => {
   jest.useFakeTimers();
   try {
-    const never = () => new Promise<never>(() => {}), log: string[] = [], c = cleaner({ data: new Uint8ClampedArray(W * H * 4).fill(255), width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run: never, lama: { maxSide: 512, run: never, seg: never } }, log: (m) => log.push(m) });
+    const never = () => new Promise<never>(() => {}), log: string[] = [], c = cleaner({ data: new Uint8ClampedArray(W * H * 4).fill(255), width: W, height: H }, { ignore: [], net: { maxSide: 512, run: never, lama: { maxSide: 512, run: never, seg: never } }, log: (m) => log.push(m) });
     const job = { text: { x1: 20, y1: 220, x2: 60, y2: 240 }, free: true }, refused = c.plan(job), waiting = c.rescue(job, refused);
     jest.advanceTimersByTime(20_000);
     expect(await waiting).toEqual({ ...refused, late: true });
@@ -227,7 +228,7 @@ test("the hole over art reaches to the end of the lettering's glow, not only rou
   for (let y = 85; y < 195; y++) for (let x = 85; x < 315; x++) { const d = near(x, y), i = (y * W + x) * 4; if (d > 0 && d < 9) data.fill(Math.round(data[i]! * (d / 9)), i, i + 3); } // a dark blur, 9 px wide
   const faces: SegFn = async (j) => { const x0 = Math.max(0, TEXT.x1 - 12), y0 = Math.max(0, TEXT.y1 - 12); return Uint8Array.from({ length: j.width * j.height }, (_, i) => (near(x0 + (i % j.width), y0 + Math.floor(i / j.width)) === 0 ? 1 : 0)); };
   const run = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: faces } }, log() {} }), job = { text: TEXT, free: true }, traced = c.plan(job), plan = traced.out.rejected ? await c.rescue(job, traced) : traced; // as the pipeline does
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: faces } }, log() {} }), job = { text: TEXT, free: true }, traced = c.plan(job), plan = traced.out.rejected ? await c.rescue(job, traced) : traced; // as the pipeline does
   expect(plan.art).toBeTruthy();
   c.paint([plan]);
   await c.finish([plan]);
@@ -237,7 +238,7 @@ test("the hole over art reaches to the end of the lettering's glow, not only rou
 test("in a bubble the hole does not grow into the outline, but takes the lettering that reaches it", async () => {
   // the bubble's box ends 3 px past the last bar: the pixel beside the bar is the outline's
   const data = scene(true, false), before = data.slice(), bubble: Box = { x1: 60, y1: 60, x2: 285, y2: 220 }, run = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [bubble], ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: exact } }, log() {} }), plan = c.plan({ text: { ...TEXT, x2: 285 }, free: false, bubble, detected: bubble });
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: exact } }, log() {} }), plan = c.plan({ text: { ...TEXT, x2: 285 }, free: false, inside: everywhere(1000, 1000), bubble, detected: bubble });
   expect(plan.art).toBeTruthy(); expect(plan.route!.interior).toBe(false);
   c.paint([plan]);
   await c.finish([plan]);
@@ -252,7 +253,7 @@ test("the paper of a small balloon that shades into grey art is no glow: the art
   const data = scene(false), away = (x: number, y: number) => Math.hypot(Math.max(0, block.x1 - x, x - block.x2 + 1), Math.max(0, block.y1 - y, y - block.y2 + 1));
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) data.fill(ink(x, y) ? 0 : shades[Math.ceil(away(x, y))] ?? 120 + ((x * 7 + y * 13) % 61), (y * W + x) * 4, (y * W + x) * 4 + 3);
   const before = data.slice(), run = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: exact } }, log() {} }), plan = c.plan({ text: { x1: 109, y1: 109, x2: 233, y2: 141 }, free: true });
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: exact } }, log() {} }), plan = c.plan({ text: { x1: 109, y1: 109, x2: 233, y2: 141 }, free: true });
   expect(plan.art).toBeTruthy();
   c.paint([plan]);
   expect(await c.finish([plan])).toEqual([true]);
@@ -273,7 +274,7 @@ test("lettering no trace finds is erased when the glyph net sees it, and stays a
   const bare = { x1: 20, y1: 220, x2: 60, y2: 240 };
   const flat = (seg: SegFn) => {
     const data = new Uint8ClampedArray(W * H * 4).fill(255), net: Inpainter = { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(99), lama: { maxSide: 512, run: async (j) => new Uint8Array(j.width * j.height * 3).fill(99), seg } };
-    return cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net, log() {} });
+    return cleaner({ data, width: W, height: H }, { ignore: [], net, log() {} });
   };
   const job = { text: bare, free: true }, blind = flat(async (j) => new Uint8Array(j.width * j.height)), refused = blind.plan(job);
   expect(refused.out.rejected).toBeTruthy();
@@ -286,7 +287,7 @@ test("lettering no trace finds is erased when the glyph net sees it, and stays a
   // through to the repaint, the net is asked once
   let asked = 0;
   const data = scene(false), blank = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-  const over = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run: blank, lama: { maxSide: 512, run: blank, seg: async (j) => { asked++; return exact(j); } } }, log() {} });
+  const over = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run: blank, lama: { maxSide: 512, run: blank, seg: async (j) => { asked++; return exact(j); } } }, log() {} });
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (data[(y * W + x) * 4]! > 0) data.fill((x * 5 + y * 3) % 23 < 6 ? 60 : 150 + ((x * 7 + y * 13) % 40), (y * W + x) * 4, (y * W + x) * 4 + 3); // hatching as dark as the letters: the traces give up
   const hidden = { text: TEXT, free: true }, first = over.plan(hidden), again = first.out.rejected ? await over.rescue(hidden, first) : first;
   expect(first.out.rejected).toBeTruthy();
@@ -308,7 +309,7 @@ test("a pixel that both a LaMa and an AOT mask hold is LaMa's, whichever answers
 test("a neighbour's caption frame planned after the glyph net looked stays out of a rescued unit's hole", async () => {
   // the net calls the text box and 12 px round it lettering; the neighbour's frame crosses it
   const data = scene(true), frame: Box = { x1: 100, y1: 184, x2: 300, y2: 187 }, run = async (j: { width: number; height: number }) => new Uint8Array(j.width * j.height * 3).fill(99);
-  const c = cleaner({ data, width: W, height: H }, { bubbles: [], ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: boxNet(TEXT, PADDED, 12) } }, log() {} }), job = { text: TEXT, free: true }, before = data.slice();
+  const c = cleaner({ data, width: W, height: H }, { ignore: [], net: { maxSide: 512, run, lama: { maxSide: 512, run, seg: boxNet(TEXT, PADDED, 12) } }, log() {} }), job = { text: TEXT, free: true }, before = data.slice();
   const plan = await c.rescue(job, c.plan(job)), other = { ...c.plan({ text: { x1: 10, y1: 250, x2: 30, y2: 270 }, free: true }), fills: [], planes: [], art: undefined, frame: [frame] };
   expect(plan.art).toBeTruthy();
   c.paint([plan, other]);

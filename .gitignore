@@ -8,6 +8,7 @@ dist
 *.xpi
 models/*
 !models/glyph-net.onnx
+!models/bubble-net.onnx
 
 # commercial fonts (personal copy)
 fonts/WildWords-*

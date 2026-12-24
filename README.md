@@ -49,7 +49,7 @@ Needs Bun 1.3 and network access: the build downloads the text detector (Hugging
 
 ## Credits
 
-Detector by [ogkalu](https://huggingface.co/ogkalu/comic-text-and-bubble-detector), OCR by [RapidOCR](https://github.com/RapidAI/RapidOCR) (PP-OCRv5) and [CharSpot](https://huggingface.co/muscgab/manga-ocr-charspot), inpainting by [zyddnys](https://github.com/zyddnys/manga-image-translator) (AOT) and LaMa-manga. Fonts are SIL OFL. Model notices are in `licenses/`.
+Detector by [ogkalu](https://huggingface.co/ogkalu/comic-text-and-bubble-detector), OCR by [RapidOCR](https://github.com/RapidAI/RapidOCR) (PP-OCRv5) and [CharSpot](https://huggingface.co/muscgab/manga-ocr-charspot), inpainting by [zyddnys](https://github.com/zyddnys/manga-image-translator) (AOT) and LaMa-manga. The balloon shape net (`models/bubble-net.onnx`) is trained on [mayocream/manga-layout](https://huggingface.co/datasets/mayocream/manga-layout) (annotations [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); images from [Pepper&Carrot](https://www.peppercarrot.com) and artworks by David Revoy, CC BY 4.0, and public-domain Golden Age comics) on a [timm](https://github.com/huggingface/pytorch-image-models) MobileNetV3 backbone (Apache-2.0). Fonts are SIL OFL. Model notices are in `licenses/`.
 
 ## Licence
 

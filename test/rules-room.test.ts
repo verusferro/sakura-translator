@@ -1,5 +1,6 @@
 // Behaviour tests of the lettering-room rules of pixels.ts that the suite pages, test/clean.test.ts and test/pixels.test.ts do not pin: each fails when its rule is switched off.
 // ROOM_CROPS=<dir> bun test ./test/rules-room.test.ts also writes the synthetic scenes as PNGs (fixtures/regress/rules/<NAME>/ pass-synthetic / fail-synthetic).
+import { everywhere } from "./erase";
 import { expect, test } from "bun:test";
 import { bubbleInterior, flatCaption, interiorSpans, roomSpans, type Box, type Interior, type Mask } from "../src/pixels";
 
@@ -122,46 +123,22 @@ test("a lobe that holds a fifth of the room or less is a sliver of the balloon, 
 // The page edge counts as a wall of the flood: scenes sit 30 px inside the page, as a balloon in a real panel does.
 const BUBBLE: Box = { x1: 50, y1: 50, x2: 310, y2: 210 }, W = 360, H = 260;
 
-test("a balloon whose interior is over a third drawing is no flat balloon: the glyphs are the minority of its ink", () => {
-  const make = (artX: number) => {
-    const d = rgba(W, H); balloon(d, W, BUBBLE); strokes(d, W, 70, 160, 90, 130);
-    rect(d, W, artX, 70, 300, 190, 0); // art inside the balloon, not touching the outline
-    return d;
-  };
-  const text = { x1: 66, y1: 80, x2: 166, y2: 140 }, big = make(180), small = make(240);
-  dump("INK_SHARE/fail-synthetic", big, W, H, bubbleInterior(big, W, H, BUBBLE, [text])?.mask, [text]);
-  dump("INK_SHARE/pass-synthetic", small, W, H, bubbleInterior(small, W, H, BUBBLE, [text])?.mask, [text]);
-  expect(bubbleInterior(small, W, H, BUBBLE, [text])).not.toBeNull(); // 22% ink
-  expect(bubbleInterior(big, W, H, BUBBLE, [text])).toBeNull(); // 44% ink: painting it flat would erase the drawing
-});
-
 // A glow is a tint (40 levels off the paper: over the paper tolerance, under SOFT) round the lettering.
 const GLOW = 215;
 
-test("a glow ringing the lettering does not wall the flood in: the balloon is still the whole paper round it", () => {
+test("a glow ringing the lettering leaves the whole balloon as its room, unpainted", () => {
   // the lettering box holds paper and strokes, and a 6 px ring of glow round it, so every seed lies inside the ring
   const d = rgba(W, H), text = { x1: 80, y1: 90, x2: 280, y2: 170 };
   balloon(d, W, BUBBLE);
   rect(d, W, text.x1 - 6, text.y1 - 6, text.x2 + 6, text.y2 + 6, GLOW);
   rect(d, W, text.x1, text.y1, text.x2, text.y2, 255);
   strokes(d, W, 90, 270, 100, 120); strokes(d, W, 90, 270, 140, 160);
-  const found = bubbleInterior(d, W, H, BUBBLE, [text]);
+  const found = bubbleInterior(d, W, H, BUBBLE, [text], everywhere(W, H));
   dump("GLOW_BRIDGE/pass-synthetic", d, W, H, found?.mask, [text]);
   expect(found).not.toBeNull();
-  expect(found!.shape).toBeUndefined(); // flat paper: the glow is erased with the interior
+  expect(found!.shape).toBe(true); // the glow walls the flood off the paper: the net's mask is the room
   expect(inside(found!, 60, 70)).toBe(true); // paper beyond the glow, in the balloon
   expect(inside(found!, 76, 130)).toBe(true); // the glow itself
-});
-
-test("lettering whose glow takes over a third of the balloon keeps the balloon as its room, unpainted", () => {
-  // a stroke in each of 12 islands of glow (13 px round it, 5 px of paper between the islands): the glow is 44% of the balloon, the strokes 3%
-  const d = rgba(W, H), text = { x1: 56, y1: 56, x2: 304, y2: 204 };
-  balloon(d, W, BUBBLE);
-  for (const y of [72, 134]) for (let x = 80; x < 270; x += 36) { rect(d, W, x - 13, y - 13, x + 18, y + 33, GLOW); rect(d, W, x, y, x + 5, y + 20, 0); }
-  const found = bubbleInterior(d, W, H, BUBBLE, [text]);
-  dump("INK_SHARE/glow-synthetic", d, W, H, found?.mask, [text]);
-  expect(found!.shape).toBe(true);
-  expect(inside(found!, 70, 100)).toBe(true); // an island of glow is inside the room
 });
 
 test("a lettering box that art covers by more than 40% leaves source characters behind: no flat interior", () => {
@@ -171,28 +148,11 @@ test("a lettering box that art covers by more than 40% leaves source characters 
     return d;
   };
   const wide = make(132), narrow = make(125); // art covers 42% and 35% of the box (its centre, x 140, stays paper)
-  dump("COVER/fail-synthetic", wide, W, H, bubbleInterior(wide, W, H, BUBBLE, [text])?.mask, [text]);
-  dump("COVER/pass-synthetic", narrow, W, H, bubbleInterior(narrow, W, H, BUBBLE, [text])?.mask, [text]);
-  expect(bubbleInterior(narrow, W, H, BUBBLE, [text])).not.toBeNull();
-  expect(bubbleInterior(narrow, W, H, BUBBLE, [text])?.shape).toBeUndefined(); // a flat interior, painted
-  expect(bubbleInterior(wide, W, H, BUBBLE, [text])?.shape).toBe(true); // no flat interior: a room only, nothing painted
-  // the room is measured through the lettering box (the art joined to the outline is no wall) and stops at the outline: the English is laid out inside the balloon
-  const room = bubbleInterior(wide, W, H, BUBBLE, [text])!;
-  expect(inside(room, 100, 120)).toBe(true); // the art inside the box
-  expect(inside(room, 250, 120)).toBe(true); // paper beyond the box, up to the outline
-  expect(inside(room, 40, 120)).toBe(false); // the panel outside it
-});
-
-test("flood seeds sit in the middle of a lettering box: a box poking past a round outline must not seed the panel round it", () => {
-  const w = 300, h = 200, d = rgba(w, h, 250), cx = 150, cy = 100;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const r = Math.hypot(x - cx, y - cy); set(d, w, x, y, r < 57 ? 255 : r < 60 ? 0 : 250); }
-  strokes(d, w, 126, 176, 80, 120);
-  const text = { x1: 100, y1: 50, x2: 200, y2: 150 }; // its corners lie 10 px outside the outline
-  const found = bubbleInterior(d, w, h, { x1: 90, y1: 40, x2: 210, y2: 160 }, [text]);
-  dump("SEED_INSET/pass-synthetic", d, w, h, found?.mask, [text]);
-  expect(found).not.toBeNull();
-  expect(inside(found!, 150, 100)).toBe(true);
-  expect(inside(found!, 40, 100)).toBe(false); // the panel is not filled
+  dump("COVER/fail-synthetic", wide, W, H, bubbleInterior(wide, W, H, BUBBLE, [text], everywhere(W, H))?.mask, [text]);
+  dump("COVER/pass-synthetic", narrow, W, H, bubbleInterior(narrow, W, H, BUBBLE, [text], everywhere(W, H))?.mask, [text]);
+  expect(bubbleInterior(narrow, W, H, BUBBLE, [text], everywhere(W, H))).not.toBeNull();
+  expect(bubbleInterior(narrow, W, H, BUBBLE, [text], everywhere(W, H))?.shape).toBeUndefined(); // a flat interior, painted
+  expect(bubbleInterior(wide, W, H, BUBBLE, [text], everywhere(W, H))?.shape).toBe(true); // no flat interior: a room only, nothing painted
 });
 
 test("the colour of the paper comes from pixels away from the lettering: a halo round the lettering box is not the paper", () => {
@@ -201,7 +161,7 @@ test("the colour of the paper comes from pixels away from the lettering: a halo 
   rect(d, W, text.x1 - 5, text.y1 - 5, text.x2 + 5, text.y2 + 5, 238); // a faint halo within the flood tolerance, 5 px wide
   rect(d, W, text.x1, text.y1, text.x2, text.y2, 255);
   strokes(d, W, 120, 240, 100, 140);
-  const found = bubbleInterior(d, W, H, BUBBLE, [text]);
+  const found = bubbleInterior(d, W, H, BUBBLE, [text], everywhere(W, H));
   dump("NEAR_TEXT/pass-synthetic", d, W, H, found?.mask, [text]);
   expect(found).not.toBeNull();
   expect(found!.shape).toBeUndefined(); // the paper is flat once the halo is left out of the sample
@@ -212,19 +172,10 @@ test("lettering that fills its balloon leaves no sample beyond its own margin: t
   const w = 200, h = 200, d = rgba(w, h), box: Box = { x1: 50, y1: 50, x2: 130, y2: 130 }, text = { x1: 56, y1: 56, x2: 124, y2: 124 };
   balloon(d, w, box);
   strokes(d, w, 64, 120, 70, 110);
-  const found = bubbleInterior(d, w, h, box, [text]);
+  const found = bubbleInterior(d, w, h, box, [text], everywhere(w, h));
   dump("SAMPLE_MIN/pass-synthetic", d, w, h, found?.mask, [text]);
   expect(found).not.toBeNull();
   expect(found!.shape).toBeUndefined();
-});
-
-test("a balloon on a dark panel with a broad airbrushed edge is no layout shape: what the loose flood adds inside the box is shading, and nothing leaks", () => {
-  const w = 360, h = 260, d = rgba(w, h, 0), box = { x1: 40, y1: 40, x2: 320, y2: 220 };
-  for (let y = box.y1; y < box.y2; y++) for (let x = box.x1; x < box.x2; x++) { const e = Math.min(x - box.x1, box.x2 - 1 - x, y - box.y1, box.y2 - 1 - y); set(d, w, x, y, e >= 45 ? 255 : Math.floor((255 * e) / 45)); }
-  strokes(d, w, 110, 250, 100, 160);
-  const text = { x1: 100, y1: 90, x2: 260, y2: 170 };
-  dump("BEYOND/fail-synthetic", d, w, h, bubbleInterior(d, w, h, box, [text])?.mask, [text, box]);
-  expect(bubbleInterior(d, w, h, box, [text])).toBeNull();
 });
 
 test("a caption whose tone steps by 30 levels is not one bounded rectangle: the flood a little looser than the paper tolerance runs on past the step", () => {

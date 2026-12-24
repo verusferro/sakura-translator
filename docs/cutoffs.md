@@ -44,8 +44,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | BAR_DIGIT | src/ocr.ts | 0.7 | 0.0%: within 10%, a continuum (see the doc) | rules/BAR_DIGIT/ |
 | BAR.fill | src/ocr.ts | 0.4 | 0.0%: within 10%, a continuum (see the doc) | rules/BAR.fill/ |
 | BAR.tall | src/ocr.ts | 0.5 | 0.0%: within 10%, a continuum (see the doc) | rules/BAR.tall/ |
-| BEYOND (loose flood) | src/pixels.ts | 0.12 of the box | none within 10% | rules/BEYOND/ |
-| BEYOND (strict flood) | src/pixels.ts | 0.12 of the box | none within 10% | rules/BEYOND/ |
 | BG_RING | src/content.ts | 0.09 em | - | rules/BG_RING/ |
 | BG_UNLIKE | src/pixels.ts | 2 × INK = 120 | not THIN | rules/INK/ |
 | BIG_COLUMN | src/ocr.ts | 2 (times the median glyph width of the other columns) | +12% / -3%; THIN (a continuum 1.9 to 2.3), validation | rules/BIG_COLUMN/ |
@@ -54,11 +52,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | BLOCK.flat | src/ocr.ts | 3 | 0.5%: within 10%, a continuum (see the doc) | rules/BLOCK.flat/ |
 | BLOCK.gap | src/ocr.ts | 0.8 | 0.4%: within 10%, a continuum (see the doc) | rules/BLOCK.gap/ |
 | BLOCK.tall | src/ocr.ts | 1.6 | 0.0%: within 10%, a continuum (see the doc) | rules/BLOCK.tall/ |
-| BODY, NOTCH, BODY_SHARE | src/typeset.ts | 0.75, 0.25, 0.25 | THIN (±12%); one-case rule, kept on the user's call after s… | none |
 | BOX_EM | src/content.ts | 1.4 | - | rules/BOX_EM/ |
-| BOX_FILL.max | src/pixels.ts | 1.1 of the box | - / 17% | rules/BOX_FILL/ |
-| BOX_FILL.min | src/pixels.ts | 0.25 of the box | - / 21% | rules/BOX_FILL/ |
-| BOX_SLACK | src/pixels.ts | 2 px | ±1 = 50% THIN | rules/BOX_SLACK/ |
 | BOXY_LUMA | src/pipeline.ts | 40 levels | decision flips 1/466 at -10% | rules/BOXY_LUMA/ |
 | BOXY_SHARE | src/pipeline.ts | 0.9 | THIN, continuum (…0.889 0.889 0.893 0.899 \ | rules/BOXY_SHARE/ |
 | BRACKET.flat | src/ocr.ts | 0.85 | -2.8% / +9.5%, THIN | rules/BRACKET/ |
@@ -79,8 +73,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | CAP.other | src/content.ts | 0.055 of the page width | - | rules/CAP_OTHER/ |
 | CAPTION_FLAT / FLAT_SURROUND (3rd site) | src/pipeline.ts / pixels.ts | 0.85 / 0.8 | THIN, validation only | none |
 | CAPTION_FLAT | src/pipeline.ts | 0.85 of the ring | THIN, continuum 0.60-1.00 | rules/CAPTION_FLAT/ |
-| CAPTION_INSET.x | src/content.ts | 0.04 | - | rules/CAPTION_INSET_X/ |
-| CAPTION_INSET.y | src/content.ts | 0.025 | - | n/a |
+| CAPTION_INSET | src/content.ts | 0.04 | - | rules/CAPTION_INSET_X/ |
 | CAPTION_LOOSE | src/pixels.ts | +10 levels | 2.9% (continuum, validation only) | rules/CAPTION_LOOSE/ |
 | CAPTION_SEARCH.min (pixels/L759.min) | src/pixels.ts | 64 (px) | - | synthetic test |
 | CAPTION_SEARCH.share (pixels/L759.share) | src/pixels.ts | 0.5 (× the text's size, per side) | - | synthetic test |
@@ -210,8 +203,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | FRAME_RUN_SHARE | src/pipeline.ts | 0.25 of the shorter lettering | THIN both sides | rules/FRAME_RUN_SHARE/ |
 | FREE_GROW_X | src/pipeline.ts | 0.08 of width | n/a | synthetic test |
 | FREE_GROW_Y | src/pipeline.ts | 0.35 of height | n/a | synthetic test |
-| FREE_INSET.x | src/content.ts | 0.08 | - | n/a |
-| FREE_INSET.y | src/content.ts | 0.05 | - | n/a |
 | GAP_PX.flood | src/ocr.ts | 2 | n/a | rules/GAP_PX.flood/ |
 | GAP_PX.wrap | src/ocr.ts | 2 | n/a | rules/GAP_PX.wrap/ |
 | GARBLED_FAINT (scope) | src/ocr.ts | 0.35 | 0.6% each side, THIN; ±10% of the non-Japanese scope change… | none |
@@ -245,6 +236,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | NATIVE_MEAN, NATIVE_KANA | src/charspot.ts | 0.8 (mean score), 0.3 (share of kana) | 7 of 108 foreign crops pass | n/a |
 | PLAN_LOOKS | src/pipeline.ts | 64 px | a size: whole pages compared with 0.6.3 | test |
 | POOR_KANA | src/charspot.ts | 0.2 (share of kana) | plateau 0.1 to 0.2 | synthetic test |
+| REST_MIN (re-measured) | src/clean.ts | 8 px | no decision between 2 and 15 | none |
 | RING_BACKGROUND | src/pixels.ts | 0.3 of the window | ja-fix p022 0.259 fails (-13.7%), no ja-fix pass; held-out dandadan p1 0.37 / 0.56 pass | rules/RING_BACKGROUND/ |
 | GROW_MAX | src/pipeline.ts | 4 times the area | THIN on both val sides | rules/GROW_MAX/ |
 | GROW_NEST | src/pipeline.ts | 0.25 of another box | THIN on the fail side | rules/GROW_NEST/ |
@@ -266,7 +258,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | HALO_GAP | src/clean.ts | 3 px | - | rules/HALO_GAP/ |
 | HALO_MIN_OFF | src/clean.ts | 1 level | per pixel | rules/HALO_MIN_OFF/ |
 | HALO_TOL | src/clean.ts | 30 levels | continuum, THIN, 119 of 1,992 within 10% | rules/HALO_TOL/ |
-| HALO, SOFT (glow retry) | src/pixels.ts | existing | existing constants | none |
 | HALO.deep | src/style.ts | 4 (px) | -4.3% / 0.0% THIN (both on ja-fix) | rules/HALO_DEEP/ |
 | HALO.level | src/style.ts | 10 (px) | -90% / +60% | rules/HALO_LEVEL/ |
 | HANGUL_SHARE | src/pipeline.ts | 0.3 | 95% / 67% | rules/HANGUL_SHARE/ |
@@ -293,14 +284,14 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | JOIN_EDGE | src/pipeline.ts | 0.02 page widths | pass 0.003 W; misses only two sound effects (0.45 W, none) | synthetic test |
 | JOIN_MARGIN | src/background.ts | 0.5 page widths | farthest reach 0.30 W of 130 (-40%) | synthetic test |
 | NEIGHBOUR_TIMEOUT | src/background.ts | 5 000 ms | unmeasured | synthetic test |
+| SEED_INSET | src/pixels.ts | 0.15 of a box side | ±10% changes pages | rules/SEED_INSET/ |
 | STRIP_KEEP | src/background.ts | 5 minutes | unmeasured | synthetic test |
 | IMAGE_TRIES, IMAGE_BACKOFF | src/background.ts | 6 tries, 1 000 ms x 2^i, 75-125% jitter | unmeasured | n/a |
 | INK | src/pixels.ts | 60 (L1 levels) | continuum: 1.6 of 43 M decisions within 10% THIN | rules/INK/ |
 | INK_FLOOR.min | src/pixels.ts | 2 px | - | rules/INK_FLOOR_MIN/ |
 | INK_FLOOR.share | src/pixels.ts | 0.15 | - | rules/INK_FLOOR_SHARE/ |
-| INK_SHARE (split) | src/pixels.ts | 0.35 | THIN on ja-fix | none |
-| INK_SHARE | src/pixels.ts | 0.35 of the interior | THIN on validation | rules/INK_SHARE/ |
 | INK.polar | src/ocr.ts | 60 | 0.0%: within 10%, a continuum (see the doc) | rules/INK.polar/ |
+| INSIDE | src/bubble-net.ts | logit 0 (probability 0.5) | the training set's own threshold, a continuum | none |
 | INPAINT_WORKERS, INPAINT_SIDE | src/background.ts | android ? 1 : 2, android ? 384 : 512 px | unmeasured | n/a |
 | KANJI_AS_LARGE | src/ocr.ts | 0.9 * widest kanji (width) and 0.9 * ta… | 2.2%: within 10%, a continuum (see the doc) | rules/KANJI_AS_LARGE/ |
 | KANJI_AS_LARGE.column | src/ocr.ts | 0.9 * cw | 6.3%: within 10%, a continuum (see the doc) | rules/KANJI_AS_LARGE.column/ |
@@ -308,7 +299,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | LAMA.context | src/inpaint.ts | 48 px | - | rules/LAMA_CONTEXT/ |
 | LAMA.minSide | src/inpaint.ts | 192 px | - | rules/LAMA_MINSIDE/ |
 | LAYOUT_INSET | src/pipeline.ts | 0.12 each side | n/a | synthetic test |
-| LEAK_CLOSE | src/pixels.ts | 4 tries | ±1 = 25% (THIN) | rules/LEAK_CLOSE/ |
 | LEAKED | src/ocr.ts | 0.5 | 0.0%: within 10%, a continuum (see the doc) | rules/LEAKED/ |
 | LETTERING_SHARE | src/pixels.ts | 0.5 | +2% / -6%, THIN by distance; ±10% changes nothing (0.45 and… | rules/LETTERING_SHARE/ |
 | LEVEL_SLANT | src/ocr.ts | 0.05 rad | 0.7%: within 10%, a continuum (see the doc) | rules/LEVEL_SLANT/ |
@@ -343,11 +333,8 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | LOST.gap1 | src/ocr.ts | 0.65 | n/a | rules/LOST.gap1/ |
 | LOST.gap2 | src/ocr.ts | 0.2 | n/a | rules/LOST.gap2/ |
 | LOST.ink | src/ocr.ts | 0.08 | 0.1%: within 10%, a continuum (see the doc) | rules/LOST.ink/ |
-| LOUD.air | src/content.ts | 1.3 loud units (glyph 1.56 x the median) | +0.1% / -0.8%: THIN both sides (all captured units, tall on… | rules/LOUD_AIR/ |
-| LOUD.airShare | src/content.ts | 0.04 | - | rules/LOUD_AIRSHARE/ |
 | LOUD.from | src/content.ts | 1.2 x the page's median glyph | - | rules/LOUD_FROM/ |
 | LOUD.latin | src/content.ts | 1.27 | THIN, overlapping; principled value (1 / 0.79 Wild Words ca… | none |
-| LOUD.max | src/content.ts | 1.5 | - | n/a |
 | MARGIN_STRIP.aspect | src/pipeline.ts | 12 (height / width) | +2.5% / -21%; THIN on the costly fail side (one page) | rules/MARGIN_STRIP/ |
 | MARGIN_STRIP.span | src/pipeline.ts | 0.5 of the page height | +0.2% (0.501) / none; decides nothing in the census | rules/MARGIN_STRIP/ |
 | MASK_BAND | src/style.ts | near 45, share 0.25 | +65% / -60%; one case, kept on the user's call | none |
@@ -373,6 +360,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | NARROW.run | src/ocr.ts | 0.5 | 0.0%: within 10%, a continuum (see the doc) | rules/NARROW.run/ |
 | NEAR_TEXT | src/pixels.ts | 6 px | ±1 = 17% | rules/NEAR_TEXT/ |
 | NETWORK_CALLS | src/background.ts | 4 | unmeasured | n/a |
+| NOT_BALLOON | src/clean.ts | 0.05 of the net's crop | fail 0.2% / pass over 23% | none |
 | NOTCH_AGREE | src/pixels.ts | 0.8 of the notch rows | THIN on ja-fix | rules/NOTCH_AGREE/ |
 | NOTCH_SHARE | src/pixels.ts | 0.25 of the room's rows | 3.2% THIN | rules/NOTCH_SHARE/ |
 | NOTCH_SPREAD | src/pixels.ts | 0.1 of the widest row | THIN (whole px) | rules/NOTCH_SPREAD/ |
@@ -428,8 +416,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | REMOVE_BATCH | src/background.ts | 100 rows | a round number far under the failing case | n/a |
 | REPAIR_GAIN | src/pixels.ts | 2 bridges (16 px) | 6.25% THIN on validation / 0.0% | rules/REPAIR_GAIN/ |
 | REQUEST_LIMIT | src/providers.ts | 60 000 ms | pass 25 s = 58% under; fail side only "up to 77 s" | n/a |
-| REST_MIN (re-measured) | src/clean.ts | 8 px | no decision between 2 and 15 | none |
-| REST_MIN | src/clean.ts | 8 px | not THIN | rules/REST_MIN/ |
 | RETRANSLATE_TEMPERATURE | src/background.ts | 0.7 | unmeasured (no run compared other values) | n/a |
 | RETRY_AFTER_CAP | src/background.ts | 10 000 ms | unmeasured | n/a |
 | RETRY_SCALE | src/ocr.ts | 0.5 | n/a | rules/RETRY_SCALE/ |
@@ -471,12 +457,10 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | SAME_BOX | src/pipeline.ts | 0.6 | THIN | rules/SAME_BOX/ |
 | SAME_SIZE_PX | src/reader.ts | 2 px | unmeasured; reason (rounding) not measured | synthetic test |
 | SAME_WORDS | src/pipeline.ts | 0.7 of the shorter reading's words | THIN on the fail side | rules/SAME_WORDS/ |
-| SAMPLE_MIN | src/pixels.ts | 32 samples | 53% / 194% | rules/SAMPLE_MIN/ |
 | SEAM | src/clean.ts | 2 px | - | rules/SEAM/ |
 | SEAM_TOL (2nd site) | src/pipeline.ts | 4 px | not measured at this site | none |
 | SEAM_TOL | src/pipeline.ts | 4 (px) | 2.3% / 3.0% THIN (all box edges, as the mutation pass count… | rules/SEAM_TOL/ |
 | SEARCH_TOL | src/typeset.ts | 0.25 px | - | n/a |
-| SEED_INSET | src/pixels.ts | 0.15 of a box side | ±10% changes pages | rules/SEED_INSET/ |
 | RESCUE_WAIT | src/clean.ts | 20 s | unmeasured | n/a |
 | INPAINT_DEADLINE | src/background.ts | 120 s | unmeasured | n/a |
 | SEG_GROW | src/inpaint.ts | 1 px | - | - |
@@ -554,7 +538,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | TWIN_IOU | src/pipeline.ts | 0.7 | 1.1% / 1.7% THIN | rules/TWIN_IOU/ |
 | UNSURE_FLOOR | src/unsure.ts | 0.3 | THIN: -5% / +0.7%; correct logo +11% | rules/UNSURE_FLOOR/ |
 | UNSURE_LETTERS | src/unsure.ts | 6 letters | integer-adjacent; not an accuracy gap | rules/UNSURE_LETTERS/ |
-| UP_OVER | src/content.ts | 1.02 | - | n/a |
 | VALLEY.balance | src/ocr.ts | 0.2 | 0.0%: within 10%, a continuum (see the doc) | rules/VALLEY.balance/ |
 | VALLEY.depth | src/ocr.ts | 0.04 | 4.2%: within 10%, a continuum (see the doc) | rules/VALLEY.depth/ |
 | VERTICAL_PAGE | src/pipeline.ts | 0.5 of the boxes | THIN both sides; ties common (71 sweep chunks) | rules/VERTICAL_PAGE/ |
@@ -585,7 +568,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 
 ### `CACHE_VERSION`
 
-0.6.3: Japanese is read by CharSpot (75); 0.6.2: art beside lettering is no longer erased with it, and what stands on a plain surface is filled in instead of guessed (74); lettering over art is found by the trace and the glyph net together, and lettering no trace finds by the net (73); 0.6.0: a dark plate/background behind white vertical titles stays as the ground the faces sit on (72); 0.6.0: the prompt keeps coarse words coarse without explicit examples (71); 0.5.6: a letterless manga-ocr reading needs SURE_P, a see-through balloon keeps its room, a balloon box covers its lettering (70); 0.5.5: no emoji read or lettered, a lettering gap is no balloon waist, a text box grows over the big glyph it cuts (69); 0.5.3: tall strips are translated in 4096 px windows (other units than one 16384 px window gave), a Chinese sign on another-language page is read (68); phase 10: English with CJK letters stays as drawn and CJK brackets become quotes, wide edge credits make no ignore column, lettering tied to the outline by a faint line is traced (67); phase 9 fixes: publisher text stays as drawn, logos and margin strips are not read, long crops are read in windows, free text keeps air from art (66); a free reading of few letters one of them hardly read stays as drawn (`unsure`, 65); restructure: line gap 0.17 → 0.37 em (`LINE_GAP`, 64); phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
+0.6.7: a balloon's inside is found with the balloon net (78); 0.6.3: Japanese is read by CharSpot (75); 0.6.2: art beside lettering is no longer erased with it, and what stands on a plain surface is filled in instead of guessed (74); lettering over art is found by the trace and the glyph net together, and lettering no trace finds by the net (73); 0.6.0: a dark plate/background behind white vertical titles stays as the ground the faces sit on (72); 0.6.0: the prompt keeps coarse words coarse without explicit examples (71); 0.5.6: a letterless manga-ocr reading needs SURE_P, a see-through balloon keeps its room, a balloon box covers its lettering (70); 0.5.5: no emoji read or lettered, a lettering gap is no balloon waist, a text box grows over the big glyph it cuts (69); 0.5.3: tall strips are translated in 4096 px windows (other units than one 16384 px window gave), a Chinese sign on another-language page is read (68); phase 10: English with CJK letters stays as drawn and CJK brackets become quotes, wide edge credits make no ignore column, lettering tied to the outline by a faint line is traced (67); phase 9 fixes: publisher text stays as drawn, logos and margin strips are not read, long crops are read in windows, free text keeps air from art (66); a free reading of few letters one of them hardly read stays as drawn (`unsure`, 65); restructure: line gap 0.17 → 0.37 em (`LINE_GAP`, 64); phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
 
 ### Notes
 
@@ -638,6 +621,22 @@ Sampling temperature of a "translate again" request: first translations stay at 
 ### `PREFETCH_CAP`
 
 Speculative pre-translations running at once; a further `prefetch` is refused and the page asks again on its next tick. "Three speculative pipelines overlap network waits" (comment at the use), unmeasured. Test: reader-flow.test.ts "three future pages overlap providers ..." (a fourth is refused).
+
+## `bubble-net.ts`
+
+### The balloon net
+
+`models/bubble-net.onnx` (v6; SHA-256 pinned in build.ts) marks the inside of one balloon, and is how a balloon's inside is found: the mask is a wall the paper flood may not cross, flat paper in it is painted, anything else is laid out in the mask itself (`bubbleInterior`). Where the net sees no balloon (`NOT_BALLOON`) or its session fails there is no interior: nothing is painted flat, the lettering is erased as lettering over art and the English is set where it stood. A failed session also keeps the page out of the cache.
+
+The contract is the training's (`bubble-net/HANDOFF.md`): the box of the whole balloon (all its detector boxes and its lettering) plus `NET_CONTEXT` (0.16 of the box's side, every side, clamped to the page), stretched to 256 x 256 by plain bilinear resampling, five channels (RGB in 0..1, the balloon box, the lettering boxes). On 900 labelled balloons (the v3 net) plain bilinear, an antialiased triangle and the training's own two steps gave the same IoU, so the cheapest. The TypeScript input differs from the Python one by at most 1 level per channel (20 ja-fix crops). Given only one lobe of a two-lobe balloon it may see less than the lobe, hence the whole balloon once, from the image as analysed (a strip neighbour's rows included).
+
+The masks are asked for when the translation starts (a window dropped before that needs none), one for each balloon, and each balloon is planned only once its own is there (`planner` in pipeline.ts), so an early balloon is the finished page's and a slow mask holds up only the balloons beside it.
+
+Rules it replaced (deleted with the net): `LEAK_CLOSE`, `BEYOND`, `BOX_FILL`, `INK_SHARE`, `BOX_SLACK` and the soft, glow and cross retries. The loose flood is counted within the mask like the strict one. A step that took all ink inside the mask for lettering was tried and dropped: it saved a repaint on 4 of 17 pages and painted over speckled tone and drawn lines on three balloons of 388 (zh-b1 p98, ja-spyxfamily-1 p62). Letters left outside a mask: none on 364 flat balloons. The mask is read one pixel of the net's 256 px grid wider, up to the outline: a letter set hard against it was cut and sent to the repaint (6 of the 21 balloons of 322 pages that lost their flat fill). Known limit: a drawing inside a balloon that the detector's text box covers whole would be painted over (`INK_SHARE` refused it); of the 31 balloons of 322 pages that are newly flat none holds one. Still needed beside it, each with a page where removing it changes the finished page for the worse: `LOOSE_GROW` (a see-through balloon over a panel edge, korean-116 p2), `ART_DISC`/`ART_INK` (ja-b2 p14 keeps a glyph without them), `detach` (glowing lettering left, korean-116 p3), `COVER` (zh-b1 p98 keeps a large glyph), `CROP` (a sound effect inside a balloon is erased, ja-fix p24), the lobes of `interiorSpans` (ja-fix p47).
+
+### `INSIDE`
+
+A pixel is inside from even odds (logit 0), the one threshold the training picked on its own validation set (`bubble-net/HANDOFF.md`). Test: bubble-net.test.ts.
 
 ## `charspot.ts`
 
@@ -731,7 +730,7 @@ The surface is light above this luma (pass = light): when nothing of the letteri
 
 ### `REST_MIN`
 
-Lettering ink (`rest`) past a validated bubble fill is erased only from this many pixels (pass = erased): fewer is the outline's own antialiasing, repainting it changes nothing and would send the net out for nothing; other units (no fill) erase from one pixel (an emptiness guard, not tuned). 349 decisions on 56 pages (the 3 es-121 strips not re-measured), 4 pass and 345 fail: nearest pass 15 px (+87.5%, zh-b1 p9 [578,1035,821,1629], validation), the others 62, 112 and 172; nearest fail 2 px (-75%, es-120 p2 [298,16986,656,17184]), then 1 px (ja-b1 p104, es-120 p2); the ja-fix fails are 0 px (-100%). Not THIN: no decision lies between 2 and 15, so 7 and 9 change no unit (read off the decision list; the old run had korean-116 p3 [52,5362,413,5480], an "O" of "HIZO" cut by the edge of the fill, at exactly 8 px, on the cut-off: a thin stroke now goes whole, `unfleck`, so that unit has 62 px). Off (0) changed 13 units on 3 pages in the earlier run (zh-soshiki-2 p6 and p39, kuaikan-853722 p3: every fill sends an empty or one-pixel mask to the net and is marked `stroke`, `pending`; no pixel differs). Not re-run. Looked at: +1 is neutral (the same faint speck either way), off is invisible in pixels but marks every unit as repainted by the net. Test: rules-clean.test.ts "outline ink just past a validated bubble fill is erased from 8 px, fewer are left" (an "O" whose solid 4 px ring straddles the edge of the fill: 9, 8 px of it within 3 px of the fill erased, 7 left; fails at 6, 7, 9, 10).
+Lettering ink (`rest`) past a validated bubble fill is erased only from this many pixels (pass = erased): fewer is the outline's own antialiasing, repainting it changes nothing and would send the net out for nothing; other units (no fill) erase from one pixel (an emptiness guard, not tuned). 349 decisions on 56 pages (the 3 es-121 strips not re-measured), 4 pass and 345 fail: nearest pass 15 px (+87.5%, zh-b1 p9 [578,1035,821,1629], validation), the others 62, 112 and 172; nearest fail 2 px (-75%, es-120 p2 [298,16986,656,17184]), then 1 px (ja-b1 p104, es-120 p2); the ja-fix fails are 0 px (-100%). Not THIN: no decision lies between 2 and 15, so 7 and 9 change no unit (read off the decision list; the old run had korean-116 p3 [52,5362,413,5480], an "O" of "HIZO" cut by the edge of the fill, at exactly 8 px, on the cut-off: a thin stroke now goes whole, `unfleck`, so that unit has 62 px). Off (0) changed 13 units on 3 pages in the earlier run (zh-soshiki-2 p6 and p39, kuaikan-853722 p3: every fill sends an empty or one-pixel mask to the net and is marked `stroke`, `pending`; no pixel differs). Not re-run. Looked at: +1 is neutral (the same faint speck either way), off is invisible in pixels but marks every unit as repainted by the net. Test: rules-clean.test.ts "outline ink just past a validated bubble fill is erased from 8 px, fewer are left" (an "O" whose solid 4 px ring straddles the edge of the fill: 9, 8 px of it within 3 px of the fill erased, 7 left; fails at 6, 7, 9, 10). With the balloon net (0.6.7) it was deleted for a day, no page looked different, and put back: on ja-b1 p104 one leftover pixel sent a plain balloon through the repaint, and its English came 17 s later. Test: clean.test.ts "a few pixels of lettering past the fill ...".
 
 ### `DILATE_MIN`, `DILATE_MAX`, `DILATE_SHARE`
 
@@ -740,6 +739,10 @@ The erase mask is grown by `DILATE_SHARE` of the lettering's line height, rounde
 ### `SNAP_TOL`
 
 After a net repaints a flat surround it returns that surface a little off (252-254 for 255): pixels of the repainted mask within this many levels of the surface, in every channel, go back to it (pass = snapped). Per-pixel, so a continuum: a net repaints about 200,000 mask pixels a page (es-120 p2, es-121 p1-p3, korean-116 p1 and p3), the nearest passes lie at exactly 3 levels (0%, thousands per page) and the nearest fails at 4 (+33%, 6 to 18,000 per page, THIN per pixel). Inherited, tuned on none. Mutation (erase side): off (no snapping) changes 1 unit (es-121 p1; the stub net returns a mean colour, so the 252-254 ghosts are not in this run and no pixel differs there). Test: rules-clean.test.ts "pixels a net returns within 3 levels of a flat surround go back to it, others stay" (calls `snapToSurface`, the one loop of `finish`; fails at 0, 2, 4 and 6).
+
+### `NOT_BALLOON`
+
+A mask of the balloon net under this share of its crop says the box holds no balloon. On the 550 balloons of the suite pages 4 are under it: 2 drawn sound effects (right, 0.0% and 0.2%) and 2 skewed announcement boxes the net misses (ja-fix p39, 0.0%). Test: bubble-net.test.ts.
 
 ## `content.ts`
 
@@ -753,11 +756,7 @@ The room of a bubble with no measured interior (`regionOf`): the ellipse inscrib
 
 ### `CAPTION_INSET`
 
-Inset of a caption's lettering rectangle from its container, each side, as a share of the container's width (`x`) and height (`y`), so a snug fit does not look cramped or touch the border (0.3.8 406b4ec: 'container, not OCR rectangle'). Sizes. Only 2 validation pages evaluate it (no ja-fix): `x` ±10% change none, off 0+2 (2 parts, size ≤8%); `y` ±10% and off change none. No pair, no test.
-
-### `FREE_INSET`
-
-Inset of the rectangle of the last case of `regionOf` (a chat unit without a measured interior), as a share of the half-width (`x`) and half-height (`y`). Never reached: no page of the 50 evaluates it (±10% and off change none), no pair, no test. Kept as inherited (0.3.0 cf26ace): the rectangle must exist for a chat unit whose balloon was not measured.
+Inset of a caption's lettering rectangle from its container, left and right, as a share of the container's width: it keeps the text off the caption's frame (0.3.8 406b4ec: 'container, not OCR rectangle'). A size. Only 2 validation pages of the phase-4 capture evaluate it (no ja-fix): ±10% change none, off 0+2 (2 parts, size ≤8%). Off on 108 stored pages (2026-12-24): 12 balloons, kept. No test.
 
 ### `ROOMY_ROW`
 
@@ -789,7 +788,7 @@ The readable minimum (`layOut`: below it a layout is impossible at readable size
 
 ### `CEIL`
 
-The largest English size on a page, a share of its width (102 px at 1280): caps the fill size and the size of tall and shared units (0.3.0 cf26ace). Size, no pass or fail. Mutation (phase-4 code): -10% (0.072) changes 12+14/21+29 pages (112 parts, size ≤38%), +10% (0.088) 14+15 (79 parts, ≤38%). User -10%: after 1+0, before 1+1; +10%: after 1+0, before 0+2 (ja-fix p68, the parts-or-block balloon, was 'after better' at both; ja-b1 p37, ja-fix p3, es-121 p1 and ja-fix p6 went the current value's way). Test: "lettering far larger than the page's usual may pass the page's size ceiling, but not 1.5 times it" fails at +10%.
+The largest English size on a page, a share of its width (102 px at 1280): caps the fill size and the size of tall and shared units (0.3.0 cf26ace). Size, no pass or fail. Mutation (phase-4 code): -10% (0.072) changes 12+14/21+29 pages (112 parts, size ≤38%), +10% (0.088) 14+15 (79 parts, ≤38%). User -10%: after 1+0, before 1+1; +10%: after 1+0, before 0+2 (ja-fix p68, the parts-or-block balloon, was 'after better' at both; ja-b1 p37, ja-fix p3, es-121 p1 and ja-fix p6 went the current value's way). Test: "lettering far larger than the page's usual may pass the page's size ceiling" (a title's ceiling grows with it, `LOUD`).
 
 ### `FLOOR`
 
@@ -801,7 +800,7 @@ A vertical-CJK room is tall (sized from its interior alone, centred, with the na
 
 ### `LOUD`
 
-A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: `from` the glyph height over the page's median at which its ceiling starts to grow (times `loud`, up to `max` times the page's), `air` the `loud` value above which it gets `airShare` of air instead of the usual (loud 1.3 = the glyph 1.56 times the page's median). One cut-off, written as two numbers. Nearest: pass 1.301 (es-121 p2 unit 11, glyph 64 against a median of 41: 0.1% over `air`); nearest fail 1.290 (ja-b2 p18 unit 2, 65 against 42: -0.8%): THIN both sides, over all captured units of the phase-4 capture (tall units are never loud and are included, so a listed value may not count). No ja-fix page has a loud unit (0 of 3 ja-fix pages that evaluate it change). Mutation: `from` -10% changes 0+7/3+19 pages (12 parts, size ≤8%), +10% 0+4 (4 parts, ≤37%), off (no unit loud) 0+6 (13 parts); `max` ±10% 0 of 22; `airShare` -10% none, +10% 0+1 (1 part). No pair. Test: "lettering far larger than the page's usual may pass the page's size ceiling, but not 1.5 times it" fails at `max` +10%. `latin`: a loud unit of a Latin source never grows past this times its glyph height, but keeps the page's ceiling where that is larger. 1.27 = 1 / 0.79, the Wild Words capital height in em: English capitals as tall as the source's (the fill takes 95% of it: lettering ends at 0.95). Root cause: `ceil * loud` scales the PAGE's ceiling by the unit's glyph over the page's median, so a unit 1.8 times the page's usual was allowed 1.9 times its own size (korean-116 p3 'AAH!': glyph 44, 80.5 px, English capitals 1.45 times the source's; HEAD 54.5 px, 0.98). A user-approved rule (blind pairs of 2026-10-30, set p9layout: English near the source's size on manhwa), tuned on validation pages: ja-fix has no loud Latin unit, a Japanese, Chinese or Korean source is untouched (no book unit changes). English capitals over the source's height: nearest pass 1.03 ('YOU BITCH!' korean-116 p2, either fine; 'I'M SO HAPPY!' 1.08, the larger preferred for its glow, size neutral), nearest fail 1.07 ('UGH' es-121 p2: HEAD's 0.83 better) and then 1.33-1.45 ('WH— WHAT?', 'FINE.', 'AAH!': HEAD's better): THIN, pass and fail overlap, so the value is the principled one (capitals as tall as the source's), not a fitted one. Test: "a loud Latin-source unit is lettered no larger than its source, a Japanese one keeps the page ceiling's growth".
+A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: `from` the glyph height over the page's median at which its ceiling starts to grow (the page's times `loud`, the glyph height over `from` times the median). No ja-fix page has a loud unit (0 of 3 ja-fix pages that evaluate it change). Mutation: `from` -10% changes 0+7/3+19 pages (12 parts, size ≤8%), +10% 0+4 (4 parts, ≤37%), off (no unit loud) 0+6 (13 parts). No pair. Test: "lettering far larger than the page's usual may pass the page's size ceiling". `latin`: a loud unit of a Latin source never grows past this times its glyph height, but keeps the page's ceiling where that is larger. 1.27 = 1 / 0.79, the Wild Words capital height in em: English capitals as tall as the source's (the fill takes 95% of it: lettering ends at 0.95). Root cause: `ceil * loud` scales the PAGE's ceiling by the unit's glyph over the page's median, so a unit 1.8 times the page's usual was allowed 1.9 times its own size (korean-116 p3 'AAH!': glyph 44, 80.5 px, English capitals 1.45 times the source's; HEAD 54.5 px, 0.98). A user-approved rule (blind pairs of 2026-10-30, set p9layout: English near the source's size on manhwa), tuned on validation pages: ja-fix has no loud Latin unit, a Japanese, Chinese or Korean source is untouched (no book unit changes). English capitals over the source's height: nearest pass 1.03 ('YOU BITCH!' korean-116 p2, either fine; 'I'M SO HAPPY!' 1.08, the larger preferred for its glow, size neutral), nearest fail 1.07 ('UGH' es-121 p2: HEAD's 0.83 better) and then 1.33-1.45 ('WH— WHAT?', 'FINE.', 'AAH!': HEAD's better): THIN, pass and fail overlap, so the value is the principled one (capitals as tall as the source's), not a fitted one. Test: "a loud Latin-source unit is lettered no larger than its source, a Japanese one keeps the page ceiling's growth".
 
 ### `CAP`
 
@@ -830,10 +829,6 @@ The factor from the source's glyph size read off the OCR text box (`letteringEm`
 ### `POSTER`
 
 A short text in a roomy bubble stops at this times its source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px; ja-b2 p18 168.5 px is a poster-size line). Used for the fill size and for the size of a unit that is not filling. Mutation (phase-4 code): fill -10% (1.17) changes 0+13/21+29 pages (53 parts, size ≤21%), +10% (1.43) 0+9 (25 parts), off 0+9 (25 parts): validation pages only (Spanish, Korean, ja-b2); not filling: ±10% and off change the one ja-fix page that evaluates it. User fill -10%: after 0+3 (korean-116 p2, es-120 p2 and p1: the lower value preferred in all three, a tie-breaker on validation pages, so not moved); +10%: before 0+1, either 2. Test: "a lone word whose source lettering is small stays near that size, however much room its bubble has" fails at +10% of the not-filling use; none for the fill use.
-
-### `UP_OVER`
-
-A unit that is not filling is raised toward its source's size only where the source is this much over what fits (`up`). Never in band: ±10% and off change no page of the 5 that evaluate it, and no test fails with it off (a never-fired rule kept as inherited, 0.3.12 75eaa5e, not deleted on this evidence).
 
 ### `SHRINK`
 
@@ -927,6 +922,10 @@ How far past `maxSide` a LaMa window may be shrunk (`fitted`) before the group i
 The smallest crop side (px) the nets take: AOT's reflection padding fails on a 64 px crop, 72 works (see `Tune`); a page smaller than this in either direction cannot be inpainted and the group fails (`page too small to inpaint`). A net contract and a guard against a degenerate page, not a score: pass = fits. 42 crops on 13 pages, every side at least 128 (nearest fail 128, +78% above the cut-off, kuaikan-853722 p3 [344,108,504,205]); **never in band**, no real page is that small. Mutation: -10% / +10% change no page, no off mutant. Kept: rules-clean.test.ts "a page narrower than 72 px cannot be inpainted, one 72 px wide can" (fails at 64 and at 80).
 
 ## `ocr.ts`
+
+### `SEED_INSET`
+
+Where the flood is seeded, as a share of a lettering box's side from each edge: a box poking past a curved outline must not seed the panel outside it, so seeds lie on a grid of 3 px within the middle (1 - 2×SEED_INSET) of the box. A parameter, no pass/fail values; mutation (49 pages): ±10% changes ja-b1 p13 [interior, patch] and zh-b1 p9 [patch], off (0) 4 units of zh-soshiki-2 p6 and 1 of raw-review p2 [box, interior, patch, stroke]; none on ja-fix. A box whose corner pokes 10 px outside a round outline seeds the panel with 0 and not with 0.15: synthetic test test/rules-room.test.ts "flood seeds sit in the middle of a lettering box" (fails at 0; at 0.3 test/clean.test.ts "a bubble with a soft outline..." fails). Looked-at examples: not judged. Since 0.6.7 it decides only for captions (`flatCaption`); a balloon's flood stays in the net's mask. Test: bubble-net.test.ts "a caption frame is found although ...".
 
 ### `digitBar`
 
@@ -1780,15 +1779,7 @@ The widest run of unset pixels, in px, that still counts as paper when English i
 
 ### `PAPER`
 
-The largest per-channel difference (levels) from a flat colour that is still the same paper: JPEG noise and a gradient's slope, not an outline or lettering. Sites (mutation id `PAPER`, one id with four ops): the strict flood of `flatInterior` (`<=`) and the caption flood of `flatCaption`, the `dark` ink of `detach` and the `inkPixels` of `INK_SHARE` (`>`), and `soak`'s faint halo (`>`, slice B). Fifth site, `layoutRoom`'s shade (`PAPER.shade`, `<=`): a run of unset pixels in a column is the same paper as the interior pixel at its end when none is over this from it. Decisions on the one page that has it (ja-b3 p2, the lower lobe; 65 long runs between interior pixels, 29 of them the flood's ring): of the 36 away from the flood 24 pass and 12 fail; nearest pass 25 levels (0%, 13 runs), nearest fail 26 (+4%, 9 runs): THIN, one page, a continuum like the flood's own cut. Corpus (60 pages, zero LLM): no other unit changes. Test: test/clean.test.ts "a band the flood's tolerance cut off, of the same paper as the shade under it..." fails with the shade off. `soak` and the flood were 24 and 25, two values for one question; they are one number now. Per-pixel decisions in whole levels over 49 pages (93.9M, 59.0M over / 35.0M within; 1.09M within 10%): nearest 24 and 26 on the tuning set (4.0%, ja-fix p004), 25 on both sides on validation (0.0%, kuaikan-855123 p4, a caption). A continuum, no gap; no page decides it by itself. Mutation -10% (22) and +10% (28): 15 units on 3 validation pages (zh-soshiki-2 p6: 8 units [box, interior, patch, parts], zh-soshiki-2 p39, kuaikan-853722 p3); none on ja-fix at the screened pages. Looked-at example (-10%, soshiki p6): every row of the room moves by a few px, no row opens or closes: neutral. No test pins the number; the flat/shape tests of test/clean.test.ts hold for 22 to 28.
-
-### `BOX_FILL`
-
-The share of the detector box (its area) that the flooded interior may hold inside the box (±`BOX_SLACK` px) of a bubble: `[min, max]`. A flood of under a quarter of the box is a sliver (a closed pocket of the lettering, a counter) and the rest of the box is not paper; over 1.1 times the box the interior is another region than the detection (a 40×40 box in a closed 44×44 paper region, ratio 1.21, would repaint the strip round it). Inherited from the first version (the literals 0.25 and 1.1). Never in band: of 255 flat-fill decisions (46 pages) none rejects. Nearest accepted ratio to the minimum: 0.38 on the tuning set (ja-fix p012, 52% over), 0.30 on validation (ja-b1 p104, 21% over); to the maximum: 0.91 (ja-fix p081, 17% under) and 0.87 (ko-strip-116 p5, 21% under). No mutant changes any page (invisible, never in band). Kept for the two off-suite cases above, each pinned by a synthetic test: test/pixels.test.ts "a detection holding only a closed 20×30 pocket of paper is no bubble" (fails with min 0) and "a 40×40 box in a closed 44×44 paper region is no bubble" (fails with max off).
-
-### `LEAK_CLOSE`
-
-How many tries `bubbleInterior` makes when the flood leaks: try `gap` 1..LEAK_CLOSE, each time with the outline thickened by `gap - 1` more px (closing a gap up to 2×gap px wide), so at most 3 extra px. A parameter of a loop, not a comparison: no pass/fail values exist; the evidence is the mutation (49 pages): 3 tries change 4 units of ja-fix p011 [unit count, removed, added], 5 tries 4 units each on ja-fix p011 and p012 (so ±1 is THIN, 25%), no retry (1) 1 unit of raw-review p1 [box, interior, stroke, pending, patch]: looked-at example (off, raw-review p1): the elliptical balloon is not flat-filled any more and falls back to inpainting its glyphs: worse. The ja-fix regroupings (crops `mut-L830.gaps*`) were not judged. Test: test/clean.test.ts "a balloon whose outline is a dotted ring is filled inside it..." fails with 1 or 3 tries (the 6 px gaps of its ring need the fourth); 5 changes no test.
+The largest per-channel difference (levels) from a flat colour that is still the same paper: JPEG noise and a gradient's slope, not an outline or lettering. Sites (mutation id `PAPER`, one id with four ops): the strict flood of `flatInterior` (`<=`) and the caption flood of `flatCaption`, the `dark` ink of `detach` (`>`), and `soak`'s faint halo (`>`, slice B). Fifth site, `layoutRoom`'s shade (`PAPER.shade`, `<=`): a run of unset pixels in a column is the same paper as the interior pixel at its end when none is over this from it. Decisions on the one page that has it (ja-b3 p2, the lower lobe; 65 long runs between interior pixels, 29 of them the flood's ring): of the 36 away from the flood 24 pass and 12 fail; nearest pass 25 levels (0%, 13 runs), nearest fail 26 (+4%, 9 runs): THIN, one page, a continuum like the flood's own cut. Corpus (60 pages, zero LLM): no other unit changes. Test: test/clean.test.ts "a band the flood's tolerance cut off, of the same paper as the shade under it..." fails with the shade off. `soak` and the flood were 24 and 25, two values for one question; they are one number now. Per-pixel decisions in whole levels over 49 pages (93.9M, 59.0M over / 35.0M within; 1.09M within 10%): nearest 24 and 26 on the tuning set (4.0%, ja-fix p004), 25 on both sides on validation (0.0%, kuaikan-855123 p4, a caption). A continuum, no gap; no page decides it by itself. Mutation -10% (22) and +10% (28): 15 units on 3 validation pages (zh-soshiki-2 p6: 8 units [box, interior, patch, parts], zh-soshiki-2 p39, kuaikan-853722 p3); none on ja-fix at the screened pages. Looked-at example (-10%, soshiki p6): every row of the room moves by a few px, no row opens or closes: neutral. No test pins the number; the flat/shape tests of test/clean.test.ts hold for 22 to 28.
 
 ### `ART_DISC`
 
@@ -1830,29 +1821,13 @@ How far past the detector box the flood's crop reaches, in px per side (`flatInt
 
 The least side (px) of the flood's crop: under it the page edge, which counts as a wall, closes the whole crop, so an isolated mark on a thin page would be "a bubble" and erased. A degenerate-input guard, never in band: the crop side is bubble side + 48 unless the page is narrower; 674 decisions on 50 pages all fail (nearest 62 px on validation, kuaikan-853722 p3, 287% over; 106 on ja-fix p4, 563%). No mutant exists (no off mutant, invisible never in band). Test: test/pixels.test.ts "a 10×80 page with a whole-page detection is no bubble" fails at 0.
 
-### `SEED_INSET`
-
-Where the flood is seeded, as a share of a lettering box's side from each edge: a box poking past a curved outline must not seed the panel outside it, so seeds lie on a grid of 3 px within the middle (1 - 2×SEED_INSET) of the box. A parameter, no pass/fail values; mutation (49 pages): ±10% changes ja-b1 p13 [interior, patch] and zh-b1 p9 [patch], off (0) 4 units of zh-soshiki-2 p6 and 1 of raw-review p2 [box, interior, patch, stroke]; none on ja-fix. A box whose corner pokes 10 px outside a round outline seeds the panel with 0 and not with 0.15: synthetic test test/rules-room.test.ts "flood seeds sit in the middle of a lettering box" (fails at 0; at 0.3 test/clean.test.ts "a bubble with a soft outline..." fails). Looked-at examples: not judged.
-
-### `BOX_SLACK`
-
-The slack (px) round the detector box inside which a flooded pixel counts as the balloon's own (`bx`, and the boxes of joined balloons `os`): what the flood holds beyond it is a tail or a neck at best (`BEYOND`), and the gain of the loose flood is measured inside it (`LOOSE_GROW`). A parameter; mutation (49 pages): 1 and 3 change 2 units of ja-fix p011 [box, interior, patch] (3 also p010 1 unit), off (0) 2 units of p011. THIN on a tuning page (±1 = 50%). Looked-at example (1, ja-fix p011, two touching balloons): the left balloon's room is cut away in a dozen rows by the neighbour's box: worse. Test: test/pixels.test.ts "a 40×40 box in a closed 44×44 paper region is no bubble" fails at 0; 4 changes no test. Not moved (no better example).
-
 ### `CAPTION_LOOSE`
 
 How much looser than the paper tolerance the caption flood is: `flatCaption` floods a caption's rectangle within `PAPER + 10`, and what that finds beyond the strict flood (`LOOSE_GROW`) is shading, where a bubble uses `SOFT` (a caption's edge can have less than SOFT of contrast, so only a modestly looser flood rejects a tone step inside the rectangle). Per-pixel whole levels over the 8 pages with a caption flood (6.6M pixels, 5.0M within / 1.6M outside): nearest within 35 and outside 36 (2.9%) on validation (kuaikan-855123 p4); no ja-fix page. Mutation (±10%): no page in band (0 of 6 pages), off: no change: invisible on the suite. Synthetic test: test/rules-room.test.ts "a caption whose tone steps by 30 levels is not one bounded rectangle" (a step of 30 is rejected, one of 45 is a real edge; fails at 0 and at 45). Not moved.
 
 ### `LOOSE_GROW`
 
-How much more the loose flood may hold than the strict one, inside the box: over this multiple of the strict area (`area`, in the detector box and the joined balloons' boxes) the extra is shading, a gradient, a screentone or a soft edge, not a crisp outline, and the balloon is not flat (null; or the `shape` when the extra is a soft outline, `BEYOND`). Separates a crisp-outlined balloon (loose ≈ strict) from a shaded or airbrushed one. 337 decisions, 50 pages: 43 over, 294 not; nearest over 0.55% (ja-fix p011, loose 30,788 px), nearest not over 0.42% (ja-fix p010, 17,204 px), validation 0.68% (ja-b1 p104) and 1.22% (ja-b1 p13); 30 decisions within 10% (15 each side): THIN on both sides, on the tuning pages. Mutation: ±10% changes ja-fix p010, p011 and p012 (box, interior, patch, rooms; 1.08 changes 6 units, 1.32 changes 6), off 11 units over the same pages [unit count, removed, added, box, interior, patch]. Looked-at examples (ja-fix p011, two touching balloons; -10%, +10% and off): the unit grouping of the two balloons changes (one unit becomes two or the box of one is cut); the base gives each balloon its own room: no better example. Test: test/clean.test.ts "a bubble with a soft outline is kept as a layout-only shape" fails with the rule off; no test pins 1.2. Not moved: no better ja-fix example.
-
-### `BEYOND`
-
-The share of the detector box (its area) that a flood may hold outside the box and the joined balloons' boxes. Two sites, one idea (a flood past the box is the panel, unless it is a tail): (1) strict flood beyond the box, over this share = an outline gap: the attempt leaks and `bubbleInterior` retries with a thicker outline (`LEAK_CLOSE`), `L977.beyond`; 572 decisions on 47 pages, 2 over, 570 not; nearest over 47% (raw-review p1), nearest not over 57% (zh-b1 p9) on validation, 97.5% on ja-fix p9; none within 10%. Mutation: off 1 unit of raw-review p1 [box, interior, patch], ±10% no page in band. (2) the loose flood beyond the box over this share = a soft or hatched outline, which leaves only the layout `shape` (`L961`, `allowSoft`): 11 decisions on 3 pages, 3 over and 8 not; nearest over 87.5% (ja-fix p012), nearest not over 99.3% (ko-strip-116 p1). Mutation: off (shape never allowed) 2 units of ja-fix p011 [interior]; looked-at (ja-fix p011): the right balloon's room loses its lower part over the neck and the left balloon loses its room: worse. Tests: test/clean.test.ts "a balloon whose outline is a dotted ring..." (site 1 off fails), "a bubble with a soft outline is kept as a layout-only shape" (site 2 never allowed fails) and test/rules-room.test.ts "a balloon on a dark panel with a broad airbrushed edge is no layout shape" (site 2 always allowed fails).
-
-### `INK_SHARE`
-
-The share of the flooded interior (`area`) that may be ink (glyph pixels over `PAPER` from the paper, inside the eroded interior): over it the balloon holds a drawing or heavy lettering, not paper with some glyphs, and painting it flat would erase them. Two readings of one number: when the ink over `SOFT` (crisp: strokes, outlines, art) is over it, the interior is none (`null`, the glyphs are inpainted and the English is set in the lettering's box); when only the tint between `PAPER` and `SOFT` takes it over (the glow of lettering: it is no drawing, but the paper under it is not flat) the balloon is still where the English goes, so it comes back as the layout-only `shape` and the lettering is erased as before. 549 decisions, 57 pages (537 bubbles, 12 caption rectangles: the tint reading no longer refuses a rectangle, which is laid out in and never painted; its crisp reading still does). Crisp reading, bubbles: 1 over, 536 not; nearest over 21.6% (zh-b1 p7, 0.4255, a sound effect over art), nearest not over 13% (zh-b1 p9, 0.3044), then 18% (ja-fix p039, 0.286) and 22% (ja-fix p030, 0.2728), ko-strip-116 p1's glowing lettering at most 0.2463 (30% under). Tint reading (crisp not over): 4 over, 532 not; nearest over 0.3% (ja-fix p039, 0.351, a jagged balloon with an inner outline) and 7.2%, 8.6% and 34% (ko-strip-116 p1, pink glowing lettering), nearest not over 1.5% (ko-strip-116 p1, 0.3448), then 9.4% (zh-b1 p9) and 13.8% (ja-fix p030, 0.3015): THIN on the tuning set, but it only decides a flat fill against a layout-only room. Not moved. Mutation (inherited, when over meant none): -10% 1 unit of zh-b1 p9 [bg, box, glyphH, interior, patch], +10% and off 2 units of ko-strip-116 p1 [box, interior, patch, stroke]. Tests: test/rules-room.test.ts "a balloon whose interior is over a third drawing is no flat balloon" (crisp reading) and "lettering whose glow takes over a third of the balloon keeps the balloon as its room" (tint reading; fails with the old `null`).
+How much more the loose flood (`SOFT`, within the net's mask) may hold than the strict one: over this multiple of the strict area the extra is shading, a gradient, a screentone or a soft edge, not paper, and the balloon is not flat (the mask is then laid out in, never painted). Figures below were measured before the net. Separates a crisp-outlined balloon (loose ≈ strict) from a shaded or airbrushed one. 337 decisions, 50 pages: 43 over, 294 not; nearest over 0.55% (ja-fix p011, loose 30,788 px), nearest not over 0.42% (ja-fix p010, 17,204 px), validation 0.68% (ja-b1 p104) and 1.22% (ja-b1 p13); 30 decisions within 10% (15 each side): THIN on both sides, on the tuning pages. Mutation: ±10% changes ja-fix p010, p011 and p012 (box, interior, patch, rooms; 1.08 changes 6 units, 1.32 changes 6), off 11 units over the same pages [unit count, removed, added, box, interior, patch]. Looked-at examples (ja-fix p011, two touching balloons; -10%, +10% and off): the unit grouping of the two balloons changes (one unit becomes two or the box of one is cut); the base gives each balloon its own room: no better example. Test: test/clean.test.ts "a bubble with a soft outline is kept as a layout-only shape" fails with the rule off; no test pins 1.2. Not moved: no better ja-fix example.
 
 ### `RECT_EDGE`
 
@@ -1869,10 +1844,6 @@ The share of a lettering box that the flooded interior must cover: ink joined to
 ### `NEAR_TEXT`
 
 How far (px) from a lettering box the paper may not be sampled for its colour (`flatInterior`): lettering and its glow (pink or black halos pass the flood tolerance) are not the background. A parameter; mutation (49 pages): 5 and 7 change 5 and 2 units of kuaikan-853722 p3 ([unit count, removed, added, pending] and [box, interior, patch, stroke]), off (0) 5 units there; none on ja-fix. Looked-at example (off, kuaikan p3): the units of the three-line balloon regroup: not better. Test: test/rules-room.test.ts "the colour of the paper comes from pixels away from the lettering" (a 5 px halo; fails at 0).
-
-### `SAMPLE_MIN`
-
-The fewest text-free samples (px) a paper colour is taken from: lettering that fills its balloon leaves none beyond `NEAR_TEXT`, so the flood 3 px clear of any ink is sampled instead (the same flatness test still has to pass). 282 decisions, 47 pages: 4 under, 278 not; nearest under 15 (ja-fix p069, 53% under), nearest not under 94 (194% over, ja-fix p023 and kuaikan-853722 p3); no page near the cut-off. Mutation: off 1 unit of ja-fix p004 [box, interior, stroke, pending, patch]; looked-at (ja-fix p004, the tiny "ah…♥" balloon): without the fallback the balloon is no flat fill and its glyphs are inpainted: worse. Synthetic test: test/rules-room.test.ts "lettering that fills its balloon leaves no sample beyond its own margin" (fails at 0). Not tuned beyond that.
 
 ### `LOBE_RUN`
 
@@ -2138,14 +2109,6 @@ Letters from which a word the dictionary cannot break at all (a romanized name) 
 
 The share of the roomiest row's half-width that the air kept off a measured interior's outline may take at most, so a narrow partition keeps at least half of its room for lettering (`spanRegion`). A guard of a degenerate case: in the band on no page (±10% and off change none of the 21+28 pages that evaluate it), so no pair exists. Test: "the air margin cannot consume a narrow lobe" (fails with the cap off; ±10% fail no test).
 
-### `BODY`, `NOTCH`
-
-A notched room's body (`spanRegion`'s `body`): the rows around the widest whose width is at least `BODY` of it, when the outline steps in by at least `NOTCH` of the widest width between the body's edge row and the row outside it, on both sides (a roof that steps up to the body and a leg that steps in under it: two lobes joined by a neck, or a body with a head and a tail). A room that narrows gradually (an egg, an oval, a tail's tip) has no notch and no body: the middle of its height is its centre. Measured on the 414 measured rooms of the 59 suite pages (p9fix2): 13 have a step of 0.2 or more on both sides (`BODY` 0.75); of them only ja-fix p16 (the user's 'too much gap at top': steps 0.50 and 0.28) and zh-b1 p9 u0 (0.42, 0.50) have a body middle 5% or more off the middle of their height (10.4% and 7.5%). Nearest pass 0.28 (+12%, p16's lower notch), nearest fail 0.22 (-12%, ja-fix p24 u5 and p23 u9: bodies 4.3% and 0% off): THIN, but no room between 0.22 and 0.28 moves anyway. `BODY` 0.85 finds the same two candidates; `BODY_SHARE` then rules out zh-b1 p9's one-row body, so only p16 moves. Tuned on ja-fix (p16); zh-b1 p9 is a validation page. The six eggs of ja-b1 p13/p37, zh-b1 p13/p125, ja-fix p11/p17 (the user's regressions of an earlier attempt that centred on where the first and last line fit) have steps of 0.22 or less on one side and under 0.05 on the other. A one-case rule (on the suite only p16 moves): kept on the user's call after seeing p16 before and after (2026-10-30).
-
-### `BODY_SHARE`
-
-The share of a room's rows (first to last row with room) its body must take: a lone wide row (a spike of the flood, a gap in the art) is no body. Of the 10 rooms with both notches (BODY 0.75, NOTCH 0.25), 9 take 0.57 or more (ja-fix p16 0.57, the rest 0.76 to 0.96), zh-b1 p9 u0, a ragged room, one row (0.005): the cut-off sits between, 56% under the nearest pass.
-
 ### `OUTLINE`
 
 An outline's thickness as a share of the page width: how far lettering may run past a bubble's interior (`overflowBy`) before it crosses the outline instead of touching it. Measured on the suite's own bubbles (the dark run beyond the measured interior's edge, median per page, 56 pages of 15 works): 0.0023 over ja-fix (24 pages: 0.0016 to 0.0070; 3 px on a page 1280 wide), 0.0028 over the works' medians (0.0009 to 0.0075). The user's verdicts (ja-fix): lettering that ran 6.5 px past the interior (0.0051: 'A better' p8, 'big just to' p11, 'top-ranked' p8, a line is 2.2 times the outline) "crosses the balloon outline"; lines that ran 2.5 to 3 px past (0.0020 to 0.0023: p8 'Yes—', 'Oh!?') were not mentioned. 0.002 is 13% under that pass (the median outline: the text stops inside the outline's thickness) and 60% under the fail. Tuned on ja-fix; the other works' outlines are as thick or thicker, so they are never crossed. (The earlier estimate was 1% of the page, four times the outline; a quarter of the interior's width bound first in every bubble of the suite, so the 1% never acted and the text ran 5 to 7 px past the interior.) Mutation: the phase-4 code had the 1% guess everywhere (`ts.overflow.page` 0.01: -10% 1+3/21+8 pages, +10% 0+1, off 19+8 (101 parts)); `OUTLINE` is new in phase 9, so no mutation of it was run on the suite. ±10% (0.0018, 0.0022) fails no test. Test: "a narrow bubble overflows by at most a quarter of its width, an outline's thickness beyond its interior, and never into a neighbour" pins the cap, not this value. The user has not seen a pair of this number alone: his verdicts above are the evidence.
@@ -2156,7 +2119,7 @@ The share of a narrow bubble's width (plus the air on both sides) that its Engli
 
 ### `REACH`
 
-How far a block may sit off the middle of its usable height, as a share of it, when the room is not shared (a tall narrow bubble: still reads as centred) and the default of `centred`. Size, no pass or fail (0.3.2 9b9e505: '±5% of the usable height', tuned on ja-b1 p13 and zh-b1 p13: the left block was 51 px above the middle before). Mutation: `ct.reach.single` -10% (0.045) changes 12+6/21+13 pages (26 parts), +10% 12+7 (31 parts), off 17+6 (53 parts). Tests: `centred() maximises size inside a 5% window, prefers the middle on near ties, and gives up when nothing fits` fails at ±10% (the default); `layOut` always passes its own value, so the call in content.ts is pinned by no test.
+How far a block may sit off the middle of its usable height, as a share of it, when the room is not shared (a tall narrow bubble: still reads as centred). Size, no pass or fail (0.3.2 9b9e505: '±5% of the usable height', tuned on ja-b1 p13 and zh-b1 p13: the left block was 51 px above the middle before). Mutation: `ct.reach.single` -10% (0.045) changes 12+6/21+13 pages (26 parts), +10% 12+7 (31 parts), off 17+6 (53 parts). Tests: `centred() maximises size inside a 5% window, prefers the middle on near ties, and gives up when nothing fits` fails at ±10% (it passes `REACH`); the call in content.ts is pinned by no test.
 
 ### `CENTRED`
 
@@ -2200,7 +2163,7 @@ A part this much smaller than the next smallest, among three parts or more, does
 
 ### `FILL`, `FILL_SMALL`
 
-The two numbers of `fillSize`: `FILL` the share of the largest size that fits that a filling unit takes, `FILL_SMALL` the share of it under which the source lettering keeps its whitespace instead. Their evidence is the doc of `fillSize`; the results: FILL 0.95: 21+29 of 21+29 pages change at 0.855 (475 parts) and at 0.9975 (454 parts), at 1.0 (448 parts); user (older sets, current vs smaller): fill75 (0.75-ish, 25 pairs): after 1+5, before 1+2, either 16; fill80air (smaller with more air in tall bubbles, 25 pairs): after 0+1, before 7+2, either 15. FILL_SMALL 0.59: -10% (0.531) changes 0 of 50 pages, +10% (0.649) 1+2 (5 parts), off 2+2 (5 parts); no page within 6% of it. Test: "size rule: fill at 0.95 of the largest fit, unless the source lettering is under 0.59 of it" fails at ±10% of both.
+The two numbers of `fillSize`: `FILL` the share of the largest size that fits that a filling unit takes, `FILL_SMALL` the share of it under which the source lettering keeps its whitespace instead. Their evidence is the doc of `fillSize`; the results: FILL 0.95: 21+29 of 21+29 pages change at 0.855 (475 parts) and at 0.9975 (454 parts), at 1.0 (448 parts); user (older sets, current vs smaller): fill75 (0.75-ish, 25 pairs): after 1+5, before 1+2, either 16; fill80air (smaller with more air in tall bubbles, 25 pairs): after 0+1, before 7+2, either 15. FILL_SMALL 0.59: -10% (0.531) changes 0 of 50 pages, +10% (0.649) 1+2 (5 parts), off 2+2 (5 parts); no page within 6% of it. Kept (2026-12-24, with the rule off 8 balloons of 109 pages change, judged even): a small lone word in a tall balloon must not become a shout. There `POSTER` does not hold it (its cap is the larger of 1.3 x the source and the largest fit, which for tall CJK only the page ceiling bounds); only the whitespace case does (10 px source glyphs: 18 px lettered, 44 px without the rule; test "a lone word whose source lettering is small stays near that size, however much room its bubble has"). Test: "size rule: fill at 0.95 of the largest fit, unless the source lettering is under 0.59 of it" fails at ±10% of both.
 
 ### `fillSize`
 

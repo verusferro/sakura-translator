@@ -288,16 +288,8 @@ const walls = (u: Unit, H: number): [top: number, bottom: number] => [Math.min(0
  * its edge (bigger would leave rectangular captions, which are labelled speech too).
  */
 const ELLIPSE = { share: 0.95, air: 0.03 };
-/**
- * Inset of a caption's lettering rectangle from its container, each side, as a share of the container's width (`x`) and height (`y`), so a snug fit does not look
- * cramped or touch the border. Sizes.
- */
-const CAPTION_INSET = { x: 0.04, y: 0.025 };
-/**
- * Inset of the rectangle of the last case of `regionOf` (a chat unit without a measured interior), as a share of the half-width (`x`) and half-height (`y`). Never
- * reached: no page of the 50 evaluates it, no pair, no test. Kept as inherited: the rectangle must exist for a chat unit whose balloon was not measured.
- */
-const FREE_INSET = { x: 0.08, y: 0.05 };
+/** Inset of a caption's lettering rectangle from its container, left and right, as a share of the container's width: it keeps the text off the caption's frame. Size. */
+const CAPTION_INSET = 0.04;
 /** When a measured interior's centroid lies outside its spans (a C), rows wider than this share of the widest row are the roomy band the block is re-centred in. */
 const ROOMY_ROW = 0.6;
 function regionOf(u: Unit, W: number, H: number, airShare = AIR_DEFAULT, shortText = false): Region {
@@ -329,17 +321,14 @@ function regionOf(u: Unit, W: number, H: number, airShare = AIR_DEFAULT, shortTe
   // A caption's layout area is the container, not the (possibly larger) OCR/erase rectangle.
   // Keep its full height and centre even when vertical source lettering sits off to one side.
   if (!isBubble(u.kind) && !u.chat) {
-    const a = u.area, ax = (a.x2 - a.x1) * CAPTION_INSET.x, ay = (a.y2 - a.y1) * CAPTION_INSET.y;
-    const [top, bottom] = walls(u, H);
-    return rectRegion(Math.max(0, a.x1 + ax), Math.max(top, a.y1 + ay), Math.min(W, a.x2 - ax), Math.min(bottom, a.y2 - ay));
+    const a = u.area, ax = (a.x2 - a.x1) * CAPTION_INSET;
+    return rectRegion(Math.max(0, a.x1 + ax), a.y1, Math.min(W, a.x2 - ax), a.y2);
   }
   const { cx, cy, hw, hh } = extent(u, W, H);
   // a speech bubble is an oval whose outline we can't see: letter inside the ellipse inscribed in its area (bigger would
-  // leave rectangular captions, which are labelled speech too). Free text fills a rectangle, inset like the lettering
-  // in a caption box (a snug fit looks cramped and touches the border).
+  // leave rectangular captions, which are labelled speech too). A chat panel without a measured interior fills a rectangle.
   if (isBubble(u.kind) && !u.chat) return ellipseRegion(cx, cy, hw * ELLIPSE.share, hh * ELLIPSE.share, hw * ELLIPSE.air);
-  const ax = hw * FREE_INSET.x, ay = hh * FREE_INSET.y;
-  return rectRegion(cx - hw + ax, cy - hh + ay, cx + hw - ax, cy + hh - ay);
+  return rectRegion(cx - hw, cy - hh, cx + hw, cy + hh);
 }
 
 type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
@@ -388,11 +377,10 @@ const FLOOR = { max: 0.055, min: 0.022, glyph: 1.1 };
 const TALL = 2.6;
 /**
  * A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: `from` the glyph height over the page's median at
- * which its ceiling starts to grow (times `loud`, up to `max` times the page's), `air` the `loud` value above which it gets `airShare` of air instead of the usual
- * (loud 1.3 = the glyph 1.56 times the page's median). One cut-off, written as two numbers. `latin`: a loud unit of a Latin source never grows past this times its
- * glyph height, but keeps the page's ceiling where that is larger. THIN.
+ * which its ceiling starts to grow (the page's times `loud`, the glyph height over `from` times the median). `latin`: a loud unit of a Latin source never grows past
+ * this times its glyph height, but keeps the page's ceiling where that is larger. THIN.
  */
-const LOUD = { from: 1.2, max: 1.5, air: 1.3, airShare: 0.04, latin: 1.27 };
+const LOUD = { from: 1.2, latin: 1.27 };
 /**
  * English size caps from the source lettering: `latin` times the glyph's ink height for a Latin source (the ink is only the capital height, about 0.7 em, set in
  * capitals), `cjk` times it for a CJK source (the ink height is the em), `other` the share of the page's width for a unit with no usable glyph height. Sizes, no
@@ -423,8 +411,6 @@ const BOX_EM = 1.4;
  * that is not filling.
  */
 const POSTER = 1.3;
-/** A unit that is not filling is raised toward its source's size only where the source is this much over what fits (`up`). */
-const UP_OVER = 1.02;
 /**
  * The step of the shrink loops, 8% at a time: parts of one balloon that come nearer than `PART_GAP` shrink together (the last step lands on the readable minimum),
  * and a block that overprints an earlier one shrinks (never under the readable minimum).
@@ -439,7 +425,6 @@ const CLASH_TRIES = 16;
  * (with an interior it is `OUTLINE`).
  */
 const OUTLINE_GUESS = 0.01;
-const SIZE_EPS = 0.01; // not tuned: float tolerance of a size comparison (±10% change no page of 50)
 /**
  * The lettering of every unit of a page. A unit is one balloon (see `Unit`): its English is one block in its whole room, or, where
  * the pipeline cut the balloon (a peanut, a pinched or stepped one), one part per lobe, each laid out in its own room (a unit's lines
@@ -458,7 +443,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const biggest = (at: (size: number) => Layout | null, min: number, max: number) => largest(at, min, max, true);
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
-  type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; up: number; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean };
+  type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean };
   const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => { // `lettered`: `u.text` is the lettering of one utterance (not the union of a balloon's several)
     let text = u.en;
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
@@ -469,23 +454,22 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // tall and the nearest tall one, 5% from either.
     const tall = cjk && !u.chat && region.bottom - region.top > TALL * region.half(region.cy - 1, region.cy + 1);
     // A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: its ceiling
-    // grows with them (`top`, up to 1.5 times the page's) and it gets less breathing room, instead of being held to the quiet bubbles' size
-    // (a 457 px title of es-121 p1 was held to the page ceiling, 82 px, in a room 950 px wide).
-    const loud = !tall && u.glyphH && medianGlyph ? clamp(u.glyphH / medianGlyph / LOUD.from, 1, LOUD.max) : 1;
+    // grows with them (`top`), instead of being held to the quiet bubbles' size (a 457 px title of es-121 p1 was held to the page
+    // ceiling, 82 px, in a room 950 px wide).
+    const loud = !tall && u.glyphH && medianGlyph ? Math.max(1, u.glyphH / medianGlyph / LOUD.from) : 1;
     const top = shared ? ceil : u.glyphH && !cjk && /\p{Script=Latin}/u.test(u.src) ? Math.min(ceil * loud, Math.max(ceil, u.glyphH * LOUD.latin)) : ceil * loud; // a Latin source: a Japanese or Chinese line with an acronym, a name or a trailing 'w' keeps the page ceiling's growth
     // scanlators set English about as tall as the source: a line's ink height (glyphH) is the em for CJK but only the
     // capital height (~0.7 em, set in capitals) for Spanish, so the Latin source gets the larger factor. Tiny readings
     // (furigana, one-glyph lines) get a floor so they don't shrink the text to a speck.
     const cap = tall || shared ? ceil : u.glyphH && /\p{L}/u.test(u.en) ? clamp(u.glyphH * (/\p{Script=Latin}/u.test(u.src) ? CAP.latin : CAP.cjk), floor, top) : W * CAP.other;
     const longDialogue = isBubble(u.kind) && !u.chat && text.split(/\s+/).length >= LONG_WORDS;
-    // Short phrases and existing name/honorific compounds need the same readable stack as long dialogue.
+    // Short phrases need the same readable stack as long dialogue.
     // A lone exclamation still follows the page size, rather than filling a tall balloon.
-    const narrowDialogue = (tall || shared) && (text.trim().split(/\s+/).length > 1 || /\p{L}{2}-\p{L}{2}/u.test(text)); // not tuned: one word is not a stack, a compound has two letters each side of its hyphen (±1: 1 ja-fix page / none)
-    if (loud > LOUD.air) region = regionOf(u, W, H, LOUD.airShare);
+    const narrowDialogue = (tall || shared) && text.trim().split(/\s+/).length > 1; // not tuned: one word is not a stack
     // width is all these have: a long text in one gets the least air (4%, the 6 px floor decides), a short one 6%; a short
     // text in a narrow bubble (under ~85 px: its few short lines never get near the outline) keeps 4.5% of the width instead
     // of the floor, as a column's whole width is what it has
-    else if (tall || shared) region = regionOf(u, W, H, longDialogue ? TALL_AIR.long : TALL_AIR.short, text.length <= TALL_AIR.shortText);
+    if (tall || shared) region = regionOf(u, W, H, longDialogue ? TALL_AIR.long : TALL_AIR.short, text.length <= TALL_AIR.shortText);
     // A tall bubble under NARROW_W of the page's width (median interior row) is too narrow for English at the size the page
     // is lettered in: its longest word sets the size and the height goes unused. The block may run wider than the interior,
     // by up to a quarter of the interior's width on each side, as far as the outline's outer edge (the air plus `OUTLINE` of the page; 1% where no
@@ -495,7 +479,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     const room = rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1); // not tuned: 2 x half is the room's width
     // Lettering that stood wider than that room (a shout drawn over the art beside its strip of paper) shows that nothing held it there: the English may run as far past the interior as the lettering did. A part of a balloon (a lobe, an utterance) and the one block of several utterances have no lettering of their own: their text box is the whole balloon's.
     const overhang = lettered && !shared && !u.parts && u.text ? (u.text.x2 - u.text.x1 - room) / 2 : 0;
-    if (tall && !u.chat && ((!u.interior && !u.contained) || room < NARROW_W * W || overhang > 0)) {
+    if (tall && ((!u.interior && !u.contained) || room < NARROW_W * W || overhang > 0)) {
       const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => others.reduce((g, o) => !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
       region = widen(region, overflowBy(w0, region.air ?? 0, (u.interior ? OUTLINE : OUTLINE_GUESS) * W, gap(-1), gap(1), overhang), W);
     }
@@ -511,7 +495,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     };
     let fit = biggest(at(region), min, Math.max(min, cap)), base: Region | undefined, reach = 0;
     // A part of a balloon (a lobe, or one utterance of several) is centred like a long tall dialogue: its cut is slanted, which pulls its centroid off its midline.
-    if (narrowDialogue || shared || tall) {
+    if (shared || tall) {
       // The interior centroid is pulled by tails and occluding art, so the block is placed afresh around the middle of the
       // interior, on its midline at the block's rows (typeset.ts `centred`).
       // A partition can keep a thin sliver of its neighbour below the real lobe. Its full-height midpoint is not the
@@ -524,22 +508,22 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     if (!fit && isBubble(u.kind) && !u.interior && u.patch && !u.stroke) {
       const b = u.box;
       if (!others.some((o) => o.box.x1 < b.x2 && o.box.x2 > b.x1 && o.box.y1 < b.y2 && o.box.y2 > b.y1)) {
-        const q = rectRegion(b.x1 + 2, b.y1 + 2, b.x2 - 2, b.y2 - 2), f = biggest(at(q), min, Math.max(min, cap)); // not tuned: the erased box less 2 px (never reached on the suite)
+        const q = rectRegion(b.x1, b.y1, b.x2, b.y2), f = biggest(at(q), min, Math.max(min, cap));
         if (f) { region = q; fit = f; }
       }
     }
     if (!fit) {
       const tinyAt = (q: Region) => largest(at(q), 0.1, min); // not tuned: any positive size under the minimum will do. Impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
       // a tall or shared unit is centred in the room it has even then (`centred` above found no readable fit, so the block stayed on the interior's centroid, off its midline)
-      const c = narrowDialogue || shared || tall ? centred(region, tinyAt, reach) : null, tiny = c ? c.fit : tinyAt(region);
+      const c = shared || tall ? centred(region, tinyAt, reach) : null, tiny = c ? c.fit : tinyAt(region);
       if (c) region = c.region;
       if (!tiny && u.chat) return plan({ ...u, chat: false }, shared, others, lettered); // rows that no band of the balloon holds (rows are only a list's or a chat's look): lettered as prose
       fit = tiny!;
     }
     // Size rule (typeset.ts `fillSize`): a unit fills its bubble by default, at 95% of the largest size that fits the whole region (edge
-    // margins as laid out). Only lettering that is clearly small for its bubble keeps the whitespace it had: the unit's own size above,
-    // raised toward the source's size where that fits (`up`). The source's size: the lettering's own glyph height, or for vertical lettering
-    // (no usable glyph height) the OCR text box (typeset.ts `letteringEm`).
+    // margins as laid out). Only lettering that is clearly small for its bubble keeps the whitespace it had: the unit's own size above.
+    // The source's size: the lettering's own glyph height, or for vertical lettering (no usable glyph height) the OCR text box
+    // (typeset.ts `letteringEm`).
     const orig = tall || shared ? (u.text && cjk ? clamp(letteringEm(u.text, sourceLines) * BOX_EM, min, ceil) : 0) : cap;
     // A short text in a roomy bubble stops at 1.3 times the source lettering: past that it is a poster, not a fill (the ceiling alone allowed 82 px)
     const full = u.chat ? fit.size : Math.max(biggest(at(region, true), min, Math.max(min, top))?.size ?? 0, fit.size);
@@ -547,8 +531,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // the 5% under the layout's limit never takes a unit that reads at the minimum below it (whole words win down to the minimum, so a
     // unit just above it must not end just under it)
     const fill = filled && Math.min(Math.max(filled, Math.min(min, full)), Math.max(POSTER * orig, fit.size));
-    const up = !u.chat && !filled && orig > fit.size * UP_OVER ? biggest(at(region, true), min, Math.max(min, orig))?.size ?? 0 : 0;
-    return { u, region, fit, base, reach, at, fill, up, orig, stroke: !!u.stroke, narrowDialogue, shared };
+    return { u, region, fit, base, reach, at, fill, orig, stroke: !!u.stroke, narrowDialogue, shared };
   };
   type Item = Plan & { scale?: number };
   const known = new Map<Unit, Item>(), planned = new Map<object, Item>(), group = new Map<number, number[]>();
@@ -556,15 +539,15 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue } = its[i]!;
     // The parts of a balloon share a size (typeset.ts `sharedSizes`). A unit that is not filling is kept to 1.3 times its source's size.
     const members = together ?? (u.spread ? group.get(i) ?? [i] : [i]); // the parts of one balloon (`together`: those `chosen` is still lettering) and one utterance spread over lobes share a size
-    const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? Math.max(o.up, o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!;
+    const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? (o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!;
     // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
     // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
     // block again for that size where it does.
     const whole = (q: Region) => { const l = atIn(q)(size); return l && !l.cut ? l : null; };
-    const middle = base && size < fit.size - SIZE_EPS ? centred(base, whole, reach) : null, region = middle?.region ?? found;
-    const at = atIn(region, size > fit.size + SIZE_EPS);
+    const middle = base && size < fit.size ? centred(base, whole, reach) : null, region = middle?.region ?? found;
+    const at = atIn(region, size > fit.size);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
-    const lay = u.chat ? fit : narrowDialogue ? (Math.abs(size - fit.size) < SIZE_EPS ? fit : at(size) ?? fit) : settle(at, size) ?? fit;
+    const lay = u.chat ? fit : narrowDialogue ? at(size) ?? fit : settle(at, size) ?? fit;
     return { u, lay, cx: u.chat ? region.cx - lay.edge! : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
   };
   // each line of a block as a rectangle, outline and glow included (lines are centred; a layout without line widths, a chat's, is one rectangle)

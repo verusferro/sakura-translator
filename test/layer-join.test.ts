@@ -415,9 +415,9 @@ test("a unit whose whole words fit at the readable minimum is not filled below i
   expect(sizeOf(layer)[0]!.size).toBeGreaterThanOrEqual(Math.max(6, W * 0.011) - 0.01);
 });
 
-// A unit lettered much larger than the page's usual (a title in 400 px type among 30 px dialogue) is sized from its own glyphs: its size ceiling grows with them,
-// up to 1.5 times the page's (W * 0.08), instead of holding a title that spans the page to the size of a quiet bubble.
-test("lettering far larger than the page's usual may pass the page's size ceiling, but not 1.5 times it", async () => {
+// A unit lettered much larger than the page's usual (a title in 400 px type among 30 px dialogue) is sized from its own glyphs: its size ceiling (W * 0.08)
+// grows with them, instead of holding a title that spans the page to the size of a quiet bubble.
+test("lettering far larger than the page's usual may pass the page's size ceiling", async () => {
   const title = (glyphH: number): Unit => ({ ...unit(400, 600, "Night Shift Security guard"), kind: "sign", glyphH, src: "야간경비원", interior: undefined, contained: true, box: { x1: 50, y1: 300, x2: 750, y2: 900 }, area: { x1: 50, y1: 300, x2: 750, y2: 900 }, text: { x1: 100, y1: 350, x2: 700, y2: 850 } });
   const sizeAt = async (glyphH: number) => {
     const layer = hook.newLayer(img, [unit(200, 100, "Hello there friend"), unit(600, 100, "Come over here now"), title(glyphH)]);
@@ -425,9 +425,7 @@ test("lettering far larger than the page's usual may pass the page's size ceilin
     return Number(layer.querySelectorAll(".tl-text")[2]!.style["--s"]);
   };
   expect(await sizeAt(30)).toBeLessThanOrEqual(W * 0.08); // as big as the quiet bubbles: the page ceiling holds
-  const loud = await sizeAt(300);
-  expect(loud).toBeGreaterThan(W * 0.08); // 64 px ceiling
-  expect(loud).toBeLessThanOrEqual(W * 0.08 * 1.5);
+  expect(await sizeAt(300)).toBeGreaterThan(W * 0.08); // 64 px ceiling
 });
 
 // A loud unit's ceiling grows from the page's size ceiling (W * 0.08), not from its own glyphs, so a unit only 2 times the page's usual could reach 3 times its own

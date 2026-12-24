@@ -2,7 +2,9 @@
 // an otherwise flat surface is painted out with that surface's colour; text over art is rebuilt by AOT inpainting.
 // Everything is analysed on the untouched pixels first (neighbouring bubbles overlap), then painted.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
+import type { ShapeFn } from "./bubble-net";
 import { glyphsIn, inpaint, SEG_GROW, SEG_REACH, type Inpainter, type Route } from "./inpaint";
+import { cut } from "./resample";
 import { artMask, bounds, bubbleInterior, components, count, dilate, drawings, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, keepOwn, lineHeight, luma, maskRing, openSurface, outlinedLetters, ownHue, ownInk, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
@@ -11,7 +13,7 @@ export type Interior = { y0: number; step: number; spans: [number, number][]; sh
 /** `text`: the lettering's box; `free`: it isn't inside a detected bubble; `ruby`: OCR's furigana columns beside it.
  * `bubble`: the balloon the lettering is in (its detector box, or the hull of the boxes of one balloon) and `columns`: every
  * lettering box in it, which seed its flood: both are decided once by the pipeline. `keep`: text that stays as drawn, no part of this job's erase (never traced, flooded or painted). */
-export type Job = { text: Box; free: boolean; keep?: Box[]; ruby?: Box[]; bubble?: Box; detected?: Box; columns?: Box[] };
+export type Job = { text: Box; free: boolean; keep?: Box[]; ruby?: Box[]; bubble?: Box; detected?: Box; columns?: Box[]; inside?: Mask };
 /**
  * `box`: the rectangle containing the validated erase patch. `bg`: the surface colour; `fg`: the lettering's.
  * `glyphH`: source line height. `stroke`: the surface is rebuilt art, so English needs an outline in `bg`. `flat`: the ring round the lettering is one flat surface (`FLAT_SURROUND`): the paper it stands on goes on round it.
@@ -24,6 +26,19 @@ type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: numbe
 /** A job analysed, not yet painted (see `cleaner`). */
 /** `art`: the pixels a net repaints; `traced`: the lettering traced there, not grown; `seen`: the glyph net's mask of a unit no trace found (`rescue`); `glow`: of lettering that has one, a mask of it taken to the end of the glow (told here, on the grown trace: beside a tight mask a balloon's outline would pass for one); `undo`: puts back what `refine` filled in, for a unit the net fails on; `text`: the job's text box; `ignore`: what is never painted (stamps, kept text, a caption's surround and frame, drawings). */
 export type Plan = { out: Cleaned; text: Box; bubble?: Box; ignore: Box[]; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; traced?: Mask; seen?: Mask; glow?: (m: Mask) => Mask; snap?: Rgb; route?: Route; frame?: Box[]; late?: true; undo?: () => void };
+
+/** The context round the detector box the balloon net was trained with, a share of the box's side on every side (a net contract, bubble-net/HANDOFF.md). */
+const NET_CONTEXT = 0.16;
+/** A balloon mask under this share of its crop says the box holds no balloon (pass = a balloon). */
+const NOT_BALLOON = 0.05;
+/** The inside of the balloon in the detector box `box` of `img` as the balloon net sees it (`texts`: its lettering boxes), a mask of the net's crop; undefined when it sees no balloon. */
+export async function balloonInside(img: Page, box: Box, texts: Box[], net: ShapeFn): Promise<Mask | undefined> {
+  const px = Math.round((box.x2 - box.x1) * NET_CONTEXT), py = Math.round((box.y2 - box.y1) * NET_CONTEXT);
+  const x = Math.max(0, box.x1 - px), y = Math.max(0, box.y1 - py), x2 = Math.min(img.width, box.x2 + px), y2 = Math.min(img.height, box.y2 + py);
+  const local = (b: Box): Box => ({ x1: b.x1 - x, y1: b.y1 - y, x2: b.x2 - x, y2: b.y2 - y });
+  const m = await net({ crop: cut({ d: img.data, w: img.width, h: img.height }, x, y, x2, y2), box: local(box), texts: texts.map(local) });
+  return count(m) < NOT_BALLOON * m.length ? undefined : { x, y, w: x2 - x, h: y2 - y, m };
+}
 
 /**
  * Pixels a patch extends past what was painted, copied unchanged: the browser smooths the page image when it scales it, which bleeds the hidden 253s under a patch
@@ -198,8 +213,8 @@ export function traceLettering(data: Page["data"], W: number, H: number, text: B
  */
 const LIGHT_LUMA = 128;
 /**
- * Lettering ink (`rest`) past a validated bubble fill is erased only from this many pixels (pass = erased): fewer is the outline's own antialiasing, repainting it
- * changes nothing and would send the net out for nothing; other units (no fill) erase from one pixel (an emptiness guard, not tuned). THIN.
+ * Lettering ink (`rest`) past a balloon's flat fill is erased only from this many pixels (pass = erased): fewer is the outline's own antialiasing. Repainting it changes nothing anyone sees, and the
+ * balloon would wait for the net with the art.
  */
 const REST_MIN = 8;
 /**
@@ -229,12 +244,12 @@ const RESCUE_WAIT = 20_000;
 /**
  * Erases lettering from `img` in place, a job at a time. `plan` analyses a job on the page as it is now, so plan every
  * job that may be painted before painting the first (neighbouring bubbles overlap); `paint` paints plans (fills and
- * smooth surfaces); `finish` inpaints the art of the plans given, once everything else is painted. `rescue` tries a job `plan` rejected again with the glyph net. `bubbles` are
- * the detector's balloon boxes (the neighbours a job's own balloon may flow into), `ignore` the watermark stamps.
+ * smooth surfaces); `finish` inpaints the art of the plans given, once everything else is painted. `rescue` tries a job `plan` rejected again with the glyph net. `ignore`: the
+ * watermark stamps.
  * Without `net`, lettering without a validated flat/smooth reconstruction is rejected before any painting.
  * `trace` receives every mask that gets painted (tests check that no pixel outside them changes).
  */
-export function cleaner(img: Page, { bubbles, ignore: marks, net, log, trace }: { bubbles: Box[]; ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
+export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore: Box[]; net?: Inpainter; log(msg: string): void; trace?: Mask[] }) {
   const { data, width: W, height: H } = img;
   let spent = 0;
   /** `seen`: the glyph net's mask of a job the tracing found no lettering in. */
@@ -243,7 +258,7 @@ export function cleaner(img: Page, { bubbles, ignore: marks, net, log, trace }: 
     // not tuned: the tracing box is the text box grown 8 px, geometry
     const padded: Box = { x1: Math.max(0, text.x1 - 8), y1: Math.max(0, text.y1 - 8), x2: Math.min(W, text.x2 + 8), y2: Math.min(H, text.y2 + 8) };
     const bubble = job.free ? undefined : job.bubble;
-    const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], bubbles.filter((b) => [bubble, job.detected].every((o) => !o || b.x1 !== o.x1 || b.y1 !== o.y1 || b.x2 !== o.x2 || b.y2 !== o.y2)), undefined, job.detected);
+    const found = bubble && bubbleInterior(data, W, H, bubble, job.columns ?? [text], job.inside, job.detected);
     const interior = found && !found.shape ? found : undefined, shape = found?.shape ? found : undefined;
     // a free text in a validated caption container (a frame round it): the lettering is inside it, so everything outside, the frame included, is
     // never traced, sampled as the surface nor erased (a white frame round white lettering is told by place, not by colour). The container's paper
@@ -293,7 +308,7 @@ export function cleaner(img: Page, { bubbles, ignore: marks, net, log, trace }: 
         rest = unfleck(fringe(rest, interior.mask, EDGE), g!.mask, inside, EDGE);
       }
     }
-    if (rest && rest.m.reduce((a, v) => a + v, 0) >= (interior ? REST_MIN : 1)) { // not tuned: 1 = a mask with a pixel (emptiness guard)
+    if (rest && count(rest.m) >= (interior ? REST_MIN : 1)) { // 1: a mask with a pixel
       // Scale expansion to the lettering's height (≈0.5–1 stroke width, 1–4 px), and inside a rejected bubble keep a
       // 3 px protected band around its contour so dilation cannot eat into the border. The glyph trace itself (`traced`, never the
       // local-contrast pixels added beside it, which may be the outline) is not cut by the band: a stroke that pokes out past the detector box is lettering up to its tip.

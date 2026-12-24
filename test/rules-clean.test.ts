@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { everywhere } from "./erase";
 import { cleaner, haloMask, snapToSurface, traceLettering } from "../src/clean";
 import { artMask, count, glyphMask, outlinedLetters } from "../src/pixels";
 import { inpaint, type Inpainter } from "../src/inpaint";
@@ -56,7 +57,7 @@ const grownBy = (lh: number) => {
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) art[(y * w + x) * 4 + c] = 180 + ((x * 7 + y * 13) % 21) - 10;
   for (let y = 30; y < 30 + lh; y++) for (let x = 90; x < 95; x++) for (let c = 0; c < 3; c++) art[(y * w + x) * 4 + c] = 20;
   const net = { maxSide: 512, run: async (j: { rgb: Uint8Array }) => new Uint8Array(j.rgb.length) };
-  const c = cleaner({ data: art, width: w, height: h }, { bubbles: [], ignore: [], log() {}, net });
+  const c = cleaner({ data: art, width: w, height: h }, { ignore: [], log() {}, net });
   const p = c.plan({ text: { x1: 78, y1: 26, x2: 107, y2: 34 + lh }, free: true }), m = p.art!;
   let x1 = 1e9, x2 = -1;
   for (let q = 0; q < m.m.length; q++) if (m.m[q]) { const x = m.x + (q % m.w); x1 = Math.min(x1, x); x2 = Math.max(x2, x); }
@@ -110,7 +111,7 @@ test("a detected bubble takes the local-contrast mask as lettering only under 45
   const under = comb(24, 4), over = comb(28, 4); // 0.426 and 0.478
   expect(shareOf(under)).toBeLessThan(0.45 * 0.97);
   expect(shareOf(over)).toBeGreaterThan(0.45 * 1.05);
-  const plan = (art: Uint8ClampedArray, free: boolean) => cleaner({ data: art.slice(), width: w, height: h }, { bubbles: free ? [] : [bubble], ignore: [], log() {}, net }).plan(free ? { text, free } : { text, free, bubble }).out;
+  const plan = (art: Uint8ClampedArray, free: boolean) => cleaner({ data: art.slice(), width: w, height: h }, { ignore: [], log() {}, net }).plan(free ? { text, free } : { text, free, bubble }).out;
   expect(plan(under, false).rejected).toBeUndefined();
   expect(plan(over, false).rejected).toBeDefined();
   expect(plan(over, true).rejected).toBeUndefined();
@@ -121,7 +122,7 @@ test("an untraced lettering is lettered in black on a surface lighter than 128 a
   const penOn = (paper: number) => {
     const w = 192, h = 160, data = new Uint8ClampedArray(w * h * 4).fill(255);
     for (let y = 23; y < 137; y++) for (let x = 23; x < 169; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = paper;
-    return cleaner({ data, width: w, height: h }, { bubbles: [], ignore: [], log() {} }).plan({ text: { x1: 50, y1: 50, x2: 140, y2: 90 }, free: false, bubble: { x1: 20, y1: 20, x2: 172, y2: 140 } }).out.fg;
+    return cleaner({ data, width: w, height: h }, { ignore: [], log() {} }).plan({ text: { x1: 50, y1: 50, x2: 140, y2: 90 }, free: false, inside: everywhere(1000, 1000), bubble: { x1: 20, y1: 20, x2: 172, y2: 140 } }).out.fg;
   };
   expect([100, 127, 129, 160].map(penOn)).toEqual([[255, 255, 255], [255, 255, 255], [0, 0, 0], [0, 0, 0]]);
 });
@@ -179,23 +180,3 @@ test("pixels a net returns within 3 levels of a flat surround go back to it, oth
   expect(outside[0]).toBe(252); // only the repainted mask is touched
 });
 
-test("outline ink just past a validated bubble fill is erased from 8 px, fewer are left", () => {
-  // an "O" of the lettering whose 4 px ring straddles the edge of the flat fill (the paper beside it is a shade the fill does not take); the solid ring past the fill survives `unfleck`, only its pixels within 3 px of the fill count.
-  // `drop` greys single pixels of the ring to set how many of them are left: 9, 8, 7 and 6.
-  const specks = (drop: [number, number][]) => {
-    const w = 200, h = 160, data = new Uint8ClampedArray(w * h * 4).fill(255);
-    const fill = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) for (let c = 0; c < 3; c++) data[(y * w + x) * 4 + c] = v; };
-    fill(20, 20, 172, 140, 0); fill(23, 23, 169, 137, 255); fill(23, 23, 50, 137, 200);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const d = Math.hypot(x - 40, y - 80); if (d <= 11 && d >= 7) fill(x, y, x + 1, y + 1, 0); }
-    for (const [x, y] of drop) fill(x, y, x + 1, y + 1, 200);
-    for (let x = 70; x < 130; x += 15) fill(x, 60, x + 5, 100, 0);
-    const net = { maxSide: 512, run: async (j: { rgb: Uint8Array }) => j.rgb };
-    const p = cleaner({ data, width: w, height: h }, { bubbles: [], ignore: [], log() {}, net }).plan({ text: { x1: 26, y1: 60, x2: 140, y2: 100 }, free: false, bubble: { x1: 20, y1: 20, x2: 172, y2: 140 } });
-    expect(p.out.interior).toBeDefined();
-    return p.art ? count(p.art.m) : 0;
-  };
-  const [nine, eight, seven] = [specks([]), specks([[49, 74]]), specks([[49, 74], [49, 86]])];
-  expect(nine).toBeGreaterThan(0);
-  expect(eight).toBeGreaterThan(0); // exactly 8: erased
-  expect(seven).toBe(0); // 7: left, nothing is sent to the net
-});

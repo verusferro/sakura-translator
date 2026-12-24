@@ -16,7 +16,7 @@ const page = (paint: [number, number, number, number, number][] = []): Img => {
 type Det = { labels: number[]; boxes: number[]; scores: number[] };
 const env = (det: Det, text: (img: Img, lang: string) => string, lang?: Env["lang"]): Env => ({
   settings, lang, log() {}, patch: async () => "AA==",
-  detect: async () => det,
+  shape: async (j) => new Uint8Array(j.crop.w * j.crop.h).fill(1), detect: async () => det,
   ocr: async (img, l) => { const t = text(img, l); return { text: l === "auto" ? `japanese\n${t}` : t, ruby: [] }; },
 });
 
