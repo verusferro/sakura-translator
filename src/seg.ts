@@ -1,5 +1,5 @@
 // Which pixels an erase of lettering over art must take: our own small U-Net (MobileNetV3-small, trained on mayocream/manga-layout: licenses/ERASE-MODELS-NOTICE.txt), packaged as
-// inpaint/glyph.onnx. The net takes one 256×256 RGB picture and gives each pixel two logits: tight ink (not used: it fills white outlines too), and ink with its outline, halo or glow.
+// inpaint/glyph.onnx. The net takes one 256×256 RGB picture and gives each pixel three logits: the letters' fill, the lettering with its outline, halo or glow (used here), and its outline. The first and last are not used: they tell the colours of plain thin lettering worse than style.ts.
 import * as ort from "onnxruntime-web/wasm";
 import { configureOrt, exclusive } from "./ort-wasm";
 import { cut, resample, triangle } from "./resample";
@@ -50,5 +50,5 @@ export const segmenter = (net: GlyphNet): SegFn => async ({ rgb, width: W, heigh
 export async function createSeg(model: Uint8Array, wasmPaths?: string, module?: WebAssembly.Module): Promise<SegFn> {
   configureOrt(wasmPaths, module);
   const session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
-  return segmenter(async (planes) => ((await exclusive(() => session.run({ image: new ort.Tensor("float32", planes, [1, 3, SIDE, SIDE]) }))).logits!.data as Float32Array).subarray(SIDE * SIDE));
+  return segmenter(async (planes) => ((await exclusive(() => session.run({ image: new ort.Tensor("float32", planes, [1, 3, SIDE, SIDE]) }))).logits!.data as Float32Array).subarray(SIDE * SIDE, 2 * SIDE * SIDE));
 }

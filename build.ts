@@ -59,7 +59,7 @@ if (aotGot !== aotSha) throw new Error(`${aot}: sha256 ${aotGot}, expected ${aot
 await mkdir(`${out}/inpaint`, { recursive: true });
 await cp(aot, `${out}/inpaint/aot.onnx`);
 // which pixels are lettering (our own, src/seg.ts): the committed file and its SHA-256, the only place a new version is named
-const glyph = "models/glyph-net.onnx", glyphSha = "f48c6521cb544c985299902dd29322002e3bed6774b4402532f7526707a6ab9b";
+const glyph = "models/glyph-net.onnx", glyphSha = "9743d0c3eba6019294713bcabc97a55c2a293b75b1d60f172114e6c5dd3d6411";
 const glyphGot = new Bun.CryptoHasher("sha256").update(await Bun.file(glyph).arrayBuffer()).digest("hex");
 if (glyphGot !== glyphSha) throw new Error(`${glyph}: sha256 ${glyphGot}, expected ${glyphSha}`);
 await cp(glyph, `${out}/inpaint/glyph.onnx`);
