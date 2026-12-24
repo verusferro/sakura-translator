@@ -1,7 +1,7 @@
 // Owns the CharSpot session (~0.2 GB of wasm heap) and nothing else: terminating this worker gives it all back.
 import * as ort from "onnxruntime-web/wasm";
 import { configureOrt, exclusive } from "./ort-wasm";
-import { charInput, CHAR_P, glyphs, layout, SURE_MEAN, type Char, type Reading } from "./charspot";
+import { charInput, CHAR_P, columnShear, glyphs, layout, SURE_MEAN, type Char, type Reading } from "./charspot";
 import { furigana, rubySheet } from "./furigana";
 import type { Img } from "./pipeline";
 
@@ -22,8 +22,34 @@ export async function createCharspot(model: Uint8Array, vocab: string): Promise<
   };
   // the furigana found beside a sure reading is read in one more run, all columns in one picture (a run takes as long for one column as for ten)
   return async (img) => {
-    const chars = await spot(img), kept = chars.filter((c) => c.p >= CHAR_P);
-    if (!kept.length || chars.reduce((n, c) => n + c.p, 0) < SURE_MEAN * chars.length) return { chars, ruby: [] };
+    let chars = await spot(img), kept = chars.filter((c) => c.p >= CHAR_P);
+    if (!kept.length) return { chars, ruby: [] };
+    const mass = (cs: Char[]) => cs.reduce((n, c) => n + c.p, 0);
+    if (mass(chars) < SURE_MEAN * chars.length) {
+      const slope = columnShear(kept);
+      if (!slope) return { chars, ruby: [] };
+      // Perspective on a sign: the baselines stay level. Shift rows, not the whole crop's angle.
+      const { width: w, height } = img, width = w + Math.ceil(Math.abs(slope) * height);
+      const offset = (y: number) => Math.round(slope * (slope < 0 ? y - height : y));
+      // Extending each row's last pixel turns the frame into stripes. Pad with the typical edge colour instead.
+      const data = new Uint8ClampedArray(width * height * 4);
+      for (let c = 0; c < 3; c++) {
+        const edge: number[] = [];
+        for (let y = 0; y < height; y++) edge.push(img.data[y * w * 4 + c]!, img.data[((y + 1) * w - 1) * 4 + c]!);
+        data[c] = edge.sort((a, b) => a - b)[height]!;
+      }
+      data[3] = 255;
+      const pixels = new Uint32Array(data.buffer);
+      pixels.fill(pixels[0]!);
+      for (let y = 0; y < height; y++) data.set(img.data.subarray(y * w * 4, (y + 1) * w * 4), (y * width + offset(y)) * 4);
+      const retry = await spot({ data, width, height });
+      if (!retry.length || mass(retry) < SURE_MEAN * retry.length || mass(retry) <= mass(chars)) return { chars, ruby: [] };
+      chars = retry.map((c) => {
+        const dx = offset((c.y1 + c.y2) / 2);
+        return { ...c, x1: c.x1 - dx, x2: c.x2 - dx };
+      });
+      kept = chars.filter((c) => c.p >= CHAR_P);
+    }
     const { lines, down, size } = layout(kept), found = furigana(img, lines, down, size), columns = found.filter((r) => r.base);
     if (!columns.length) return { chars, ruby: found };
     const sheet = rubySheet(img, columns, down), kana = await spot(sheet.img);

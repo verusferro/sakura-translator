@@ -295,7 +295,9 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
       painted = bounds(interior.mask);
       // not tuned: as above, 2 px beyond the detector box
       const clip = { x1: bubble!.x1 - 2, y1: bubble!.y1 - 2, x2: bubble!.x2 + 2, y2: bubble!.y2 + 2 };
-      out.interior = roomSpans(data, W, interior.mask, g?.mask, interior.color, padded, clip, centre(text)[0]) ?? undefined;
+      // The closed paper reaches the frame itself. Any trace beyond it is the border, not more lettering.
+      if (interior.framed) rest = undefined;
+      out.interior = roomSpans(data, W, interior.mask, rest, interior.color, padded, clip, centre(text)[0]) ?? undefined;
       // lettering just past the fill (poking out through the outline) is erased like free text; art further out stays, unless it is a thin
       // stroke of the lettering beside it (a glyph cut by the edge of the fill goes whole, not as the half within EDGE px)
       // ...but not flecks: ink just past the fill that is at most 2 px thick and touches none of the lettering inside it (a

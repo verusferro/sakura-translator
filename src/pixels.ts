@@ -1292,7 +1292,7 @@ const BRIDGE = 8;
 const PAPER = 25;
 
 /** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. */
-export type Interior = { mask: Mask; color: Rgb; shape?: true };
+export type Interior = { mask: Mask; color: Rgb; shape?: true; framed?: true };
 
 /**
  * The inside of a speech bubble. `inside` is the balloon net's mask (bubble-net.ts) of the balloon the lettering boxes `texts` are in; without it (the net sees no
@@ -1306,12 +1306,77 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
   if (!inside) return null;
   const found = flatInterior(px, w, h, bubble, texts, false, detected, inside);
   if (found && !found.shape) return found;
+  // A region and its original detector box can both seed the same lettering. Count their paper only once.
+  const text = !found && texts.find((b) => texts.every((t) => t.x1 >= b.x1 && t.y1 >= b.y1 && t.x2 <= b.x2 && t.y2 <= b.y2));
   const idx: number[] = [];
-  for (const t of texts) for (let y = Math.max(t.y1, inside.y); y < Math.min(t.y2, inside.y + inside.h); y++)
+  for (const t of text ? [text] : texts) for (let y = Math.max(t.y1, inside.y); y < Math.min(t.y2, inside.y + inside.h); y++)
     for (let x = Math.max(t.x1, inside.x); x < Math.min(t.x2, inside.x + inside.w); x++) if (inside.m[(y - inside.y) * inside.w + x - inside.x]) idx.push((y * w + x) * 4);
   if (!idx.length) return found; // no lettering inside the net's balloon: not its balloon
+  const color = paperColor(px, idx);
+  if (text && idx.length < COVER * (text.x2 - text.x1) * (text.y2 - text.y1)) {
+    const frame = closedPaper(px, w, h, detected, text, idx, color);
+    if (frame) return frame;
+  }
   const rim = distance(inside.m, inside.w, inside.h, 0);
-  return { mask: { ...inside, m: inside.m.map((v, p) => +(v && rim[p]! > 1)) }, color: paperColor(px, idx), shape: true };
+  return { mask: { ...inside, m: inside.m.map((v, p) => +(v && rim[p]! > 1)) }, color, shape: true };
+}
+
+/** A tightly lettered frame can lose a whole side of the net mask. Only recover a single sheet
+ * of paper that closes inside the detector box, overlaps the net and covers the lettering.
+ * Its convex envelope bridges letters touching a straight edge, never an open panel. */
+function closedPaper(px: Pixels, w: number, h: number, box: Box, text: Box, idx: number[], bg: Rgb): Interior | null {
+  const x = Math.max(0, box.x1), y = Math.max(0, box.y1), cw = Math.min(w, box.x2) - x, ch = Math.min(h, box.y2) - y;
+  const at = (p: number) => ((y + Math.floor(p / cw)) * w + x + p % cw) * 4;
+  const seeds = new Uint8Array(cw * ch);
+  for (const byte of idx) {
+    const i = (byte / 4) % w - x, j = Math.floor(byte / 4 / w) - y;
+    if (i >= 0 && j >= 0 && i < cw && j < ch) seeds[j * cw + i] = 1;
+  }
+  const area = (text.x2 - text.x1) * (text.y2 - text.y1);
+  const paper = seeds.map((_, p) => {
+    const i = at(p);
+    return +(Math.max(Math.abs(px[i]! - bg[0]), Math.abs(px[i + 1]! - bg[1]), Math.abs(px[i + 2]! - bg[2])) <= PAPER);
+  });
+  const outside = exterior(paper.map((v) => 1 - v), cw, ch);
+  const { comps } = components(paper.map((v, p) => v & (1 - outside[p]!)), cw, ch, 1, true);
+  const sheet = comps.reduce<number[]>((best, c) => c.length > best.length && c.some((p) => seeds[p]) ? c : best, []);
+  if (!sheet.length) return null;
+  // As in flatInterior, sample the paper clear of the antialiasing around the ink.
+  const clear = distance(paper, cw, ch, 0);
+  const color = flatSurface(px, w, sheet.filter((p) => clear[p]! > 3).map(at), box);
+  if (!color) return null;
+  // Each side is a monotone chain of the row extrema, from top to bottom.
+  const left = new Int32Array(ch).fill(cw), right = new Int32Array(ch).fill(-1);
+  for (const p of sheet) {
+    const j = Math.floor(p / cw);
+    left[j] = Math.min(left[j]!, p % cw);
+    right[j] = Math.max(right[j]!, p % cw);
+  }
+  for (const edge of [left, right]) {
+    const chain: number[] = [], sign = edge === left ? 1 : -1;
+    for (let j = 0; j < ch; j++) {
+      if (right[j]! < 0) continue;
+      while (chain.length >= 2) {
+        const a = chain.at(-2)!, b = chain.at(-1)!;
+        if (sign * ((edge[j]! - edge[b]!) * (b - a) - (edge[b]! - edge[a]!) * (j - b)) > 0) break;
+        chain.pop();
+      }
+      chain.push(j);
+    }
+    for (let k = 1; k < chain.length; k++) {
+      const a = chain[k - 1]!, b = chain[k]!;
+      for (let j = a + 1; j < b; j++) edge[j] = Math.round(edge[a]! + (edge[b]! - edge[a]!) * (j - a) / (b - a));
+    }
+  }
+  const m = new Uint8Array(cw * ch);
+  let covered = 0;
+  for (let j = 0; j < ch; j++) for (let i = left[j]!; i <= right[j]!; i++) {
+    const p = j * cw + i;
+    if (outside[p]) return null;
+    m[p] = 1;
+    if (x + i >= text.x1 && x + i < text.x2 && y + j >= text.y1 && y + j < text.y2) covered++;
+  }
+  return covered >= area * COVER ? { mask: { x, y, w: cw, h: ch, m }, color, framed: true } : null;
 }
 
 /** The colour of the paper among the pixels `idx` (byte offsets) of `px`, where lettering is the minority: the median of the commonest colour, to 16 levels a channel. */

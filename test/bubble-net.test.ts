@@ -209,6 +209,24 @@ test("lettering between the end of a coarse mask and the outline is painted with
   expect([at(47, 200), at(41, 200), at(1058, 200)]).toEqual([1, 0, 0]); // the letter; the outline on both sides
 });
 
+test("a partial balloon mask recovers lettering joined to a closed frame, never the outline or an open panel", () => {
+  const data = new Uint8ClampedArray(W * H * 4).fill(255);
+  const ink = (x: number, y: number) => data.fill(0, (y * W + x) * 4, (y * W + x) * 4 + 3);
+  const m = new Uint8Array(W * H);
+  for (let y = 54; y <= 206; y++) for (let x = 66; x <= 234; x++) {
+    if (x === 66 || x === 234 || y === 54 || y === 206 || (x < 107 && y % 24 < 6)) ink(x, y);
+    if (x >= 150 && x < 210 && y > 65 && y < 190) m[y * W + x] = 1;
+  }
+  const text = { x1: 67, x2: 213, y1: 60, y2: 199 };
+  const read = () => bubbleInterior(data, W, H, BUBBLE, [text, { ...text, x1: 70 }], { x: 0, y: 0, w: W, h: H, m });
+  const found = read()!;
+  expect(found.shape).toBeUndefined();
+  const s = found.mask, at = (x: number) => s.m[(97 - s.y) * s.w + x - s.x];
+  expect([at(66), at(68), at(105), at(234)]).toEqual([0, 1, 1, 0]);
+  for (let y = 80; y < 180; y++) data.fill(255, (y * W + 234) * 4, (y * W + 235) * 4);
+  expect(read()?.shape).toBe(true);
+});
+
 test("a caption frame is found although its lettering box pokes out over it on both sides of the frame's line", () => {
   const w = 240, h = 180, data = new Uint8ClampedArray(w * h * 4).fill(255), rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) data.fill(v, (y * w + x1) * 4, (y * w + x2) * 4); };
   rect(40, 40, 180, 120, 0); rect(43, 43, 177, 117, 255);

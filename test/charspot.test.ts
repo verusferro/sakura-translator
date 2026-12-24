@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { charInput, CHAR_P, foreignHan, glyphs, kanaPoor, layout, lined, LONE_P, reader, restoreDigits, SURE_MEAN, withCharspot, type Char, type Reading } from "../src/charspot";
+import { charInput, CHAR_P, columnShear, foreignHan, glyphs, kanaPoor, layout, lined, LONE_P, reader, restoreDigits, SURE_MEAN, withCharspot, type Char, type Reading } from "../src/charspot";
 import { furigana, rubySheet } from "../src/furigana";
 import { cachedModel, type ModelFile, type Store } from "../src/models";
 import { createPool, type PoolHost } from "../src/pool";
@@ -11,6 +11,16 @@ const img = () => ({ data: new Uint8ClampedArray(16), width: 2, height: 2 });
 /** `text` as one vertical column of 10 px characters, each scored `p`. */
 const glyph = (text: string, p = 0.9): Char[] => [...text].map((c, i) => ({ c, p, x1: 0, x2: 10, y1: i * 10, y2: i * 10 + 10 }));
 const textOf = (r?: Reading) => r?.chars.map((c) => c.c).join("");
+
+test("vertical columns on a sign agree on the shear; a lone curve or a fan is not perspective", () => {
+  const column = (x: number, dx: number) => glyph("あいうえお").map((c, i) => ({ ...c, x1: x + i * dx, x2: x + i * dx + 10 }));
+  const right = column(60, -4);
+  expect(columnShear([...right, ...column(20, -4)])).toBeCloseTo(0.4);
+  expect(columnShear([...column(20, 4), ...column(60, 4)])).toBeCloseTo(-0.4);
+  expect(columnShear(right)).toBe(0);
+  expect(columnShear([...right, ...column(20, 4)])).toBe(0);
+  expect(columnShear([...column(60, 0), ...column(20, 0)])).toBe(0);
+});
 
 // --- input and output of the model
 test("input: at most 256 cells of 16 px, the shape kept, raw 0-255 channels, padded with the median border colour", () => {

@@ -660,6 +660,8 @@ A reading with a single letter (kana or kanji; marks aside) where PP-OCR saw no 
 
 ### `LINE_STEP`
 
+Cache 84: on an uncertain vertical reading, retry when at least two columns each drift across a line step in the same direction. A single column cannot corroborate its own slope. Undo the median shear, not a rotation: the rows are level. Keep the retry only if it reaches `SURE_MEAN` and increases confidence mass. On ja-fix 39 the original crop scored 0.661 and the alternate detector's 0.667; both were below 0.7. `charspot.test.ts` checks both directions, upright, single and opposing columns.
+
 Two characters that follow each other are on different lines when their centres lie this many character sizes (the crop's median) apart across the reading direction. The pipeline tells a single column from several by the line breaks. ja-fix, 1465 steps: within a line at most 0.38, and 0.72 for two digits side by side in one cell (10); a new line from 0.88, 1.03 without a colophon read under SURE_MEAN. Held out, 1817 steps: 0.50 and 0.70 (30), then 1.16. Where both readers read the same text the lines agree with PP-OCR's in all 156 crops. Test: charspot.test.ts "a reading breaks its lines where the characters go on in another column or row".
 
 ### `restoreDigits`
@@ -1827,6 +1829,8 @@ The margin (px) at the search or page edge that a caption rectangle's bounds mus
 The share of its bounds that a caption component must fill (`flatCaption`): ellipses, jagged balloons and art fill less and must not constrain layout. 3 decisions on 2 pages, all under it (rejected); nearest 57% under (es-114 p5, validation); nothing fills 98% yet is rejected on the suite. Mutation: no page in band, off 0 of 2 pages. Test: test/clean.test.ts "caption layout bounds require a closed flat rectangle..." (the jagged caption) fails at 0 and at 0.9.
 
 ### `COVER`
+
+Cache 84: when the net covers less than `COVER` of a single lettering region and the flat flood fails, try the convex envelope of the enclosed paper touching the mask. It must itself meet `COVER`, pass the flat surface check and contain no paper reachable from outside. The frame then bounds both erase and layout. On ja-fix 39 the original and alternate detector masks cover 41% and 53% of the lettering boxes; the paper covers 77% and 76%. `bubble-net.test.ts` compares a closed frame with an open one, with attached lettering and duplicate seeds.
 
 The share of a lettering box that the flooded interior must cover: ink joined to an outline or panel line, or a half-covered box, leaves source characters behind and gives typesetting no room (the centre must also lie inside). 635 decisions, 47 pages: 1 under (no flat interior), 634 not; nearest under 40% under (ja-b1 p104, validation: 36% covered, the 'は' joined to the outline walls its paper off; it is laid out in the `shape` of the lettering-crossing flood, nothing painted), nearest not under 9.9% over (zh-b1 p9, validation: THIN) and 20.9% over on ja-fix (p030). Mutation: +10% 1 unit of zh-b1 p9 [bg, box, glyphH, interior, patch], -10% and off no page. Synthetic test: test/rules-room.test.ts "a lettering box that art covers by more than 40% leaves source characters behind" (fails at 0). Not moved.
 

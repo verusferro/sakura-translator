@@ -89,6 +89,22 @@ export function layout(chars: Char[]): { lines: Line[]; down: boolean; size: num
   for (const [i, s] of step.entries()) if ((down ? s.x : s.y) > LINE_STEP * size) lines.push([chars[i + 1]!]); else lines.at(-1)!.push(chars[i + 1]!);
   return { lines, down, size };
 }
+/** A vertical column can lean across the next column's x without a line break between any two letters.
+ * Only straighten when independent columns cross a line step in the same direction. */
+export function columnShear(chars: Char[]): number {
+  if (!chars.length) return 0;
+  const { lines, down, size } = layout(chars);
+  if (!down) return 0;
+  const slopes: number[] = [];
+  for (const line of lines) {
+    const a = line[0]!, b = line.at(-1)!;
+    const dx = (a.x1 + a.x2 - b.x1 - b.x2) / 2, dy = (b.y1 + b.y2 - a.y1 - a.y2) / 2;
+    if (Math.abs(dx) > LINE_STEP * size && dy > Math.abs(dx)) slopes.push(dx / dy);
+  }
+  if (slopes.length < 2 || slopes.some((s) => s * slopes[0]! < 0)) return 0;
+  return middle(slopes);
+}
+
 /** The characters as text, a \n where the reading goes on in another column (or row). */
 export const lined = (chars: Char[]): string => (chars.length ? layout(chars).lines.map((l) => l.map((c) => c.c).join("")).join("\n") : "");
 
