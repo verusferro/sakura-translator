@@ -35,6 +35,21 @@ test("no window is shrunk: a long one within the cap's area runs whole at full r
   }
 });
 
+test("a later tile sees what the earlier ones painted as picture, not as hole", async () => {
+  const w = 500, h = 900, px = page(w, h), jobs: { rgb: Uint8Array; mask: Uint8Array; width: number; height: number }[] = [];
+  // 320×600 at the phone's cap: tiles; the n-th fills with 10n, so a tile's picture tells which tile painted it
+  const r = await inpaint(px, w, h, [rect(100, 100, 320, 600)], { maxSide: 384, run: async (j) => { jobs.push(j); return new Uint8Array(j.width * j.height * 3).fill(10 * jobs.length); } });
+  expect(r.crops).toBeGreaterThan(1);
+  for (const [n, j] of jobs.entries()) {
+    const holes = j.mask.reduce((a, v) => a + v, 0), painted = j.rgb.filter((v, i) => i % 3 === 0 && v <= 10 * n); // the page is 200: lower values are fills
+    if (!n) expect(painted.length).toBe(0);
+    else expect(painted.length).toBeGreaterThan(0);
+    for (let i = 0; i < j.mask.length; i++) if (j.rgb[i * 3]! <= 10 * n) expect(j.mask[i]).toBe(0); // finished: context
+    expect(holes).toBeGreaterThan(0);
+  }
+  for (let y = 100; y < 700; y++) for (let x = 100; x < 420; x++) expect(px[(y * w + x) * 4]).not.toBe(200); // every masked pixel painted
+});
+
 test("lettering that spans a page whose width is no multiple of 16 is erased up to both edges", async () => {
   for (const w of [190, 494, 700]) { // the largest windows are 176, 480 and 688 px wide
     const h = 300, px = page(w, h);

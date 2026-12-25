@@ -78,14 +78,14 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
           };
           const [cx, cw] = side(core.x1, core.x2, w), [cy, ch] = side(core.y1, core.y2, h);
           if (!cw || !ch) throw new Error(`page too small to inpaint (${w}×${h})`);
-          // every masked pixel of the crop is a hole for the net (a neighbour's too), but only this core's pixels of this group's own masks get pasted
+          // every masked pixel of the crop is a hole for the net (a neighbour's too) but those an earlier tile painted, which are what it builds on; only this core's pixels of this group's own masks get pasted
           const mask = new Uint8Array(cw * ch), pasted = new Uint8Array(cw * ch), paste: number[] = [];
           masks.forEach((m, id) => {
             const own = g.ids.includes(id);
             for (let p = 0; p < m.m.length; p++) {
               if (!m.m[p]) continue;
               const x = m.x + (p % m.w) - cx, y = m.y + ((p / m.w) | 0) - cy;
-              if (x < 0 || y < 0 || x >= cw || y >= ch) continue;
+              if (x < 0 || y < 0 || x >= cw || y >= ch || before.has(((cy + y) * w + cx + x) * 4)) continue;
               mask[y * cw + x] = 1;
               if (own && !pasted[y * cw + x] && x + cx >= core.x1 && x + cx < core.x2 && y + cy >= core.y1 && y + cy < core.y2) { pasted[y * cw + x] = 1; paste.push(y * cw + x); }
             }

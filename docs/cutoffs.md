@@ -911,6 +911,8 @@ A net asked to repaint plain paper leaves marks: LaMa drew grey streaks on the b
 
 12 px, windows from 200 px, probability 0.5; same tuning. A pad of 24 px: 0.088 / 0.092 / 0.58. Windows from 300 px: 0.083 / 0.085 / 0.59. Probability 0.3: 0.080 / 0.093 / 0.60; 0.15: 0.075 / 0.107 / 0.61; 0.05: 0.067 / 0.142 / 0.55. All flat round the values used, so the plain ones stay (the net's midpoint).
 
+Cache 87: a later tile of a large hole sees what the earlier ones painted; before, it took those pixels for holes. Seam along tile borders (1 = none), 36 made-up holes at cap 384: median 1.48 to 0.76; the 10 of the 145 recorded holes that tile look the same. Test: lama.test.ts "a later tile sees ...".
+
 No window is shrunk. Until cache 85 a window up to 3× the cap was shrunk and enlarged back, by its longer side; 54 of the 145 holes were shrunk at the phone's 384 cap, 44 of them although their area fits. With the eraser of 687bd7db, full resolution raises their median sharpness (against LaMa's fill) from 0.47 to 0.64 at the same one run, and on the 10 over the cap's area from 0.47 to 0.67 by tiling, at a mean 2.5 runs. Test: lama.test.ts "no window is shrunk ...".
 
 ## `ocr.ts`
