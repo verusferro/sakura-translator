@@ -191,6 +191,15 @@ test("columns replace a rows reading only with enough glyphs per column, as much
   expect(columnsWin({ sum: 0.97 * 8, n: 8, min: 0.9 }, { sum: 8, n: 8, min: 1 }, "ABCD\nEFGH")).toBe(false);
 });
 
+test("columns are weighed by what they read only over rows of scraps: a short Latin word beside a line of Han transposes nothing", () => {
+  const sure = { sum: 11, n: 11, min: 0.99 }, alt = { sum: 11, n: 13, min: 0.5 };
+  // the forced columns of 这是一本漫画 over "Alice", as v6 read them
+  expect(columnsWin(sure, alt, "画\n漫\n本\n一\n是 ce\n这 Ali", "这是一本漫画\nAlice")).toBe(false);
+  // one glyph has no order: dots read "B" beside it, or a whole balloon read "w"
+  expect(columnsWin({ sum: 2, n: 2, min: 0.96 }, { sum: 2.3, n: 3, min: 0.6 }, "这……", "这\nB")).toBe(true);
+  expect(columnsWin({ sum: 0.99, n: 1, min: 0.99 }, { sum: 10, n: 11, min: 0.7 }, "激しい\nするねえ", "w")).toBe(true);
+});
+
 test("a border-art block: ink joined to the border is found, a block with no ink on its border returns at once", () => {
   const W = 30, H = 30, ink = new Uint8Array(W * H);
   for (let y = 10; y < 20; y++) for (let x = 10; x < 20; x++) ink[y * W + x] = 1;

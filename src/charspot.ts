@@ -134,6 +134,8 @@ const SHAKY = 0.75, RUN = 4; // RUN not tuned: the shortest sideways word seen
 const NATIVE_MEAN = 0.8, NATIVE_KANA = 0.3;
 /** A reading of two letters or more with a smaller share of kana than this may be Chinese (a scanlation with Japanese ads in its margins). */
 const POOR_KANA = 0.2;
+/** What it takes on top of `NATIVE_*` to overrule PP-OCR's "chinese": CharSpot invents a kana or two in Chinese lettering at full confidence. THIN, on both counts. */
+const OUTVOTE_KANA = 3, OUTVOTE_SHARE = 0.4;
 const DIGITS = /[0-9０-９]+/g; // not tuned: ASCII and full-width digit runs
 /**
  * CharSpot gives up digits it cannot resolve: four set sideways in one cell of a column read "0" for 1800, where PP-OCR had all four. A digit run of CharSpot's
@@ -181,13 +183,16 @@ function weigh({ chars: all, ruby }: Reading) {
   const chars = all.filter((c) => c.p >= CHAR_P), text = lined(chars), mass = all.reduce((n, c) => n + c.p, 0), mean = mass / Math.max(1, all.length), letters = count(text, LETTER), glyphs = count(text, /[\p{L}\p{N}]/gu);
   const sure = chars.length > 0 && mean >= SURE_MEAN, stroke = letters === 1 && glyphs === 1 && chars.find((c) => count(c.c, LETTER))!.p < LONE_P;
   const shaky = all.some((c, i) => (/\d/.test(c.c) && c.p < SHAKY) || (i + RUN <= all.length && all.slice(i, i + RUN).reduce((n, x) => n + x.p, 0) < SHAKY * RUN));
-  return { text, mass, ruby, letters, sure, stroke, alone: sure && !stroke && !shaky && !kanaPoor(text), japanese: mean >= NATIVE_MEAN && count(text, KANA) >= Math.max(2, NATIVE_KANA * letters) };
+  const kana = count(text, KANA), japanese = mean >= NATIVE_MEAN && kana >= Math.max(2, NATIVE_KANA * letters);
+  return { text, mass, ruby, letters, sure, stroke, alone: sure && !stroke && !shaky && !kanaPoor(text), japanese, outvotes: japanese && sure && kana >= Math.max(OUTVOTE_KANA, OUTVOTE_SHARE * letters) };
 }
 
 /**
  * `ocr` with CharSpot (`read`) for Japanese. Where the language is Japanese (`lang`, or "auto" in a series known to be) CharSpot reads first, and its reading is the answer when it is `alone`. Else PP-OCR reads too and
  * its result stands for other languages, for a Latin word it is sure of and CharSpot has not (`latinWords`), for a sure reading without kana (`kanaPoor`) and where CharSpot fails or is unsure; a crop that both are unsure
  * of (PP-OCR's: `weak`) is scribble, `garbled`. Furigana is written after its kanji in the reading that stands.
+ * PP-OCR names Chinese for kana it reads as Han (ふ as 不) and for scribble it reads as Han: a probe it names Chinese is Japanese where CharSpot's kana outvote it (`outvotes`), and in a series known to be
+ * Japanese it names nothing where CharSpot cannot read it surely.
  */
 export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Reading | undefined>): Env["ocr"] {
   const copy = (img: Img): Img => ({ data: img.data.slice(), width: img.width, height: img.height }); // both readers take the pixels away
@@ -199,7 +204,12 @@ export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     if (own && mine!.alone) return own;
     const r = await ocr(img, lang).catch((e: unknown) => { if (own) return undefined; throw e; });
     if (!r) return own!; // the second opinion failed: a sure reading stands
-    if (lang === "auto" && (r.text ? r.text !== "japanese" && !r.text.startsWith(head) : series)) return r;
+    if (lang === "auto" && (r.text ? r.text !== "japanese" && !r.text.startsWith(head) : series)) {
+      if (r.text !== "chinese" || (series && series !== "japanese")) return r; // a series known to be another language pays no second read
+      if (spare) { got = await read(spare); mine = got && weigh(got); }
+      if (mine?.outvotes) return { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, mass: mine.mass, checked: true };
+      return series === "japanese" && !mine?.sure ? { ...r, text: "" } : r;
+    }
     if (spare) { got = await read(spare); mine = got && weigh(got); }
     if (!r.text && lang === "auto") return mine?.alone && mine.japanese ? { ...r, text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, mass: mine.mass, checked: true } : r; // a new series, and nobody can name the language: drawn shouts only CharSpot reads
     const { weak, garbled, faint, ...rest } = r, pp = r.text.slice(head.length), doubted = weak || garbled || faint, words = doubted ? [] : latinWords(pp);

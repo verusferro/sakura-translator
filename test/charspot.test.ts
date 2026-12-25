@@ -220,8 +220,19 @@ test("withCharspot: both readers get the pixels whole though each takes them awa
   await withCharspot(ocr, read)(crop(), "japanese");
   await withCharspot(ocr, read)(crop(), "auto");
   expect(seen).toEqual(["charspot 7", "pp 7", "pp 7", "charspot 7"]);
-  for (const [lang, text] of [["korean", "안녕"], ["chinese", "你好"], ["latin", "Hola"], ["auto", "chinese"], ["auto", "korean\n안녕"]] as const)
+  for (const [lang, text] of [["korean", "안녕"], ["chinese", "你好"], ["latin", "Hola"], ["auto", "korean\n안녕"]] as const)
     expect(await withCharspot(async () => ({ text, ruby: [] }), async () => { throw new Error("not Japanese"); })(crop(), lang)).toEqual({ text, ruby: [] });
+});
+
+test("withCharspot: a probe PP-OCR names Chinese is Japanese where CharSpot's kana outvote it, and names nothing in a Japanese series where CharSpot cannot read it", async () => {
+  const probe = (read: () => Promise<Reading>, series?: "japanese" | "chinese") => withCharspot(async () => ({ text: "chinese", ruby: [] }), read)(img(), "auto", series);
+  for (const series of [undefined, "japanese"] as const) expect((await probe(reads("ふふふ"), series)).text).toBe("japanese\nふふふ");
+  // kana invented among Han in Chinese dialogue: two of them, or three that are under 0.4 of the letters
+  expect((await probe(reads("即係せ即係せ"))).text).toBe("chinese");
+  expect((await probe(reads("核近惚生多少イオ好ど"))).text).toBe("chinese");
+  expect((await probe(reads("ふふふ", 0.5))).text).toBe("chinese");
+  expect((await probe(reads("ふふふ", 0.5), "japanese")).text).toBe("");
+  expect((await probe(async () => { throw new Error("a Chinese series pays no read"); }, "chinese")).text).toBe("chinese");
 });
 
 test("withCharspot: a reading is taken from a mean score of 0.7 up; under it PP-OCR's stands with its flags, and a crop both doubt is scribble", async () => {

@@ -169,15 +169,23 @@ const ORDER_GLYPHS = 2;
  * Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns carry at least the rows' confidence mass, read COLUMNS_MARGIN more
  * confidently on average, and hold at least ORDER_GLYPHS glyphs per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`:
  * counted here as one sure glyph, else a letter above two hearts is one glyph and loses to the rows' reading of the hearts as "…". Rows against columns cannot be
- * told by confidence alone (each glyph reads as confidently in the wrong order), so all three clauses are needed. Rows (`rows`, their text) holding a `stray`
- * line, and columns holding none, are weighed by what they read, not by how surely (dots read as "B" at 0.96, a balloon read as one "w"): the columns win with
+ * told by confidence alone (each glyph reads as confidently in the wrong order), so all three clauses are needed. Rows (`rows`, their text) that are `scraps`,
+ * against columns holding no line of digits or Latin letters alone, are weighed by what they read, not by how surely (dots read as "B" at 0.96, a balloon read as one "w"): the columns win with
  * as many Han and kana or more, at least one, averaging at least CLEAN_FLOOR. A longer Latin line is lettering ('Episode.'): it asks for no such weighing.
  */
 const COLUMNS_MARGIN = 0.05;
+/**
+ * Rows that are scraps: they hold a `stray` line, and no line with an order of its own (ORDER_GLYPHS Han or kana). Dots read as "B" beside one glyph, a balloon of
+ * columns read as one "w". Beside a line of real text a short Latin word ('这是一本漫画', 'Alice') is no reason to read the rows as columns.
+ */
+export const scraps = (rows: string) => {
+  const lines = rows.split("\n");
+  return lines.some(stray) && lines.every((line) => count(line, HAN_KANA_ALL) < ORDER_GLYPHS);
+};
 export function columnsWin(own: Stat, alt: Stat, text: string, rows = ""): boolean {
   const hearts = count(text, /♥/g), n = alt.n + hearts, sum = alt.sum + hearts, lines = text.split("\n");
   if (n < ORDER_GLYPHS * lines.length) return false;
-  if (rows.split("\n").some(stray) && !lines.some(latinOnly) && count(text, HAN_KANA_ALL) >= Math.max(1, count(rows, HAN_KANA_ALL))) return sum >= CLEAN_FLOOR * n;
+  if (scraps(rows) && !lines.some(latinOnly) && count(text, HAN_KANA_ALL) >= Math.max(1, count(rows, HAN_KANA_ALL))) return sum >= CLEAN_FLOOR * n;
   return sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + COLUMNS_MARGIN;
 }
 /**
@@ -1658,8 +1666,8 @@ export function createOcr(base: string) {
         // Columns set so tight that the detector joined them into row-like boxes read as rows: right characters, transposed.
         // A reading is no evidence of its own direction (each glyph reads as confidently in the wrong order), so rows keep the
         // crop unless they read poorly and the columns clearly read better, with a column holding more than one glyph.
-        // nor do rows with a short line of digits and Latin letters alone (`stray`) stand by confidence: it may be dots or strokes
-        if (rowsStand(own) && !result.text.split("\n").some(stray)) return undefined;
+        // nor do `scraps` stand by confidence: they may be dots or strokes
+        if (rowsStand(own) && !scraps(result.text)) return undefined;
         const alt: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, alt, true);
         if (!v?.text || !columnsWin(own, alt, v.text, result.text)) return undefined;
         return { r: flagged(v, alt, lang, true), stat: alt };

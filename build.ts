@@ -38,14 +38,16 @@ await mkdir("models/ocr", { recursive: true });
 await mkdir(`${out}/ocr`, { recursive: true });
 for (const [file, url, sha] of modelFiles) {
   const local = `models/${file}`;
-  if (!(await exists(local))) {
+  const sum = (bytes: ArrayBuffer | Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+  // a file fetched for an earlier pin is fetched again; only a fresh download with another hash is an error
+  if (!(await exists(local)) || sum(await Bun.file(local).arrayBuffer()) !== sha) {
     const r = await fetch(url, { signal: AbortSignal.timeout(120_000) }); // a stalled download fails instead of hanging the build
     if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
     const bytes = new Uint8Array(await r.arrayBuffer()); // read whole first: writing the Response stream straight to disk stalled at times
+    const got = sum(bytes);
+    if (got !== sha) throw new Error(`${url}: sha256 ${got}, expected ${sha}`);
     await Bun.write(local, bytes);
   }
-  const got = new Bun.CryptoHasher("sha256").update(await Bun.file(local).arrayBuffer()).digest("hex");
-  if (got !== sha) throw new Error(`${local}: sha256 ${got}, expected ${sha} (delete it to re-download)`);
   await cp(local, file === "detector.onnx" ? `${out}/models/${file}` : `${out}/${file}`);
 }
 // the Chinese and Japanese recognizer (PP-OCRv6 small, Apache-2.0, weights converted to 16-bit: licenses/OCR-NOTICE.txt): the committed file and its SHA-256, the only
