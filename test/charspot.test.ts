@@ -129,9 +129,9 @@ test("reader: a failure pauses the reads for retryMs: no worker is opened meanwh
 test("reader: a model that will not load gives undefined (PP-OCR's reading stays), and the reads queued behind the first failure add no log line and no stop of their own", async () => {
   const msgs: string[] = [];
   let stops = 0;
-  const bad = reader({ run: async () => { throw new Error("not downloaded"); }, stop() { stops++; } }, (m) => msgs.push(m));
+  const bad = reader({ run: async () => { throw new Error("no model"); }, stop() { stops++; } }, (m) => msgs.push(m));
   expect(await Promise.all([bad(img()), bad(img()), bad(img())])).toEqual([undefined, undefined, undefined]);
-  expect(msgs).toEqual(["charspot skipped: not downloaded"]);
+  expect(msgs).toEqual(["charspot skipped: no model"]);
   expect(stops).toBe(1);
 });
 
@@ -307,3 +307,4 @@ test("a digit run CharSpot shortened is PP-OCR's run again, any other difference
   expect(restoreDigits("1800円", "100円と5人")).toBe("100円と5人"); // another number of runs
   expect((await both("もう残り\n1800円に", {}, reads("もう残り0円に", 0.74))).text).toBe("もう残り1800円に");
 });
+

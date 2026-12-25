@@ -285,7 +285,7 @@ function showSettings() {
 }
 void load().catch((e) => showError(String(e)));
 
-// --- storage: the translated pages and the downloaded models (IndexedDB), the glossaries (`gloss:` rows of storage.local)
+// --- storage: the translated pages (IndexedDB), the glossaries (`gloss:` rows of storage.local)
 const mb1 = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
 let sizing = false, sizeAgain = false;
 async function refreshStorage() {

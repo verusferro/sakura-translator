@@ -1,7 +1,7 @@
 // Owns the CharSpot session (~0.2 GB of wasm heap) and nothing else: terminating this worker gives it all back.
 import * as ort from "onnxruntime-web/wasm";
-import { configureOrt, exclusive } from "./ort-wasm";
-import { blankCut, charInput, CHAR_P, glyphs, layout, SMALL_LETTER, SURE_MEAN, type Char, type Reading } from "./charspot";
+import { configureOrt, exclusive, serial } from "./ort-wasm";
+import { blankCut, charInput, CHAR_P, glyphs, layout, linesDown, MAX_DEPTH, SMALL_LETTER, SURE_MEAN, type Char, type Reading } from "./charspot";
 import { furigana, rubySheet } from "./furigana";
 import type { Img } from "./pipeline";
 
@@ -22,38 +22,49 @@ export async function createCharspot(model: Uint8Array, vocab: string): Promise<
     });
     return { chars, px: fx };
   };
-  // a dense block's letters reach the net too small to be read: it is cut where it is blank and the pieces are read, top first or right column first
-  const spot = async (img: Img): Promise<Char[]> => {
+  // a dense block's letters reach the net too small to be read: it is cut between its lines and the pieces are read, top first or right column first.
+  // Which way the lines run is decided once, from the pixels, so no cut ever goes through them. The stripes looked at are those inside the box around
+  // the letters found: a panel's frame or a balloon's outline crosses every column and would hide the gaps between them.
+  const spot = async (img: Img, depth = 0, lines?: boolean): Promise<Char[]> => {
     const { chars, px } = await run(img), kept = chars.filter((c) => c.p >= CHAR_P);
-    if (!kept.length) return chars;
-    const { down, size } = layout(kept), at = size < SMALL_LETTER * px ? blankCut(img, down) : 0;
-    if (!at) return chars;
+    if (depth === MAX_DEPTH || !kept.length || layout(kept).size >= SMALL_LETTER * px) return chars;
     const { data, width, height } = img;
+    const part = (x: number, y: number, w: number, h: number): Img => {
+      if (w === width) return { data: data.subarray(y * width * 4, (y + h) * width * 4), width, height: h };
+      const out = new Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) out.set(data.subarray(((y + row) * width + x) * 4, ((y + row) * width + x + w) * 4), row * w * 4);
+      return { data: out, width: w, height: h };
+    };
+    const x = Math.max(0, Math.floor(Math.min(...kept.map((c) => c.x1)))), y = Math.max(0, Math.floor(Math.min(...kept.map((c) => c.y1))));
+    const inside = part(x, y, Math.min(width, Math.ceil(Math.max(...kept.map((c) => c.x2)))) - x, Math.min(height, Math.ceil(Math.max(...kept.map((c) => c.y2)))) - y);
+    const down = lines ?? linesDown(inside);
+    if (down === undefined) return chars;
+    const found = blankCut(inside, down);
+    if (!found) return chars;
+    const at = found + (down ? x : y);
     if (!down) {
-      const top = await spot({ data: data.subarray(0, at * width * 4), width, height: at }), rest = await spot({ data: data.subarray(at * width * 4), width, height: height - at });
+      const top = await spot(part(0, 0, width, at), depth + 1, down), rest = await spot(part(0, at, width, height - at), depth + 1, down);
       return [...top, ...rest.map((c) => ({ ...c, y1: c.y1 + at, y2: c.y2 + at }))];
     }
-    const columns = (x: number, w: number) => {
-      const out = new Uint8ClampedArray(w * height * 4);
-      for (let y = 0; y < height; y++) out.set(data.subarray((y * width + x) * 4, (y * width + x + w) * 4), y * w * 4);
-      return { data: out, width: w, height };
-    };
-    const right = await spot(columns(at, width - at)), left = await spot(columns(0, at));
+    const right = await spot(part(at, 0, width - at, height), depth + 1, down), left = await spot(part(0, 0, at, height), depth + 1, down);
     return [...right.map((c) => ({ ...c, x1: c.x1 + at, x2: c.x2 + at })), ...left];
   };
   // the furigana found beside a sure reading is read in one more run, all columns in one picture (a run takes as long for one column as for ten)
-  return async (img) => {
+  const whole = async (img: Img): Promise<Reading> => {
     const chars = await spot(img), kept = chars.filter((c) => c.p >= CHAR_P);
     if (!kept.length || chars.reduce((n, c) => n + c.p, 0) < SURE_MEAN * chars.length) return { chars, ruby: [] };
     const { lines, down, size } = layout(kept), found = furigana(img, lines, down, size), columns = found.filter((r) => r.base);
     if (!columns.length) return { chars, ruby: found };
-    const sheet = rubySheet(img, columns, down), kana = await spot(sheet.img);
+    const sheet = rubySheet(img, columns, down), kana = (await run(sheet.img)).chars;
     const said = sheet.strips.map(([from, to]) => {
       const own = kana.filter((c) => { const at = (down ? c.x1 + c.x2 : c.y1 + c.y2) / 2; return at >= from - sheet.gap / 2 && at < to + sheet.gap / 2; }), text = own.map((c) => c.c).join("");
       return own.every((c) => c.p >= CHAR_P) && KANA.test(text) ? text : undefined;
     });
     return { chars, ruby: [...found.filter((r) => !r.base), ...columns.flatMap((r, i) => (said[i] ? [{ ...r, kana: said[i] }] : []))] }; // what does not read as kana is art or an outline
   };
+  // one crop at a time: the pool restarts a worker that answers nothing for its deadline, and crops whose runs interleave all answer late together
+  const turn = serial();
+  return (img) => turn(() => whole(img));
 }
 
 self.onmessage = async (e: MessageEvent<Partial<Boot> & { id?: number; img?: Img }>) => {

@@ -86,16 +86,41 @@ export function layout(chars: Char[]): { lines: Line[]; down: boolean; size: num
 export const SMALL_LETTER = 16;
 /** How far a pixel of a plain stripe may stray from its first one (scan and JPEG noise). */
 const PLAIN = 48;
-/** Where a crop can be cut in two through no lettering: the middle of the widest stripe of plain paper across its middle half (a stripe of columns when the text runs `down`, else of rows); 0 where there is none. */
-export function blankCut({ data, width, height }: Img, down: boolean): number {
-  const [n, m, along, across] = down ? [width, height, 1, width] : [height, width, width, 1], end = n - (n >> 2);
-  let at = 0, widest = 0, from = -1;
-  for (let i = n >> 2; i <= end; i++) {
-    let plain = i < end;
+/** How often a crop's pieces are cut again: 8 pieces at most, so 15 runs of the net, whatever the picture. */
+export const MAX_DEPTH = 3;
+/** The stripes of plain paper across a whole crop, as [from, to): of pixel columns (`columns`), else of rows. */
+function plainStripes({ data, width, height }: Img, columns: boolean): [from: number, to: number][] {
+  const [n, m, along, across] = columns ? [width, height, 1, width] : [height, width, width, 1], stripes: [number, number][] = [];
+  for (let i = 0, from = -1; i <= n; i++) {
+    let plain = i < n;
     for (let j = 1; plain && j < m; j++) plain = Math.abs(data[(i * along + j * across) * 4 + 1]! - data[i * along * 4 + 1]!) <= PLAIN;
-    if (plain) { if (from < 0) from = i; continue; }
-    if (from >= 0 && i - from > widest) { widest = i - from; at = (from + i) >> 1; }
-    from = -1;
+    if (plain) { if (from < 0) from = i; } else if (from >= 0) { stripes.push([from, i]); from = -1; }
+    if (i === n && from >= 0) stripes.push([from, n]);
+  }
+  return stripes;
+}
+/**
+ * Which way the lines of a block run, from its pixels alone (a reading of letters too small for the net cannot say): true for columns, false for rows,
+ * undefined where the picture does not say. Lines leave plain stripes between them, so their axis has the larger share of plain paper inside the margins,
+ * both with and without its widest stripe: one gap the lines share, or the gutter between two paragraphs, is a single stripe.
+ */
+export function linesDown(img: Img): boolean | undefined {
+  const shares = [true, false].map((columns) => {
+    const n = columns ? img.width : img.height, stripes = plainStripes(img, columns);
+    const first = stripes[0]?.[0] === 0 ? stripes.shift()![1] : 0, end = stripes.at(-1)?.[1] === n ? stripes.pop()![0] : n;
+    const widths = stripes.map(([a, b]) => b - a), sum = widths.reduce((s, w) => s + w, 0), span = Math.max(1, end - first);
+    return { all: sum / span, rest: (sum - Math.max(0, ...widths)) / span };
+  });
+  const [columns, rows] = [shares[0]!, shares[1]!];
+  return columns.all > rows.all && columns.rest > rows.rest ? true : rows.all > columns.all && rows.rest > columns.rest ? false : undefined;
+}
+/** Where a crop can be cut in two between its lines: the middle of the widest stripe of plain paper in its middle half (of columns when the lines run `down`, else of rows); 0 where there is none. */
+export function blankCut(img: Img, down: boolean): number {
+  const n = down ? img.width : img.height, low = n >> 2, high = n - low;
+  let at = 0, widest = 0;
+  for (const [a, b] of plainStripes(img, down)) {
+    const from = Math.max(a, low), to = Math.min(b, high);
+    if (to - from > widest) { widest = to - from; at = (from + to) >> 1; }
   }
   return at;
 }
