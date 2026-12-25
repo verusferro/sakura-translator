@@ -1,5 +1,5 @@
-// On-device OCR: PP-OCRv5 mobile (Apache-2.0) line detector + Korean, Latin (Spanish) or CJK (Chinese and Japanese: one
-// recognizer for simplified, traditional and kana) recognizer, single-thread WASM inside detector-worker.ts. Replaced the vision-model reader: same accuracy on
+// On-device OCR: PP-OCRv5 mobile (Apache-2.0) line detector + Korean or Latin (Spanish) PP-OCRv5 recognizer, or the CJK one (Chinese and Japanese: PP-OCRv6
+// small, Apache-2.0, 16-bit; one recognizer for simplified, traditional and kana), single-thread WASM inside detector-worker.ts. Replaced the vision-model reader: same accuracy on
 // 60 bubbles (Korean 11.7% vs 12.4% character error, Spanish 11.8% vs 11.2%) in 0.15–0.25 s per bubble instead of a
 // 1.1–3 s network round trip.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
@@ -100,7 +100,14 @@ export const trimmed = (st: Stat, from: string, to: string): Stat => {
  * strokes misread (a sideways Latin run is the exception, see `flagged`). It is `faint` evidence: the pipeline weighs it with the size of the crop. Over 1563 vertical readings of three works it matches 13, 2 of them in large crops.
  */
 const STRAY_GLYPHS = 5;
-export const stray = (text: string) => !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(text) && /[A-Za-z0-9]/.test(text) && [...text.replace(/\s/g, "")].length <= STRAY_GLYPHS;
+export const stray = (text: string) => latinOnly(text) && [...text.replace(/\s/g, "")].length <= STRAY_GLYPHS;
+const HAN_KANA = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u, HAN_KANA_ALL = new RegExp(HAN_KANA, "gu");
+/** Digits or Latin letters and no Han or kana: in a Chinese or Japanese crop either real ('R18', a name) or strokes and dots misread. */
+export const latinOnly = (text: string) => !HAN_KANA.test(text) && /[A-Za-z0-9]/.test(text);
+/** A `latinOnly` line beside lines of Han or kana is left out of the text when its glyphs average under LINE_SURE (its confidence still counts, as it did in every
+ * comparison of readings: without it a reading of junk outweighs the right one that lost a line). */
+const LINE_SURE = 0.75;
+export const junkLine = (line: string, st: Stat) => latinOnly(line) && st.sum < LINE_SURE * st.n;
 /**
  * What small furigana kana must read like to count: as an annotation (every band one sure kana), or, rejected as one, as a column of its own: mean RUBY_MEAN and
  * no glyph under RUBY_MIN.
@@ -121,7 +128,8 @@ const SIDEWAYS_KANA = 0.6;
 const CLEAN_TRIGGER = 0.6, CLEAN_FLOOR = 0.55;
 /**
  * Whether a faces-only reading `text` (confidence `s`) replaces the reading that holds `bar` of confidence mass: more mass, at least CLEAN_FLOOR on average, and
- * not `stray` (digits and Latin letters alone in a CJK crop). Mass compares two readings of lettering well (the longer, surer one is the complete one); it cannot
+ * not `stray` (digits and Latin letters alone in a CJK crop). A held `latinOnly` reading has no mass to beat for faces of ORDER_GLYPHS or more Han or kana that are
+ * as sure as it is (`facesRead` passes 0): the recognizer is sure of dots read as digits ("1|4|1." at 0.87 over the caption's faces at 0.95; ",000" at 0.99 keeps). Mass compares two readings of lettering well (the longer, surer one is the complete one); it cannot
  * tell the recognizer's guess at a ring or a bar from lettering, which reads as confidently ('0000' for the rings of a halo, over the real caption the first
  * reading held at 0.3): script agreement does.
  */
@@ -161,12 +169,16 @@ const ORDER_GLYPHS = 2;
  * Whether a forced column reading (`alt`, `text`) replaces the rows reading `own`: columns carry at least the rows' confidence mass, read COLUMNS_MARGIN more
  * confidently on average, and hold at least ORDER_GLYPHS glyphs per column. A heart is read by its shape, never by the recognizer, so it adds no glyph to `alt`:
  * counted here as one sure glyph, else a letter above two hearts is one glyph and loses to the rows' reading of the hearts as "…". Rows against columns cannot be
- * told by confidence alone (each glyph reads as confidently in the wrong order), so all three clauses are needed.
+ * told by confidence alone (each glyph reads as confidently in the wrong order), so all three clauses are needed. Rows (`rows`, their text) holding a `stray`
+ * line, and columns holding none, are weighed by what they read, not by how surely (dots read as "B" at 0.96, a balloon read as one "w"): the columns win with
+ * as many Han and kana or more, at least one, averaging at least CLEAN_FLOOR. A longer Latin line is lettering ('Episode.'): it asks for no such weighing.
  */
 const COLUMNS_MARGIN = 0.05;
-export function columnsWin(own: Stat, alt: Stat, text: string): boolean {
-  const hearts = (text.match(/♥/g) ?? []).length, n = alt.n + hearts, sum = alt.sum + hearts;
-  return n >= ORDER_GLYPHS * text.split("\n").length && sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + COLUMNS_MARGIN;
+export function columnsWin(own: Stat, alt: Stat, text: string, rows = ""): boolean {
+  const hearts = count(text, /♥/g), n = alt.n + hearts, sum = alt.sum + hearts, lines = text.split("\n");
+  if (n < ORDER_GLYPHS * lines.length) return false;
+  if (rows.split("\n").some(stray) && !lines.some(latinOnly) && count(text, HAN_KANA_ALL) >= Math.max(1, count(rows, HAN_KANA_ALL))) return sum >= CLEAN_FLOOR * n;
+  return sum >= own.sum && sum / n >= own.sum / Math.max(1, own.n) + COLUMNS_MARGIN;
 }
 /**
  * A rows reading of mean at least `ROWS_SURE` with its weakest glyph at least `ROWS_SURE_MIN` stands (see `rowsStand`): when columns set so tight that the
@@ -1228,7 +1240,7 @@ export function createOcr(base: string) {
     const bold = new Set(grid.own ? big : []);
     const cw0 = bold.size ? Math.round(median(main.filter((c) => !bold.has(c)).map((c) => c.g))) : cw, pitch0 = pitchFor(main.filter((c) => !bold.has(c)), cw0);
     if (dipCut && pitch0 > SQUARE * cw0) return vertical(img, boxes, lang, stat, force, false); // the dips were the gaps inside left-right glyphs: one column
-    const out: string[] = Array(infos.length).fill("");
+    const out: string[] = Array(infos.length).fill(""), owns: Stat[] = [];
     // A geometrically small full column may be ordinary narrow kana. It is left out only once accepted as ruby annotation
     // or when it reads too weakly to be text (below).
     for (const c of [...main, ...pending]) {
@@ -1394,6 +1406,7 @@ export function createOcr(base: string) {
       // unrelated kanji that was then translated as dialogue. Ordinary narrow kana reads as surely as an annotation must.
       if (ruby.has(c.source) && !rubySure(own)) continue;
       if (stat) absorb(stat, own);
+      owns[c.order] = own;
       const written: string[] = [], read = kanjiTwins(cell, sizes, cw);
       for (const [i, t] of read.entries()) {
         const bar = kinds[i] === "bar" && !(digit.has(i) && digitBar(written.join(""), read[i + 1] ?? ""));
@@ -1405,6 +1418,8 @@ export function createOcr(base: string) {
         for (const [i, t] of written.entries()) for (const ch of t) if (BRACKETS.includes(ch)) seen.push({ order: c.order, i, ch, shaped: !!kinds[i] && BRACKETS.includes(kinds[i]!) });
       }
     }
+    // a `junkLine` beside lines of Han or kana is strokes or dots misread: no line of the text
+    if (out.some((t) => HAN_KANA.test(t))) for (const [i, t] of out.entries()) if (t && junkLine(t, owns[i]!)) out[i] = "";
     // a dash ― ending the text (see trailingDash)
     const dash = trailingDash(img, main, cw0, pitch0);
     if (dash !== undefined && out[dash]) out[dash] += lang === "chinese" ? "—" : "―";
@@ -1457,7 +1472,7 @@ export function createOcr(base: string) {
       }
     }
     if (clean) {
-      const again = await cleanRead(img, lang, scale, levelled, kept, redo);
+      const again = await cleanRead(img, lang, scale, levelled, kept, latinOnly(won.text), redo);
       if (again) { won = again.r; kept = again.stat; }
     }
     if (stat) absorb(stat, kept);
@@ -1470,19 +1485,19 @@ export function createOcr(base: string) {
    */
   const cleanMemo = new Map<string, Promise<Reread | undefined>>(), CLEAN_MEMO = 64; // not tuned: a cache size, not a decision
   /** Outlined lettering (light faces in a thick dark outline, or the reverse, over busy art; black glyphs in a thick white halo) that reads as garbage (`kept`: the reading's
-   * confidence, under CLEAN_TRIGGER on average) is read again from the faces alone, drawn dark on white: the binarized art around them is what the first reading choked on. The faces
+   * confidence, under CLEAN_TRIGGER on average; or `latin`: a `latinOnly` text, however sure) is read again from the faces alone, drawn dark on white: the binarized art around them is what the first reading choked on. The faces
    * come two ways, `outlinedFaces` and `enclosedFaces` (a halo the lettering is inside), and a reading wins when `cleanWins` over the kept reading and the one before it. The kept
    * reading is the better of its rows and its columns (`redo`, the forced column read that `read` does next when no faces win): a halo's faces read as rows are confident in any order,
    * and would beat a columns reading that is right. */
-  async function cleanRead(img: Rgba, lang: Lang, scale: number, levelled: boolean, kept: Stat, redo?: () => Promise<Reread | undefined>): Promise<Reread | undefined> {
-    if (kept.n && kept.sum / kept.n >= CLEAN_TRIGGER) return undefined;
+  async function cleanRead(img: Rgba, lang: Lang, scale: number, levelled: boolean, kept: Stat, latin: boolean, redo?: () => Promise<Reread | undefined>): Promise<Reread | undefined> {
+    if (kept.n && kept.sum / kept.n >= CLEAN_TRIGGER && !latin) return undefined;
     let h = 2166136261; // FNV-1a over the crop's bytes
     for (let i = 0; i < img.d.length; i++) h = Math.imul(h ^ img.d[i]!, 16777619);
-    const key = `${img.w}x${img.h}:${h >>> 0}:${lang}:${scale}:${levelled}:${kept.sum}/${kept.n}:${redo ? 1 : 0}`;
+    const key = `${img.w}x${img.h}:${h >>> 0}:${lang}:${scale}:${levelled}:${kept.sum}/${kept.n}:${latin ? 1 : 0}:${redo ? 1 : 0}`;
     let once = cleanMemo.get(key);
     if (!once) {
       if (cleanMemo.size >= CLEAN_MEMO) cleanMemo.delete(cleanMemo.keys().next().value!);
-      cleanMemo.set(key, (once = facesRead(img, lang, scale, levelled, kept, redo)));
+      cleanMemo.set(key, (once = facesRead(img, lang, scale, levelled, kept, latin, redo)));
     }
     const got = await once;
     if (!got) return undefined;
@@ -1491,15 +1506,20 @@ export function createOcr(base: string) {
     if (retry) rowsRead.set(r, retry);
     return { r, stat: { ...got.stat } };
   }
-  async function facesRead(img: Rgba, lang: Lang, scale: number, levelled: boolean, kept: Stat, redo?: () => Promise<Reread | undefined>): Promise<Reread | undefined> {
+  async function facesRead(img: Rgba, lang: Lang, scale: number, levelled: boolean, kept: Stat, latin: boolean, redo?: () => Promise<Reread | undefined>): Promise<Reread | undefined> {
     // the columns retry (`redo`) can only raise the bar, so it is read for the first faces reading that passes the kept one: a crop whose faces all read under it never pays for it here
     let won: Reread | undefined, bar = kept.sum, floor = bar, barred = false;
     for (const faces of [outlinedFaces(img), enclosedFaces(img)]) {
       if (!faces) continue;
       const [rows, , boxes] = await lines(faces, scale), s: Stat = { sum: 0, n: 0 }, r = await readLeaning(faces, rows, boxes, lang, scale, s, levelled, false);
-      const wins = () => cleanWins(s, r.text, bar, won && { stat: won.stat, floor });
+      const wins = () => cleanWins(s, r.text, latin && !won && count(r.text, HAN_KANA_ALL) >= ORDER_GLYPHS && s.sum * kept.n >= kept.sum * s.n ? 0 : bar, won && { stat: won.stat, floor });
       if (!wins()) continue;
-      if (!barred) { barred = true; bar = floor = Math.max(bar, (await redo?.())?.stat.sum ?? 0); }
+      if (!barred) {
+        barred = true;
+        const columns = await redo?.();
+        if (columns) latin = false; // the columns read lettering: the faces have its mass to beat
+        bar = floor = Math.max(bar, columns?.stat.sum ?? 0);
+      }
       if (wins()) { won = { r, stat: s }; bar = s.sum; }
     }
     return won;
@@ -1627,6 +1647,8 @@ export function createOcr(base: string) {
     }
     // a refused candidate, or any other row, counts in the crop's confidence as read; accepted furigana is no part of it
     for (const ri of rows.keys()) if (!done.has(ri)) absorb(own, stats[ri]!);
+    // in Chinese and Japanese a `junkLine` beside lines of Han or kana is no line either
+    if (cjk(lang) && texts.some((t) => HAN_KANA.test(t))) for (const [ri, t] of texts.entries()) if (junkLine(t, stats[ri]!)) texts[ri] = "";
     for (const [ri, put] of notes) for (const [at, note] of put.sort((a, b) => b[0] - a[0])) texts[ri] = texts[ri]!.slice(0, at) + note + texts[ri]!.slice(at);
     for (const text of texts) if (text.trim()) out.push(text.trim());
     const result = flagged({ text: out.join("\n"), ruby: rubyBoxes }, own, lang, false);
@@ -1636,9 +1658,10 @@ export function createOcr(base: string) {
         // Columns set so tight that the detector joined them into row-like boxes read as rows: right characters, transposed.
         // A reading is no evidence of its own direction (each glyph reads as confidently in the wrong order), so rows keep the
         // crop unless they read poorly and the columns clearly read better, with a column holding more than one glyph.
-        if (rowsStand(own)) return undefined;
+        // nor do rows with a short line of digits and Latin letters alone (`stray`) stand by confidence: it may be dots or strokes
+        if (rowsStand(own) && !result.text.split("\n").some(stray)) return undefined;
         const alt: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, alt, true);
-        if (!v?.text || !columnsWin(own, alt, v.text)) return undefined;
+        if (!v?.text || !columnsWin(own, alt, v.text, result.text)) return undefined;
         return { r: flagged(v, alt, lang, true), stat: alt };
       })());
     }
@@ -1667,7 +1690,7 @@ export function createOcr(base: string) {
     // the faces-only reading (see `cleanRead`) is tried when the CJK reading is the one that could win: its lettering may be what
     // made the crop read as nothing, so the language is decided again with it
     if (lang === "" || lang === "japanese") {
-      cleaned = await cleanRead(img, "japanese", scale, tilted, cjkStat, redo);
+      cleaned = await cleanRead(img, "japanese", scale, tilted, cjkStat, latinOnly(reads.cjk.text), redo);
       if (cleaned) { reads.cjk = { ...cleaned.r, score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
     }
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));

@@ -12,6 +12,7 @@ models/*
 !models/bubble-net.onnx
 !models/charspot.onnx
 !models/charspot-vocab.json
+!models/rec-cjk.onnx
 
 # commercial fonts (personal copy)
 fonts/WildWords-*

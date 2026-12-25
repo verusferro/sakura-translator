@@ -1,0 +1,10 @@
+Chinese and Japanese text recognizer (models/rec-cjk.onnx, packaged as ocr/rec-cjk.onnx): reads a line of simplified or traditional Chinese or Japanese.
+
+PP-OCRv6 small recognition model by PaddlePaddle (PaddleOCR), Apache License 2.0 (the licence text is in LAMA-APACHE-2.0.txt).
+  Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx at revision b8f84f0b80c529de40b4fbb3544b84fa7233a513, file inference.onnx,
+  SHA-256 5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634.
+  Changed for this extension: weights converted to 16-bit floats (inputs and outputs stay 32-bit), with onnxruntime's
+  onnxruntime.transformers.float16.convert_float_to_float16(model, keep_io_types=True). No retraining.
+  Dictionary (ocr/dict-cjk.txt): ppocrv6_dict.txt, unchanged, from RapidOCR's release (see build.ts).
+
+The line detector and the Korean and Latin recognizers are PP-OCRv5 mobile exports from RapidOCR's release, Apache License 2.0, unchanged.

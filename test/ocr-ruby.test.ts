@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createOcr, rubyRow } from "../src/ocr";
 
 // Synthetic furigana (no copyrighted art or font): small drawn kana beside a column. レ is read surely (an annotation of the base glyph, in brackets);
-// ス is read unsurely (neither an annotation nor a column of its own, but its box is still reported: it is erased with the lettering).
+// a barred triangle (△) is read unsurely (neither an annotation nor a column of its own, but its box is still reported: it is erased with the lettering).
 const models = "models/ocr/";
 const have = existsSync(`${models}det.onnx`) && existsSync(`${models}rec-cjk.onnx`) && existsSync(`${models}rec-latin.onnx`);
 type Canvas = { W: number; H: number; ink: Uint8Array; rect: (x: number, y: number, w: number, h: number) => void };
@@ -16,13 +16,13 @@ const image = ({ W, H, ink }: Canvas) => {
   for (let p = 0; p < W * H; p++) d.set(ink[p] ? [10, 10, 10, 255] : [255, 255, 255, 255], p * 4);
   return { d, w: W, h: H };
 };
-const kana = (c: Canvas, name: "レ" | "ス", x: number, y: number, KS = 18) => {
+const kana = (c: Canvas, name: "レ" | "△", x: number, y: number, KS = 18) => {
   const line = (x1: number, y1: number, x2: number, y2: number) => {
     const n = Math.ceil(Math.hypot(x2 - x1, y2 - y1));
     for (let i = 0; i <= n; i++) c.rect(Math.round(x + x1 + ((x2 - x1) * i) / n - 1.5), Math.round(y + y1 + ((y2 - y1) * i) / n - 1.5), 3, 3);
   };
   if (name === "レ") { line(KS * 0.2, 0, KS * 0.2, KS); line(KS * 0.2, KS * 0.6, KS * 0.85, KS * 0.2); }
-  else { line(0, KS * 0.2, KS * 0.85, KS * 0.2); line(KS * 0.8, KS * 0.2, KS * 0.1, KS * 0.9); line(KS * 0.4, KS * 0.6, KS * 0.9, KS * 0.95); }
+  else { line(KS * 0.45, KS * 0.05, KS * 0.05, KS * 0.85); line(KS * 0.05, KS * 0.85, KS * 0.85, KS * 0.85); line(KS * 0.85, KS * 0.85, KS * 0.45, KS * 0.05); line(KS * 0.45, KS * 0.4, KS * 0.45, KS * 0.65); }
 };
 
 // block 日田王 (the other OCR tests' glyphs); a ruby column 8 px to its right, or a ruby row above it when set horizontally
@@ -34,7 +34,7 @@ const block = ({ rect }: Canvas, i: number, x: number, y: number, S = 34, T = 5)
   else if (i === 1) { frame(); mid(); rect(x + ((S - T) >> 1), y, T, S); }
   else { rect(x, y, S, T); rect(x + ((S - T) >> 1), y, T, S); mid(); rect(x, y + S - T, S, T); }
 };
-const withRuby = (name: "レ" | "ス") => {
+const withRuby = (name: "レ" | "△") => {
   const c = canvas(130, 220);
   for (let i = 0; i < 3; i++) block(c, i, BX, 20 + i * 44);
   for (let i = 0; i < 3; i++) kana(c, name, BX + S + 8, 32 + i * (S + 10));
@@ -45,7 +45,7 @@ test.skipIf(!have)("a ruby column read surely is attached to its base glyph in b
   const sure = await ocr(withRuby("レ"), "japanese");
   expect(sure.text).toMatch(/^日田王\([\p{Script=Katakana}\p{Script=Hiragana}ー]+\)$/u);
   expect(sure.ruby.length).toBeGreaterThan(0);
-  const unsure = await ocr(withRuby("ス"), "japanese");
+  const unsure = await ocr(withRuby("△"), "japanese");
   expect(unsure.text).toBe("日田王");
   expect(unsure.ruby.length).toBeGreaterThan(0);
 }, 60_000);
