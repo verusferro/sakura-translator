@@ -182,7 +182,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | FILL | src/typeset.ts | 0.95 | 5% from the fail | rules/FILL/ |
 | FILL_SMALL | src/typeset.ts | 0.59 | +5.8% / -5.6%: THIN, the 12% gap holds no unit | rules/FILL_SMALL/ |
 | FIRST_TEXT | src/providers.ts | 30 000 ms | THIN-side: the slowest healthy replies sit 17% under; no fa… | n/a |
-| FIT_MAX | src/inpaint.ts | 3 | never in band | rules/FIT_MAX/ |
 | FLAT_EVIDENCE.samples (pixels/L636) | src/pixels.ts | 32 | - / +194% | rules/FLAT_EVIDENCE_SAMPLES/ |
 | FLAT_EVIDENCE.tile (pixels/L644) | src/pixels.ts | 4 | 0% THIN / 25% | rules/FLAT_EVIDENCE_TILE/ |
 | FLAT_EVIDENCE.tiles (pixels/L645) | src/pixels.ts | 2 | 0% / - | rules/FLAT_EVIDENCE_TILES/ |
@@ -860,7 +859,9 @@ Earlier source lines a series context keeps (`Context.previous`) vs. the last on
 
 ### `CONTEXT`, `MIN_SIDE`
 
-The eraser's windows: 48 px of real pixels around the masked ones, at least 192 px a side (the cost grows with the window), sides multiples of `ALIGN` 16 (a net contract: every multiple from 16 up runs), one window per group, shrunk by `fitted` up to `FIT_MAX` times the cap and tiled beyond it. Sizes, not pass/fail. Inherited from the LaMa of 0.4.2, on which they were mutated (real suite, 13 pages): context 43 / 53 changes 29 / 32 units, minSide 176 / 211 changes 5 / 14, nearly all under 100 px of the render and under the English. The pruned net of 0.6.12 was judged with these sizes (145 holes, 46 pages) and not mutated again.
+Cache 85: large holes are filled at full resolution and the eraser is retrained for screen dots, hatching and outlines (`models/eraser.onnx` de67e66b, 0.6.12's graph and size). On the 145 holes against the reference fill: median difference 10.8 to 8.1, seam 1.28 to 1.02 (1 = no edge); on synthetic screens and hatching mean error about a third. Judged blind on 20 of the most different holes: 17 to the new, 2 to 0.6.12's, 1 to 0.6.12's weights with full resolution.
+
+The eraser's windows: 48 px of real pixels around the masked ones, at least 192 px a side (the cost grows with the window), sides multiples of `ALIGN` 16 (a net contract: every multiple from 16 up runs), one window per group, at full resolution, tiled when it would hold more than the cap squared. Sizes, not pass/fail. Inherited from the LaMa of 0.4.2, on which they were mutated (real suite, 13 pages): context 43 / 53 changes 29 / 32 units, minSide 176 / 211 changes 5 / 14, nearly all under 100 px of the render and under the English. The pruned net of 0.6.12 was judged with these sizes (145 holes, 46 pages) and not mutated again.
 
 Until 0.6.11 there were two nets: AOT (32 px, 128 px, multiples of 8, always tiled) took masks under `LAMA_MIN` 3000 px and the specks of bubble fills, LaMa the rest, because AOT smeared large holes and LaMa regrew faint ink in small ones. The pruned net does both, so the routing and AOT are gone.
 
@@ -904,9 +905,7 @@ A net asked to repaint plain paper leaves marks: LaMa drew grey streaks on the b
 
 12 px, windows from 200 px, probability 0.5; same tuning. A pad of 24 px: 0.088 / 0.092 / 0.58. Windows from 300 px: 0.083 / 0.085 / 0.59. Probability 0.3: 0.080 / 0.093 / 0.60; 0.15: 0.075 / 0.107 / 0.61; 0.05: 0.067 / 0.142 / 0.55. All flat round the values used, so the plain ones stay (the net's midpoint).
 
-### `FIT_MAX`
-
-How far past `maxSide` a window may be shrunk (`fitted`) before the group is tiled instead: a window up to this many times the cap is shrunk and enlarged back (one pass over the whole mask; at 3× the net sees a third of the resolution); a larger one is cut into tiles of at most the cap, each run at full resolution (`paint`). Pass = tiled (`k > FIT_MAX`, k = the longer window side over the cap). 43 groups (those LaMa took until 0.6.11) on 17 pages of the suite: 35 fit the cap (k up to 1.0), 8 are shrunk on 5 pages (k 1.094 to 1.344, all validation), none is tiled: nearest shrunk k = 1.344 (-55%, kuaikan-855123 p4 [633,748], validation), nearest tiled k = 3.875 (+29%, ja-b2 p29 [196,359,526,2233], validation, the free column of 330×1874 whose window is 432×1984; not in the suite list, rendered alone); ja-fix has no LaMa group. Not in band. Mutation: -10% (2.7) and +10% (3.3) change no window; FIT_MAX 1 tiles the 8 shrunk ones (compared with the shrunk renders, run `p9lamatile-A`: 6 invisible, ja-b1 p120 [33,1254] the same white smear, comic-fuz p1 [1037,463] a grey ghost beside the hand that the shrunk window did not leave: shrunk kept). Inherited from the refusal it replaces, tuned on none. Test: lama.test.ts "a window up to 3× the cap is shrunk to fit and enlarged back; a longer mask is tiled at full resolution, not refused" fails at 2 and at 5.
+No window is shrunk. Until cache 85 a window up to 3× the cap was shrunk and enlarged back, by its longer side; 54 of the 145 holes were shrunk at the phone's 384 cap, 44 of them although their area fits. With the eraser of 687bd7db, full resolution raises their median sharpness (against LaMa's fill) from 0.47 to 0.64 at the same one run, and on the 10 over the cap's area from 0.47 to 0.67 by tiling, at a mean 2.5 runs. Test: lama.test.ts "no window is shrunk ...".
 
 ## `ocr.ts`
 

@@ -5,6 +5,10 @@ Eraser (inpaint/eraser.onnx, packaged in the extension): repaints the art under 
   <- https://github.com/advimman/lama (Copyright 2021 Samsung Research, Apache-2.0: LAMA-APACHE-2.0.txt)
   Changed for this extension: pruned from 18 to 9 blocks and from 512 to 384 channels, retrained after each cut to match the original's output, weights stored as 16-bit floats.
   Retraining images: crops without lettering from mayocream/manga-layout, the western and danbooru subsets (sources and licences: see the glyph net below).
+  Then retrained once more (same size) for screen dots, hatching and outlines, on: screens, hatching, tones and outlines drawn by a program; crops without lettering,
+  and the hole shapes this extension's own cleanup makes, from those same two manga-layout subsets and from comic and webtoon pages gathered from public reading sites
+  (English, Spanish, Korean and Turkish editions; their licences are unknown, the pages and crops are not distributed). Manga109 and this project's test pages were not used.
+  Training losses used torchvision's DeepLabV3 ResNet-50 backbone (BSD-3-Clause), not part of the model.
 
   MIT License (AnimeMangaInpainting, dreMaz)
   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:

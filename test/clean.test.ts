@@ -240,7 +240,7 @@ test("black lettering with a white halo over mixed-tone art is traced against it
 
 test("a failed inpaint group restores its own pastes and fails only its own masks; a slower sibling has finished before the call returns", async () => {
   const w = 2000, h = 256, px = new Uint8Array(w * h * 4).fill(99);
-  const wide: Mask = { x: 20, y: 10, w: 1900, h: 20, m: new Uint8Array(1900 * 20).fill(1) }; // over 3 times the cap, so tiled: the second tile fails after the first pasted
+  const wide: Mask = { x: 20, y: 10, w: 1900, h: 20, m: new Uint8Array(1900 * 20).fill(1) }; // over the cap's area, so tiled: the second tile fails after the first pasted
   const small: Mask = { x: 300, y: 190, w: 40, h: 20, m: new Uint8Array(40 * 20).fill(1) }; // its own group: it only finishes after the other one failed
   const gate = Promise.withResolvers<void>();
   let wideCalls = 0;

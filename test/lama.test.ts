@@ -24,16 +24,16 @@ test("windows are multiples of 16, at least 192, inside the page, with 48 px of 
   expect(sizes.sort((a, b) => a[1] - b[1])).toEqual([[192, 192], [192, 208]]);
 });
 
-test("a window up to 3× the cap is shrunk to fit and enlarged back; a longer mask is tiled at full resolution, not refused", async () => {
-  const w = 500, h = 2600;
-  // 600 and 1100 px tall: 1.4× and 2.3× windows, shrunk (one call each); 1900 px tall: 3.9×, the free column of b2 p29
-  for (const [mh, calls] of [[600, 1], [1100, 1], [1900, 5]] as const) {
+test("no window is shrunk: a long one within the cap's area runs whole at full resolution, a larger one is tiled", async () => {
+  const w = 900, h = 2600;
+  // windows 416×624 (longer than the cap, within its area), 416×704, 416×2000: 1, 2 and 4 runs
+  for (const [mh, calls] of [[528, 1], [600, 2], [1900, 4]] as const) {
     const seen: [number, number][] = [], px = page(w, h);
     const r = await inpaint(px, w, h, [rect(100, 300, 320, mh)], { maxSide: 512, run: async (j) => { seen.push([j.width, j.height]); return new Uint8Array(j.width * j.height * 3).fill(77); } });
     expect(r.failed.size).toBe(0);
     expect(r.crops).toBe(calls);
-    for (const [cw, ch] of seen) { expect(cw).toBeLessThanOrEqual(512); expect(ch).toBeLessThanOrEqual(512); }
-    if (calls > 1) expect(seen.every(([cw]) => cw === 320 + 96)).toBe(true); // tiles keep their full width: no shrinking
+    for (const [cw, ch] of seen) { expect(cw).toBe(320 + 96); expect(cw * ch).toBeLessThanOrEqual(512 * 512); } // the full width: nothing scaled
+    if (calls === 1) expect(seen[0]![1]).toBe(mh + 96);
     for (let y = 280; y < 320 + mh; y++) for (const x of [99, 100, 260, 419, 420]) expect(px[(y * w + x) * 4]).toBe(x >= 100 && x < 420 && y >= 300 && y < 300 + mh ? 77 : 200); // every masked pixel painted, none beside
   }
 });

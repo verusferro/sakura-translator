@@ -49,7 +49,7 @@ for (const [file, url, sha] of modelFiles) {
   await cp(local, file === "detector.onnx" ? `${out}/models/${file}` : `${out}/${file}`);
 }
 // the eraser (LaMa-manga pruned for this extension, src/eraser.ts): the committed file and its SHA-256, the only place a new version is named
-const eraser = "models/eraser.onnx", eraserSha = "687bd7dba0d8bfdb64bc54694eef119569daad555042b8ae0595d6d637008856";
+const eraser = "models/eraser.onnx", eraserSha = "de67e66b529a9d899f4b39ea82791a23f77c9717c1aa569cceae86c8fd038a79";
 const eraserGot = new Bun.CryptoHasher("sha256").update(await Bun.file(eraser).arrayBuffer()).digest("hex");
 if (eraserGot !== eraserSha) throw new Error(`${eraser}: sha256 ${eraserGot}, expected ${eraserSha}`);
 await mkdir(`${out}/inpaint`, { recursive: true });

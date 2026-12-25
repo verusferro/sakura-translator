@@ -19,7 +19,7 @@ import { ensureModel, throttled } from "./erase-status";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 84; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 85; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -84,7 +84,7 @@ prefetch(CHARSPOT_FILES, charspotStatus);
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
 const android = /Android/i.test(navigator.userAgent);
-/** Eraser workers at most (~400 MB each, see above) and the longest side (px) of a crop sent to it (sharpness of the erased art against memory); a phone gets less of both. Unmeasured memory bounds. */
+/** Eraser workers at most (~400 MB each, see above) and the side (px) whose square a crop sent to it may hold (runs per large hole against memory); a phone gets less of both. Unmeasured memory bounds. */
 const INPAINT_WORKERS = android ? 1 : 2, INPAINT_SIDE = android ? 384 : 512;
 /** An eraser or glyph net worker that answers no job for this long (ms) is restarted: its unit stays as drawn, or keeps its traced mask. A guess. */
 const INPAINT_DEADLINE = 120_000;

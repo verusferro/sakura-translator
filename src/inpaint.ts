@@ -8,7 +8,7 @@ export const ALIGN = 16;
 
 /** Real pixels (px) kept around the masked ones, from which the net rebuilds the art, and the smallest side (px) of a window (its cost grows with the window, so it stays small). Sizes, not pass/fail. */
 const CONTEXT = 48, MIN_SIDE = 192;
-export type Net = { run: InpaintFn; /** longest crop side: 512 on desktop, less where memory is tight */ maxSide: number };
+export type Net = { run: InpaintFn; /** a window holds at most `maxSide`² pixels (its cost and memory), longer than `maxSide` if narrow: 512 on desktop, less where memory is tight */ maxSide: number };
 export type Inpainter = Net & { /** which pixels are lettering, for the units over art (`cleaner`) */ seg?: SegFn };
 /**
  * How far (px) past a unit's text box its lettering is looked for with the glyph net: the part of an outline or a glow the box cuts off. A size, not pass/fail.
@@ -21,48 +21,6 @@ export async function glyphsIn(px: Uint8Array | Uint8ClampedArray, w: number, re
   const { x1: x, y1: y } = region, cw = region.x2 - x, ch = region.y2 - y, rgb = new Uint8Array(cw * ch * 3);
   for (let r = 0; r < ch; r++) for (let q = 0; q < cw; q++) for (let c = 0; c < 3; c++) rgb[(r * cw + q) * 3 + c] = px[((y + r) * w + x + q) * 4 + c]!;
   return { x, y, w: cw, h: ch, m: await seg({ rgb, width: cw, height: ch }) };
-}
-
-/**
- * How far past `maxSide` a window may be shrunk (`fitted`) before the group is tiled instead: a window up to this many times the cap is shrunk and enlarged
- * back (one pass over the whole mask; at 3× the net sees a third of the resolution); a larger one is cut into tiles of at most the cap, each run at full
- * resolution (`paint`). Pass = tiled (`k > FIT_MAX`, k = the longer window side over the cap).
- */
-const FIT_MAX = 3;
-/**
- * `run` on a window larger than `maxSide`: shrunk to fit (the hole is every masked pixel of a box, the colours a box
- * average), repainted, enlarged bilinearly, so a big mask costs what a `maxSide` window costs. `paint` never gives it a window
- * beyond `FIT_MAX`× the cap.
- */
-export function fitted(run: InpaintFn, maxSide: number): InpaintFn {
-  return async (job) => {
-    const { width: w, height: h } = job, k = Math.max(w, h) / maxSide;
-    if (k <= 1) return run(job);
-    const mw = Math.max(ALIGN, Math.floor(w / k / ALIGN) * ALIGN), mh = Math.max(ALIGN, Math.floor(h / k / ALIGN) * ALIGN), kx = w / mw, ky = h / mh;
-    const rgb = new Uint8Array(mw * mh * 3), mask = new Uint8Array(mw * mh);
-    for (let y = 0; y < mh; y++)
-      for (let x = 0; x < mw; x++) {
-        const x1 = Math.floor(x * kx), x2 = Math.max(x1 + 1, Math.ceil((x + 1) * kx)), y1 = Math.floor(y * ky), y2 = Math.max(y1 + 1, Math.ceil((y + 1) * ky));
-        let r = 0, g = 0, b = 0, c = 0, m = 0;
-        for (let yy = y1; yy < Math.min(y2, h); yy++)
-          for (let xx = x1; xx < Math.min(x2, w); xx++) { const i = yy * w + xx; r += job.rgb[i * 3]!; g += job.rgb[i * 3 + 1]!; b += job.rgb[i * 3 + 2]!; c++; m |= job.mask[i]!; }
-        const o = y * mw + x;
-        rgb[o * 3] = r / c; rgb[o * 3 + 1] = g / c; rgb[o * 3 + 2] = b / c; mask[o] = m;
-      }
-    const small = await run({ rgb, mask, width: mw, height: mh });
-    const out = new Uint8Array(w * h * 3);
-    for (let y = 0; y < h; y++) {
-      const fy = Math.max(0, Math.min(mh - 1, (y + 0.5) / ky - 0.5)), y0 = Math.floor(fy), y1 = Math.min(mh - 1, y0 + 1), ay = fy - y0;
-      for (let x = 0; x < w; x++) {
-        if (!job.mask[y * w + x]) continue; // only masked pixels are pasted back
-        const fx = Math.max(0, Math.min(mw - 1, (x + 0.5) / kx - 0.5)), x0 = Math.floor(fx), x1 = Math.min(mw - 1, x0 + 1), ax = fx - x0;
-        // not tuned: RGB channels
-        for (let c = 0; c < 3; c++)
-          out[(y * w + x) * 3 + c] = Math.round((small[(y0 * mw + x0) * 3 + c]! * (1 - ax) + small[(y0 * mw + x1) * 3 + c]! * ax) * (1 - ay) + (small[(y1 * mw + x0) * 3 + c]! * (1 - ax) + small[(y1 * mw + x1) * 3 + c]! * ax) * ay);
-      }
-    }
-    return out;
-  };
 }
 
 type Group = Box & { ids: number[] };
@@ -86,7 +44,7 @@ function merge(groups: Group[]): Group[] {
 
 /**
  * Repaint every set pixel of `masks` in `px` (RGBA, w × h, changed in place). Masks within `CONTEXT` of each other share a
- * group, and a group is one window, shrunk to fit up to `FIT_MAX` times the cap (see `fitted`); beyond that it is tiled, each tile
+ * group, and a group is one window at full resolution; over the cap's area it is tiled, each tile
  * repainting only its own core (the next tile then sees the finished one as context). Windows stay inside the page, so context is
  * always real pixels. Groups run concurrently: a worker pool takes them in turn. Every group runs to completion before the result is
  * returned, and a failed group (a net error on any of its crops) restores the pixels it had pasted and fails only its own
@@ -94,7 +52,6 @@ function merge(groups: Group[]): Group[] {
  */
 export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: number, masks: Mask[], net: Net): Promise<{ crops: number; failed: Set<number>; errors: string[] }> {
   const groups = merge(masks.flatMap((m, id) => { const b = bounds(m); return b ? [{ ...b, ids: [id] }] : []; }));
-  const run = fitted(net.run, net.maxSide);
   // paint group `g` crop by crop; a failure restores the pixels pasted so far and throws
   const paint = async (g: Group): Promise<number> => {
     let crops = 0;
@@ -105,12 +62,14 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
       return [Math.max(0, Math.min(max - len, Math.round((a + b) / 2 - len / 2))), len] as const;
     };
     try {
-      const cap = net.maxSide - 2 * CONTEXT;
-      // a group whose window would be past FIT_MAX caps is cut into tiles instead of shrunk
-      const tile = Math.max(side(g.x1, g.x2, w)[1], side(g.y1, g.y2, h)[1]) > FIT_MAX * net.maxSide;
       // at least two along a side the window cannot span: a page's largest window is a multiple of ALIGN, so up to 15 px short of the page
-      const tiles = (a: number, b: number, max: number) => Math.max(tile ? Math.ceil((b - a) / cap) : 1, b - a > side(a, b, max)[1] ? 2 : 1);
-      const nx = tiles(g.x1, g.x2, w), ny = tiles(g.y1, g.y2, h);
+      let nx = g.x2 - g.x1 > side(g.x1, g.x2, w)[1] ? 2 : 1, ny = g.y2 - g.y1 > side(g.y1, g.y2, h)[1] ? 2 : 1;
+      // a window over the cap is cut into tiles, never shrunk: a shrunk and enlarged fill loses screen dots, hatching and thin outlines
+      for (;;) {
+        const tw = side(g.x1, g.x1 + Math.ceil((g.x2 - g.x1) / nx), w)[1], th = side(g.y1, g.y1 + Math.ceil((g.y2 - g.y1) / ny), h)[1];
+        if (tw * th <= net.maxSide ** 2) break;
+        if (tw >= th) nx++; else ny++;
+      }
       for (let ty = 0; ty < ny; ty++)
         for (let tx = 0; tx < nx; tx++) {
           const core: Box = {
@@ -135,7 +94,7 @@ export async function inpaint(px: Uint8Array | Uint8ClampedArray, w: number, h: 
           const rgb = new Uint8Array(cw * ch * 3);
           for (let y = 0; y < ch; y++)
             for (let x = 0; x < cw; x++) { const i = ((cy + y) * w + cx + x) * 4, o = (y * cw + x) * 3; rgb[o] = px[i]!; rgb[o + 1] = px[i + 1]!; rgb[o + 2] = px[i + 2]!; }
-          const out = await run({ rgb, mask, width: cw, height: ch });
+          const out = await net.run({ rgb, mask, width: cw, height: ch });
           crops++;
           for (const q of paste) {
             const i = ((cy + ((q / cw) | 0)) * w + cx + (q % cw)) * 4;
