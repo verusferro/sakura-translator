@@ -1,13 +1,9 @@
-import "fake-indexeddb/auto";
 import { everywhere } from "./erase";
 import { expect, jest, test } from "bun:test";
 import { cleaner } from "../src/clean";
 import type { Inpainter } from "../src/inpaint";
-import { cachedModel, dropOtherModels, hasModel, idbStore, type ModelFile } from "../src/models";
 import { openSurface, type Box, type Mask } from "../src/pixels";
-import { ensureModel } from "../src/erase-status";
 import { segmenter, type SegFn } from "../src/seg";
-import { asFetch } from "./fetch-mock";
 
 // ---- the windows of the glyph net ----
 /** A net that calls the dark pixels of the picture it is given lettering, as the real one would for black letters on white. */
@@ -306,36 +302,4 @@ test("a neighbour's caption frame planned after the glyph net looked stays out o
   await c.finish([plan]);
   expect(data[(150 * W + 150) * 4]).toBe(99);
   for (let y = frame.y1; y < frame.y2; y++) for (let x = frame.x1; x < frame.x2; x++) expect(data[(y * W + x) * 4]).toBe(before[(y * W + x) * 4]!);
-});
-
-// ---- the stored models ----
-test("a model whose download stalls does not keep the next one from being stored", async () => {
-  const bytes = Uint8Array.from([4, 5, 6]), sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), file = (name: string): ModelFile => ({ name, url: `https://models.test/${name}`, size: 3, sha256 }), shown: unknown[] = [];
-  const real = globalThis.fetch;
-  globalThis.fetch = asFetch(async (url: string) => (url.endsWith("stalled") ? new Promise<Response>(() => {}) : new Response(bytes)));
-  try {
-    void ensureModel([file("stalled"), file("next")], (s) => shown.push(s));
-    for (let i = 0; i < 100 && !(await hasModel(file("next"))); i++) await Bun.sleep(5);
-  } finally { globalThis.fetch = real; }
-  expect(await hasModel(file("next"))).toBe(true);
-  expect(shown.at(-1)).toEqual({ state: "downloading", done: 3, total: 6 }); // only the bytes that came
-});
-
-test("a model that cannot be downloaded does not keep the next one from it", async () => {
-  const bytes = Uint8Array.from([1, 2, 3]), sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), file = (name: string): ModelFile => ({ name, url: `https://models.test/${name}`, size: 3, sha256 }), seen: string[] = [];
-  const real = globalThis.fetch;
-  globalThis.fetch = asFetch(async (url: string) => (url.endsWith("gone") ? new Response(null, { status: 404 }) : new Response(bytes)));
-  try { await expect(ensureModel([file("gone"), file("there")], (s) => seen.push(s.state))).rejects.toThrow(/gone: HTTP 404/); } finally { globalThis.fetch = real; }
-  expect([await hasModel(file("gone")), await hasModel(file("there"))]).toEqual([false, true]);
-  expect([seen[0], seen.at(-1)]).toEqual(["downloading", "error"]); // told at once, not with the first bytes
-});
-
-test("models an update no longer uses are deleted from the disk, the ones in use stay", async () => {
-  const bytes = Uint8Array.from([1, 2, 3]), sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), file = (name: string): ModelFile => ({ name, url: `https://models.test/${name}`, size: 3, sha256 });
-  const real = globalThis.fetch;
-  globalThis.fetch = asFetch(async () => new Response(bytes));
-  try { for (const n of ["lama", "ctd"]) await cachedModel(file(n)); } finally { globalThis.fetch = real; }
-  await idbStore.put("lama@an-older-pin", bytes);
-  await dropOtherModels([file("lama"), file("ctm")]);
-  expect(await Promise.all([hasModel(file("lama")), hasModel(file("ctd")), idbStore.has("lama@an-older-pin")])).toEqual([true, false, false]);
 });

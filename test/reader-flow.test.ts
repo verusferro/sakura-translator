@@ -12,7 +12,6 @@ beforeAll(async () => {
     plugins: [{ name: "controlled-reader-replies", setup(b) {
       b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img,rows)=>fixture.analyze(env,img,rows);export const shifted=(u,dy)=>fixture.shifted(u,dy);export const PROMPT_ID=\"p1\";export const STRIP=3;" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const ping=async()=>({});" }));
-      b.onLoad({ filter: /\/models\.ts$/ }, () => ({ loader: "js", contents: "export const hasModel=async()=>true;export const cachedModel=async()=>new Uint8Array();export const dropOtherModels=async()=>{};" })); // the downloaded models are stored: no IndexedDB here
       b.onLoad({ filter: /\/pagestore\.ts$/ }, () => ({ loader: "js", contents: "export const getPage=async(k)=>structuredClone(pages[k]);export const putPage=async(k,row)=>{writes.push(k);pages[k]=structuredClone(row)};export const dropPages=async(stale)=>{for(const k of Object.keys(pages))if(stale(k))delete pages[k]};" })); // the real store: pagestore.test.ts
     } }],
   });
@@ -94,6 +93,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
   runInNewContext(code, {
     fixture, pages, writes, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
     OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global
+    indexedDB: { deleteDatabase() {} }, // the old model store is dropped at start
     clearTimeout: (handle: Timer) => { const i = timeouts.findIndex((t) => t.handle === handle); if (i >= 0) timeouts.splice(i, 1); clearTimeout(handle); },
     setTimeout: (fn: () => void, ms = 0) => {
       if (ms > 0 && ms < 20_000 && ms !== 5000) { sleeps.push(ms); return setImmediate(fn) as never; } // a wait is over by the next turn of the test's own flush()
@@ -177,12 +177,6 @@ async function until(condition: () => boolean) {
   for (let i = 0; i < 100 && !condition(); i++) await flush();
   expect(condition()).toBe(true);
 }
-
-test("the background start checks the downloaded model and reports it under the options page's key", async () => {
-  const b = background();
-  await until(() => !!b.data.jocr);
-  expect(b.data.jocr).toEqual({ state: "ready" });
-});
 
 test("three future pages overlap providers, retain chronological context, and reuse running/final image and patch jobs whatever the model", async () => {
   const b = background();

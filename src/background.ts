@@ -13,13 +13,11 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
-import { CHARSPOT_FILES, reader, withCharspot } from "./charspot";
-import { cachedModel, dropOtherModels, hasModel, type ModelFile, type ModelStatus } from "./models";
-import { ensureModel, throttled } from "./erase-status";
+import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 85; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 86; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -54,32 +52,12 @@ const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.b
 // the balloon shape net (bubble-net.ts) runs in the detector workers
 const shape: Env["shape"] = (job) => detectors.run<{ out: Uint8Array }>({ balloon: job }, [job.crop.d.buffer as ArrayBuffer]).then((r) => r.out);
 const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
-// Models that are not in the XPI (models.ts) download once, never in a page's way: one download per model at a time, and a failed one
-// is shown in the options page (`failed`: why) and not retried until the next background start.
-const failed = new Map<string, string>(), fetching = new Set<string>();
-function prefetch(files: ModelFile[], report: (s: ModelStatus) => void) {
-  const id = files[0]!.name;
-  if (failed.has(id) || fetching.has(id)) return;
-  fetching.add(id);
-  ensureModel(files, (s) => {
-    if (s.state === "error") { failed.set(id, s.error); console.warn(`[translator] ${id} download failed: ${s.error}`); }
-    report(s);
-  }).catch(() => undefined).finally(() => fetching.delete(id));
-}
-// Japanese OCR (charspot.ts). The 13 MB model downloads at every background start while it is not stored; until it is there Japanese keeps PP-OCR's reading.
-// Its sessions live in their own workers, which the first Japanese crops boot and which are terminated after a minute without a read, or when
-// a read gets no answer for 30 s. The first read of a new worker also builds the session.
+// Japanese OCR (charspot.ts). Its sessions live in their own workers, which the first Japanese crops boot and which are terminated after a minute
+// without a read, or when a read gets no answer for 30 s. The first read of a new worker also builds the session.
 /** CharSpot workers (about 200 MB each while they live), started one by one while every other is busy; ended after CHARSPOT_IDLE ms without a read, restarted after CHARSPOT_DEADLINE ms without an answer; its first read gets CHARSPOT_BOOT ms more (session build). Guesses, unmeasured on a phone (above). */
 const CHARSPOT_WORKERS = Math.min(WORKERS, /Android/i.test(navigator.userAgent) ? 2 : 4), CHARSPOT_IDLE = 60_000, CHARSPOT_DEADLINE = 30_000, CHARSPOT_BOOT = 60_000;
-const charspotStatus = throttled((s) => void browser.storage.local.set({ jocr: s }));
-const charspotWorkers = pool("charspot-worker.js", async () => {
-  if (!(await Promise.all(CHARSPOT_FILES.map((f) => hasModel(f)))).every(Boolean)) { prefetch(CHARSPOT_FILES, charspotStatus); throw new Error("the model is not downloaded yet"); }
-  return modelBytes(CHARSPOT_FILES[0]);
-}, CHARSPOT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), vocab: await vocabText() }), 0, CHARSPOT_IDLE, CHARSPOT_DEADLINE, CHARSPOT_BOOT);
-/** The vocabulary, "" while it is not stored: loading never starts a download, and the model's own check above names the reason. */
-const vocabText = async () => ((await hasModel(CHARSPOT_FILES[1])) ? new TextDecoder().decode(await cachedModel(CHARSPOT_FILES[1])) : "");
+const charspotWorkers = pool("charspot-worker.js", "models/charspot.onnx", CHARSPOT_WORKERS, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), vocab: await (await fetch(browser.runtime.getURL("models/charspot-vocab.json"))).text() }), 0, CHARSPOT_IDLE, CHARSPOT_DEADLINE, CHARSPOT_BOOT);
 const readChars = reader(charspotWorkers, (m) => console.log(`[translator] ${m}`));
-prefetch(CHARSPOT_FILES, charspotStatus);
 // Inpainting (text over art): a session is ~400 MB, so at most two workers on desktop and one, with smaller crops, on
 // a phone. One is started when a site is enabled, or once an image is analysed (it loads while the translator answers,
 // not while the detectors boot); the second only while both would be busy.
@@ -98,13 +76,13 @@ const inpaint: Env["inpaint"] = {
   run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out),
   seg: (job) => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out),
 };
-const modelBytes = async (f: ModelFile) => { const b = await cachedModel(f); return (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice()).buffer as ArrayBuffer; };
 /** The eraser's worker boots ahead of need; a page with text outside balloons (`overArt`) also boots the glyph net while the translator answers. */
 const warmInpainter = (overArt = false) => {
   void inpainters.start(1, true).catch(() => undefined);
   if (overArt) void segWorkers.start(1, true).catch(() => undefined);
 };
-void dropOtherModels(CHARSPOT_FILES).catch((e: unknown) => console.warn("[translator] dropping old models failed:", e));
+// Before cache 86 CharSpot (before it manga-ocr) was downloaded into this database: drop it, or the files stay on the disk for good.
+indexedDB.deleteDatabase("models");
 
 /**
  * Image URLs come from the page and are fetched with extension privileges, so only public web addresses: no localhost, private/link-local/reserved

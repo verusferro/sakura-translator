@@ -10,6 +10,8 @@ models/*
 !models/eraser.onnx
 !models/glyph-net.onnx
 !models/bubble-net.onnx
+!models/charspot.onnx
+!models/charspot-vocab.json
 
 # commercial fonts (personal copy)
 fonts/WildWords-*

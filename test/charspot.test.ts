@@ -1,25 +1,26 @@
 import { expect, test } from "bun:test";
-import { charInput, CHAR_P, columnShear, foreignHan, glyphs, kanaPoor, layout, lined, LONE_P, reader, restoreDigits, SURE_MEAN, withCharspot, type Char, type Reading } from "../src/charspot";
+import { blankCut, charInput, CHAR_P, foreignHan, glyphs, kanaPoor, layout, lined, LONE_P, reader, restoreDigits, SURE_MEAN, withCharspot, type Char, type Reading } from "../src/charspot";
 import { furigana, rubySheet } from "../src/furigana";
-import { cachedModel, type ModelFile, type Store } from "../src/models";
 import { createPool, type PoolHost } from "../src/pool";
 import type { Img } from "../src/pipeline";
 import type { OcrResult } from "../src/ocr";
-import { asFetch } from "./fetch-mock";
 
 const img = () => ({ data: new Uint8ClampedArray(16), width: 2, height: 2 });
 /** `text` as one vertical column of 10 px characters, each scored `p`. */
 const glyph = (text: string, p = 0.9): Char[] => [...text].map((c, i) => ({ c, p, x1: 0, x2: 10, y1: i * 10, y2: i * 10 + 10 }));
 const textOf = (r?: Reading) => r?.chars.map((c) => c.c).join("");
 
-test("vertical columns on a sign agree on the shear; a lone curve or a fan is not perspective", () => {
-  const column = (x: number, dx: number) => glyph("あいうえお").map((c, i) => ({ ...c, x1: x + i * dx, x2: x + i * dx + 10 }));
-  const right = column(60, -4);
-  expect(columnShear([...right, ...column(20, -4)])).toBeCloseTo(0.4);
-  expect(columnShear([...column(20, 4), ...column(60, 4)])).toBeCloseTo(-0.4);
-  expect(columnShear(right)).toBe(0);
-  expect(columnShear([...right, ...column(20, 4)])).toBe(0);
-  expect(columnShear([...column(60, 0), ...column(20, 0)])).toBe(0);
+test("a small-lettered block is cut through plain paper only: the widest stripe of its middle half, none where ink crosses every line", () => {
+  const w = 40, h = 80, page = (ink: (x: number, y: number) => boolean) => {
+    const data = new Uint8ClampedArray(w * h * 4).fill(255);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (ink(x, y)) data.fill(0, (y * w + x) * 4, (y * w + x) * 4 + 3);
+    return { data, width: w, height: h };
+  };
+  // rows of text (a checker, so no column is plain) with a 2 px leading and one paragraph gap (rows 44-51)
+  const rows = page((x, y) => (x + y) % 2 === 0 && y % 12 < 10 && !(y >= 44 && y < 52));
+  expect(blankCut(rows, false)).toBe(48);
+  expect(blankCut(rows, true)).toBe(0);
+  expect(blankCut(page((x) => x === 7), false)).toBe(0); // a frame line crosses every row
 });
 
 // --- input and output of the model
@@ -269,6 +270,8 @@ test("withCharspot: a single letter PP-OCR does not back is a stroke of the draw
   expect(await read("", "えっ")).toBe("えっ");
   expect(await read("2", "2つ")).toBe("2つ"); // a digit beside it: no lone letter
   expect(await read("之", "え")).toBe("え");
+  // a scribble CharSpot read あ and PP-OCR, unsure, 十: a letter it doubts backs nothing
+  expect(await both("十", { weak: true }, reads("あ", 0.78))).toMatchObject({ text: "十", garbled: true });
 });
 
 test("withCharspot: Latin words PP-OCR is sure of keep its reading where CharSpot is shaky, Latin beside Japanese and strokes misread as letters do not", async () => {
@@ -303,36 +306,4 @@ test("a digit run CharSpot shortened is PP-OCR's run again, any other difference
   expect(restoreDigits("1800円と5人", "100円と5人")).toBe("1800円と5人");
   expect(restoreDigits("1800円", "100円と5人")).toBe("100円と5人"); // another number of runs
   expect((await both("もう残り\n1800円に", {}, reads("もう残り0円に", 0.74))).text).toBe("もう残り1800円に");
-});
-
-// --- the shared download: verified once, then served from the store
-const sha = (b: Uint8Array) => new Bun.CryptoHasher("sha256").update(b).digest("hex");
-const mapStore = (): Store & { map: Map<string, Uint8Array> } => {
-  const map = new Map<string, Uint8Array>();
-  return { map, has: async (k) => map.has(k), get: async (k) => map.get(k), put: async (k, b) => { map.set(k, b); } };
-};
-test("cachedModel: downloads with progress, checks size and sha256, stores, then never fetches again", async () => {
-  const body = Uint8Array.from({ length: 1000 }, (_, i) => i % 251);
-  const file: ModelFile = { name: "t", url: "https://models.test/t.bin", size: 1000, sha256: sha(body) };
-  const real = globalThis.fetch;
-  let fetches = 0;
-  globalThis.fetch = asFetch(async () => { fetches++; return new Response(new ReadableStream({ start(c) { c.enqueue(body.slice(0, 400)); c.enqueue(body.slice(400)); c.close(); } })); });
-  try {
-    const store = mapStore(), progress: number[] = [];
-    expect(await cachedModel(file, (n) => progress.push(n), store)).toEqual(body);
-    expect(progress).toEqual([400, 1000]);
-    expect(store.map.size).toBe(1);
-    expect(await cachedModel(file, undefined, store)).toEqual(body);
-    expect(fetches).toBe(1);
-
-    const tampered = mapStore();
-    await expect(cachedModel({ ...file, sha256: "0".repeat(64) }, undefined, tampered)).rejects.toThrow(/sha256/);
-    expect(tampered.map.size).toBe(0);
-    await expect(cachedModel({ ...file, size: 999 }, undefined, tampered)).rejects.toThrow(/larger than/);
-    await expect(cachedModel({ ...file, size: 1001 }, undefined, tampered)).rejects.toThrow(/expected 1001/);
-    expect(tampered.map.size).toBe(0);
-
-    globalThis.fetch = asFetch(async () => new Response("no", { status: 503 }));
-    await expect(cachedModel({ ...file, name: "u" }, undefined, mapStore())).rejects.toThrow(/HTTP 503/);
-  } finally { globalThis.fetch = real; }
 });

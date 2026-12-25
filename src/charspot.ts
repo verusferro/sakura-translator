@@ -1,21 +1,14 @@
 // Japanese OCR: CharSpot small (Apache-2.0, muscgab/manga-ocr-charspot, 8-bit ONNX) finds and reads every character of a crop at once and leaves furigana out
-// (furigana.ts finds it). On a Japanese page it reads first; PP-OCR (ocr.ts) is asked only when it is unsure or its model is not there yet, and names the language of
-// a series nobody has read yet. This file has no onnxruntime import (the background page bundles it): the session lives in charspot-worker.ts.
+// (furigana.ts finds it). On a Japanese page it reads first; PP-OCR (ocr.ts) is asked only when it is unsure or fails, and names the language of
+// a series nobody has read yet. The model is muscgab's, fine-tuned by us on slanted lettering (licenses/CHARSPOT-NOTICE.txt), packaged as models/charspot.onnx.
+// This file has no onnxruntime import (the background page bundles it): the session lives in charspot-worker.ts.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
-import type { ModelFile } from "./models";
 import { cubic, resample } from "./resample";
 import type { Line, Ruby } from "./furigana";
 import type { Env, Img } from "./pipeline";
 import type { OcrResult } from "./ocr";
 import type { Pool } from "./pool";
 import type { Box } from "./pixels";
-
-// --- the model: not in the XPI, downloaded in the background at startup from a pinned revision and checked against pinned hashes
-const REPO = "https://huggingface.co/muscgab/manga-ocr-charspot/resolve/2727722459d7878ea17440ca8e47612179ba47cc/small";
-export const CHARSPOT_FILES: [model: ModelFile, vocab: ModelFile] = [
-  { name: "charspot", url: `${REPO}/model_q8.onnx`, size: 12950817, sha256: "a878de7ac1f72681288bf9686a4c069ee62e624bdd42c70730f6bce09cd7b780" },
-  { name: "charspot-vocab", url: `${REPO}/vocab.json`, size: 62244, sha256: "9f72fc7852b1432bcb61b3b94b2e4cd8abef52b01e9051550a6a3070e2b314d5" },
-];
 
 // --- input: the crop scaled to fill at most BUDGET square cells, on the median colour of its border. All of the model's own (its config.json and reference code); not tuned
 const CELL = 16, PATCH = 14, BUDGET = 256;
@@ -45,7 +38,7 @@ export function charInput(img: Img): { data: Float32Array; width: number; height
 const PAIRS = ["!!", "!?", "?!", "??"], MARKS = [...PAIRS, ...PAIRS.flatMap((p) => [`${p}!`, `${p}?`])];
 /** What each id reads as, from the text of vocab.json ("" for the reject class). Hearts are written as PP-OCR's (ocr.ts) and the prompt's. */
 export function glyphs(vocab: string): string[] {
-  const { characters }: { characters: string[] } = JSON.parse(vocab); // the file is checked against its pinned hash
+  const { characters }: { characters: string[] } = JSON.parse(vocab); // the file is checked against its pinned hash at build
   return [...characters.map((c) => (c === "♡" ? "♥" : c)), "", ...MARKS];
 }
 /** One character of a reading: `p` its score, the box in crop pixels. */
@@ -77,7 +70,7 @@ export function reader(pool: Pick<Pool, "run" | "stop">, log: (msg: string) => v
 export const CHAR_P = 0.5;
 /** A reading whose characters average this score or more is taken; under it CharSpot is guessing (art, scribble, print too small for its cells). THIN. */
 export const SURE_MEAN = 0.7;
-/** A reading with a single letter (marks aside) where PP-OCR saw no kana or kanji is a stroke of the drawing (an eye reads っ, three dots う…) unless that letter scores this or more. THIN. */
+/** A reading with a single letter (marks aside) where PP-OCR saw no kana or kanji, or only doubts its own, is a stroke of the drawing (an eye reads っ, three dots う…) unless that letter scores this or more. THIN. */
 export const LONE_P = 0.92;
 /** Two characters that follow each other are on different lines when their centres lie this many character sizes (the crop's median) apart across the reading direction. Two digits set side by side in one cell of a column (30) are 0.7 apart. */
 const LINE_STEP = 0.8;
@@ -89,20 +82,22 @@ export function layout(chars: Char[]): { lines: Line[]; down: boolean; size: num
   for (const [i, s] of step.entries()) if ((down ? s.x : s.y) > LINE_STEP * size) lines.push([chars[i + 1]!]); else lines.at(-1)!.push(chars[i + 1]!);
   return { lines, down, size };
 }
-/** A vertical column can lean across the next column's x without a line break between any two letters.
- * Only straighten when independent columns cross a line step in the same direction. */
-export function columnShear(chars: Char[]): number {
-  if (!chars.length) return 0;
-  const { lines, down, size } = layout(chars);
-  if (!down) return 0;
-  const slopes: number[] = [];
-  for (const line of lines) {
-    const a = line[0]!, b = line.at(-1)!;
-    const dx = (a.x1 + a.x2 - b.x1 - b.x2) / 2, dy = (b.y1 + b.y2 - a.y1 - a.y2) / 2;
-    if (Math.abs(dx) > LINE_STEP * size && dy > Math.abs(dx)) slopes.push(dx / dy);
+/** A block whose median letter reaches the net under this size (px of its input; it was trained on cells of 16) is read in pieces. */
+export const SMALL_LETTER = 16;
+/** How far a pixel of a plain stripe may stray from its first one (scan and JPEG noise). */
+const PLAIN = 48;
+/** Where a crop can be cut in two through no lettering: the middle of the widest stripe of plain paper across its middle half (a stripe of columns when the text runs `down`, else of rows); 0 where there is none. */
+export function blankCut({ data, width, height }: Img, down: boolean): number {
+  const [n, m, along, across] = down ? [width, height, 1, width] : [height, width, width, 1], end = n - (n >> 2);
+  let at = 0, widest = 0, from = -1;
+  for (let i = n >> 2; i <= end; i++) {
+    let plain = i < end;
+    for (let j = 1; plain && j < m; j++) plain = Math.abs(data[(i * along + j * across) * 4 + 1]! - data[i * along * 4 + 1]!) <= PLAIN;
+    if (plain) { if (from < 0) from = i; continue; }
+    if (from >= 0 && i - from > widest) { widest = i - from; at = (from + i) >> 1; }
+    from = -1;
   }
-  if (slopes.length < 2 || slopes.some((s) => s * slopes[0]! < 0)) return 0;
-  return middle(slopes);
+  return at;
 }
 
 /** The characters as text, a \n where the reading goes on in another column (or row). */
@@ -183,7 +178,7 @@ export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     if (spare) { got = await read(spare); mine = got && weigh(got); }
     if (!r.text && lang === "auto") return mine?.alone && mine.japanese ? { ...r, text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, mass: mine.mass, checked: true } : r; // a new series, and nobody can name the language: drawn shouts only CharSpot reads
     const { weak, garbled, faint, ...rest } = r, pp = r.text.slice(head.length), doubted = weak || garbled || faint, words = doubted ? [] : latinWords(pp);
-    const better = mine?.sure && !(mine.stroke && !count(pp, LETTER)) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted);
+    const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted);
     const ruby = [...(mine?.ruby ?? []), ...r.ruby], checked = mine && { checked: true as const }; // the erase takes what either reader found, whichever text stands
     if (mine && better) return { ...rest, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
     return { ...rest, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine) ? { garbled: true as const } : faint ? { faint } : {}) };

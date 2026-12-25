@@ -182,7 +182,7 @@ test("a series known to be Japanese is a hint for the probes, and spares a regio
     return asked;
   };
   expect(await run("japanese", true)).toEqual([["auto", "japanese"], ["auto", "japanese"], ["auto", "japanese"], ["japanese", undefined]]);
-  // while the CharSpot model is still downloading nobody but PP-OCR has looked: the others are asked as before
+  // where CharSpot failed nobody but PP-OCR has looked: the others are asked as before
   expect((await run("japanese")).at(-1)).toEqual(["auto", undefined]);
   expect((await run()).filter(([l]) => l === "auto")).toEqual([["auto", undefined], ["auto", undefined], ["auto", undefined], ["auto", undefined]]);
 });

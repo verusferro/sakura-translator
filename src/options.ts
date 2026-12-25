@@ -5,8 +5,6 @@ import type { Msg, OptionsReply } from "./ext";
 import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
 import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
-import type { ModelStatus } from "./models";
-import { storedModelBytes } from "./models";
 import { pageStats } from "./pagestore";
 
 const $ = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as T;
@@ -162,20 +160,6 @@ $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahe
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
 $("all-caps").onchange = () => { s.allCaps = $("all-caps").checked; renderFonts(); commit(); };
 
-// --- quality: the background page downloads the models when it starts and one is not stored yet, and reports under the `jocr` key
-const mb = (n: number) => (n / 1e6).toFixed(0);
-/** One status line per model: what the background reports (nothing yet: it is still checking the store). */
-function showModel(id: string, name: string, status: ModelStatus | undefined) {
-  const el = $(id);
-  el.textContent = status?.state === "ready" ? `${name}: ready.`
-    : status?.state === "downloading" ? `${name}: downloading ${mb(status.done)} of ${mb(status.total)} MB…`
-    : status?.state === "error" ? `${name}: download failed (${status.error}). It is tried again the next time the extension starts.`
-    : `${name}: starting…`;
-  el.classList.toggle("bad", status?.state === "error");
-}
-let jocr: ModelStatus | undefined;
-const showJocr = () => showModel("jocr-status", "Japanese OCR model", jocr);
-
 // --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
 document.head.append(Object.assign(document.createElement("style"), {
   textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
@@ -280,16 +264,14 @@ async function load() {
     siteDirKey = dirKey(tab.url);
     $<HTMLSelectElement>("dir").disabled = false;
   }
-  const data = await browser.storage.local.get(["settings", "jocr", "userFonts", ...(enabledKey ? [enabledKey, errorKey!, siteDirKey!] : [])]);
+  const data = await browser.storage.local.get(["settings", "userFonts", ...(enabledKey ? [enabledKey, errorKey!, siteDirKey!] : [])]);
   s = normalize(data.settings);
   userFonts = userFontsOf(data.userFonts);
   if (isUserFont(s.font) && !userFonts.some((f) => f.id === s.font)) s.font = DEFAULTS.font;
   showSettings();
-  jocr = data.jocr as ModelStatus | undefined;
-  showJocr();
   void preview(); // each imported font previews in its own face once its bytes are read (the cards show the fallback until then)
   if (enabledKey) { enabled.checked = data[enabledKey] === true; $<HTMLSelectElement>("dir").value = dirOf(data[siteDirKey!]) ?? ""; showError(String(data[errorKey!] || "")); }
-  void refreshStorage(); void refreshModels(); // after the first render: counting the stored rows must not delay it
+  void refreshStorage(); // after the first render: counting the stored rows must not delay it
 }
 /** The settings' controls, from `s`. */
 function showSettings() {
@@ -323,7 +305,6 @@ async function refreshStorage() {
   } catch { $("glossary-size").textContent = "Glossaries: size unavailable"; }
   finally { sizing = false; }
 }
-const refreshModels = () => storedModelBytes().then((n) => { $("models-size").textContent = `Downloaded models: ${mb1(n)}`; }, () => { $("models-size").textContent = "Downloaded models: size unavailable"; });
 $("clear-pages").onclick = async () => {
   if (!confirm("Delete all saved page translations? Those pages are translated again when you open them. Your glossaries stay.")) return;
   const button = $("clear-pages");
@@ -357,8 +338,6 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (enabledKey && changes[enabledKey]) enabled.checked = changes[enabledKey]?.newValue === true;
   if (siteDirKey && siteDirKey in changes) $<HTMLSelectElement>("dir").value = dirOf(changes[siteDirKey]?.newValue) ?? "";
   if (errorKey && changes[errorKey]) showError(String(changes[errorKey]?.newValue || ""));
-  if (changes.jocr) { jocr = changes.jocr.newValue as ModelStatus | undefined; showJocr(); }
-  if (changes.jocr) void refreshModels(); // a model is downloading or finished
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); renderFonts(); void preview(); } // also an import or removal in another options page
   // another open options page saved: this one shows (and later saves) those settings, not its stale copy; this page's own saves, which can
   // arrive after a newer edit (typing a key), are not taken back

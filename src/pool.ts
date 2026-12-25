@@ -14,8 +14,8 @@ export type PoolHost = {
 };
 
 /**
- * `init`: what every worker is told at boot besides its model and the ORT module. `modelFile`: a path in the extension, or a
- * function that reads the model (a downloaded one). `idleMs`: terminate the workers after that long without a job and forget
+ * `init`: what every worker is told at boot besides its model and the ORT module. `modelFile`: the model's path in the
+ * extension. `idleMs`: terminate the workers after that long without a job and forget
  * the model bytes (the next job boots again); the boot message then moves the model to the pool's last worker instead of copying it.
  * `deadlineMs`: a worker that has jobs but answers none for that long is dead (a never-settling ORT run blocks every job behind it
  * on that worker): it is terminated, its pending jobs are rejected and its slot dropped, so the next job boots a replacement. A worker
@@ -27,11 +27,10 @@ export type PoolHost = {
  * `stop` terminates the workers, rejects their pending jobs and invalidates every boot still loading: a job that was waiting for
  * such a boot is rejected (its caller decides whether to ask again), never restarted, and a prewarm just gives up.
  */
-export function createPool(host: PoolHost, script: string, modelFile: string | (() => Promise<ArrayBuffer>), size: number, init: () => Promise<object>, eager = size, idleMs = 0, deadlineMs = 0, bootMs = 0) {
+export function createPool(host: PoolHost, script: string, modelFile: string, size: number, init: () => Promise<object>, eager = size, idleMs = 0, deadlineMs = 0, bootMs = 0) {
   let boot: Promise<Boot> | null = null, nextId = 0, epoch = 0, idle: ReturnType<typeof setTimeout> | undefined;
   const slots: Slot[] = [];
-  const model = () => (typeof modelFile === "string" ? host.packaged(modelFile) : modelFile());
-  const load = () => (boot ??= Promise.all([model(), host.ort(), init()]).catch((e) => { boot = null; throw e; }));
+  const load = () => (boot ??= Promise.all([host.packaged(modelFile), host.ort(), init()]).catch((e) => { boot = null; throw e; }));
   /** Terminates a worker, rejects its pending jobs with `why` and forgets its slot: the next job boots a replacement. */
   const drop = (slot: Slot, why: string) => {
     const at = slots.indexOf(slot);
@@ -59,7 +58,7 @@ export function createPool(host: PoolHost, script: string, modelFile: string | (
     if (slots.length) idle = setTimeout(() => { if (slots.every((s) => s.busy === 0)) stop(); }, idleMs);
     else boot = null; // no worker is left to close: the model bytes go now
   };
-  // the boot counts against the deadline too: a model load that never ends (a stalled download) must not hold its callers
+  // the boot counts against the deadline too: a model load or ORT compile that never ends must not hold its callers
   const bounded = <T>(p: Promise<T>): Promise<T> => {
     if (!deadlineMs) return p;
     let timer: ReturnType<typeof setTimeout> | undefined;
