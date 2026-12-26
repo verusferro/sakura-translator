@@ -16,6 +16,8 @@ export type LetterStyle = {
 };
 type Channels = [number[], number[], number[]];
 const channels = (): Channels => [[], [], []];
+/** The colour halfway through a gradient. */
+const between = (g: { from: Rgb; to: Rgb }) => g.from.map((v, c) => Math.round((v + g.to[c]!) / 2)) as Rgb;
 /** The per-channel medians of `a`, which keeps its order: `median` sorts in place, and the samples are read pairwise (`rim`) after this. */
 const color = (a: Channels): Rgb => [median(a[0].slice()), median(a[1].slice()), median(a[2].slice())];
 
@@ -24,6 +26,19 @@ const color = (a: Channels): Rgb => [median(a[0].slice()), median(a[1].slice()),
  * speck of antialiasing or of a recompressed highlight. THIN.
  */
 const HOLE_MIN = 24;
+/**
+ * Tells the strokes of outlined letters from the round bowls of plain ones (an O) where both show paper inside a coloured line: `slender`, a hole's area over
+ * the square of its half width (a disc 3, a stroke much more), the median over the enclosed pixels.
+ */
+const SLENDER = 7.5;
+function slender(inside: Uint8Array, w: number, h: number) {
+  const deep = distance(inside, w, h, 0), long: number[] = [];
+  for (const hole of components(inside, w, h, 1, true).comps) {
+    const half = hole.reduce((a, p) => Math.max(a, deep[p]!), 0);
+    if (hole.length >= HOLE_MIN) for (const _ of hole) long.push(hole.length / (half * half));
+  }
+  return long.length ? median(long) : 0;
+}
 /** Share of `m`'s area in glyph pieces (8-connected) that enclose a hole of `inside` of at least `HOLE_MIN` px. */
 function hollow(m: Uint8Array, inside: Uint8Array, w: number, h: number) {
   const glyphs = components(m, w, h, 1), holes = components(inside, w, h, 1, true), held = new Set<number>(), seen = new Set<number>();
@@ -96,6 +111,7 @@ const FACE_AGREE = { tol: 30, share: 0.7 };
  */
 const CHROMATIC = 45;
 /** The face must differ from the band by more than `band` 65 and, unless the band is chromatic, from the surface by more than `bg` 35. */
+
 const FACE_DIST = { band: 65, bg: 35 };
 /**
  * The outline's width is the `pct` (10th) percentile of the enclosed face's depth, less one antialiasing px; it must be at least `min` 0.75 px and at most `max`
@@ -132,8 +148,9 @@ const GLOW_GATE = { far: 45, norm: 2500 };
  * 0.12 to `strengthMax` 1 (the extrapolated opacity at the core), residual of ln(alpha) under `residual` 0.06, and more than `coherent` 0.6 of the individual
  * pixels between the first and last ring lie within `coherentTol` 32 RGB of the fitted falloff (a one-sided shadow or neighbouring art does not. THIN), or more than `rimmed` 0.2 where a pale rim
  * of at most `rim` 0.07 glyph heights parts the halo from the lettering: that is evidence enough for a grainy one. Without the rim a doubtful halo only blurs the letters, and past a wider one it is the balloon's outline.
+ * `own`: how far off the lettering-to-surface line the strongest ring must lie for a glow of another colour than the lettering.
  */
-const GLOW_FIT = { r0: 3, alphaMin: 0.035, alphaMax: 0.7, error: 14, points: 4, decay: 0.65, coherentTol: 32, coherent: 0.6, rimmed: 0.2, rim: 0.07, residual: 0.06, sigmaMax: 0.3, strengthMin: 0.12, strengthMax: 1 };
+const GLOW_FIT = { r0: 3, alphaMin: 0.035, alphaMax: 0.7, error: 14, points: 4, decay: 0.65, coherentTol: 32, coherent: 0.6, rimmed: 0.2, rim: 0.07, residual: 0.06, sigmaMax: 0.3, strengthMin: 0.12, strengthMax: 1, own: 20 };
 /**
  * A pale ring between the glow's opaque core and its halo is an outline, not antialiasing, when its distance from the surface dips (the trough: ring 2 out to the
  * halo's peak) to under `dip` 0.85 of the halo peak's distance and under `depth` 0.25 of the face's distance from the surface. Only on a fitted glow that has no
@@ -174,6 +191,19 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   // secondary-band branch below can still read a band round the mask's unmasked interior (a blue frame round a white face, the
   // caller's ink white, the face outside the mask) as an outline. Never fired on the 50-page suite; kept for that case.
   if (wallCount < MIN_SAMPLES) return undefined;
+  // The enclosed face as a top-to-bottom gradient (no one colour agrees with it). The counters of solid lettering over a shaded ground
+  // read the same, so nearly every glyph must enclose one, and each end must stand off the band.
+  const shadedFace = (inside: Uint8Array, band: Rgb): LetterStyle["gradient"] | undefined => {
+    if (hollow(wall, inside, w, h) < HOLLOW_MIN) return undefined;
+    const deep = distance(inside, w, h, 0), rows: number[] = [], cols = channels();
+    for (let p = 0; p < m.length; p++) if (deep[p]! >= FACE.floor) { rows.push(Math.floor(p / w)); append(cols, p); }
+    const f = fit(rows, cols, 0, rows.length);
+    if (!f || f.mono < GRADIENT.mono || Math.max(delta(f.from, bg), delta(f.to, bg)) <= FACE_DIST.bg || Math.min(delta(f.from, band), delta(f.to, band)) <= FACE_DIST.band) return undefined;
+    const y0 = rows[0]!, span = rows.at(-1)! - y0;
+    let near = 0;
+    for (let i = 0; i < rows.length; i++) if (Math.hypot(...cols.map((c, k) => c[i]! - f.from[k]! - (f.to[k]! - f.from[k]!) * (rows[i]! - y0) / span)) < FACE_AGREE.tol) near++;
+    return near / rows.length > FACE_AGREE.share ? { from: f.from, to: f.to } : undefined;
+  };
   const inferOutline = (band: Rgb, kind: "ink" | "band" | "mask"): LetterStyle | undefined => {
     const bandWall = kind === "ink" ? wall : new Uint8Array(m.length);
     let count = kind === "ink" ? wallCount : 0;
@@ -204,13 +234,17 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     const chromatic = Math.max(...v) - Math.min(...v) > CHROMATIC;
     // A band that shades from one hue to another is chromatic by nature: solid black or grey glyphs whose counters or halo
     // hold paper-ish pixels are not an outlined light face, however they read after recompression.
-    if (delta(fill, band) <= FACE_DIST.band || consistent / enclosed <= FACE_AGREE.share || (delta(fill, bg) <= FACE_DIST.bg && !chromatic) || (kind === "mask" && !chromatic)) return undefined;
+    // Paper inside a coloured line: the strokes of outlined letters are long, the bowls of plain ones (an O) round.
+    if (kind !== "band" && delta(fill, bg) <= FACE_DIST.bg && slender(inside, w, h) < SLENDER) return undefined;
+    const shaded = kind === "ink" && consistent / enclosed <= FACE_AGREE.share ? shadedFace(inside, band) : undefined;
+    if (!shaded && (delta(fill, band) <= FACE_DIST.band || consistent / enclosed <= FACE_AGREE.share || (delta(fill, bg) <= FACE_DIST.bg && !chromatic) || (kind === "mask" && !chromatic))) return undefined;
     const solid = outside.map((v) => 1 - v), depth = distance(solid, w, h, 0), widths: number[] = [];
     for (let p = 0; p < m.length; p++) if (inside[p]) widths.push(depth[p]!);
     widths.sort((a, b) => a - b);
     const width = (widths[Math.floor(widths.length * OUTLINE_W.pct)] ?? 0) - 1; // not tuned: the - 1 is the antialiasing px of the depth
     if (width < OUTLINE_W.min || width > glyphH * OUTLINE_W.max) return undefined;
-    return { fill, outline: { color: band, width: Math.round(width * 10) / 10 } };
+    const outline = { color: band, width: Math.round((shaded ? width + 1 : width) * 10) / 10 }; // not tuned: a shaded face's rim is thin, and its antialiasing px is part of it
+    return shaded ? { fill: between(shaded), outline, gradient: shaded } : { fill, outline };
   };
   let result: (LetterStyle & { holed?: true }) | undefined = inferOutline(ink, "ink"); // `holed`: the face was read from the holes of the glow (below), `measureStyle` keeps it
   if (!result) {
@@ -262,6 +296,45 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   if (delta(far, bg) > GLOW_GATE.far) return result.outline ? result : undefined;
   const vector = fill.map((c, i) => c - far[i]!), norm = vector.reduce((s, v) => s + v * v, 0);
   if (norm < GLOW_GATE.norm) return result.outline ? result : undefined;
+  /** The gaussian falloff through ring opacities `at` of a halo `v` over `far`, and the share of ring pixels that follow it. */
+  const falloff = (at: [number, number][], far: Rgb, v: number[]) => {
+    if (at.length < GLOW_FIT.points || at.at(-1)![1] >= at[0]![1] * GLOW_FIT.decay) return undefined;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const [r, a] of at) { const x = r * r, y = Math.log(a); sx += x; sy += y; sxx += x * x; sxy += x * y; }
+    const n = at.length, slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), intercept = (sy - slope * sx) / n;
+    const sigma = Math.sqrt(-1 / (2 * slope)), strength = Math.exp(intercept);
+    const residual = at.reduce((s, [r, a]) => s + (Math.log(a) - intercept - slope * r * r) ** 2, 0) / n;
+    // `sigma <=` also rejects a fit that rises or is flat (a NaN sigma, which would give a NaN radius); `tested` is at least 40 here, see GLOW_FIT
+    if (!(sigma <= glyphH * GLOW_FIT.sigmaMax && strength >= GLOW_FIT.strengthMin && residual < GLOW_FIT.residual)) return undefined;
+    let agree = 0, tested = 0;
+    // A median alone can hide a one-sided shadow or neighbouring artwork. Require most individual
+    // ring pixels to agree with both the halo hue and the fitted falloff.
+    for (let p = 0; p < m.length; p++) {
+      const r = radii[p]!;
+      if (r < at[0]![0] || r > at.at(-1)![0]) continue;
+      const predicted = strength * Math.exp(slope * r * r), i = offset(p);
+      tested++;
+      if (Math.hypot(px[i]! - far[0] - predicted * v[0]!, px[i + 1]! - far[1] - predicted * v[1]!, px[i + 2]! - far[2] - predicted * v[2]!) < GLOW_FIT.coherentTol) agree++;
+    }
+    return { sigma, strength, coherent: agree / tested };
+  };
+  // A glow of another colour than the lettering (white in violet): the rings leave the fill's line, all in one direction. How strong and
+  // how saturated it is cannot be told apart, so its colour is that direction taken as far as RGB goes and its strength the share of it.
+  const ownGlow = (): LetterStyle["glow"] | undefined => {
+    let top: Rgb | undefined, reach = 0;
+    for (let r = GLOW_FIT.r0; r < GLOW_FIT.r0 + GLOW_FIT.points && r <= maxR; r++) if (colors[r] && delta(colors[r]!, far) > reach) { top = colors[r]!; reach = delta(top, far); }
+    if (!top) return undefined;
+    const dir = top.map((c, i) => c - far[i]!), along = dir.reduce((s, v, i) => s + v * vector[i]!, 0) / norm;
+    if (Math.hypot(...dir.map((v, i) => v - along * vector[i]!)) < GLOW_FIT.own) return undefined;
+    const stretch = Math.min(...dir.map((v, i) => v > 0 ? (255 - far[i]!) / v : v < 0 ? -far[i]! / v : Infinity));
+    const full = dir.map((v) => v * stretch), size = full.reduce((s, v) => s + v * v, 0), at: [number, number][] = [];
+    for (let r = GLOW_FIT.r0; r <= maxR; r++) if (colors[r]) {
+      const alpha = colors[r]!.reduce((s, v, i) => s + (v - far[i]!) * full[i]!, 0) / size;
+      if (alpha > GLOW_FIT.alphaMin && Math.hypot(...colors[r]!.map((v, i) => v - far[i]! - alpha * full[i]!)) < GLOW_FIT.error) at.push([r, alpha]);
+    }
+    const g = falloff(at, far, full);
+    return g && g.coherent > GLOW_FIT.coherent ? { color: full.map((v, i) => Math.round(far[i]! + v)) as Rgb, radius: Math.round(g.sigma * 20) / 10, strength: Math.round(Math.min(g.strength, GLOW_FIT.strengthMax) * 100) / 100 } : undefined;
+  };
   const points: [number, number][] = [];
   for (let r = GLOW_FIT.r0; r <= maxR; r++) {
     const c = colors[r];
@@ -284,30 +357,16 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     nearest = Math.min(nearest, delta(colors[r]!, far));
   }
   points.splice(0, peak);
-  if (points.length >= GLOW_FIT.points && points.at(-1)![1] < points[0]![1] * GLOW_FIT.decay) {
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (const [r, a] of points) { const x = r * r, y = Math.log(a); sx += x; sy += y; sxx += x * x; sxy += x * y; }
-    const n = points.length, slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), intercept = (sy - slope * sx) / n;
-    const sigma = Math.sqrt(-1 / (2 * slope)), strength = Math.exp(intercept);
-    const residual = points.reduce((s, [r, a]) => s + (Math.log(a) - intercept - slope * r * r) ** 2, 0) / n;
-    let coherent = 0, tested = 0;
-    // A median alone can hide a one-sided shadow or neighbouring artwork. Require most individual
-    // ring pixels to agree with both the halo hue and the fitted falloff.
-    for (let p = 0; p < m.length; p++) {
-      const r = radii[p]!;
-      if (r < points[0]![0] || r > points.at(-1)![0]) continue;
-      const predicted = strength * Math.exp(slope * r * r), i = offset(p);
-      tested++;
-      if (Math.hypot(px[i]! - far[0] - predicted * vector[0]!, px[i + 1]! - far[1] - predicted * vector[1]!, px[i + 2]! - far[2] - predicted * vector[2]!) < GLOW_FIT.coherentTol) coherent++;
-    }
-    // `sigma <=` also rejects a fit that rises or is flat (a NaN sigma, which would give a NaN radius); `tested` is at least 40 here, see GLOW_FIT
-    if (sigma <= glyphH * GLOW_FIT.sigmaMax && strength >= GLOW_FIT.strengthMin && (face || strength <= GLOW_FIT.strengthMax) && residual < GLOW_FIT.residual && coherent / tested > (face ? GLOW_FIT.coherent : GLOW_FIT.rimmed)) {
+  const found = falloff(points, far, vector);
+  if (found) {
+    const { sigma, strength, coherent } = found;
+    if ((face || strength <= GLOW_FIT.strengthMax) && coherent > (face ? GLOW_FIT.coherent : GLOW_FIT.rimmed)) {
       result.fill = face?.fill ?? fill;
       result.glow = { color: fill, radius: Math.round(sigma * 20) / 10, strength: Math.round(Math.min(strength, GLOW_FIT.strengthMax) * 100) / 100 }; // not tuned: output rounding, radius 2σ to 0.1 px
       if (face) { result.holed = true; result.ink = face.ink; }
       // A pale ring between an opaque coloured core and its halo is an outline, not antialiasing:
       // its distance from the surface must dip and then increase again outside it.
-      const haloPeak = points[0]![0], sure = coherent / tested > GLOW_FIT.coherent;
+      const haloPeak = points[0]![0], sure = coherent > GLOW_FIT.coherent;
       let trough = 1;
       for (let r = 2; r < haloPeak; r++) if (colors[r] && delta(colors[r]!, far) <= delta(colors[trough] ?? fill, far)) trough = r; // not tuned: the search starts at ring 2 (ring 1 is the core edge) and takes the nearest ring of the pale minimum
       if (!face && !result.outline && trough >= 2 && colors[trough] && delta(colors[trough]!, far) < delta(colors[haloPeak]!, far) * TROUGH.dip && delta(colors[trough]!, far) < Math.sqrt(norm) * TROUGH.depth) {
@@ -330,6 +389,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
       if (!sure && !(result.outline && result.outline.width <= GLOW_FIT.rim * glyphH)) delete result.glow;
     }
   }
+  if (!result.glow && !face) result.glow = ownGlow();
   return result.outline || result.glow ? result : undefined;
 }
 
@@ -341,14 +401,15 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
  * or in another hue, as antialiasing and blur never do; its width is the layers that stay near the rim colour.
  */
 export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb, glyphH: number): LetterStyle | undefined {
-  const style = measure(px, W, mask, bg, ink, glyphH) ?? haloStyle(px, W, mask, bg, ink);
+  const read = measure(px, W, mask, bg, ink, glyphH), rim = !read || (read.glow && !read.outline && read.glow.color !== read.fill) ? haloStyle(px, W, mask, bg, ink) : undefined;
+  const style = rim ?? read; // a thin rim of another colour is an outline before it is a glow
   if (style && "holed" in style && style.holed) { delete style.holed; return style; }
   // an outlined face was read from what the outline encloses; any other face is the lettering's own core. Only `fill` changes: a glow
   // keeps the colour its fit was validated against (`measure`'s own fill: the halo's pixels lie on that colour's line to the
   // surface), so `coreFace` replacing `fill` but not `glow.color` is intended.
   const face = style?.outline ? undefined : coreFace(px, W, mask, bg, ink);
-  const flat = style && face ? { ...style, fill: face.fill } : style ?? face, gradient = gradientOf(px, W, mask, bg, ink);
-  return gradient ? { fill: gradient.from.map((v, c) => Math.round((v + gradient.to[c]!) / 2)) as Rgb, ...flat, gradient } : flat;
+  const flat = style && face ? { ...style, fill: face.fill } : style ?? face, gradient = style?.gradient ?? gradientOf(px, W, mask, bg, ink);
+  return gradient ? { fill: between(gradient), ...flat, gradient } : flat;
 }
 
 /**
@@ -390,9 +451,10 @@ const HALO = { deep: 4, level: 10 };
  * The rim of `haloStyle`: the mask's outer pixels (depth at most `depth` 3) that differ from the surface by more than `bg` 45 and from the face by at least `face`
  * 120 (not the face's own antialiasing, nor dark art edges); the rim's median colour must also differ from the face by `face` (the median of four hues each 120
  * from the face need not be), and lie beyond the surface or off the face-to-surface line: not under `alpha` 1.15 of the way to the surface with an offset under
- * `off` 40 (that is antialiasing, not a halo); more than `share` 0.55 of the samples must lie within `near` 45 of the median (one band, not scattered art). THIN.
+ * `off` 40 (that is antialiasing, not a halo); more than `share` 0.55 of the samples must lie within `near` 45 of the median (one band, not scattered art).
+ * `round`: the share of the face's pixels whose nearest way out of the face meets the rim: words of a second colour beside the face have none round it. THIN.
  */
-const RIM = { depth: 3, bg: 45, face: 120, alpha: 1.15, off: 40, near: 45, share: 0.55 };
+const RIM = { depth: 3, bg: 45, face: 120, alpha: 1.15, off: 40, near: 45, share: 0.55, round: 0.06 };
 /**
  * The glyph size `em` of a halo (`haloStyle`): the shorter of the typical horizontal and vertical runs of the mask (the `pct` 0.9 percentile of each row's or
  * column's longest run, since a stroke crosses only part of a glyph and art stuck to the mask only lengthens runs; runs under `run` 3 px are specks and are not
@@ -439,6 +501,11 @@ function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg
     if (delta(c, band) < delta(c, face) && delta(c, band) < delta(c, bg)) width++; else if (width) break;
   }
   if (!width) return undefined;
+  // a rim runs round every glyph: going out from inside a stroke it follows the face at once. Words of a second colour beside the face do not.
+  const inFace = m.map((v, p) => v && delta(at(p), face) < RIM.near ? 1 : 0), toBand = distance(m.map((v, p) => v && delta(at(p), band) < RIM.near ? 1 : 0), w, h, 1), out = distance(inFace, w, h, 0);
+  let strokes = 0, rimmed = 0;
+  for (let p = 0; p < m.length; p++) if (inFace[p]) { strokes++; if (toBand[p]! <= out[p]! + RIM.depth) rimmed++; }
+  if (rimmed < strokes * RIM.round) return undefined;
   // glyph size: the shorter of the typical horizontal and vertical runs of the mask (a vertical column's width, a line's
   // height; the 90th percentile of the rows' or columns' longest runs, since a stroke crosses only part of a glyph and art
   // stuck to the mask only lengthens runs), less the halo on both sides

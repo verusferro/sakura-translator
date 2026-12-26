@@ -333,3 +333,57 @@ test("a gradient repeated per line is marked per line", () => {
   expect(g!.from[1]).toBeLessThan(90);
   expect(g!.to[1]).toBeGreaterThan(110);
 });
+
+/** Three outlined block letters (an I, an I, an O) on a black ground: `paint` fills the face of row y, white `rim` px round it. */
+function rimLetters(paint: (y: number) => Rgb, bg: Rgb, edge: Rgb, rim = 3) {
+  const f = image(bg), put = (x1: number, y1: number, x2: number, y2: number, hole?: number[]) => {
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) {
+      if (hole && x >= hole[0]! && x < hole[2]! && y >= hole[1]! && y < hole[3]!) continue;
+      const near = Math.min(x - x1, x2 - 1 - x, y - y1, y2 - 1 - y, hole ? Math.max(hole[0]! - 1 - x, x - hole[2]!, hole[1]! - 1 - y, y - hole[3]!) : 99);
+      f.put(x, y, near < rim ? edge : paint(y)); f.mask.m[(y - f.mask.y) * f.mask.w + x - f.mask.x] = 1;
+    }
+  };
+  put(20, 20, 38, 80); put(44, 20, 62, 80); put(68, 20, 104, 80, [83, 35, 89, 65]);
+  return f;
+}
+test("an outlined face that shades from dark to a colour keeps its gradient and its outline", () => {
+  const paint = (y: number): Rgb => gradMix([10, 5, 20], [90, 10, 230], (y - 20) / 59), f = rimLetters(paint, [13, 10, 21], [255, 255, 255]);
+  const style = measureStyle(f.px, W, f.mask, [13, 10, 21], [255, 255, 255], 60);
+  expect(style?.outline?.color).toEqual([255, 255, 255]);
+  expect(style?.gradient?.from[2]).toBeLessThan(60);
+  expect(style?.gradient?.to[2]).toBeGreaterThan(190);
+});
+test("white letters whose counters show a shaded ground are no outlined gradient face", () => {
+  const ground = (y: number): Rgb => gradMix([0, 0, 0], [30, 60, 200], (y - 20) / 59), f = image([0, 0, 0]);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) f.put(x, y, ground(Math.max(20, Math.min(79, y))));
+  for (const [x1, o] of [[20, false], [40, false], [60, true]] as const) for (let y = 20; y < 80; y++) for (let x = x1; x < x1 + (o ? 40 : 10); x++) {
+    if (o && x >= 70 && x < 90 && y >= 30 && y < 70) continue;
+    f.put(x, y, [255, 255, 255]); f.mask.m[(y - f.mask.y) * f.mask.w + x - f.mask.x] = 1;
+  }
+  expect(measureStyle(f.px, W, f.mask, [0, 0, 0], [255, 255, 255], 60)?.outline).toBeUndefined();
+});
+test("a glow of another colour than the lettering keeps its own hue", () => {
+  const f = glowing([255, 255, 255]), glow: Rgb = [200, 20, 20], bg: Rgb = [0, 0, 0];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const r = Math.hypot(Math.max(48 - x, 0, x - 67), Math.max(30 - y, 0, y - 69)), a = 0.8 * Math.exp(-(r ** 2) / 60);
+    f.put(x, y, r === 0 ? [255, 255, 255] : glow.map((v) => Math.round(v * a)) as Rgb);
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, [255, 255, 255], 40);
+  expect(style?.fill).toEqual([255, 255, 255]);
+  expect(style!.glow!.color[0]).toBeGreaterThan(200);
+  expect(style!.glow!.color[1]).toBeLessThan(60);
+});
+test("round bowls of plain coloured letters are no outlined pale face", () => {
+  const bg: Rgb = [230, 230, 236], ink: Rgb = [85, 109, 148], f = image(bg);
+  for (const cx of [38, 80]) for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const r = Math.hypot(x - cx, y - 50); if (r <= 19 && r > 14) { f.put(x, y, ink); f.mask.m[(y - f.mask.y) * f.mask.w + x - f.mask.x] = 1; }
+  }
+  expect(measureStyle(f.px, W, f.mask, bg, ink, 40)?.outline).toBeUndefined();
+});
+test("a second line in another colour is no outline of the first", () => {
+  const bg: Rgb = [255, 255, 255], f = image(bg);
+  for (const [y1, c, n, wide] of [[22, [0, 0, 0], 3, 12], [56, [33, 115, 169], 14, 4]] as [number, Rgb, number, number][]) for (let k = 0; k < n; k++) for (let y = y1; y < y1 + 24; y++) for (let x = 0; x < wide; x++) {
+    const at = 20 + k * (wide + 4) + x; f.put(at, y, c); f.mask.m[(y - f.mask.y) * f.mask.w + at - f.mask.x] = 1;
+  }
+  expect(measureStyle(f.px, W, f.mask, bg, [0, 0, 0], 24)?.outline).toBeUndefined();
+});

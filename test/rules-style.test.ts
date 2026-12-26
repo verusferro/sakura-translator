@@ -127,7 +127,7 @@ test("an outline needs 24 px of face and a face share of 30%", () => {
 });
 
 test("a band that shades from hue to hue needs a face share of 20%", () => {
-  const grade = (t: number) => frame(20, 20, t, (x, _y, inside) => inside ? WHITE : graded(x - 40, 20 + 2 * t));
+  const grade = (t: number) => frame(12, 40, t, (x, _y, inside) => inside ? WHITE : graded(x - 40, 12 + 2 * t));
   expect(outlineOf(grade(13), PINK_INK, 100)).toBeUndefined(); // 19%
   expect(outlineOf(grade(12), PINK_INK, 100)).toBeDefined(); // 21%
 });
@@ -139,21 +139,26 @@ test("a secondary band must enclose the ink colour", () => {
   expect(measure(f, [225, 105 - 32, 145])?.fill).toEqual([225, 105 - 32, 145]);
 });
 
+test("paper in a coloured line is a letter when it is long, a bowl when it is round (7.5)", () => {
+  expect(outlineOf(frame(12, 40, 3, plain(WHITE, BLUE)), BLUE)).toBeDefined();
+  expect(outlineOf(frame(20, 20, 3, plain(WHITE, BLUE)), BLUE)).toBeUndefined();
+});
+
 test("the enclosed face is 70% flat within 30", () => {
   // `share` of the face is white, the rest is `step` darker in red
   const face = (share: number, step: number): Painter => (x, y, inside) => inside ? ((x * 7 + y * 3) % 100 < share * 100 ? WHITE : [WHITE[0] - step, WHITE[1], WHITE[2]]) : BLUE;
-  expect(outlineOf(frame(20, 20, 3, face(0.66, 45)), BLUE)).toBeUndefined();
-  expect(outlineOf(frame(20, 20, 3, face(0.74, 45)), BLUE)).toBeDefined();
+  expect(outlineOf(frame(20, 60, 3, face(0.66, 45)), BLUE)).toBeUndefined();
+  expect(outlineOf(frame(20, 60, 3, face(0.74, 45)), BLUE)).toBeDefined();
   // the odd 40% lie 28 or 32 from the face: within the tolerance of 30 the face is flat
-  expect(outlineOf(frame(20, 20, 3, face(0.6, 28)), BLUE)).toBeDefined();
-  expect(outlineOf(frame(20, 20, 3, face(0.6, 32)), BLUE)).toBeUndefined();
+  expect(outlineOf(frame(20, 60, 3, face(0.6, 28)), BLUE)).toBeDefined();
+  expect(outlineOf(frame(20, 60, 3, face(0.6, 32)), BLUE)).toBeUndefined();
 });
 
 test("chromatic evidence is 45 in the ambiguous case", () => {
   // a paper-coloured face (it is the surface) in a band whose hue spread is 43 or 47: the band must be chromatic
   for (const [spread, found] of [[43, false], [47, true]] as const) {
     const band: Rgb = [70, 70, 70 + spread];
-    expect(outlineOf(frame(20, 20, 3, plain(BG, band)), band) !== undefined).toBe(found);
+    expect(outlineOf(frame(12, 40, 3, plain(BG, band)), band) !== undefined).toBe(found);
   }
 });
 
@@ -179,8 +184,8 @@ test("the outline width is the 10th percentile of the face's depth: a notched ou
 
 test("an outline is at most 18% of the glyph height and at least 0.75 px", () => {
   // 6 px wide against a glyph of 31.7 or 35 (18%: 5.7 or 6.3)
-  expect(outlineOf(frame(20, 20, 6, plain(WHITE, BLUE)), BLUE, 31.7)).toBeUndefined();
-  expect(outlineOf(frame(20, 20, 6, plain(WHITE, BLUE)), BLUE, 35)?.width).toBe(6);
+  expect(outlineOf(frame(14, 40, 6, plain(WHITE, BLUE)), BLUE, 31.7)).toBeUndefined();
+  expect(outlineOf(frame(14, 40, 6, plain(WHITE, BLUE)), BLUE, 35)?.width).toBe(6);
   // a 1 px diagonal ring: its face touches the outside diagonally, so its depth is 1.41 and the width 0.4: a hairline, no outline
   const f = image();
   for (let y = 36; y <= 64; y++) for (let x = 66; x <= 94; x++) {

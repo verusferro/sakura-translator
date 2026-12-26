@@ -2113,6 +2113,17 @@ The glow (`measure`, a halo round a coloured face): the profile of ring colours 
 
 `coherent` alone refused nearly every soft grey halo round black shouts: those fit on every other check and reach 0.23 to 0.43. `rimmed` takes them where a pale rim parts them from the letters: grainy halos without one came out as a blur (es-strip es-121, ko-strip-116 p1). `rim` bounds that rim: on ja-b1 p104 the white between a shout and its balloon's outline passed for one, the outline for the halo. Not tuned on ja-fix, which has no such halo, but on es-strip es-118 and es-120 and on ko-strip-116 p3; the other works are the check.
 
+### `GLOW_FIT.own`, `SLENDER`, `RIM.round`
+
+Found on a survey of 657 colour pages from 90 series in five languages (2,263 texts, 180 of them coloured, replayed with the 1,080 older ones): 26 series to tune on, 41 looked at afterwards.
+
+- **A glow in its own colour** (`own` 20, distance of its strongest ring from the line between the lettering and the surface): white letters in red or violet. Read only when no glow in the lettering's colour fits, and never with `rimmed`'s leniency. 26 texts gain a glow or its right colour, 12 of them in the held-out series. Accepted from 20.2 (es-strip es-114 p16), refused at 19.9 (tr ben-ilahi 1 p6). THIN: under it the glow is all but the lettering's own colour.
+- **A gradient face inside an outline** (`shadedFace`, no cut-off of its own): `HOLLOW_MIN` of the lettering encloses a face, the fit is as steady as `GRADIENT.mono`, and more than `FACE_AGREE.share` 0.7 of the face lies on it: accepted from 0.79 (tr olum-melegi 2 p3), refused 0.58 (a left-to-right gradient). 10 texts.
+- **`SLENDER`** 7.5: paper inside a coloured line is a pale outlined letter when it is long, a bowl when it is round. Outlined letters from 14.5 (ko hwansaenghan 1 p121), bowls to 6.5 (ko honjaman 1 p15). A thick synthetic block is 8.
+- **`RIM.round`** 0.06: share of the face that meets the rim on its way out. A second line in another colour reads 0 to 0.03, real thin rims from 0.10 (stop-smoking es-114 p16); one wrong outline at 0.09 (es the-lady 4 p7) stays.
+
+Tests: `test/style.test.ts` (five, from "an outlined face that shades") and `test/rules-style.test.ts` (7.5).
+
 ### `GRADIENT`
 
 A fill that runs from one colour at the top to another at the bottom (`gradientOf`): a straight line fitted per colour channel over the rows of the lettering's own deep pixels (the selection of `coreFace`), over the whole block, else in each line alone. On 1,080 captured units 32 are given one: 17 on ko-strip-116 and 14 on es-strip, which is every one there, and a glowing banner on ja-689426; no plain lettering is. Not tuned on ja-fix, which has none; every work but those two is the check.

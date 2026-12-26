@@ -338,14 +338,14 @@ type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; st
  * measurement gives it.
  */
 const GLYPH = { default: 24, em: 1.4 };
-/** Thinnest (`min`) and thickest (`max`) outline, in em, kept when the halo's em is known. Weights, no pass or fail. */
-const OUTLINE_EM = { min: 0.15, max: 0.25 };
+/** Thinnest (`min`) and thickest (`max`) outline, in em, kept when the halo's em is known; `shaded`: thinnest round a gradient face, whose dark end only the outline parts from a dark ground. Weights, no pass or fail. */
+const OUTLINE_EM = { min: 0.15, max: 0.25, shaded: 0.07 };
 // Effects are measured in source pixels, then scale with the lettering rather than the reader's zoom. A halo read from the
 // mask itself (`style.em`) carries the source glyph size, because the unit's line height is no guide where the halo joins
 // a column's glyphs into one run; it is never thinner than 0.15 em, as the pale rim is what keeps dark lettering readable
 // over art, nor thicker than 0.25 em.
 const sourceEm = (u: Unit) => u.style?.em ?? Math.max(1, (u.glyphH ?? GLYPH.default) * GLYPH.em);
-const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, OUTLINE_EM.min, OUTLINE_EM.max) : o.width / sourceEm(u); };
+const outlineEm = (u: Unit) => { const o = u.style?.outline; return !o ? 0 : u.style?.em ? clamp(o.width / u.style.em, OUTLINE_EM.min, OUTLINE_EM.max) : Math.max(o.width / sourceEm(u), u.style?.gradient ? OUTLINE_EM.shaded : 0); };
 const effectShare = (u: Unit) => Math.max(outlineEm(u), (u.style?.glow?.radius ?? 0) / sourceEm(u), u.stroke && !u.style?.outline ? BG_RING : !isBubble(u.kind) && !u.chat ? TEXT_STROKE : 0);
 /** A tall unit whose median interior row (share of the page's width) is under this is narrow: it is set wider than its interior (see `layOut`). THIN. */
 const NARROW_W = 0.08;
