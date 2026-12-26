@@ -538,7 +538,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | TROUGH.dip | src/style.ts | 0.85 x halo peak distance | -4.2% THIN / +91% | rules/TROUGH_DIP/ |
 | TWIN_IOU | src/pipeline.ts | 0.7 | 1.1% / 1.7% THIN | rules/TWIN_IOU/ |
 | MAGNIFY | src/spotter.ts | 4 | a "..." magnified 4.6 times reads as ㅠ | synthetic and labelled crops |
-| LATIN_WORD | src/ocr.ts | 3 | off art the Latin recognizer reads "6", "Im", ") o" where the old Korean one read nothing | 893-page sweep |
+| LATIN_WORD | src/ocr.ts | 3 (or 2 letters or digits the Korean net reads too) | off art the Latin recognizer reads "6", "Im", ") o" where the old Korean one read nothing; "911" is dialogue both read | 893-page sweep |
 | PEAK, TWICE, LINE, LINE_LEAST | src/spotter.ts | .35; .65/.35/.55/.5/.45/.75; .55 of the letter height; 8.8 px | the training decoder's, chosen on training crops; not measured one by one | n/a |
 | SHARPEN | src/spotter.ts | 2.9 | fitted by likelihood on 16,440 letters of 870 held-out crops for net v9, not again for the shipped one | n/a |
 | SMALL, OVERLAP, TILES | src/spotter.ts | 14 px, .3, 3 | unmeasured | n/a |

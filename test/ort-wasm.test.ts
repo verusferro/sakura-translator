@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, spyOn } from "bun:test";
 import { existsSync } from "node:fs";
 import * as ort from "onnxruntime-web/wasm";
 import { createOcr } from "../src/ocr";
@@ -82,6 +82,55 @@ test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-latin.
     await ocr.warm("latin");
   } finally { globalThis.fetch = real; }
 }, 30_000);
+
+const sheet = (w: number, h: number, mark = 0) => {
+  const d = new Uint8ClampedArray(w * h * 4).fill(255);
+  d.fill(0, mark * 4, mark * 4 + 3);
+  return { d, w, h };
+};
+/** "HELLE" in block letters, black on white. */
+const word = (() => {
+  const img = sheet(300, 90), T = 6, S = 40, bar = (x: number, y: number, w: number, h: number) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) img.d.fill(0, (j * 300 + i) * 4, (j * 300 + i) * 4 + 3); };
+  for (const [k, c] of [..."HELLE"].entries()) {
+    const x = 16 + k * 56;
+    bar(x, 25, T, S);
+    if (c === "H") { bar(x + S - T, 25, T, S); bar(x, 42, S, T); }
+    if (c === "E") { bar(x, 25, S, T); bar(x, 42, S - 6, T); }
+    if (c !== "H") bar(x, 25 + S - T, S, T);
+  }
+  return img;
+})();
+
+test.skipIf(!existsSync(`${models}spotter.onnx`) || !existsSync(`${models}rec-cjk.onnx`))("a Korean reader that failed to load is loaded again, and meanwhile the others still name a crop's language", async () => {
+  const real = globalThis.fetch, warn = spyOn(console, "warn").mockImplementation(() => {});
+  let broken = true;
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const file = String(url).replace("http://ocr/", "");
+    if (broken && file === "spotter.onnx") throw new Error("offline");
+    return new Response(Bun.file(`${models}${file}`));
+  }) as typeof fetch;
+  try {
+    const ocr = createOcr("http://ocr/");
+    await expect(ocr(sheet(64, 32), "korean")).rejects.toThrow("offline");
+    // nothing else names a blank crop: an error, not a blank reading; a Latin word is still named
+    await expect(ocr(sheet(64, 32), "auto")).rejects.toThrow("offline");
+    expect((await ocr(word, "auto")).text).toStartWith("latin\n");
+    broken = false;
+    expect((await ocr(sheet(64, 32), "korean")).text).toBe("");
+  } finally { globalThis.fetch = real; warn.mockRestore(); }
+}, 30_000);
+
+test.skipIf(!existsSync(`${models}det.onnx`) || !existsSync(`${models}rec-latin.onnx`))("crops waiting for their turn hold no input tensor", async () => {
+  const ocr = createOcr(new URL(`../${models}`, import.meta.url).href);
+  await ocr.warm("latin");
+  const crops = Array.from({ length: 12 }, (_, i) => sheet(960, 320, i)), gate = Promise.withResolvers<void>(), held = exclusive(() => gate.promise);
+  const before = process.memoryUsage().arrayBuffers, reads = crops.map((c) => ocr(c, "latin"));
+  await Bun.sleep(200);
+  const grew = process.memoryUsage().arrayBuffers - before;
+  gate.resolve();
+  await Promise.all([held, ...reads]);
+  expect(grew).toBeLessThan(22e6); // 12 detector inputs are 44 MB
+}, 60_000);
 
 test("exclusive starts a job only after the previous one settles, and a rejected job does not block the next", async () => {
   const log: string[] = [], gates = [1, 2, 3].map(() => Promise.withResolvers<void>());

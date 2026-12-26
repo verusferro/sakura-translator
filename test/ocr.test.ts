@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { barGlyph, baselineDrop, bulletAt, digitBar, faint, flagged, kanjiRead, pickLang, scribble, settledStat, stray, tally, trimmed, waveCell, type Reading, type Stat } from "../src/ocr";
+import { barGlyph, baselineDrop, bulletAt, digitBar, faint, flagged, kanjiRead, latinStands, letterRow, pickLang, scribble, settledStat, stray, tally, trimmed, waveCell, type Reading, type Stat } from "../src/ocr";
 import { unsure } from "../src/unsure";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
@@ -242,4 +242,24 @@ test("a bar read as a 1 after kana ends the column as ー, a numeral stays at th
   expect(digitBar("１０", "")).toBe(true); // after a digit
   expect(digitBar("ん", "")).toBe(false);
   expect(barGlyph("ん", "")).toBe("ー");
+});
+
+test("a Latin reading stands for a Korean one as a word, or where both readers agree", () => {
+  expect(latinStands("HEY", "")).toBe(true);
+  expect(latinStands("911", "911")).toBe(true);
+  expect(latinStands("911!", "9 11")).toBe(true);
+  expect(latinStands("Nº 911", "911")).toBe(true); // the digits agree
+  expect(latinStands("6", "6")).toBe(false);
+  expect(latinStands("Im", "")).toBe(false);
+  expect(latinStands(") o", "0")).toBe(false);
+});
+
+test("a heart on a tilted line's baseline past its end is that line's", () => {
+  const line = Array.from({ length: 6 }, (_, i) => ({ x1: 74 + i * 32, y1: 61 + i * 10.24, x2: 90 + i * 32, y2: 77 + i * 10.24 }));
+  expect(letterRow([266, 122, 282, 138], [line])).toBe(0);
+});
+
+test("a heart after a tilted line belongs to that line, not to the one under it", () => {
+  const line = (top: number) => Array.from({ length: 8 }, (_, i) => ({ x1: i * 40, y1: top + i * 8, x2: i * 40 + 20, y2: top + i * 8 + 20 }));
+  expect(letterRow([305, 58, 325, 78], [line(0), line(45)])).toBe(0);
 });

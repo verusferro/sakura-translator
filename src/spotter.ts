@@ -34,20 +34,25 @@ const SMALL = 14, OVERLAP = 0.3, TILES = 3;
 export type Spot = Box & { c: string; p: number; peak: number; space: boolean };
 /** The net's maps, `rows` x `cols` cells each over the SIDE square (the two need not have the same step). */
 export type Out = Record<"hm" | "geo" | "flags" | "char_cls" | "jamo", ArrayLike<number>> & { rows: number; cols: number };
-export type Run = (data: Float32Array) => Promise<Out>;
+/** `input` makes the net's input: called when the run's turn comes, so that queued crops hold none. */
+export type Run = (input: () => Float32Array) => Promise<Out>;
 
 /** The crop in the middle of the net's square, on the colour of its border, magnified no more than MAGNIFY times. */
-export function fitted(img: Rgba): { data: Float32Array; k: number; ox: number; oy: number } {
+export function fitted(img: Rgba): { input: () => Float32Array; kx: number; ky: number; ox: number; oy: number } {
   const k = Math.min(MAGNIFY, (SIDE - 2 * EDGE) / img.w, (SIDE - 2 * EDGE) / img.h), w = Math.min(SIDE, Math.max(8, Math.round(img.w * k))), h = Math.min(SIDE, Math.max(8, Math.round(img.h * k)));
-  const s = resample(img, w, h, triangle), ox = (SIDE - w) >> 1, oy = (SIDE - h) >> 1, n = SIDE * SIDE, data = new Float32Array(3 * n);
-  for (let c = 0; c < 3; c++) {
-    const edge: number[] = [];
-    for (let x = 0; x < img.w; x++) edge.push(img.d[x * 4 + c]!, img.d[((img.h - 1) * img.w + x) * 4 + c]!);
-    for (let y = 0; y < img.h; y++) edge.push(img.d[y * img.w * 4 + c]!, img.d[(y * img.w + img.w - 1) * 4 + c]!);
-    data.fill(edge.sort((a, b) => a - b)[edge.length >> 1]! / 255, c * n, (c + 1) * n);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) data[c * n + (y + oy) * SIDE + x + ox] = s.d[(y * w + x) * 4 + c]! / 255;
-  }
-  return { data, k, ox, oy };
+  const ox = (SIDE - w) >> 1, oy = (SIDE - h) >> 1;
+  const input = () => {
+    const s = resample(img, w, h, triangle), n = SIDE * SIDE, data = new Float32Array(3 * n);
+    for (let c = 0; c < 3; c++) {
+      const edge: number[] = [];
+      for (let x = 0; x < img.w; x++) edge.push(img.d[x * 4 + c]!, img.d[((img.h - 1) * img.w + x) * 4 + c]!);
+      for (let y = 0; y < img.h; y++) edge.push(img.d[y * img.w * 4 + c]!, img.d[(y * img.w + img.w - 1) * 4 + c]!);
+      data.fill(edge.sort((a, b) => a - b)[edge.length >> 1]! / 255, c * n, (c + 1) * n);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) data[c * n + (y + oy) * SIDE + x + ox] = s.d[(y * w + x) * 4 + c]! / 255;
+    }
+    return data;
+  };
+  return { input, kx: w / img.w, ky: h / img.h, ox, oy }; // the sides are rounded to whole pixels, each by itself
 }
 
 /** The best of `count` classes from `from` at cell `at`, with its softmax share. */
@@ -114,9 +119,9 @@ export function lines(all: Spot[], floor = LINE_LEAST): Spot[][] {
 /** Every letter of a crop, in its own pixels, line by line (`lines`). */
 export async function spot(img: Rgba, run: Run, letters: string[]): Promise<Spot[][]> {
   const once = async (part: Rgba, dx: number, dy: number) => {
-    const { data, k, ox, oy } = fitted(part);
-    const back = spots(await run(data), letters).map((s): Spot => ({ ...s, x1: (s.x1 - ox) / k + dx, y1: (s.y1 - oy) / k + dy, x2: (s.x2 - ox) / k + dx, y2: (s.y2 - oy) / k + dy }));
-    return { back, k };
+    const { input, kx, ky, ox, oy } = fitted(part);
+    const back = spots(await run(input), letters).map((s): Spot => ({ ...s, x1: (s.x1 - ox) / kx + dx, y1: (s.y1 - oy) / ky + dy, x2: (s.x2 - ox) / kx + dx, y2: (s.y2 - oy) / ky + dy }));
+    return { back, k: ky };
   };
   const { back, k } = await once(img, 0, 0), whole = () => lines(back, LINE_LEAST / k);
   // a crop with no letter is not read again: on bare art the tiles only invent some
@@ -124,33 +129,43 @@ export async function spot(img: Rgba, run: Run, letters: string[]): Promise<Spot
   const zoom = SMALL / (median(back.map((s) => s.y2 - s.y1)) * k);
   if (zoom <= 1) return whole();
   // tiles as large as shows the letters at SMALL px and a bit: along each axis only where the crop is longer than one
-  const side = Math.max(img.w, img.h) / Math.min(TILES, zoom * 1.3); // not tuned: 1.3, a little over the least size
+  // at most TILES a side: overlapping, they cover TILES - (TILES - 1) * OVERLAP tile sides
+  const side = Math.max(img.w, img.h) / Math.min(TILES - (TILES - 1) * OVERLAP, zoom * 1.3); // not tuned: 1.3, a little over the least size
   /** Where the tiles of one axis start, each with the stretch whose letters are its own: up to the middle of its overlap with the next. */
   const stops = (len: number) => {
-    const count = len <= side ? 1 : Math.ceil((len - side * OVERLAP) / (side * (1 - OVERLAP)));
+    const count = len <= side ? 1 : Math.min(TILES, Math.ceil((len - side * OVERLAP) / (side * (1 - OVERLAP))));
     const at = Array.from({ length: count }, (_, i) => (count === 1 ? 0 : Math.round((i * (len - side)) / (count - 1))));
     return at.map((from, i) => ({ from, lo: i ? (at[i - 1]! + side + from) / 2 : -Infinity, hi: i + 1 < count ? (from + side + at[i + 1]!) / 2 : Infinity }));
   };
   const out: Spot[] = [];
   let shown = 0;
-  try {
-    for (const y of stops(img.h)) for (const x of stops(img.w)) {
-      const tile = await once(cut(img, x.from, y.from, Math.min(img.w, x.from + Math.ceil(side)), Math.min(img.h, y.from + Math.ceil(side))), x.from, y.from), before = out.length;
-      shown = Math.max(shown, tile.k);
-      for (const s of tile.back) {
-        // two tiles place one letter a little differently: each takes a quarter letter over its line, and the pair is merged
-        const [cx, cy] = mid(s), w = s.x2 - s.x1, h = s.y2 - s.y1;
-        if (cx < x.lo - w / 4 || cx >= x.hi + w / 4 || cy < y.lo - h / 4 || cy >= y.hi + h / 4) continue;
-        // only letters of earlier tiles: those of one tile are already each once
-        const twin = out.findIndex((t, i) => { const [tx, ty] = mid(t); return i < before && Math.abs(tx - cx) < 0.5 * Math.min(t.x2 - t.x1, w) && Math.abs(ty - cy) < 0.5 * Math.min(t.y2 - t.y1, h); }); // not tuned: half a letter
-        if (twin < 0) out.push(s); else if (s.peak > out[twin]!.peak) out[twin] = s;
-      }
+  for (const y of stops(img.h)) for (const x of stops(img.w)) {
+    const tile = await once(cut(img, x.from, y.from, Math.min(img.w, x.from + Math.ceil(side)), Math.min(img.h, y.from + Math.ceil(side))), x.from, y.from), before = out.length;
+    shown = Math.max(shown, tile.k);
+    const taken = new Set<number>(); // a letter of an earlier tile is the twin of one letter of this one
+    for (const s of tile.back) {
+      // two tiles place one letter a little differently: each takes a quarter letter over its line, and the pair is merged
+      const [cx, cy] = mid(s), w = s.x2 - s.x1, h = s.y2 - s.y1;
+      if (cx < x.lo - w / 4 || cx >= x.hi + w / 4 || cy < y.lo - h / 4 || cy >= y.hi + h / 4) continue;
+      // only letters of earlier tiles: those of one tile are already each once
+      const twin = out.findIndex((t, i) => { const [tx, ty] = mid(t); return i < before && !taken.has(i) && Math.abs(tx - cx) < 0.5 * Math.min(t.x2 - t.x1, w) && Math.abs(ty - cy) < 0.5 * Math.min(t.y2 - t.y1, h); }); // not tuned: half a letter
+      if (twin < 0) { out.push(s); continue; }
+      taken.add(twin);
+      if (s.peak > out[twin]!.peak) out[twin] = s;
     }
-  } catch (e) {
-    console.warn("spotter: a tile failed, keeping the reading of the whole crop", e);
-    return whole();
   }
-  return out.length ? lines(out, LINE_LEAST / shown) : whole();
+  if (!out.length) return whole(); // the tiles showed nothing: the whole crop's letters on their own row tolerance
+  // what the whole crop showed and no tile does (a letter cut by every tile's edge, or too large for one) is kept. It places a letter only to a cell of the net's
+  // (4 px of its square): a tile's letter within half the larger one's size and that may be the same, and stands for one letter of the whole crop, the nearest
+  const cell = 4 / k, near: [number, number, number][] = [];
+  for (const [i, s] of back.entries()) for (const [j, t] of out.entries()) {
+    const [cx, cy] = mid(s), [tx, ty] = mid(t), dx = Math.abs(tx - cx), dy = Math.abs(ty - cy);
+    if (dx < 0.5 * Math.max(t.x2 - t.x1, s.x2 - s.x1) + cell && dy < 0.5 * Math.max(t.y2 - t.y1, s.y2 - s.y1) + cell) near.push([dx + dy, i, j]);
+  }
+  const seen = new Set<number>(), used = new Set<number>();
+  for (const [, i, j] of near.sort((a, b) => a[0] - b[0])) if (!seen.has(i) && !used.has(j)) { seen.add(i); used.add(j); }
+  out.push(...back.filter((_, i) => !seen.has(i)));
+  return lines(out, LINE_LEAST / shown);
 }
 
 /** The text of the letters: a line of text a line, spaces where the net saw one. Hearts have one shape everywhere else in the extension. */

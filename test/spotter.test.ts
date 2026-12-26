@@ -84,7 +84,7 @@ function found(data: Float32Array): L[] {
   return letters;
 }
 const net = (seen: (letters: L[], call: number) => L[] = (l) => l): Run & { calls: number } => {
-  const run = Object.assign(async (data: Float32Array) => out(96, 96, seen(found(data), run.calls++)), { calls: 0 });
+  const run = Object.assign(async (input: () => Float32Array) => out(96, 96, seen(found(input()), run.calls++)), { calls: 0 });
   return run;
 };
 const count = (rows: Spot[][]) => rows.flat().length;
@@ -105,9 +105,47 @@ test("a letter in two tiles' overlap is read once", async () => {
   expect(count(rows)).toBe(marks.length);
 });
 
-test("a failing tile leaves the reading of the whole crop", async () => {
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
+// a fallback returned as a reading would be kept for the crop for good (ocr.ts `memo`)
+test("a failing tile fails the read", async () => {
   const run = net((l, call) => { if (call) throw new Error("tile"); return l; });
-  expect(spelled(await spot(page(1200, 1200, [[100, 100], [900, 100]], 20), run, ABC))).toBe("aa");
-  warn.mockRestore();
+  await expect(spot(page(1200, 1200, [[100, 100], [900, 100]], 20), run, ABC)).rejects.toThrow("tile");
+});
+
+test("a letter the whole crop showed and no tile does is kept", async () => {
+  const rows = await spot(page(1200, 1200, [[100, 100], [1000, 1000]], 20), net((l, call) => (call > 1 ? [] : l)), ABC);
+  expect(rows).toHaveLength(2);
+});
+
+test("a letter of an earlier tile is the twin of one letter of the next, not of two", async () => {
+  // a 960 crop is read from 3x3 tiles 422 px wide, from 0 and 269: the letters below stand in the overlap of the first two
+  const answers: L[][] = [[{ x: 35, y: 11, w: 8, h: 8 }], [{ x: 78, y: 23, w: 18, h: 18 }], [{ x: 17, y: 23, w: 18, h: 18 }, { x: 19, y: 23, c: 1, w: 18, h: 18 }]];
+  let call = 0;
+  const rows = await spot(page(960, 960, [], 0), async () => out(96, 96, answers[call++] ?? []), ABC);
+  expect(count(rows)).toBe(2);
+});
+
+test("at most three tiles an axis", async () => {
+  const run = net((l, call) => (call ? [] : [{ x: 48, y: 48, w: 4, h: 4 }]));
+  await spot(page(1200, 1200, [], 0), run, ABC);
+  expect(run.calls).toBe(10);
+});
+
+test("a flat crop's letters come back inside it: each side is scaled by itself", async () => {
+  // 960x8 is shown 376x8, not 376x3: the middle of what is shown is the middle of the crop
+  const [[s]] = await spot(page(960, 8, [], 0), async () => out(96, 96, [{ x: 48, y: 48, w: 40, h: 40 }]), ABC) as [[Spot]];
+  expect((s.y1 + s.y2) / 2).toBeCloseTo(4, 5);
+});
+
+test("tiles that show no letter leave the whole crop's lines as they were", async () => {
+  // two letters 8 px of the net's square apart in height: one line by the whole crop's row tolerance, two by a tile's
+  let call = 0;
+  const rows = await spot(page(960, 960, [], 0), async () => out(96, 96, call++ ? [] : [{ x: 20, y: 20, w: 8, h: 8 }, { x: 40, y: 22, c: 1, w: 8, h: 8 }]), ABC);
+  expect(rows).toHaveLength(1);
+});
+
+test("one tile letter stands for one letter of the whole crop, not for its neighbour too", async () => {
+  // the whole crop shows two letters 31 px apart, a tile one of them, boxed wider than it is
+  let call = 0;
+  const answers: L[][] = [[{ x: 35, y: 11, w: 12, h: 8 }, { x: 38, y: 11, c: 1, w: 12, h: 8 }], [{ x: 78, y: 23, w: 40, h: 18 }]];
+  expect(count(await spot(page(960, 960, [], 0), async () => out(96, 96, answers[call++] ?? []), ABC))).toBe(2);
 });

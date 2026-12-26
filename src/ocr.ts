@@ -393,6 +393,17 @@ export function heartOwner(b: Row[number], lines: Row, sizes: number[], vertical
   }
   return best;
 }
+/** The line of letters (`rows`, from the left) a heart `b` belongs to (see `heartOwner`), or -1: each line is carried on to the heart along its own slope, the one
+ * through its letters' middles, for a tilted line's box spans the whole slope and its last letter stands higher or lower than what follows it. */
+export function letterRow(b: Row[number], rows: Box[][]): number {
+  const x = (b[0] + b[2]) / 2, mean = (v: number[]) => v.reduce((a, c) => a + c, 0) / v.length;
+  const spans = rows.map((r) => {
+    const xs = r.map((s) => (s.x1 + s.x2) / 2), ys = r.map((s) => (s.y1 + s.y2) / 2), mx = mean(xs), my = mean(ys);
+    const slope = xs.reduce((a, c, i) => a + (c - mx) * (ys[i]! - my), 0) / xs.reduce((a, c) => a + (c - mx) ** 2, 0) || 0; // 0 / 0: a single letter
+    return { y: my + slope * (x - mx), h: mean(r.map((s) => s.y2 - s.y1)), x1: Math.min(...r.map((s) => s.x1)), x2: Math.max(...r.map((s) => s.x2)) };
+  });
+  return heartOwner(b, spans.map((s): Row[number] => [s.x1, s.y - s.h / 2, s.x2, s.y + s.h / 2]), spans.map((s) => s.h), false);
+}
 /** A heart's glow is blanked before its row is recognized (a glow reads as a letter): HEART_GLOW, the pad round the heart in heart heights (at least 2 px). */
 const HEART_GLOW = 0.2;
 /** The faces of outlined lettering (see `outlinedLetters`: light letters in a thick dark outline, or the reverse, over busy art) drawn
@@ -998,36 +1009,39 @@ export function bestStep(p: Float32Array, off: number, C: number, allowed: Uint8
 /** `base`: URL of the ocr/ dir holding det.onnx, rec-<model>.onnx and dict-<model>.txt (model: latin, cjk), and spotter.onnx with spotter.txt (Korean). */
 export function createOcr(base: string) {
   const session = (f: string) => fetch(base + f).then((r) => r.arrayBuffer()).then((b) => ort.InferenceSession.create(new Uint8Array(b), { executionProviders: ["wasm"] }));
-  let det: Promise<ort.InferenceSession> | undefined;
-  const rec: Record<string, Promise<[ort.InferenceSession, string[]]>> = {};
+  // models are loaded once; a load that fails (offline, out of memory) is forgotten, so the next read tries again
+  const loads = new Map<string, Promise<unknown>>();
+  const load = <T>(key: string, make: () => Promise<T>) => keep(loads, Infinity, key, make);
+  const det = () => load("det", () => session("det.onnx"));
   const emoji = new WeakMap<string[], Uint8Array>();
   const recOf = (lang: Lang) => {
     const model = cjk(lang) ? "cjk" : lang;
-    return (rec[model] ??= Promise.all([session(`rec-${model}.onnx`), fetch(`${base}dict-${model}.txt`).then((r) => r.text()).then((t) => t.replace(/\n$/, "").split("\n"))]));
+    return load(model, () => Promise.all([session(`rec-${model}.onnx`), fetch(`${base}dict-${model}.txt`).then((r) => r.text()).then((t) => t.replace(/\n$/, "").split("\n"))]));
   };
 
   // The pipeline reads one crop several times (its probe, then the page's language; a retry over the same strips): what the line finder or a recognizer made of an input
   // is kept, and the same input is not run again. ponytail: the last MEMO inputs, a page's crops are read within a few hundred runs of each other.
   const memos = new Map<string, Promise<unknown>>(), MEMO = 512; // not tuned: a cache size, not a decision
-  const memo = <T>(key: string, make: () => Promise<T>): Promise<T> => {
-    let got = memos.get(key) as Promise<T> | undefined;
+  const keep = <T>(kept: Map<string, Promise<unknown>>, most: number, key: string, make: () => Promise<T>): Promise<T> => {
+    let got = kept.get(key) as Promise<T> | undefined;
     if (got) return got;
-    if (memos.size >= MEMO) memos.delete(memos.keys().next().value!);
-    memos.set(key, (got = make()));
-    got.catch(() => memos.delete(key));
+    if (kept.size >= most) kept.delete(kept.keys().next().value!);
+    kept.set(key, (got = make()));
+    got.catch(() => kept.get(key) === got && kept.delete(key)); // an evicted entry may fail after the key has a new one
     return got;
   };
+  const memo = <T>(key: string, make: () => Promise<T>) => keep(memos, MEMO, key, make);
 
   // text lines of a crop, grouped into rows (words of one line come back as separate boxes) read left to right, plus
   // the median slant of the elongated lines (radians, y down)
   async function lines(img: Rgba, scale = 1): Promise<[Row[], number, Row]> {
-    const d = await (det ??= session("det.onnx"));
+    const d = await det();
     // short side → DET_SIDE.short (small bubbles), long side ≤ DET_SIDE.long, both multiples of DET_SIDE.stride
     const k = Math.min(DET_SIDE.long / Math.max(img.w, img.h), Math.max(1, DET_SIDE.short / Math.min(img.w, img.h))) * scale;
     const W = Math.max(DET_SIDE.stride, Math.round((img.w * k) / DET_SIDE.stride) * DET_SIDE.stride), H = Math.max(DET_SIDE.stride, Math.round((img.h * k) / DET_SIDE.stride) * DET_SIDE.stride);
-    const input = tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
-    const found = await memo(`det:${img.w}x${img.h}:${W}x${H}:${k}:${fingerprint(input.data as Float32Array)}`, async () => {
-      const out = await exclusive(() => d.run({ [d.inputNames[0]!]: input }));
+    // keyed by the crop, and its tensor built when its turn comes: many crops wait in the queue, and their tensors would all be held at once
+    const found = await memo(`det:${img.w}x${img.h}:${W}x${H}:${k}:${fingerprint(img.d)}`, async () => {
+      const out = await exclusive(() => d.run({ [d.inputNames[0]!]: tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]) }));
       return textLines(out[d.outputNames[0]!]!.data as Float32Array, W, H, k, img.w, img.h);
     });
     return structuredClone(found); // the caller's own: rows and boxes are sorted and merged in place
@@ -1047,8 +1061,7 @@ export function createOcr(base: string) {
   }
 
   // --- Korean: our own net (spotter.ts) ---
-  let spotter: Promise<[ort.InferenceSession, string[]]> | undefined;
-  const spotterOf = () => (spotter ??= Promise.all([session("spotter.onnx"), fetch(`${base}spotter.txt`).then((r) => r.text()).then((t) => [...t.replace(/\n$/, "")])]).then((both) => {
+  const spotterOf = () => load("spotter", () => Promise.all([session("spotter.onnx"), fetch(`${base}spotter.txt`).then((r) => r.text()).then((t) => [...t.replace(/\n$/, "")])]).then((both) => {
     // a net and the alphabet of another one would read every letter wrong, silently
     const out = both[0].outputMetadata.find((m) => m.name === "char_cls"), classes = out?.isTensor ? out.shape[1] : undefined;
     if (classes !== both[1].length) throw new Error(`${base}spotter.txt: ${both[1].length} letters for the ${classes} classes of spotter.onnx`);
@@ -1057,8 +1070,8 @@ export function createOcr(base: string) {
   async function spotted(img: Rgba): Promise<Spot[][]> {
     const [s, letters] = await spotterOf();
     // memoized by the crop, not run by run: the net's maps are 5 MB a run, the letters read off them a few hundred bytes
-    const found = await memo(`ko:${img.w}x${img.h}:${fingerprint(img.d)}`, () => spot(img, async (data) => {
-      const o = await exclusive(() => s.run({ image: new ort.Tensor("float32", data, [1, 3, 384, 384]) })); // not tuned: the net's input
+    const found = await memo(`ko:${img.w}x${img.h}:${fingerprint(img.d)}`, () => spot(img, async (input) => {
+      const o = await exclusive(() => s.run({ image: new ort.Tensor("float32", input(), [1, 3, 384, 384]) })); // not tuned: the net's input
       const [, , rows, cols] = o.hm!.dims as number[];
       return { rows: rows!, cols: cols!, hm: o.hm!.data, geo: o.geo!.data, flags: o.flags!.data, char_cls: o.char_cls!.data, jamo: o.jamo!.data } as Out;
     }, letters));
@@ -1075,10 +1088,9 @@ export function createOcr(base: string) {
       const pad = Math.max(2, Math.round(HEART_GLOW * (y2 - y1)));
       for (let y = Math.max(0, y1 - pad); y < Math.min(img.h, y2 + pad); y++) for (let x = Math.max(0, x1 - pad); x < Math.min(img.w, x2 + pad); x++) clean.d.fill(bg, (y * img.w + x) * 4, (y * img.w + x) * 4 + 3);
     }
-    const rows = await spotted(clean), alone: Spot[] = [];
-    const spans = rows.map((r): Row[number] => [Math.min(...r.map((s) => s.x1)), Math.min(...r.map((s) => s.y1)), Math.max(...r.map((s) => s.x2)), Math.max(...r.map((s) => s.y2))]);
+    const rows = await spotted(clean), alone: Spot[] = [], read = rows.map((r) => [...r]);
     for (const b of hearts.sort((a, b) => a[0] - b[0])) {
-      const heart: Spot = { c: "♥", x1: b[0], y1: b[1], x2: b[2], y2: b[3], p: 1, peak: 1, space: false }, row = rows[heartOwner(b, spans, spans.map((s) => s[3] - s[1]), false)];
+      const heart: Spot = { c: "♥", x1: b[0], y1: b[1], x2: b[2], y2: b[3], p: 1, peak: 1, space: false }, row = rows[letterRow(b, read)];
       if (!row) { if (!rows.length) alone.push(heart); continue; }
       const next = row.findIndex((s) => s.x1 + s.x2 > b[0] + b[2]), at = next < 0 ? row.length : next, before = row[at - 1];
       // a heart ends the word before it (the net, shown a blank, does not say whether a space follows)
@@ -1101,14 +1113,13 @@ export function createOcr(base: string) {
   async function recognize(img: Rgba, lang: Lang, stat?: Stat, only?: RegExp): Promise<[string, number, number][]> {
     const [s, chars] = await recOf(lang);
     const W = Math.min(REC_STRIP.maxWidth, Math.max(REC_STRIP.minWidth, Math.round((REC_STRIP.height * img.w) / img.h)));
-    const input = tensor((cjk(lang) ? cjkLine : resize)(img, W, REC_STRIP.height), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
-    const text = await memo(`${cjk(lang) ? "cjk" : lang}:${W}:${only?.source ?? ""}:${fingerprint(input.data as Float32Array)}`, () => decodeStrip(s, chars, input, W, lang, only));
+    const text = await memo(`${cjk(lang) ? "cjk" : lang}:${img.w}x${img.h}:${W}:${only?.source ?? ""}:${fingerprint(img.d)}`, () => decodeStrip(s, chars, img, W, lang, only));
     if (stat) for (const [ch, , v] of text) tally(stat, ch, v);
     return text;
   }
 
-  async function decodeStrip(s: ort.InferenceSession, chars: string[], input: ort.Tensor, W: number, lang: Lang, only?: RegExp): Promise<[string, number, number][]> {
-    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: input }));
+  async function decodeStrip(s: ort.InferenceSession, chars: string[], img: Rgba, W: number, lang: Lang, only?: RegExp): Promise<[string, number, number][]> {
+    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, REC_STRIP.height), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) }));
     const o = out[s.outputNames[0]!]!, [, T, C] = o.dims as number[], p = o.data as Float32Array;
     const noEmoji = emoji.get(chars) ?? emoji.set(chars, emojiMask(chars, C!)).get(chars)!;
     const allowed = only && Uint8Array.from({ length: C! }, (_, c) => (c > 0 && only.test(chars[c - 1] ?? " ") ? 1 : 0));
@@ -1634,7 +1645,7 @@ export function createOcr(base: string) {
       // nothing voted on is read as Korean first, and it is from this reading that it turns out Latin), and only a word counts: off art it reads "6", "Im", ") o"
       if (/[\p{L}\p{N}]/u.test(got.r.text) && !/\p{Script=Hangul}/u.test(got.r.text)) {
         const own: Stat = { sum: 0, n: 0 }, r = await read(img, "latin", own, scale);
-        if (count(r.text, /\p{L}/gu) < LATIN_WORD) return { text: "", ruby: [] };
+        if (!latinStands(r.text, got.r.text)) return { text: "", ruby: [] };
         if (stat) absorb(stat, own);
         return r;
       }
@@ -1772,7 +1783,9 @@ export function createOcr(base: string) {
     let redo: (() => Promise<Reread | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     // Korean is our own net's reading of the crop as given, and takes part only where Hangul are at least half its letters and digits: it reads other scripts too, and
     // its confidence in them is no evidence of any language
-    const got = await korean(source), hangul = count(got.r.text, /\p{Script=Hangul}/gu), others = count(got.r.text, /[\p{L}\p{N}]/gu) - hangul;
+    // a Korean net that fails leaves Korean out: the other two still name the language
+    let failed: { e: unknown } | undefined;
+    const got = await korean(source).catch((e): Awaited<ReturnType<typeof korean>> => { failed = { e }; console.warn("korean reader failed", e); return { r: { text: "", ruby: [] }, stat: { sum: 0, n: 0 } }; }), hangul = count(got.r.text, /\p{Script=Hangul}/gu), others = count(got.r.text, /[\p{L}\p{N}]/gu) - hangul;
     reads.korean = hangul && hangul >= others ? { ...got.r, score: got.stat.sum, min: got.stat.min } : { text: "", ruby: [], score: 0 };
     for (const [model, lang] of [["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Latin keeps the crop as it is
@@ -1788,6 +1801,8 @@ export function createOcr(base: string) {
       if (cleaned) { reads.cjk = { ...cleaned.r, score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
     }
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
+    // nothing named a language and Korean was never asked: an error, not an empty reading, which the page would keep
+    if (!lang && failed) throw failed.e;
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [], ...(lang && { mass: reads.cjk.score, letters: count(reads.cjk.text, /\p{L}/gu) }) };
     const r = reads[lang === "japanese" ? "cjk" : lang];
     const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, garbled, faint: dim, doubt } = again?.r ?? r;
@@ -1795,13 +1810,8 @@ export function createOcr(base: string) {
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.
-   * A session that fails to build is dropped from the caches, so the first real read builds it again instead of replaying
-   * the boot-time failure. */
-  const warm = (lang?: Lang) => Promise.all([
-    (det ??= session("det.onnx")).catch((e) => { det = undefined; throw e; }),
-    ...(lang === "korean" ? [spotterOf().catch((e) => { spotter = undefined; throw e; })]
-      : lang ? [recOf(lang).catch((e) => { delete rec[cjk(lang) ? "cjk" : lang]; throw e; })] : []),
-  ]).then(() => undefined);
+   */
+  const warm = (lang?: Lang) => Promise.all([det(), ...(lang === "korean" ? [spotterOf()] : lang ? [recOf(lang)] : [])]).then(() => undefined);
   /** `lang: "auto"` returns the language id of the crop's text (or "") with its reading, instead of just its text, see `script`. */
   return Object.assign((img: Rgba, lang: Lang | "auto"): Promise<OcrResult> => (lang === "auto" ? script(img) : read(img, lang)), { warm });
 }
@@ -1820,6 +1830,15 @@ const SINGLE_GLYPH_MIN = 0.83, SINGLE_GLYPH_LEAD = 0.25;
 const PICK_SHARE = 0.8, PICK_FLOOR = 1.5, PICK_LETTERS = 2;
 /** The least letters of a Latin reading that stands in for a Korean one (see `read`). */
 const LATIN_WORD = 3;
+/** Whether the Latin reading of a crop the Korean net found no Hangul in stands: it holds a word, or the two readers agree on two letters or digits or more (a bubble
+ * that says "911"), or on its digits. */
+export function latinStands(latin: string, ours: string): boolean {
+  if (count(latin, /\p{L}/gu) >= LATIN_WORD) return true;
+  return [/[^\p{L}\p{N}]/gu, /\P{N}/gu].some((drop) => {
+    const a = latin.replace(drop, "").toLowerCase();
+    return a.length >= 2 && a === ours.replace(drop, "").toLowerCase();
+  });
+}
 /** Language from the three recognizers' readings of one crop (`score`: sum of the probabilities of its characters);
  * "" when none reads as anything. Hangul wins only if the Korean model reads it best, kana make Japanese, Han
  * characters alone Chinese, and Latin letters Latin: Han characters alone are no sign of Japanese (Korean crops read as
