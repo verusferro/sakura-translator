@@ -537,6 +537,11 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | TROUGH.depth | src/style.ts | 0.25 x face distance | -3.1% / +2.4% THIN | rules/TROUGH_DEPTH/ |
 | TROUGH.dip | src/style.ts | 0.85 x halo peak distance | -4.2% THIN / +91% | rules/TROUGH_DIP/ |
 | TWIN_IOU | src/pipeline.ts | 0.7 | 1.1% / 1.7% THIN | rules/TWIN_IOU/ |
+| MAGNIFY | src/spotter.ts | 4 | a "..." magnified 4.6 times reads as ㅠ | synthetic and labelled crops |
+| LATIN_WORD | src/ocr.ts | 3 | off art the Latin recognizer reads "6", "Im", ") o" where the old Korean one read nothing | 893-page sweep |
+| PEAK, TWICE, LINE, LINE_LEAST | src/spotter.ts | .35; .65/.35/.55/.5/.45/.75; .55 of the letter height; 8.8 px | the training decoder's, chosen on training crops; not measured one by one | n/a |
+| SHARPEN | src/spotter.ts | 2.9 | fitted by likelihood on 16,440 letters of 870 held-out crops for net v9, not again for the shipped one | n/a |
+| SMALL, OVERLAP, TILES | src/spotter.ts | 14 px, .3, 3 | unmeasured | n/a |
 | UNSURE_FLOOR | src/unsure.ts | 0.3 | THIN: -5% / +0.7%; correct logo +11% | rules/UNSURE_FLOOR/ |
 | UNSURE_LETTERS | src/unsure.ts | 6 letters | integer-adjacent; not an accuracy gap | rules/UNSURE_LETTERS/ |
 | VALLEY.balance | src/ocr.ts | 0.2 | 0.0%: within 10%, a continuum (see the doc) | rules/VALLEY.balance/ |
@@ -1203,9 +1208,19 @@ a flat, cell-wide glyph the recognizer is unsure of whose shape is a vertical br
 
 One clearly recognized glyph cannot reach the two-character mass floor (PICK_FLOOR): it names its script when its weakest glyph reads at least SINGLE_GLYPH_MIN and every other model's mass is at most SINGLE_GLYPH_LEAD of its own (one-letter Latin/art guesses read unsure or are shared). Sweep, 56 single-glyph candidates: the six that pass read 0.94-1.0 with the other models at 0; where only the weakest-glyph cut decides, the nearest fail is 0.73 (元), and the rest fail the lead (0.54 and more of the candidate's mass). SINGLE_GLYPH_MIN was 0.9, 4% under the nearest pass; 0.83 is 13% from both sides, no sweep reading lies between. Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/): SINGLE_GLYPH_MIN: ja-fix pass 15% / fail 13% from the cut, validation 1.1% / 2.6%; -10% / +10% change 0 / 0 pages' readings, off 6. SINGLE_GLYPH_LEAD: ja-fix pass none / fail 410% from the cut, validation 4.6% / 116%; -10% / +10% change 1 / 0 pages' readings, off 4.
 
+### Chinese beside a higher Latin mass
+
+Where the Latin recognizer's mass is at least the CJK one's, `pickLang` answers Chinese only when Han are at least half the CJK reading's letters. Corrects: a Spanish chat screen (stop-smoking es-116 p010, mass Latin 255 against CJK 249, two Han in a user name among some 400 letters) that voted Chinese, and with it the page. Cost: a Chinese crop that is mostly Latin letters or handles and that the Latin recognizer scores at least as high now reads as Latin; none seen (25 Chinese pages of an 853-page sweep, no page or crop vote changed).
+
 ### `PICK_SHARE`, `PICK_FLOOR`, `PICK_LETTERS`
 
 Every other test is relative: a model wins the language when its mass is at least PICK_SHARE of the best model's, with at least PICK_LETTERS letters of its script to show (two kana or Han characters, two Hangul, two Latin letters: one is the single-glyph rule above; whole numbers, nearest pass 2 letters, nearest fail 1), and no model wins below the mass floor PICK_FLOOR (two characters' worth of probability). Mutation pass, sweep: PICK_FLOOR 1.35 / 1.65 changes the readings of 5 and 5 pages (hallucinated Latin on SFX against dropped junk), none at all 28; PICK_LETTERS 1 / 3 changes 19 and 35 pages, none at all 137 (truth gate: 5 of 40 pages change, none significantly); PICK_SHARE 0.72 / 0.88 changes 3 and 2 pages, none at all 16 (mostly readings of text that was missed, of mixed accuracy: the four examples judged better are on two validation pages, none on ja-fix). Cut-off table (fixtures/regress/cutoffs-P7Ocr.md; crops in fixtures/regress/rules/<name>/): PICK_SHARE: ja-fix pass 14% / fail 3.4% from the cut, validation 0.0% / 0.5%; -10% / +10% change 3 / 2 pages' readings, off 16. PICK_FLOOR: ja-fix pass 2.9% / fail 8.3% from the cut, validation 1.2% / 0.2%; -10% / +10% change 5 / 5 pages' readings, off 28. PICK_LETTERS: ja-fix pass 0.0% / fail 50% from the cut, validation 0.0% / 50%; -10% / +10% change 0 / 0 pages' readings, off 137.
+
+## `spotter.ts`
+
+### `MAGNIFY`
+
+A crop is magnified at most 4 times to fill the net's square. The box round a balloon's "..." alone (82x39) was shown 4.6 times its size and read as ㅠ: the net never saw dots as large as letters. Dots-only crops that read as a letter or digit, without the cap and with it: 4 from Korean pages 2 and 1 (the one left is a "." read as "UI…"), 144 rendered ones 26 and 0 (38 and 3 read nothing), 68 labelled ones 0 and 0. Korean crops under 94 px a side: 3 from pages and 12 labelled, no reading changed. 3 and 2.5 did as well on the rendered dots and read one more page crop wrong.
 
 ## `panels.ts`
 

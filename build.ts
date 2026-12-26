@@ -27,9 +27,7 @@ const RAPID = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0
 const modelFiles: [file: string, url: string, sha256: string][] = [
   ["detector.onnx", "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/16e8a622f91fabc6b5b65c96d32d1183f8843546/detector-v4-s_int8.onnx", "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79"],
   ["ocr/det.onnx", `${ONNX}/det/ch_PP-OCRv5_det_mobile.onnx`, "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"],
-  ["ocr/rec-korean.onnx", `${ONNX}/rec/korean_PP-OCRv5_rec_mobile.onnx`, "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b"],
   ["ocr/rec-latin.onnx", `${ONNX}/rec/latin_PP-OCRv5_rec_mobile.onnx`, "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"],
-  ["ocr/dict-korean.txt", `${DICT}/korean_PP-OCRv5_rec_mobile/ppocrv5_korean_dict.txt`, "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7"],
   ["ocr/dict-latin.txt", `${DICT}/latin_PP-OCRv5_rec_mobile/ppocrv5_latin_dict.txt`, "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"],
   // the dictionary of the Chinese and Japanese recognizer (below): simplified, traditional and kana
   ["ocr/dict-cjk.txt", `${DICT6}/PP-OCRv6_rec_small/ppocrv6_dict.txt`, "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"],
@@ -63,6 +61,12 @@ const eraserGot = new Bun.CryptoHasher("sha256").update(await Bun.file(eraser).a
 if (eraserGot !== eraserSha) throw new Error(`${eraser}: sha256 ${eraserGot}, expected ${eraserSha}`);
 await mkdir(`${out}/inpaint`, { recursive: true });
 await cp(eraser, `${out}/inpaint/eraser.onnx`);
+// the Korean reader (our own, src/spotter.ts): the net and the alphabet it was trained with, the committed files of one version and their SHA-256
+for (const [file, sha] of [["spotter.onnx", "72bf0942dcfffd3083fa81ed6b17474c3e17f5e7f2708652e6c025ae66349bba"], ["spotter.txt", "6d998f3fd9fc3369b202866fb5f766a2025c444a7a12c67ae6751310fa804f0a"]] as const) {
+  const got = new Bun.CryptoHasher("sha256").update(await Bun.file(`models/${file}`).arrayBuffer()).digest("hex");
+  if (got !== sha) throw new Error(`models/${file}: sha256 ${got}, expected ${sha}`);
+  for (const to of ["models/ocr", `${out}/ocr`]) await cp(`models/${file}`, `${to}/${file}`); // models/ocr/ is the reader's directory in tests and fixtures
+}
 // which pixels are lettering (our own, src/seg.ts): the committed file and its SHA-256, the only place a new version is named
 const glyph = "models/glyph-net.onnx", glyphSha = "9743d0c3eba6019294713bcabc97a55c2a293b75b1d60f172114e6c5dd3d6411";
 const glyphGot = new Bun.CryptoHasher("sha256").update(await Bun.file(glyph).arrayBuffer()).digest("hex");
@@ -87,7 +91,7 @@ await mkdir(`${out}/licenses`, { recursive: true });
 for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
-for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "SPOTTER-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 await cp("manifest.json", `${out}/manifest.json`);
 await cp("LICENSE", `${out}/LICENSE`);
 await cp("src/options.html", `${out}/options.html`);

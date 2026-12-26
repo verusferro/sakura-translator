@@ -1,0 +1,7 @@
+Reader for Korean (ocr/spotter.onnx, ocr/spotter.txt): trained for this extension.
+  Backbone: mobilenetv3_large_100 pretrained weights from timm (https://github.com/huggingface/pytorch-image-models), Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+  Synthetic training text was set in fonts under the SIL Open Font License 1.1 and Apache-2.0 (none of them shipped with the model), with word frequency lists from
+  https://github.com/hermitdave/FrequencyWords (CC BY-SA 4.0).
+  Real lettering it also learned from: crops of mayocream/manga-layout (annotations CC BY 4.0; western images: Pepper&Carrot by David Revoy, CC BY 4.0, and public domain
+  comics) and of comic and webtoon pages gathered from public reading sites (English, Spanish, Korean and Turkish editions; their licences are unknown, the pages and crops
+  are not distributed). This project's test pages were not used.

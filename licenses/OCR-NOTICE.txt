@@ -7,4 +7,4 @@ PP-OCRv6 small recognition model by PaddlePaddle (PaddleOCR), Apache License 2.0
   onnxruntime.transformers.float16.convert_float_to_float16(model, keep_io_types=True). No retraining.
   Dictionary (ocr/dict-cjk.txt): ppocrv6_dict.txt, unchanged, from RapidOCR's release (see build.ts).
 
-The line detector and the Korean and Latin recognizers are PP-OCRv5 mobile exports from RapidOCR's release, Apache License 2.0, unchanged.
+The line detector and the Latin recognizer are PP-OCRv5 mobile exports from RapidOCR's release, Apache License 2.0, unchanged.

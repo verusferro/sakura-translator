@@ -1,5 +1,6 @@
-// On-device OCR: PP-OCRv5 mobile (Apache-2.0) line detector + Korean or Latin (Spanish) PP-OCRv5 recognizer, or the CJK one (Chinese and Japanese: PP-OCRv6
-// small, Apache-2.0, 16-bit; one recognizer for simplified, traditional and kana), single-thread WASM inside detector-worker.ts. Replaced the vision-model reader: same accuracy on
+// On-device OCR: PP-OCRv5 mobile (Apache-2.0) line detector + Latin (Spanish) PP-OCRv5 recognizer, or the CJK one (Chinese and Japanese: PP-OCRv6
+// small, Apache-2.0, 16-bit; one recognizer for simplified, traditional and kana); Korean is read by our own net (spotter.ts), which finds the letters in the
+// whole crop itself. Single-thread WASM inside detector-worker.ts. Replaced the vision-model reader: same accuracy on
 // 60 bubbles (Korean 11.7% vs 12.4% character error, Spanish 11.8% vs 11.2%) in 0.15–0.25 s per bubble instead of a
 // 1.1–3 s network round trip.
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
@@ -7,6 +8,7 @@ import * as ort from "onnxruntime-web/wasm";
 import { exclusive } from "./ort-wasm";
 import { components, exterior, filled, median, outlinedLetters, type Box } from "./pixels";
 import { cjkLine, cut, fingerprint, level, resize, unlevel, type Rgba } from "./resample";
+import { spelled, spot, type Out, type Spot } from "./spotter";
 import { UNSURE_FLOOR } from "./unsure";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
@@ -993,7 +995,7 @@ export function bestStep(p: Float32Array, off: number, C: number, allowed: Uint8
   for (let c = 1; c < C; c++) if ((!allowed || allowed[c]) && !banned[c] && p[off + c]! > p[off + best]!) best = c;
   return best;
 }
-/** `base`: URL of the ocr/ dir holding det.onnx, rec-<model>.onnx and dict-<model>.txt (model: korean, latin, cjk). */
+/** `base`: URL of the ocr/ dir holding det.onnx, rec-<model>.onnx and dict-<model>.txt (model: latin, cjk), and spotter.onnx with spotter.txt (Korean). */
 export function createOcr(base: string) {
   const session = (f: string) => fetch(base + f).then((r) => r.arrayBuffer()).then((b) => ort.InferenceSession.create(new Uint8Array(b), { executionProviders: ["wasm"] }));
   let det: Promise<ort.InferenceSession> | undefined;
@@ -1043,6 +1045,56 @@ export function createOcr(base: string) {
     }
     return [rows.sort((a, c) => a[0]![1] - c[0]![1]).map((r) => r.sort((a, c) => a[0] - c[0])), median(slants), boxes];
   }
+
+  // --- Korean: our own net (spotter.ts) ---
+  let spotter: Promise<[ort.InferenceSession, string[]]> | undefined;
+  const spotterOf = () => (spotter ??= Promise.all([session("spotter.onnx"), fetch(`${base}spotter.txt`).then((r) => r.text()).then((t) => [...t.replace(/\n$/, "")])]).then((both) => {
+    // a net and the alphabet of another one would read every letter wrong, silently
+    const out = both[0].outputMetadata.find((m) => m.name === "char_cls"), classes = out?.isTensor ? out.shape[1] : undefined;
+    if (classes !== both[1].length) throw new Error(`${base}spotter.txt: ${both[1].length} letters for the ${classes} classes of spotter.onnx`);
+    return both;
+  }));
+  async function spotted(img: Rgba): Promise<Spot[][]> {
+    const [s, letters] = await spotterOf();
+    // memoized by the crop, not run by run: the net's maps are 5 MB a run, the letters read off them a few hundred bytes
+    const found = await memo(`ko:${img.w}x${img.h}:${fingerprint(img.d)}`, () => spot(img, async (data) => {
+      const o = await exclusive(() => s.run({ image: new ort.Tensor("float32", data, [1, 3, 384, 384]) })); // not tuned: the net's input
+      const [, , rows, cols] = o.hm!.dims as number[];
+      return { rows: rows!, cols: cols!, hm: o.hm!.data, geo: o.geo!.data, flags: o.flags!.data, char_cls: o.char_cls!.data, jamo: o.jamo!.data } as Out;
+    }, letters));
+    return structuredClone(found); // the caller's own: hearts are written into the rows
+  }
+  /** `spotted`, with hearts found by shape as on every other path (the net reads a drawn heart as », Y or nothing): blanked out of its sight and written back where they stood.
+   * Only where the net is sure of no letter: shapes alone made hearts of a D and of an ellipsis. */
+  async function hearted(img: Rgba): Promise<Spot[][]> {
+    const first = await spotted(img), sizes = first.flat().map((s) => s.y2 - s.y1), sure = first.flat().filter((s) => s.p >= UNSURE_FLOOR);
+    const hearts = heartBoxes(img, sizes.length ? median(sizes) : 0).filter(([x1, y1, x2, y2]) => !sure.some((s) => s.x1 + s.x2 >= 2 * x1 && s.x1 + s.x2 < 2 * x2 && s.y1 + s.y2 >= 2 * y1 && s.y1 + s.y2 < 2 * y2));
+    if (!hearts.length) return first;
+    const clean = { ...img, d: img.d.slice() }, bg = borderBg((x, y) => luma(img.d, y * img.w + x), 0, 0, img.w, img.h, false);
+    for (const [x1, y1, x2, y2] of hearts) {
+      const pad = Math.max(2, Math.round(HEART_GLOW * (y2 - y1)));
+      for (let y = Math.max(0, y1 - pad); y < Math.min(img.h, y2 + pad); y++) for (let x = Math.max(0, x1 - pad); x < Math.min(img.w, x2 + pad); x++) clean.d.fill(bg, (y * img.w + x) * 4, (y * img.w + x) * 4 + 3);
+    }
+    const rows = await spotted(clean), alone: Spot[] = [];
+    const spans = rows.map((r): Row[number] => [Math.min(...r.map((s) => s.x1)), Math.min(...r.map((s) => s.y1)), Math.max(...r.map((s) => s.x2)), Math.max(...r.map((s) => s.y2))]);
+    for (const b of hearts.sort((a, b) => a[0] - b[0])) {
+      const heart: Spot = { c: "♥", x1: b[0], y1: b[1], x2: b[2], y2: b[3], p: 1, peak: 1, space: false }, row = rows[heartOwner(b, spans, spans.map((s) => s[3] - s[1]), false)];
+      if (!row) { if (!rows.length) alone.push(heart); continue; }
+      const next = row.findIndex((s) => s.x1 + s.x2 > b[0] + b[2]), at = next < 0 ? row.length : next, before = row[at - 1];
+      // a heart ends the word before it (the net, shown a blank, does not say whether a space follows)
+      if (before) before.space = false;
+      heart.space = /[\p{L}\p{N}]/u.test(row[at]?.c ?? "");
+      row.splice(at, 0, heart);
+    }
+    return alone.length ? [alone] : rows;
+  }
+  /** The net's reading of a crop. A heart found by shape says nothing about how well the letters were read: no part of the confidence. */
+  async function korean(img: Rgba): Promise<{ r: OcrResult; stat: Stat }> {
+    const rows = await hearted(img), stat: Stat = { sum: 0, n: 0 };
+    for (const s of rows.flat()) if (s.c !== "♥") tally(stat, s.c, s.p);
+    return { r: flagged({ text: spelled(rows), ruby: [] }, stat, "korean", false), stat };
+  }
+  // --- end of the Korean reader ---
 
   /** Characters of one strip with their position across it (0–1), from the CTC timestep that emitted them. `only`: the characters the strip can hold (a furigana run is kana): no other is ever emitted, and a character's
    * confidence is its share of the probability the allowed characters hold at that step (a kana the recognizer reads as 主 is a kana it is sure of among kana). */
@@ -1576,21 +1628,25 @@ export function createOcr(base: string) {
    * phone UI) is rotated level and detected again first: upright crops of slanted lines overlap their neighbours and
    * read as nothing. */
   async function read(img: Rgba, lang: Lang, stat?: Stat, scale = 1): Promise<OcrResult> {
+    if (lang === "korean") {
+      const got = await korean(img);
+      // letters or digits without any Hangul are no Korean reading: the net never gives a page a text of another script. The Latin recognizer reads such a crop (a page
+      // nothing voted on is read as Korean first, and it is from this reading that it turns out Latin), and only a word counts: off art it reads "6", "Im", ") o"
+      if (/[\p{L}\p{N}]/u.test(got.r.text) && !/\p{Script=Hangul}/u.test(got.r.text)) {
+        const own: Stat = { sum: 0, n: 0 }, r = await read(img, "latin", own, scale);
+        if (count(r.text, /\p{L}/gu) < LATIN_WORD) return { text: "", ruby: [] };
+        if (stat) absorb(stat, own);
+        return r;
+      }
+      if (stat) absorb(stat, got.stat);
+      return got.r;
+    }
     const { img: lv, rows, boxes, tilted, back } = await upright(img, scale);
     const first = cjk(lang) ? await readLeaning(lv, rows, boxes, lang, scale, stat, tilted) : await readRows(lv, rows, boxes, lang, stat);
     const again = await rowsRead.get(first)?.(), r = again?.r ?? first;
     // Tight vertical columns can merge into a wide blob at the detector's usual scale. Retry only an empty CJK read.
     return back(r.text || scale !== 1 || !cjk(lang) ? r : await read(lv, lang, stat, RETRY_SCALE));
   }
-  // the Korean and Latin readings of one crop (language probe) look for the same hearts
-  const heartMemo = new WeakMap<Rgba, [number, Row]>();
-  const heartsOf = (img: Rgba, size: number): Row => {
-    const known = heartMemo.get(img);
-    if (known && known[0] === size) return known[1];
-    const found = heartBoxes(img, size);
-    heartMemo.set(img, [size, found]);
-    return found;
-  };
   async function readRows(img: Rgba, rows: Row[], boxes: Row, lang: Lang, stat?: Stat): Promise<OcrResult> {
     if (cjk(lang)) {
       const own: Stat = { sum: 0, n: 0 }, v = await vertical(img, boxes, lang, own);
@@ -1601,7 +1657,7 @@ export function createOcr(base: string) {
     // The Latin and Korean dictionaries have no ♥ (a heart reads as O, or as nothing): hearts are found by shape, blanked out of
     // the line and written back where they stood. A heart belongs to the row it sits on (or ends).
     const spans = rows.map((row) => [Math.min(...row.map((b) => b[0])), Math.min(...row.map((b) => b[1])), Math.max(...row.map((b) => b[2])), Math.max(...row.map((b) => b[3]))].map(Math.round) as [number, number, number, number]);
-    const hearts = cjk(lang) || !spans.length ? [] : heartsOf(img, median(spans.map((s) => s[3] - s[1])));
+    const hearts = cjk(lang) || !spans.length ? [] : heartBoxes(img, median(spans.map((s) => s[3] - s[1])));
     const owner = hearts.map((b) => heartOwner(b, spans, spans.map((s) => s[3] - s[1]), false));
     // Furigana over lettering (3804万円 with まんえん above 万円): a row that `rubyRow` finds over a larger one is a candidate, and is furigana only where its kana read as an annotation (`annotation`: every glyph one sure kana,
     // `rubyGlyphs`) over Han characters of the base row; then it is written after them (万円(まんえん)), its box is reported (erased with the lettering) and its row is no line and no part of the crop's confidence. A candidate
@@ -1714,8 +1770,12 @@ export function createOcr(base: string) {
     const { img, rows, boxes, tilted, back } = await upright(source, scale);
     const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; garbled?: true; faint?: true; doubt?: number }>;
     let redo: (() => Promise<Reread | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
-    for (const [model, lang] of [["korean", "korean"], ["latin", "latin"], ["cjk", "japanese"]] as const) {
-      // only the CJK reading stands leaning columns upright: Korean and Latin keep the crop as it is
+    // Korean is our own net's reading of the crop as given, and takes part only where Hangul are at least half its letters and digits: it reads other scripts too, and
+    // its confidence in them is no evidence of any language
+    const got = await korean(source), hangul = count(got.r.text, /\p{Script=Hangul}/gu), others = count(got.r.text, /[\p{L}\p{N}]/gu) - hangul;
+    reads.korean = hangul && hangul >= others ? { ...got.r, score: got.stat.sum, min: got.stat.min } : { text: "", ruby: [], score: 0 };
+    for (const [model, lang] of [["latin", "latin"], ["cjk", "japanese"]] as const) {
+      // only the CJK reading stands leaning columns upright: Latin keeps the crop as it is
       const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, tilted, false) : await readRows(img, rows, boxes, lang, stat);
       if (model === "cjk") { redo = rowsRead.get(r); cjkStat = stat; }
       reads[model] = { ...r, score: stat.sum, min: stat.min };
@@ -1739,7 +1799,8 @@ export function createOcr(base: string) {
    * the boot-time failure. */
   const warm = (lang?: Lang) => Promise.all([
     (det ??= session("det.onnx")).catch((e) => { det = undefined; throw e; }),
-    ...(lang ? [recOf(lang).catch((e) => { delete rec[cjk(lang) ? "cjk" : lang]; throw e; })] : []),
+    ...(lang === "korean" ? [spotterOf().catch((e) => { spotter = undefined; throw e; })]
+      : lang ? [recOf(lang).catch((e) => { delete rec[cjk(lang) ? "cjk" : lang]; throw e; })] : []),
   ]).then(() => undefined);
   /** `lang: "auto"` returns the language id of the crop's text (or "") with its reading, instead of just its text, see `script`. */
   return Object.assign((img: Rgba, lang: Lang | "auto"): Promise<OcrResult> => (lang === "auto" ? script(img) : read(img, lang)), { warm });
@@ -1757,6 +1818,8 @@ const SINGLE_GLYPH_MIN = 0.83, SINGLE_GLYPH_LEAD = 0.25;
  * script to show, and no model wins below the mass floor PICK_FLOOR (two characters' worth of probability).
  */
 const PICK_SHARE = 0.8, PICK_FLOOR = 1.5, PICK_LETTERS = 2;
+/** The least letters of a Latin reading that stands in for a Korean one (see `read`). */
+const LATIN_WORD = 3;
 /** Language from the three recognizers' readings of one crop (`score`: sum of the probabilities of its characters);
  * "" when none reads as anything. Hangul wins only if the Korean model reads it best, kana make Japanese, Han
  * characters alone Chinese, and Latin letters Latin: Han characters alone are no sign of Japanese (Korean crops read as
@@ -1775,7 +1838,9 @@ export function pickLang(r: Record<"korean" | "latin" | "cjk", Reading>): Lang |
   if (best < PICK_FLOOR) return "";
   if (count(r.korean.text, /\p{Script=Hangul}/gu) >= PICK_LETTERS && r.korean.score >= PICK_SHARE * best) return "korean";
   if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /[\p{Script=Hiragana}\p{Script=Katakana}]/gu) >= PICK_LETTERS) return "japanese";
-  if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /\p{Script=Han}/gu) >= PICK_LETTERS) return "chinese";
+  // a Latin screen with two Han names in it is no Chinese: where the Latin recognizer read more than the CJK one, Han must be half the letters
+  const han = count(r.cjk.text, /\p{Script=Han}/gu);
+  if (r.cjk.score >= PICK_SHARE * best && han >= PICK_LETTERS && (r.cjk.score > r.latin.score || 2 * han >= count(r.cjk.text, /\p{L}/gu))) return "chinese";
   if (r.latin.score >= PICK_SHARE * best && count(r.latin.text, /\p{L}/gu) >= PICK_LETTERS) return "latin";
   return "";
 }

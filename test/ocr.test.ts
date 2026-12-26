@@ -10,6 +10,9 @@ test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
   expect(probe({ text: "한", score: 0.8 }, { text: "好热……", score: 3 }, { text: "", score: 0 })).toBe("chinese");
   expect(probe({ text: "", score: 0 }, { text: "あれなんか", score: 5 }, { text: "", score: 0 })).toBe("japanese");
   expect(probe({ text: "OPPA LEVANTATE", score: 46.4 }, { text: "OPPA LEVANTATE", score: 42.2 }, { text: "¡OPPA, LEVÁNTATE!", score: 47.1 })).toBe("latin");
+  // a Spanish chat screen with one Han name among its lines is Latin; a Chinese crop the Latin recognizer scores higher stays Chinese while Han are half its letters
+  expect(probe({ text: "", score: 200.4 }, { text: "o o: ¿No se va a pausar por esto? 早早: Lo recordaré~~", score: 249.2 }, { text: "o o: ¿No se va a pausar por esto? Lo recordaré~~", score: 255.2 })).toBe("latin");
+  expect(probe({ text: "", score: 0 }, { text: "你好 VX", score: 3.5 }, { text: "VX", score: 3.9 })).toBe("chinese");
   expect(probe({ text: "", score: 0 }, { text: "?", score: 0.6 }, { text: "", score: 0 })).toBe("");
   expect(probe({ text: "", score: 0 }, { text: "あ", score: 0.98 }, { text: "", score: 0.1 })).toBe("japanese");
   expect(probe({ text: "네", score: 0.98 }, { text: "", score: 0.1 }, { text: "", score: 0.1 })).toBe("korean");
