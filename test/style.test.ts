@@ -70,11 +70,11 @@ test("black counters and inverse white counters are not hallucinated as decorati
   }
 });
 
-function glowing(fill: Rgb, border = 0, oneSided = false) {
+function glowing(fill: Rgb, border = 0, oneSided = false, strength = 0.55) {
   const bg: Rgb = [255, 255, 255], f = image(bg);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     const r = Math.hypot(Math.max(48 - x, 0, x - 67), Math.max(30 - y, 0, y - 69));
-    let alpha = r === 0 ? 1 : r <= border ? 0 : 0.55 * Math.exp(-((r - border) ** 2) / 32);
+    let alpha = r === 0 ? 1 : r <= border ? 0 : strength * Math.exp(-((r - border) ** 2) / 32);
     if (oneSided && x < 68 && r > 0) alpha = 0;
     f.put(x, y, bg.map((v, c) => Math.round(v + alpha * (fill[c]! - v))) as Rgb);
     if (r <= 15) f.mask.m[y * W + x] = 1;
@@ -92,6 +92,39 @@ test("coherent soft halos retain their fill and optional pale core border, indep
     expect(style?.glow?.strength).toBeGreaterThan(0.2);
     if (border) expect(style?.outline).toBeDefined();
     else expect(style?.outline).toBeUndefined();
+  }
+});
+
+test("a stronger inner edge does not hide the glow outside a pale outline", () => {
+  const fill: Rgb = [222, 46, 103], bg: Rgb = [255, 255, 255], f = glowing(fill, 5, false, 0.35);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const r = Math.hypot(Math.max(48 - x, 0, x - 67), Math.max(30 - y, 0, y - 69));
+    if (r > 0 && r <= 3.5) f.put(x, y, [234, 125, 161]);
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, fill, 40);
+  expect(style?.outline?.color).toEqual(bg);
+  expect(style?.glow?.color).toEqual(fill);
+});
+
+test("a last faint ring outside a plain halo does not hide it", () => {
+  const fill: Rgb = [30, 125, 210], bg: Rgb = [255, 255, 255], f = glowing(fill);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const r = Math.hypot(Math.max(48 - x, 0, x - 67), Math.max(30 - y, 0, y - 69));
+    if (r > 8.5) f.put(x, y, r > 9.5 && r <= 10.5 ? fill.map((v) => Math.round(255 + 0.05 * (v - 255))) as Rgb : bg);
+  }
+  expect(measureStyle(f.px, W, f.mask, bg, fill, 40)?.glow).toBeDefined();
+});
+
+test("a grainy halo is a glow past a thin pale rim, and none right at the letters or past a wide gap", () => {
+  const fill: Rgb = [1, 1, 1], bg: Rgb = [225, 225, 225];
+  for (const rim of [0, 3, 6]) {
+    const f = image(bg);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const r = Math.hypot(Math.max(48 - x, 0, x - 67), Math.max(30 - y, 0, y - 69)), alpha = r === 0 ? 1 : r <= rim ? 0 : 0.5 * Math.exp(-((r - rim) ** 2) / 32), v = Math.round(225 - 224 * alpha + (r > rim && r <= 12 ? [0, 24, -24][(x + 2 * y) % 3]! : 0));
+      f.put(x, y, [v, v, v]);
+      if (r <= 15) f.mask.m[y * W + x] = 1;
+    }
+    expect(!!measureStyle(f.px, W, f.mask, bg, fill, 40)?.glow).toBe(rim === 3);
   }
 });
 
@@ -236,4 +269,67 @@ test("a rim of four hues each 35 from its median is one band: the samples are pa
   // by channel the paired triples would put half of them 49 away
   const face: Rgb = [110, 128, 128], f = rimmed(face, [[243, 163, 128], [243, 128, 163], [243, 93, 128], [243, 128, 93]]);
   expect(measureStyle(f.px, W, f.mask, [255, 255, 255], face, 40)?.outline?.color).toEqual([243, 128, 128]);
+});
+
+// Gradient fixtures: two vertical face bars (30x70 px) on a light surface; `paint` returns the face colour at (x, y).
+const gradBg: Rgb = [250, 250, 250], gradTop: Rgb = [220, 50, 110], gradBottom: Rgb = [235, 145, 155];
+const gradMix = (top: Rgb, bottom: Rgb, t: number): Rgb => top.map((v, i) => Math.round(v + (bottom[i]! - v) * t)) as Rgb;
+function gradBars(paint: (x: number, y: number) => Rgb, mask = true) {
+  const f = image(gradBg);
+  for (const left of [30, 75]) for (let y = 15; y < 85; y++) for (let x = left; x < left + 25; x++) {
+    f.put(x, y, paint(x, y));
+    if (mask) f.mask.m[y * W + x] = 1;
+  }
+  return f;
+}
+const gradInk: Rgb = [228, 98, 132];
+const expectGradientSupport = () => {
+  const f = gradBars((_, y) => gradMix(gradTop, gradBottom, (y - 15) / 69));
+  expect(measureStyle(f.px, W, f.mask, gradBg, gradInk, 50)?.gradient).toBeDefined();
+};
+
+test("a block fill gradient is measured from the face core", () => {
+  const f = gradBars((_, y) => gradMix(gradTop, gradBottom, (y - 15) / 69));
+  const style = measureStyle(f.px, W, f.mask, gradBg, gradInk, 50);
+  expect(style?.gradient).toBeDefined();
+  expect(style?.gradient?.line).toBeUndefined();
+  expect(style?.gradient!.from[1]).toBeLessThan(90);
+  expect(style?.gradient!.to[1]).toBeGreaterThan(110);
+  expect(style?.gradient!.from[0]).toBeLessThan(style?.gradient!.to[0]!);
+});
+
+test("flat lettering stays flat", () => {
+  expectGradientSupport();
+  const flat = gradBars(() => gradInk);
+  expect(measureStyle(flat.px, W, flat.mask, gradBg, gradInk, 50)?.gradient).toBeUndefined();
+  const horizontal = gradBars((x) => gradMix(gradTop, gradBottom, (x - 30) / 70));
+  expect(measureStyle(horizontal.px, W, horizontal.mask, gradBg, gradInk, 50)?.gradient).toBeUndefined();
+});
+
+test("a faint drift of colour inside grain stays flat", () => {
+  expectGradientSupport();
+  const grainy = gradBars((x, y) => gradInk.map((v) => v + Math.round((y - 50) / 3.5) + [0, 22, -22][(x + 2 * y) % 3]!) as Rgb);
+  expect(measureStyle(grainy.px, W, grainy.mask, gradBg, gradInk, 50)?.gradient).toBeUndefined();
+});
+
+test("a two-tone screentone face stays flat", () => {
+  expectGradientSupport();
+  const screened = gradBars((x, y) => ((x >> 1) + (y >> 1)) % 2 ? gradTop : gradBottom);
+  expect(measureStyle(screened.px, W, screened.mask, gradBg, gradInk, 50)?.gradient).toBeUndefined();
+});
+
+test("two-coloured lines of flat lettering stay flat", () => {
+  expectGradientSupport();
+  const two = gradBars((_, y) => (y < 50 ? gradTop : gradBottom));
+  for (let y = 50; y < 56; y++) for (let x = 0; x < W; x++) two.mask.m[y * W + x] = 0;
+  expect(measureStyle(two.px, W, two.mask, gradBg, gradInk, 50)?.gradient).toBeUndefined();
+});
+
+test("a gradient repeated per line is marked per line", () => {
+  const f = gradBars((_, y) => gradMix(gradTop, gradBottom, y < 56 ? (y - 15) / 34 : (y - 56) / 28));
+  for (let y = 50; y < 56; y++) for (let x = 0; x < W; x++) f.mask.m[y * W + x] = 0;
+  const g = measureStyle(f.px, W, f.mask, gradBg, gradInk, 50)?.gradient;
+  expect(g?.line).toBe(true);
+  expect(g!.from[1]).toBeLessThan(90);
+  expect(g!.to[1]).toBeGreaterThan(110);
 });

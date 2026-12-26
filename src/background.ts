@@ -18,7 +18,7 @@ import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 91; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 92; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -53,7 +53,7 @@ const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.b
 // the balloon shape net (bubble-net.ts) runs in the detector workers
 const shape: Env["shape"] = (job) => detectors.run<{ out: Uint8Array }>({ balloon: job }, [job.crop.d.buffer as ArrayBuffer]).then((r) => r.out);
 // a crop read again (its probe, then the page's language) goes back to the worker that read it
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer], `${img.width}:${fingerprint(img.data)}`).then(({ text, ruby, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer], `${img.width}:${fingerprint(img.data)}`).then(({ text, ruby, tilt, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(tilt !== undefined ? { tilt } : {}), ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
 // Japanese OCR (charspot.ts). Its sessions live in their own workers, which the first Japanese crops boot and which are terminated after a minute
 // without a read, or when a read gets no answer for 30 s. The first read of a new worker also builds the session.
 /** CharSpot workers (about 200 MB each while they live), started one by one while every other is busy; ended after CHARSPOT_IDLE ms without a read, restarted after CHARSPOT_DEADLINE ms without an answer; its first read gets CHARSPOT_BOOT ms more (session build). Guesses, unmeasured on a phone (above). */

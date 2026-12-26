@@ -505,6 +505,22 @@ export function settle(at: (size: number) => Layout | null, size: number): Layou
 
 /** A measured room, as `spanRegion` takes it: see `Interior` in clean.ts. `shape`: kept for layout only. */
 export type Rows = { y0: number; step: number; spans: [number, number][]; shape?: true };
+/** The point `x`, `y` turned by `a` (radians, clockwise) about `px`, `py`. */
+export const turn = (x: number, y: number, a: number, px: number, py: number): [number, number] => [px + (x - px) * Math.cos(a) - (y - py) * Math.sin(a), py + (x - px) * Math.sin(a) + (y - py) * Math.cos(a)];
+/** `room` as seen by lettering turned by `a` about `px`, `py`: each row is the longest run of the turned row that stays inside from its top to its bottom. A block laid out in it, turned with its centre by `a` about that point, stays inside `room`. */
+export function turnedRoom(room: Rows, a: number, px: number, py: number): Rows {
+  const { step } = room, corners = room.spans.flatMap(([l, r], i) => (l < r ? [[l, i], [r, i], [l, i + 1], [r, i + 1]] : [])).map(([x, i]) => turn(x!, room.y0 + i! * step, -a, px, py));
+  const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]), x0 = Math.min(...xs), x9 = Math.max(...xs), y0 = Math.min(...ys), y9 = Math.max(...ys), spans: [number, number][] = [];
+  const inside = (x: number, y: number) => { const [qx, qy] = turn(x, y, a, px, py), s = spanAt(room, qy); return !!s && qx >= s[0] && qx <= s[1]; };
+  for (let y = y0; y < y9; y += step) {
+    let best: [number, number] = [0, 0], from = NaN;
+    for (let x = x0; x <= x9 + 1; x++) {
+      if (x <= x9 && inside(x, y) && inside(x, y + step)) { if (Number.isNaN(from)) from = x; } else if (!Number.isNaN(from)) { if (x - 1 - from > best[1] - best[0]) best = [from, x - 1]; from = NaN; }
+    }
+    spans.push(best);
+  }
+  return { ...room, y0, spans };
+}
 const roomArea = (r: Rows) => r.spans.reduce((n, [l, x]) => n + Math.max(0, x - l), 0) * r.step;
 const spanAt = (r: Rows, y: number): [number, number] | undefined => { const s = r.spans[Math.floor((y - r.y0) / r.step)]; return s && s[1] > s[0] ? s : undefined; };
 

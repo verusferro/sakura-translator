@@ -6,6 +6,7 @@
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import * as ort from "onnxruntime-web/wasm";
 import { exclusive } from "./ort-wasm";
+import { tiltOfLines } from "./charspot";
 import { components, exterior, filled, median, outlinedLetters, type Box } from "./pixels";
 import { cjkLine, cut, fingerprint, level, resize, unlevel, type Rgba } from "./resample";
 import { spelled, spot, type Out, type Spot } from "./spotter";
@@ -17,7 +18,7 @@ export type Lang = "korean" | "latin" | "japanese" | "chinese";
  * lettering the translation replaces, so its erase must take them too. `mass` (`"auto"` only, when a language was named): the confidence
  * mass of the winning reading, the sum of its characters' probabilities: how much was read, and how surely (the page language vote weighs probes by it).
  * `letters` (`"auto"`, a Chinese reading only): its letter count, since that reading comes back as the bare id without its text. `weak`: Japanese, a glyph it was unsure of: with CharSpot unsure too the crop is scribble (charspot.ts). `checked`: CharSpot has read the crop too. */
-export type OcrResult = { text: string; ruby: Box[]; checked?: true; mass?: number; letters?: number; weak?: true; garbled?: true; faint?: true; doubt?: number };
+export type OcrResult = { text: string; ruby: Box[]; /** how far the lettering is turned (radians, clockwise), where a reader measured it */ tilt?: number; checked?: true; mass?: number; letters?: number; weak?: true; garbled?: true; faint?: true; doubt?: number };
 /** A vertical bar in a Japanese column: between two Latin letters it is the letter I (in their width); otherwise the prolonged-sound
  * mark ー after kana, kanji or punctuation (a drawn-out call such as 君ー), but never at the start of a column (a line can't begin
  * with it) or after a digit: there it is the numeral, 1 before another digit (width as that digit's), 一 otherwise. `before`: the
@@ -444,11 +445,8 @@ export function enclosedFaces(s: Rgba): Rgba | undefined {
 }
 /** TILT_MIN: the lean (radians, searched in 0.02 steps) from which it is tried at all. TILT_GAIN: the projection must be spikier than upright by this much. */
 const TILT_MIN = 0.1, TILT_GAIN = 1.02;
-/** How far the text's columns lean from vertical (radians, the angle `level` takes to stand them upright): 0 unless the lean is
- * clear (≥ TILT_MIN and the ink's projection across the columns measurably spikier, by TILT_GAIN, than for upright columns). The projection is
- * spikiest (blank gaps deepest) when taken square to the columns, so the lean is the angle that maximizes its sum of squares.
- * A candidate only: whether the lean is real is decided by reading the crop both ways. */
-function columnTilt(img: Rgba, boxes: Row): number {
+/** How sharply the ink inside `boxes` falls into lines at a lean of `a` radians: the sum of squares of its projection across columns (`down`) or rows, largest (blank gaps deepest) when taken square to them. */
+function sharpness(img: Rgba, boxes: Row, down: boolean): (a: number) => number {
   const lum: number[] = [], at: number[] = [], seen = new Uint8Array(img.w * img.h);
   for (const b of boxes) for (let y = Math.max(0, Math.floor(b[1])); y < Math.min(img.h, Math.ceil(b[3])); y++) for (let x = Math.max(0, Math.floor(b[0])); x < Math.min(img.w, Math.ceil(b[2])); x++) {
     const p = y * img.w + x;
@@ -457,12 +455,17 @@ function columnTilt(img: Rgba, boxes: Row): number {
   // the surface is the median grey of the boxed pixels (the border median of surfaceOf changed 22 readings, mostly for the worse: the boxes are the text's own area)
   const bg = median([...lum]), xs: number[] = [], ys: number[] = [];
   for (const [i, v] of lum.entries()) if (inked(v, bg)) { xs.push(at[2 * i]!); ys.push(at[2 * i + 1]!); }
-  const score = (a: number) => {
-    const c = Math.cos(a), s = Math.sin(a), bins = new Float64Array(img.w + 2 * img.h + 2);
-    for (let i = 0; i < xs.length; i++) bins[Math.round(xs[i]! * c + ys[i]! * s + img.h)]!++;
+  return (a) => {
+    const c = Math.cos(a), s = Math.sin(a), bins = new Float64Array(2 * (img.w + img.h) + 2);
+    for (let i = 0; i < xs.length; i++) bins[Math.round((down ? xs[i]! * c + ys[i]! * s : ys[i]! * c - xs[i]! * s) + img.w + img.h)]!++;
     return bins.reduce((t, v) => t + v * v, 0);
   };
-  const upright = score(0);
+}
+/** How far the text's columns lean from vertical (radians, the angle `level` takes to stand them upright): 0 unless the lean is
+ * clear (≥ TILT_MIN and the ink's projection across the columns measurably spikier, by TILT_GAIN, than for upright columns, see `sharpness`).
+ * A candidate only: whether the lean is real is decided by reading the crop both ways. */
+function columnTilt(img: Rgba, boxes: Row): number {
+  const score = sharpness(img, boxes, true), upright = score(0);
   let best = 0, top = upright;
   for (let k = -20; k <= 20; k++) { const v = score(k * 0.02); if (v > top) { top = v; best = k * 0.02; } } // not tuned: the lean search grid, 41 steps of 0.02 rad (see TILT_MIN)
   return Math.abs(best) >= TILT_MIN && top > TILT_GAIN * upright ? best : 0;
@@ -1104,7 +1107,8 @@ export function createOcr(base: string) {
   async function korean(img: Rgba): Promise<{ r: OcrResult; stat: Stat }> {
     const rows = await hearted(img), stat: Stat = { sum: 0, n: 0 };
     for (const s of rows.flat()) if (s.c !== "♥") tally(stat, s.c, s.p);
-    return { r: flagged({ text: spelled(rows), ruby: [] }, stat, "korean", false), stat };
+    const tilt = tiltOfLines(rows, false);
+    return { r: flagged({ text: spelled(rows), ruby: [], ...(tilt !== undefined && { tilt }) }, stat, "korean", false), stat };
   }
   // --- end of the Korean reader ---
 
@@ -1552,10 +1556,10 @@ export function createOcr(base: string) {
    * as nothing), while a lean that isn't there reads worse upright. `levelled`: the crop was already levelled for its slant. */
   async function readLeaning(img: Rgba, rows: Row[], boxes: Row, lang: Lang, scale: number, stat: Stat | undefined, levelled: boolean, clean = true): Promise<OcrResult> {
     const own: Stat = { sum: 0, n: 0 }, flat = await readRows(img, rows, boxes, lang, own), lean = levelled ? 0 : columnTilt(img, boxes);
-    let won = flat, kept = own, redo = rowsRead.get(flat);
+    let won = flat, kept = own, redo = rowsRead.get(flat), turned: { tilt: number } | undefined; // a later reading of the same lettering is turned as much
     if (lean) {
       const lv = level(img, lean), [lrows, , lboxes] = await lines(lv, scale), s: Stat = { sum: 0, n: 0 }, r = await readRows(lv, lrows, lboxes, lang, s);
-      if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => unlevel(b, img, lv, lean)) }; kept = s; redo = undefined; } // not tuned: the reading with more confidence mass wins (ratio 1, see TILT_GAIN)
+      if (s.sum > own.sum) { won = { ...r, ruby: r.ruby.map((b) => unlevel(b, img, lv, lean)) }; turned = { tilt: lean }; kept = s; redo = undefined; } // not tuned: the reading with more confidence mass wins (ratio 1, see TILT_GAIN)
     }
     // The end of a column holds ink and read nothing, or the border flood took glyphs past it (see `unread`): the detector's box stopped inside that glyph (huge lettering is boxed badly at the usual scale, and a
     // box can end a pixel short of a column's last glyph at any size), and the flood took the rest of it. The crop is detected again at the coarser scale, which boxes such lettering whole; that reading, with the junk it added taken out (`tidied`), stands only where it adds glyphs at the ends of columns (`extended`)
@@ -1573,7 +1577,7 @@ export function createOcr(base: string) {
       if (again) { won = again.r; kept = again.stat; }
     }
     if (stat) absorb(stat, kept);
-    return won;
+    return turned ? { ...won, ...turned } : won;
   }
 
   /**
@@ -1625,9 +1629,11 @@ export function createOcr(base: string) {
    * their neighbours. `img` is the crop as read (the rotated one when `tilted`), `back` takes a reading's furigana boxes back to the original crop. */
   async function upright(source: Rgba, scale: number) {
     let img = source, [rows, slant, boxes] = await lines(img, scale);
-    const tilted = Math.abs(slant) > LEVEL_SLANT;
+    const tilted = Math.abs(slant) > LEVEL_SLANT, score = tilted ? sharpness(img, boxes, false) : undefined;
+    // the ink must agree before the English is turned as well: dots that end a level line pull its component's axis down
+    const turned = score && score(slant) > TILT_GAIN * score(0) ? { tilt: slant } : {};
     if (tilted) [rows, , boxes] = await lines((img = level(source, slant)), scale);
-    const back = (r: OcrResult): OcrResult => (tilted ? { ...r, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) } : r);
+    const back = (r: OcrResult): OcrResult => (tilted ? { ...r, ...turned, ruby: r.ruby.map((b) => unlevel(b, source, img, slant)) } : r);
     return { img, rows, boxes, tilted, back };
   }
 
@@ -1779,7 +1785,7 @@ export function createOcr(base: string) {
    * so it comes back as its bare id. */
   async function script(source: Rgba, scale = 1): Promise<OcrResult> {
     const { img, rows, boxes, tilted, back } = await upright(source, scale);
-    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; weak?: true; garbled?: true; faint?: true; doubt?: number }>;
+    const reads = {} as Record<"korean" | "latin" | "cjk", Reading & { ruby: Box[]; tilt?: number; weak?: true; garbled?: true; faint?: true; doubt?: number }>;
     let redo: (() => Promise<Reread | undefined>) | undefined, cjkStat: Stat = { sum: 0, n: 0 };
     // Korean is our own net's reading of the crop as given, and takes part only where Hangul are at least half its letters and digits: it reads other scripts too, and
     // its confidence in them is no evidence of any language
@@ -1798,7 +1804,7 @@ export function createOcr(base: string) {
     // made the crop read as nothing, so the language is decided again with it
     if (lang === "" || lang === "japanese") {
       cleaned = await cleanRead(img, "japanese", scale, tilted, cjkStat, latinOnly(reads.cjk.text), redo);
-      if (cleaned) { reads.cjk = { ...cleaned.r, score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
+      if (cleaned) { reads.cjk = { ...cleaned.r, ...(reads.cjk.tilt !== undefined && { tilt: reads.cjk.tilt }), score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
     }
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
     // nothing named a language and Korean was never asked: an error, not an empty reading, which the page would keep
@@ -1806,7 +1812,7 @@ export function createOcr(base: string) {
     if (lang === "" || lang === "chinese") return { text: lang, ruby: [], ...(lang && { mass: reads.cjk.score, letters: count(reads.cjk.text, /\p{L}/gu) }) };
     const r = reads[lang === "japanese" ? "cjk" : lang];
     const again = lang === "japanese" && !cleaned ? await redo?.() : undefined, { text, ruby, weak, garbled, faint: dim, doubt } = again?.r ?? r;
-    return back({ text: `${lang}\n${text}`, ruby, mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(garbled && { garbled }), ...(dim && { faint: dim }), ...(doubt !== undefined && { doubt }) });
+    return back({ text: `${lang}\n${text}`, ruby, ...(r.tilt !== undefined && { tilt: r.tilt }), mass: again?.stat.sum ?? r.score, ...(weak && { weak }), ...(garbled && { garbled }), ...(dim && { faint: dim }), ...(doubt !== undefined && { doubt }) });
   }
 
   /** Builds the line detector and `lang`'s recognizer now (a worker does it at boot), so the first crop doesn't wait for them.
@@ -1855,8 +1861,11 @@ export function pickLang(r: Record<"korean" | "latin" | "cjk", Reading>): Lang |
       && Object.entries(r).every(([key, value]) => key === model || value.score <= candidate.score * SINGLE_GLYPH_LEAD)) return lang;
   }
   if (best < PICK_FLOOR) return "";
-  if (count(r.korean.text, /\p{Script=Hangul}/gu) >= PICK_LETTERS && r.korean.score >= PICK_SHARE * best) return "korean";
+  // loose jamo (ㅎㅎㅎ) without one whole syllable are also what おおお looks like to the Korean net, at any score: they are Korean only where the kana do not read as well
+  const hangul = count(r.korean.text, /\p{Script=Hangul}/gu) >= PICK_LETTERS && r.korean.score >= PICK_SHARE * best;
+  if (hangul && /[가-힣]/u.test(r.korean.text)) return "korean";
   if (r.cjk.score >= PICK_SHARE * best && count(r.cjk.text, /[\p{Script=Hiragana}\p{Script=Katakana}]/gu) >= PICK_LETTERS) return "japanese";
+  if (hangul) return "korean";
   // a Latin screen with two Han names in it is no Chinese: where the Latin recognizer read more than the CJK one, Han must be half the letters
   const han = count(r.cjk.text, /\p{Script=Han}/gu);
   if (r.cjk.score >= PICK_SHARE * best && han >= PICK_LETTERS && (r.cjk.score > r.latin.score || 2 * han >= count(r.cjk.text, /\p{L}/gu))) return "chinese";

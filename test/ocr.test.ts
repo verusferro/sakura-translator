@@ -4,6 +4,15 @@ import { unsure } from "../src/unsure";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
 
+test("a drawn-out Japanese shout the Korean net reads as loose strokes is Japanese, and Korean laughter stays Korean", () => {
+  const latin: Reading = { text: "", score: 0 }, shout: Reading = { text: "うおおおおお\nおおおおおおお\nおおおおお", score: 17 };
+  expect(pickLang({ korean: { text: "ㅎㅎ5\n$ㅎㅎㅎ\nㅎㅎㅎㅎ", score: 16.1 }, cjk: shout, latin })).toBe("japanese");
+  expect(pickLang({ korean: { text: "ㅎㅎ\nㅎㅎㅎㅎ\n5ㅎㅎㅎㅎ", score: 19.3 }, cjk: shout, latin })).toBe("japanese"); // even where the Korean net is the surer one
+  expect(pickLang({ korean: { text: "ㅎㅎㅎㅎ\nㅎㅎㅎㅎ", score: 8 }, cjk: { text: "おおお", score: 3.5 }, latin })).toBe("korean");
+  expect(pickLang({ korean: { text: "ㅋㅋㅋ", score: 3 }, cjk: { text: "==", score: 2.7 }, latin })).toBe("korean");
+  expect(pickLang({ korean: { text: "ㅋㅋ 뭐야", score: 4 }, cjk: { text: "ヲヲお", score: 3.9 }, latin })).toBe("korean");
+});
+
 test("confidence probe distinguishes CJK from Hangul garbage and Latin", () => {
   const probe = (korean: Reading, cjk: Reading, latin: Reading) => pickLang({ korean, cjk, latin });
   expect(probe({ text: "거기다 강의 녹취록은", score: 26.7 }, { text: "漢文字", score: 2 }, { text: "OLF", score: 5.5 })).toBe("korean");

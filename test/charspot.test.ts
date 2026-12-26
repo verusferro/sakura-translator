@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { blankCut, charInput, CHAR_P, foreignHan, glyphs, kanaPoor, layout, lined, LONE_P, reader, restoreDigits, SURE_MEAN, withCharspot, type Char, type Reading } from "../src/charspot";
+import { blankCut, charInput, CHAR_P, foreignHan, glyphs, kanaPoor, layout, lined, LONE_P, reader, restoreDigits, SURE_MEAN, withCharspot, type Char, type Reading, tiltOf } from "../src/charspot";
 import { furigana, rubySheet } from "../src/furigana";
 import { createPool, type PoolHost } from "../src/pool";
 import type { Img } from "../src/pipeline";
@@ -21,6 +21,16 @@ test("a small-lettered block is cut through plain paper only: the widest stripe 
   expect(blankCut(rows, false)).toBe(48);
   expect(blankCut(rows, true)).toBe(0);
   expect(blankCut(page((x) => x === 7), false)).toBe(0); // a frame line crosses every row
+});
+
+test("tilt: letters along a turned column say its angle; staggered upright columns, marks and uneven lettering do not", () => {
+  const at = (c: string, x: number, y: number) => ({ c, p: 1, x1: x - 10, y1: y - 10, x2: x + 10, y2: y + 10 });
+  const column = (text: string, x: number, y: number, a = 0) => [...text].map((c, i) => at(c, x - i * 24 * Math.sin(a), y + i * 24 * Math.cos(a)));
+  expect(tiltOf(column("早くも任務に", 100, 20, -0.18))).toBeCloseTo(-0.18, 2);
+  expect(tiltOf([...column("早くも任務に", 100, 20, 0.2), ...column("困難な壁", 71, 14, 0.2)])).toBeCloseTo(0.2, 2); // the second starts under the first one's end
+  expect(tiltOf([...column("最期の", 100, 20), ...column("性行為", 70, 60), ...column("よらく", 40, 100)])).toBeUndefined();
+  expect(tiltOf([at("呃", 100, 20), at("，", 108, 40), ...column("請問", 70, 20), ...column("你是", 40, 20)])).toBeUndefined();
+  expect(tiltOf([at("ご", 100, 20), at("そ", 108, 44), at("り", 95, 68), at("ご", 106, 92)])).toBeUndefined();
 });
 
 // --- input and output of the model
@@ -181,6 +191,10 @@ const rigged = (text: string, extra: Partial<OcrResult> = {}) => {
   return { asked, ocr };
 };
 const both = async (ppText: string, extra: Partial<OcrResult>, read: () => Promise<Reading | undefined>) => withCharspot(rigged(ppText, extra).ocr, read)(img(), "japanese");
+
+test("withCharspot: a sure reading says how far the text is turned, level too; PP-OCR's tilt stands where it is unsure", async () => {
+  for (const p of [0.74, 0.69]) expect((await both("もう残り1800円に", { tilt: 0.1 }, reads("もう残り0円に", p))).tilt).toBe(p > 0.7 ? undefined : 0.1);
+});
 
 test("withCharspot: a sure Japanese reading is the answer and PP-OCR is never asked; a series known to be Japanese needs no language guess either", async () => {
   const { asked, ocr } = rigged("旧い");

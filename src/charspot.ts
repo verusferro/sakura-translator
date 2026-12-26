@@ -82,6 +82,35 @@ export function layout(chars: Char[]): { lines: Line[]; down: boolean; size: num
   for (const [i, s] of step.entries()) if ((down ? s.x : s.y) > LINE_STEP * size) lines.push([chars[i + 1]!]); else lines.at(-1)!.push(chars[i + 1]!);
   return { lines, down, size };
 }
+/** What a tilt needs to be told from letters that sit unevenly: this many letters, and an angle this many times its own standard error. */
+export const TILT_LETTERS = 3;
+const TILT_SURE = 3;
+/**
+ * How far the lines of a reading are turned (radians, clockwise), or undefined where that is not sure. One slope is fitted through the centres of the letters
+ * inside each line, so columns that merely start at different heights are upright. Marks and small kana sit off the middle of their cell by design and have no say.
+ * A turned column can end right above the next one's start, which `layout` takes for one line: a step back is a new line too.
+ */
+export function tiltOf(chars: Char[]): number | undefined {
+  if (chars.length < TILT_LETTERS) return;
+  const { lines, down } = layout(chars);
+  return tiltOfLines(lines, down);
+}
+/** `tiltOf` for letters already in their `lines`, which run `down` or across. */
+export function tiltOfLines(lines: (Box & { c: string })[][], down: boolean): number | undefined {
+  let n = 0, fitted = 1, tt = 0, tv = 0, vv = 0;
+  const along = (c: Box) => (down ? c.y1 + c.y2 : c.x1 + c.x2);
+  const runs = lines.flatMap((line) => line.reduce<typeof lines>((all, c, i) => { if (!i || along(c) < along(line[i - 1]!)) all.push([]); all.at(-1)!.push(c); return all; }, []));
+  for (const run of runs) {
+    const at = run.filter((c) => CENTRED.test(c.c)).map((c) => { const x = (c.x1 + c.x2) / 2, y = (c.y1 + c.y2) / 2; return down ? [y, -x] as const : [x, y] as const; });
+    if (at.length < 2) continue;
+    const t0 = at.reduce((s, [t]) => s + t, 0) / at.length, v0 = at.reduce((s, [, v]) => s + v, 0) / at.length;
+    for (const [t, v] of at) { tt += (t - t0) ** 2; tv += (t - t0) * (v - v0); vv += (v - v0) ** 2; }
+    n += at.length; fitted++;
+  }
+  if (n < TILT_LETTERS || n <= fitted || !tt) return;
+  const slope = tv / tt, error = Math.sqrt(Math.max(0, vv - slope * tv) / (n - fitted) / tt);
+  return Math.abs(slope) > TILT_SURE * error ? Math.atan(slope) : undefined;
+}
 /** A block whose median letter reaches the net under this size (px of its input; it was trained on cells of 16) is read in pieces. */
 export const SMALL_LETTER = 16;
 /** How far a pixel of a plain stripe may stray from its first one (scan and JPEG noise). */
@@ -167,6 +196,8 @@ const LETTER = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu, KANA 
 const count = (text: string, of: RegExp) => text.match(of)?.length ?? 0;
 /** Whether `text` has letters enough to tell, and (almost) no kana: Chinese, or a Japanese title. */
 export const kanaPoor = (text: string): boolean => { const n = count(text, LETTER); return n >= 2 && count(text, KANA) < POOR_KANA * n; };
+/** A letter drawn in the middle of its cell: not a mark, not a small kana. */
+const CENTRED = /(?![ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ])[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}가-힣]/u; // not tuned: character classes
 let japanese: Set<string> | undefined;
 /** Whether `text` has a Han character Japanese does not (这, 吗, 们): one outside Shift-JIS, the table every browser carries. */
 export const foreignHan = (text: string): boolean => {
@@ -186,7 +217,8 @@ function weigh({ chars: all, ruby }: Reading) {
   const sure = chars.length > 0 && mean >= SURE_MEAN, stroke = letters === 1 && glyphs === 1 && chars.find((c) => count(c.c, LETTER))!.p < LONE_P;
   const shaky = all.some((c, i) => (/\d/.test(c.c) && c.p < SHAKY) || (i + RUN <= all.length && all.slice(i, i + RUN).reduce((n, x) => n + x.p, 0) < SHAKY * RUN));
   const kana = count(text, KANA), japanese = mean >= NATIVE_MEAN && kana >= Math.max(2, NATIVE_KANA * letters);
-  return { text, mass, ruby, letters, sure, stroke, alone: sure && !stroke && !shaky && !kanaPoor(text), japanese, outvotes: japanese && sure && kana >= Math.max(OUTVOTE_KANA, OUTVOTE_SHARE * letters) };
+  const turned = sure ? { tilt: tiltOf(chars) } : {}; // a sure reading that finds none says level, whatever PP-OCR measured
+  return { text, mass, ruby, letters, sure, stroke, turned, alone: sure && !stroke && !shaky && !kanaPoor(text), japanese, outvotes: japanese && sure && kana >= Math.max(OUTVOTE_KANA, OUTVOTE_SHARE * letters) };
 }
 
 /**
@@ -202,22 +234,22 @@ export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
     const head = lang === "auto" ? "japanese\n" : "", known = lang === "japanese" || series === "japanese", spare = known ? undefined : copy(img);
     let got = known ? await read(copy(img)) : undefined, mine = got && weigh(got);
-    const own = mine?.sure && (lang === "japanese" || mine.japanese) ? { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, mass: mine.mass, checked: true as const } : undefined;
+    const own = mine?.sure && (lang === "japanese" || mine.japanese) ? { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true as const } : undefined;
     if (own && mine!.alone) return own;
     const r = await ocr(img, lang).catch((e: unknown) => { if (own) return undefined; throw e; });
     if (!r) return own!; // the second opinion failed: a sure reading stands
     if (lang === "auto" && (r.text ? r.text !== "japanese" && !r.text.startsWith(head) : series)) {
       if (r.text !== "chinese" || (series && series !== "japanese")) return r; // a series known to be another language pays no second read
       if (spare) { got = await read(spare); mine = got && weigh(got); }
-      if (mine?.outvotes) return { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, mass: mine.mass, checked: true };
+      if (mine?.outvotes) return { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true };
       return series === "japanese" && !mine?.sure ? { ...r, text: "" } : r;
     }
     if (spare) { got = await read(spare); mine = got && weigh(got); }
-    if (!r.text && lang === "auto") return mine?.alone && mine.japanese ? { ...r, text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, mass: mine.mass, checked: true } : r; // a new series, and nobody can name the language: drawn shouts only CharSpot reads
+    if (!r.text && lang === "auto") return mine?.alone && mine.japanese ? { ...r, text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true } : r; // a new series, and nobody can name the language: drawn shouts only CharSpot reads
     const { weak, garbled, faint, ...rest } = r, pp = r.text.slice(head.length), doubted = weak || garbled || faint, words = doubted ? [] : latinWords(pp);
     const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted);
     const ruby = [...(mine?.ruby ?? []), ...r.ruby], checked = mine && { checked: true as const }; // the erase takes what either reader found, whichever text stands
-    if (mine && better) return { ...rest, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
+    if (mine && better) return { ...rest, ...mine.turned, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
     return { ...rest, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine) ? { garbled: true as const } : faint ? { faint } : {}) };
   };
 }

@@ -4,7 +4,7 @@ import "./ext";
 import type { MoreReply, PatchReply, Side, TranslateReply } from "./ext";
 import { series } from "./series";
 import type { Unit } from "./pipeline";
-import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, turn, turnedRoom, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
@@ -53,6 +53,7 @@ style.textContent = `
 .tl-layer.tl-hidden{display:none}
 .tl-patch{position:absolute;background-size:100% 100%}
 .tl-text{position:absolute;white-space:pre;text-align:center;transform:translate(-50%,-50%);font-family:var(--ff);font-weight:var(--fw);font-size:calc(var(--u,1px)*var(--s,16));line-height:var(--lh);-webkit-text-stroke:${TEXT_STROKE}em currentColor}
+.tl-text[data-g]::after{content:attr(data-g);content:attr(data-g)/"";position:absolute;inset:0;white-space:pre;background:var(--g) 0 0/var(--gs,100% 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent!important;-webkit-text-stroke-color:transparent!important;text-shadow:none!important}
 .tl-caps .tl-text{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
@@ -331,7 +332,7 @@ function regionOf(u: Unit, W: number, H: number, airShare = AIR_DEFAULT, shortTe
   return rectRegion(cx - hw, cy - hh, cx + hw, cy + hh);
 }
 
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; at: (size: number) => Layout | null; more?: Placed[] };
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; /** turned about its middle like the original (radians, clockwise) */ tilt: number; at: (size: number) => Layout | null; more?: Placed[] };
 /**
  * The glyph sizes `sourceEm` assumes: `default` px for a unit with no measured glyph height, `em` the factor from the glyph's ink height to its em where no halo
  * measurement gives it.
@@ -438,8 +439,19 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const biggest = (at: (size: number) => Layout | null, min: number, max: number) => largest(at, min, max, true);
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
-  type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean };
-  const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => { // `lettered`: `u.text` is the lettering of one utterance (not the union of a balloon's several)
+  type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean; /** laid out in its room turned level about this point (`turnedRoom`), and turned back by `place` */ about?: [number, number] };
+  // Lettering that was turned is laid out in the turned balloon, or in the turned area of free text. One with no readable size there, a balloon whose inside was not
+  // measured, and the parts of one balloon (lobes, or several utterances, which may lean apart) are lettered level.
+  const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => {
+    if (u.tilt && !u.spread && (u.interior || !isBubble(u.kind))) {
+      const { x1, y1, x2, y2 } = u.area, step = 4, room = u.interior ?? { y0: y1, step, spans: Array.from({ length: Math.floor((y2 - y1) / step) }, (): [number, number] => [x1, x2]) }; // not tuned: rows of a rectangle
+      const r = regionOf(u, W, H), about: [number, number] = [r.cx, r.cy];
+      const p = level({ ...u, interior: turnedRoom(room, u.tilt, ...about) }, shared, [], lettered, r);
+      if (p.fit.size >= min) return { ...p, u, about };
+    }
+    return level(u, shared, others, lettered);
+  };
+  const level = (u: Unit, shared: boolean, others: Unit[], lettered: boolean, upright?: Region): Plan => { // `upright`: the room before it was turned, which says what kind of balloon it is; nothing beside a turned one on the page can be compared with it, so it runs past the room only as far as its lettering did. `lettered`: `u.text` is the lettering of one utterance (not the union of a balloon's several), upright like its room
     let text = u.en;
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
@@ -447,7 +459,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // A tall narrow bubble lettered in vertical CJK: its "glyph height" is a column's width or a fragment, no basis for a size, and the horizontal English takes
     // the whole interior (the official releases fill ~70% of its width). Size it from the interior alone. 2.6: the middle of the gap between the nearest room not
     // tall and the nearest tall one, 5% from either.
-    const tall = cjk && !u.chat && region.bottom - region.top > TALL * region.half(region.cy - 1, region.cy + 1);
+    const seen = upright ?? region, tall = cjk && !u.chat && seen.bottom - seen.top > TALL * seen.half(seen.cy - 1, seen.cy + 1);
     // A unit lettered much larger than the page's usual (a shout in big type, a title) is sized from its own glyphs: its ceiling
     // grows with them (`top`), instead of being held to the quiet bubbles' size (a 457 px title of es-121 p1 was held to the page
     // ceiling, 82 px, in a room 950 px wide).
@@ -474,7 +486,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     const room = rows?.length ? rows[rows.length >> 1]! : 2 * region.half(region.cy - 1, region.cy + 1); // not tuned: 2 x half is the room's width
     // Lettering that stood wider than that room (a shout drawn over the art beside its strip of paper) shows that nothing held it there: the English may run as far past the interior as the lettering did. A part of a balloon (a lobe, an utterance) and the one block of several utterances have no lettering of their own: their text box is the whole balloon's.
     const overhang = lettered && !shared && !u.parts && u.text ? (u.text.x2 - u.text.x1 - room) / 2 : 0;
-    if (tall && ((!u.interior && !u.contained) || room < NARROW_W * W || overhang > 0)) {
+    if (tall && (overhang > 0 || !upright && ((!u.interior && !u.contained) || room < NARROW_W * W))) {
       const w0 = 2 * region.half(region.cy - 1, region.cy + 1), gap = (dir: number) => others.reduce((g, o) => !(o.box.y1 < region.bottom && o.box.y2 > region.top) ? g : dir > 0 && o.box.x1 >= region.cx ? Math.min(g, o.box.x1 - region.cx - w0 / 2) : dir < 0 && o.box.x2 <= region.cx ? Math.min(g, region.cx - w0 / 2 - o.box.x2) : g, Infinity);
       region = widen(region, overflowBy(w0, region.air ?? 0, (u.interior ? OUTLINE : OUTLINE_GUESS) * W, gap(-1), gap(1), overhang), W);
     }
@@ -531,7 +543,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   type Item = Plan & { scale?: number };
   const known = new Map<Unit, Item>(), planned = new Map<object, Item>(), group = new Map<number, number[]>();
   const place = (its: Item[], i: number, together?: number[]): Placed => {
-    const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue } = its[i]!;
+    const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue, about } = its[i]!;
     // The parts of a balloon share a size (typeset.ts `sharedSizes`). A unit that is not filling is kept to 1.3 times its source's size.
     const members = together ?? (u.spread ? group.get(i) ?? [i] : [i]); // the parts of one balloon (`together`: those `chosen` is still lettering) and one utterance spread over lobes share a size
     const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? (o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!;
@@ -543,7 +555,8 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     const at = atIn(region, size > fit.size);
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
     const lay = u.chat ? fit : narrowDialogue ? at(size) ?? fit : settle(at, size) ?? fit;
-    return { u, lay, cx: u.chat ? region.cx - lay.edge! : region.cx, cy: region.cy, bottom: region.bottom, stroke, at };
+    const tilt = about ? u.tilt! : 0, [cx, cy] = about ? turn(region.cx, region.cy, tilt, ...about) : [u.chat ? region.cx - lay.edge! : region.cx, region.cy];
+    return { u, lay, cx, cy, bottom: region.bottom, stroke, tilt, at };
   };
   // each line of a block as a rectangle, outline and glow included (lines are centred; a layout without line widths, a chat's, is one rectangle)
   const lines = (p: Placed) => p.lay.lines.map((_, k) => {
@@ -552,6 +565,10 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   });
   const rect = (p: Placed) => {
     const pad = effectShare(p.u) * p.lay.size, x = p.u.chat ? p.cx : p.cx - p.lay.w / 2;
+    if (p.tilt) { // the upright rectangle around the turned one
+      const c = Math.abs(Math.cos(p.tilt)), s = Math.abs(Math.sin(p.tilt)), w = (p.lay.w * c + p.lay.h * s) / 2 + pad, h = (p.lay.w * s + p.lay.h * c) / 2 + pad;
+      return [p.cx - w, p.cy - h, p.cx + w, p.cy + h] as const;
+    }
     return [x - pad, p.cy - p.lay.h / 2 - pad, x + p.lay.w + pad, p.cy + p.lay.h / 2 + pad] as const;
   };
   // Several utterances in one balloon (`Unit.rooms`): one part each (the user's choice, "parts, unless they clash"), each in the room the pipeline flooded
@@ -602,7 +619,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     const p = placed[i]!;
     for (let n = 0, other: Placed | undefined; n < CLASH_TRIES && !p.u.chat && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint
       const dy = rect(other!)[3] - rect(p)[1];
-      if (!isBubble(p.u.kind) && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy; // not tuned: half the block's height
+      if (!isBubble(p.u.kind) && !p.tilt && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy; // not tuned: half the block's height
       else { // 8% smaller, never under the readable minimum (which itself is tried before stopping)
         const to = Math.max(min, p.lay.size * SHRINK), smaller = to < p.lay.size ? p.at(to) : null;
         if (!smaller) break;
@@ -697,13 +714,19 @@ function mirror(layer: HTMLDivElement) {
     });
   }
 }
-function textEl({ u, lay, cx, cy, stroke }: Placed, W: number, H: number) {
+function textEl({ u, lay, cx, cy, stroke, tilt }: Placed, W: number, H: number) {
   const el = document.createElement("div");
   el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
   el.textContent = lay.lines.join("\n");
+  if (u.style?.gradient) { // a second copy of the letters over the plain ones (`::after`), so the outline and glow stay under the fill
+    el.dataset.g = el.textContent;
+    el.style.setProperty("--g", `linear-gradient(rgb(${u.style.gradient.from}),rgb(${u.style.gradient.to}))`);
+    if (u.style.gradient.line) el.style.setProperty("--gs", "100% calc(var(--lh)*1em)");
+  }
   el.style.left = pct(cx, W);
   el.style.top = pct(cy, H);
   el.style.setProperty("--s", String(lay.size));
+  if (tilt) el.style.transform = `translate(-50%,-50%) rotate(${tilt.toFixed(3)}rad)`;
   // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
   el.style.setProperty("color", `rgb(${u.fg})`, "important");
   // ...and pin the glyph fill to it: Dark Reader's own rule for an inline `color: rgb(0, 0, 0) !important` sets -webkit-text-fill-color to its light text colour, which left black lettering hollow inside its dark stroke.

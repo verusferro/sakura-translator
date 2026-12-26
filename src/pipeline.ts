@@ -5,7 +5,7 @@
 import { gutterRows, planCuts, quietRow } from "./strip";
 import type { ShapeFn } from "./bubble-net";
 import { balloonInside, cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Plan } from "./clean";
-import { foreignHan, kanaPoor } from "./charspot";
+import { foreignHan, kanaPoor, TILT_LETTERS } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, meet, without, type Rows } from "./typeset";
 import { panelFrames } from "./panels";
 import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, median, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
@@ -41,7 +41,7 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle };
+export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number };
 /** `area` moved down or up (not resized, not sideways: a glow reaches about as far to either side, but further below or above the glyphs than the other way when art or a gradient shapes it) so that its middle row is the middle row of `face`, as far as the rows `top` to `bottom` allow (the page, or the art that ended the area: `paperRoom`). */
 export const centreOn = (area: Box, face: Box, top: number, bottom: number): Box => {
   const dy = Math.max(top - area.y1, Math.min(bottom - area.y2, (face.y1 + face.y2 - area.y1 - area.y2) / 2));
@@ -84,7 +84,7 @@ export interface Env {
 /** `cut`: the detector's own box, kept when `growGlyphs` grew `box` (the OCR crop's margin is measured on it). */
 type Det = { box: Box; cls: number; score: number; cut?: Box }; // cls 0 bubble, 1 text_bubble, 2 text_free
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
-type Part = { id: number; kind: string; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page is lettered in columns (`inColumns`) */ columns: boolean; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true };
+type Part = { id: number; kind: string; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page is lettered in columns (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true };
 /** A drawn balloon, decided once per page: the detector bubbles that are one balloon, each with its box and every lettering box in it.
  * Its translated parts (one per utterance, see `analyzeImage`) are erased and lettered together, over the members they sit in. */
 type Balloon = { members: Map<number, { box: Box; owned: Box[] }> };
@@ -784,7 +784,7 @@ const CHINESE_READS = 2;
  * failed. `ruby`: furigana boxes by region box; `garbled`: the region boxes read as scribble.
  */
 async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
-  const W = img.width, ruby = new Map<string, Box[]>(), garbled = new Set<string>(), faint = new Set<string>(), checked = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>();
+  const W = img.width, ruby = new Map<string, Box[]>(), tilt = new Map<string, number>(), garbled = new Set<string>(), faint = new Set<string>(), checked = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>();
   // A crop whose OCR fails (worker error, deadline) reads as nothing: the region stays as drawn and the rest of the page is read; a failed probe says nothing, so it casts no vote.
   // Only when no crop of the page was read at all does the page fail (an engine that is down must not give an empty page, cached as one).
   let calls = 0, failures = 0, firstError: unknown;
@@ -796,6 +796,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     if (r.faint) faint.add(key(d.box)); else faint.delete(key(d.box));
     if (r.doubt !== undefined) doubt.set(key(d.box), r.doubt); else doubt.delete(key(d.box));
+    if (r.tilt) tilt.set(key(d.box), r.tilt); else tilt.delete(key(d.box));
     if (r.checked) checked.add(key(d.box));
     if (lang === "auto") auto.set(key(d.box), r);
     return r.text;
@@ -803,7 +804,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const ocr = async (d: Det, lang: Lang | "auto", series?: Lang) => {
     const strips = lang !== "auto" && cjk(lang) ? lineStrips(img, d) : [];
     if (!strips.length) return read1(d, lang, series);
-    ruby.set(key(d.box), []);
+    ruby.set(key(d.box), []); tilt.delete(key(d.box)); // its lines were cut apart along level rows
     const lines = (await Promise.all(strips.map(async (s) => [await read1(s, lang), doubt.get(key(s.box))] as const))).filter(([t]) => t.trim());
     const text = lines.map(([t]) => t).join("\n"), weakest = lines.flatMap(([, v]) => (v === undefined ? [] : [v]));
     if (weakest.length) doubt.set(key(d.box), Math.min(...weakest)); else doubt.delete(key(d.box)); // `unsure` judges the joined reading, once (see `readPage`'s end)
@@ -818,7 +819,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   // a reading without a confidence (a test double) counts its letters
   let lang = languageVote(probes.map(([l, ...text], i) => { const r = auto.get(key(big[i]!.box)), n = letters(text.join("")); return { lang: l!, mass: r?.mass ?? n, letters: r?.letters ?? n }; }), env.lang);
   // `own`: a region whose probe read another language than the page's, with the state of that reading (the page-language read below overwrites it)
-  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)) });
+  const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, tilt: tilt.get(key(d.box)) ?? 0, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)) });
   const own = new Map<Det, ReturnType<typeof snap>>();
   for (const [i, [l, ...text]] of probes.entries()) {
     const d = big[i]!;
@@ -854,7 +855,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
       else if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
     }
     if (a && (!read[k]![i]!.trim() || letters(a.text) > letters(read[k]![i]!))) {
-      read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby);
+      read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby); tilt.set(key(d.box), a.tilt);
       if (a.garbled) garbled.add(key(d.box)); else garbled.delete(key(d.box));
       if (a.doubt !== undefined) doubt.set(key(d.box), a.doubt); else doubt.delete(key(d.box));
     }
@@ -866,11 +867,11 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   for (const [k, rs] of regions.entries()) for (const [i, d] of rs.entries()) if (unsure(letters(read[k]![i]!), doubt.get(key(d.box)))) doubtful.add(key(d.box));
   // ponytail: a page with some failed crops is cached like any other, its unread regions as drawn (PLAN §9); "translate again" reads it afresh. Carry a flag to the page cache if such failures turn out to be common.
   if (failures && failures === calls) throw firstError;
-  return { lang, final, read, ruby, garbled, unsure: doubtful };
+  return { lang, final, read, ruby, tilt, garbled, unsure: doubtful };
 }
 
 /** `frames`: the page's panels, found on first use and shared by every chunk (a long strip has many chunks, `panelFrames` reads the whole image). */
-type Page = { img: Img; /** the page's own rows are a webtoon strip's (`STRIP`; a neighbour's rows make no page one) */ strip: boolean; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
+type Page = { img: Img; /** the page's own rows are a webtoon strip's (`STRIP`; a neighbour's rows make no page one) */ strip: boolean; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; tilt: Map<string, number>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
 
 const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
@@ -1057,12 +1058,16 @@ const sameBlock = (x: Part, a: Part) => {
   const sw = words(short.src);
   return sw.length > 0 && sw.filter((w) => longWords[w]).length >= SAME_WORDS * sw.length;
 };
+/** Lettering turned less than this (radians, 5°) is set level: hand lettering is this uneven, and a smaller turn of the English only looks like a mistake. */
+const TILT_LEAST = 0.087;
+/** The tilt of two texts lettered as one block: the flatter one, none where they lean different ways. */
+const flatter = (a: number, b: number) => (a * b > 0 ? (Math.abs(a) < Math.abs(b) ? a : b) : 0);
 const mergeBlocks = (parts: Part[]) => {
   for (let i = parts.length - 1; i >= 0; i--) {
     const a = parts[i]!, b = parts.find((x) => x !== a && sameBlock(x, a));
     if (!b) continue;
     if (a.src.length > b.src.length) { b.src = a.src; b.kind = a.kind; } // not tuned: keeps the longer of the two readings
-    b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby); b.garbled &&= a.garbled;
+    b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby); b.garbled &&= a.garbled; b.tilt = flatter(b.tilt, a.tilt);
     parts.splice(i, 1);
   }
 };
@@ -1121,6 +1126,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
   });
   const parts: Part[] = [], byUtterance: Record<number, Part> = {};
   const add = (idx: number, text: Box, src: string, ruby: Box[]) => {
+    const tilt = (src.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= TILT_LETTERS ? pg.tilt.get(key(text)) ?? 0 : 0;
     if (!src.trim() || isCredit(src) || (pg.strip && inEdgeStrip(text, img.width))) return;
     // `unsure` (ocr.ts): outside a bubble it is as good as scribble (nothing says what the text should be); in a bubble the translator is told it is dialogue and reads it from the story
     const hit = bubbleOf(text, bubbles), own = hit ? bubbles.indexOf(hit) : -1, bi = utterance.root(idx), bad = garbled.has(key(text)) || (own < 0 && unsure.has(key(text)));
@@ -1135,11 +1141,12 @@ function chunkParts(pg: Page, k: number, id: () => number) {
       p.members!.add(own);
       p.ruby.push(...ruby);
       p.garbled &&= bad;
+      p.tilt = flatter(p.tilt, tilt);
       return;
     }
     const b = own >= 0 ? bubbles[own]!.box : null;
     // provisional kind; the translator labels the real one
-    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], columns, caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
+    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], columns, tilt, caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
@@ -1248,7 +1255,7 @@ async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: stri
     mergeGlossary(ctx, tl.glossary_add, (term) => Object.hasOwn(ctx.glossary, term) || attested(term, ctx.previous, parts)); // a term the user fixed or deleted is theirs (glossary.ts)
     // reverse order: in a chain C→B→A, C joins B before B joins A, so A's union ends up covering all three
     for (const [target, p] of merges.reverse()) {
-      target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); p.en = ""; p.merged = true;
+      target.text = union(target.text, p.text); target.layout = union(target.layout, p.layout); target.ruby.push(...p.ruby); target.tilt = flatter(target.tilt, p.tilt); p.en = ""; p.merged = true;
     }
     break;
   }
@@ -1390,8 +1397,8 @@ function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior |
   const a = p.free && !c.area && c.style?.ink ? centreOn(room, c.style.ink, grown && room.y1 > grown.y1 ? room.y1 : 0, grown && room.y2 < grown.y2 ? room.y2 : H) : room;
   // the patch covers whatever was painted, which can poke past the text box
   const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
-  const text = round(ps.map((q) => q.text).reduce(union));
-  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style };
+  const text = round(ps.map((q) => q.text).reduce(union)), tilt = ps.map((q) => q.tilt).reduce(flatter);
+  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(!chat && Math.abs(tilt) >= TILT_LEAST && { tilt }) };
   return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
 }
 /** The erase of a text reaches at most this many px past its box (the tracing margins, the growth, the seam), and further only where it glows: `GLOW_REACH` lines of text, here its box's longer side. A size. */
@@ -1523,9 +1530,9 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   const theirs = await detectJoins(env, img, from, to, dets);
   const ignore = [...wm.ignore, ...logos.map(round)].map(down), texts = dets.flat().filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
   const regions = dets.map((ds) => regionsOf(img, ds, isWatermark, ignore));
-  const { lang, final, read, ruby, garbled, unsure } = await readPage(env, img, dets, regions);
+  const { lang, final, read, ruby, tilt, garbled, unsure } = await readPage(env, img, dets, regions);
   let framed: Box[] | undefined;
-  const rtl = env.dir !== "ltr", pg: Page = { img, strip: page.height > STRIP * page.width, dets, regions, read, final, ruby, garbled, unsure, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
+  const rtl = env.dir !== "ltr", pg: Page = { img, strip: page.height > STRIP * page.width, dets, regions, read, final, ruby, tilt, garbled, unsure, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flat();

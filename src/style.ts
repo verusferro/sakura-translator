@@ -9,6 +9,8 @@ export type LetterStyle = {
   fill: Rgb;
   outline?: { color: Rgb; width: number };
   glow?: { color: Rgb; radius: number; strength: number };
+  /** The fill runs from one colour at the top to another at the bottom; `line`: again in each line of text. `fill` is then the colour in between. */
+  gradient?: { from: Rgb; to: Rgb; line?: true };
   em?: number;
   ink?: Box;
 };
@@ -128,9 +130,10 @@ const GLOW_GATE = { far: 45, norm: 2500 };
  * pixel of the glyph itself is not halo) and it lies off that line by under `error` 14 RGB. At least `points` 4 are needed, falling to `decay` 0.65 of the first
  * over the descending half (a flat shadow is no halo). Then the fit passes when sigma is at most `sigmaMax` 0.3 of the glyph height (and not NaN), `strengthMin`
  * 0.12 to `strengthMax` 1 (the extrapolated opacity at the core), residual of ln(alpha) under `residual` 0.06, and more than `coherent` 0.6 of the individual
- * pixels between the first and last ring lie within `coherentTol` 32 RGB of the fitted falloff (a one-sided shadow or neighbouring art does not. THIN.
+ * pixels between the first and last ring lie within `coherentTol` 32 RGB of the fitted falloff (a one-sided shadow or neighbouring art does not. THIN), or more than `rimmed` 0.2 where a pale rim
+ * of at most `rim` 0.07 glyph heights parts the halo from the lettering: that is evidence enough for a grainy one. Without the rim a doubtful halo only blurs the letters, and past a wider one it is the balloon's outline.
  */
-const GLOW_FIT = { r0: 3, alphaMin: 0.035, alphaMax: 0.7, error: 14, points: 4, decay: 0.65, coherentTol: 32, coherent: 0.6, residual: 0.06, sigmaMax: 0.3, strengthMin: 0.12, strengthMax: 1 };
+const GLOW_FIT = { r0: 3, alphaMin: 0.035, alphaMax: 0.7, error: 14, points: 4, decay: 0.65, coherentTol: 32, coherent: 0.6, rimmed: 0.2, rim: 0.07, residual: 0.06, sigmaMax: 0.3, strengthMin: 0.12, strengthMax: 1 };
 /**
  * A pale ring between the glow's opaque core and its halo is an outline, not antialiasing, when its distance from the surface dips (the trough: ring 2 out to the
  * halo's peak) to under `dip` 0.85 of the halo peak's distance and under `depth` 0.25 of the face's distance from the surface. Only on a fitted glow that has no
@@ -268,7 +271,18 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     if (alpha > GLOW_FIT.alphaMin && alpha < (face ? 1 : GLOW_FIT.alphaMax) && error < GLOW_FIT.error) points.push([r, alpha]);
   }
   // A thin pale border can precede the halo's peak; fit only the descending halo, not that dip.
-  const peak = points.reduce((best, p, i) => p[1] > points[best]![1] ? i : best, 0);
+  let peak = 0, nearest = Infinity;
+  for (let i = 1; i < points.length; i++) {
+    const [r, alpha] = points[i]!;
+    // A blurred letter edge can be stronger than the halo. A pale outline separates the two,
+    // even when its rings are too faint to be included in points.
+    for (let j = points[i - 1]![0] + 1; j < r; j++) if (colors[j]) nearest = Math.min(nearest, delta(colors[j]!, far));
+    if (alpha > points[peak]![1] || (!face && !result.outline && points.length - i >= GLOW_FIT.points && nearest < Math.sqrt(norm) * TROUGH.depth && nearest < delta(colors[r]!, far) * TROUGH.dip)) {
+      peak = i;
+      nearest = Infinity;
+    }
+    nearest = Math.min(nearest, delta(colors[r]!, far));
+  }
   points.splice(0, peak);
   if (points.length >= GLOW_FIT.points && points.at(-1)![1] < points[0]![1] * GLOW_FIT.decay) {
     let sx = 0, sy = 0, sxx = 0, sxy = 0;
@@ -287,13 +301,13 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
       if (Math.hypot(px[i]! - far[0] - predicted * vector[0]!, px[i + 1]! - far[1] - predicted * vector[1]!, px[i + 2]! - far[2] - predicted * vector[2]!) < GLOW_FIT.coherentTol) coherent++;
     }
     // `sigma <=` also rejects a fit that rises or is flat (a NaN sigma, which would give a NaN radius); `tested` is at least 40 here, see GLOW_FIT
-    if (sigma <= glyphH * GLOW_FIT.sigmaMax && strength >= GLOW_FIT.strengthMin && (face || strength <= GLOW_FIT.strengthMax) && residual < GLOW_FIT.residual && coherent / tested > GLOW_FIT.coherent) {
+    if (sigma <= glyphH * GLOW_FIT.sigmaMax && strength >= GLOW_FIT.strengthMin && (face || strength <= GLOW_FIT.strengthMax) && residual < GLOW_FIT.residual && coherent / tested > (face ? GLOW_FIT.coherent : GLOW_FIT.rimmed)) {
       result.fill = face?.fill ?? fill;
       result.glow = { color: fill, radius: Math.round(sigma * 20) / 10, strength: Math.round(Math.min(strength, GLOW_FIT.strengthMax) * 100) / 100 }; // not tuned: output rounding, radius 2σ to 0.1 px
       if (face) { result.holed = true; result.ink = face.ink; }
       // A pale ring between an opaque coloured core and its halo is an outline, not antialiasing:
       // its distance from the surface must dip and then increase again outside it.
-      const haloPeak = points[0]![0];
+      const haloPeak = points[0]![0], sure = coherent / tested > GLOW_FIT.coherent;
       let trough = 1;
       for (let r = 2; r < haloPeak; r++) if (colors[r] && delta(colors[r]!, far) <= delta(colors[trough] ?? fill, far)) trough = r; // not tuned: the search starts at ring 2 (ring 1 is the core edge) and takes the nearest ring of the pale minimum
       if (!face && !result.outline && trough >= 2 && colors[trough] && delta(colors[trough]!, far) < delta(colors[haloPeak]!, far) * TROUGH.dip && delta(colors[trough]!, far) < Math.sqrt(norm) * TROUGH.depth) {
@@ -311,8 +325,9 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
           const again = measure(px, W, mask, bg, ink, glyphH, { core: Uint8Array.from(thick, (d) => d >= PALE_FACE.deep ? 1 : 0), fill: color(strokes), ink: inkBox });
           if (again?.glow) return again;
           result.fill = color(strokes); result.holed = true; result.ink = inkBox;
-        } else result.outline = { color: colors[trough]!, width: Math.max(1, trough - 1.5) };
+        } else if (sure || trough - 1.5 <= GLOW_FIT.rim * glyphH) result.outline = { color: colors[trough]!, width: Math.max(1, trough - 1.5) };
       }
+      if (!sure && !(result.outline && result.outline.width <= GLOW_FIT.rim * glyphH)) delete result.glow;
     }
   }
   return result.outline || result.glow ? result : undefined;
@@ -332,7 +347,8 @@ export function measureStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask
   // keeps the colour its fit was validated against (`measure`'s own fill: the halo's pixels lie on that colour's line to the
   // surface), so `coreFace` replacing `fill` but not `glow.color` is intended.
   const face = style?.outline ? undefined : coreFace(px, W, mask, bg, ink);
-  return style && face ? { ...style, fill: face.fill } : style ?? face;
+  const flat = style && face ? { ...style, fill: face.fill } : style ?? face, gradient = gradientOf(px, W, mask, bg, ink);
+  return gradient ? { fill: gradient.from.map((v, c) => Math.round((v + gradient.to[c]!) / 2)) as Rgb, ...flat, gradient } : flat;
 }
 
 /**
@@ -437,4 +453,81 @@ function haloStyle(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg
   };
   const span = Math.min(typical((a, b) => m[a * w + b]!, h, w), typical((a, b) => m[b * w + a]!, w, h)), em = span - 2 * width;
   return width <= em * EM.width ? { fill: face, outline: { color: band, width }, em: Math.round(em * 10) / 10 } : undefined; // a rim wider than that is art
+}
+
+/**
+ * Vertical fill gradient read from the lettering's face core (strong pixels deep inside the mask, same as `coreFace`). `ratio`: fitted top-to-bottom
+ * colour change over the RMS residual of the linear fit (clearly above noise). `mono`: net progress over summed absolute progress of equal
+ * vertical bins projected on the change (1 = steady). `share`: a line band must hold this share of the core (and `MIN_SAMPLES`) to be kept.
+ * `line`: each line's own change/residual floor for a gradient that spans the block (rejects flat two-colour lines and logos).
+ */
+const GRADIENT = { ratio: 4, mono: 0.8, share: 0.08, line: 1 };
+type Fit = { from: Rgb; to: Rgb; mag: number; res: number; mono: number };
+/** Linear RGB fit over `cols` in rows `rows[a..b)`: endpoints, change vector, residual and monotonic progress. */
+function fit(rows: number[], cols: number[][], a: number, b: number): Fit | undefined {
+  const n = b - a;
+  if (n < MIN_SAMPLES) return undefined;
+  const y0 = rows[a]!, span = rows[b - 1]! - y0;
+  let sy = 0, sy2 = 0; const sum = [0, 0, 0], sq = [0, 0, 0], xy = [0, 0, 0];
+  for (let i = a; i < b; i++) {
+    const y = rows[i]! - y0; sy += y; sy2 += y * y;
+    for (let c = 0; c < 3; c++) { const v = cols[c]![i]!; sum[c]! += v; sq[c]! += v * v; xy[c]! += y * v; }
+  }
+  const den = n * sy2 - sy * sy;
+  if (!(den > 0)) return undefined;
+  const slope = [0, 0, 0], from = [0, 0, 0], to = [0, 0, 0]; let sse = 0;
+  for (let c = 0; c < 3; c++) {
+    const sl = (n * xy[c]! - sy * sum[c]!) / den, ic = (sum[c]! * sy2 - sy * xy[c]!) / den;
+    sse += Math.max(0, sq[c]! - (sum[c]! * sum[c]!) / n - (sl * sl * (sy2 - (sy * sy) / n)));
+    slope[c] = sl; from[c] = ic; to[c] = ic + sl * span;
+  }
+  const change = slope.map((v) => v * span) as Rgb, mag = Math.hypot(...change), res = Math.sqrt(sse / (3 * n));
+  let mono = 0;
+  if (mag > 0 && span > 0) {
+    const dir = change.map((v) => v / mag), vals: number[] = [];
+    for (let k = 0; k < 6; k++) {
+      const lo = y0 + (span * k) / 6, hi = y0 + (span * (k + 1)) / 6, ch = channels(); let count = 0;
+      for (let i = a; i < b; i++) if (rows[i]! >= lo && (k === 5 ? rows[i]! <= hi : rows[i]! < hi)) { for (let c = 0; c < 3; c++) ch[c]!.push(cols[c]![i]!); count++; }
+      if (count >= 5) { const m = color(ch); vals.push(m[0] * dir[0]! + m[1] * dir[1]! + m[2] * dir[2]!); }
+    }
+    if (vals.length >= 3) { let net = vals.at(-1)! - vals[0]!, tot = 0; for (let i = 1; i < vals.length; i++) tot += Math.abs(vals[i]! - vals[i - 1]!); mono = tot > 1e-9 ? net / tot : 0; }
+  }
+  return { from: from.map((v) => Math.max(0, Math.min(255, Math.round(v)))) as Rgb, to: to.map((v) => Math.max(0, Math.min(255, Math.round(v)))) as Rgb, mag, res, mono };
+}
+/** The vertical gradient of the lettering's fill, over the whole block or again in each line; undefined unless it is steady and well above the noise. */
+function gradientOf(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: Rgb, ink: Rgb): LetterStyle["gradient"] | undefined {
+  const { x, y, w, h, m } = mask, solid = new Uint8Array(m.length), strong = delta(ink, bg) * FACE.strong;
+  const at = (p: number): Rgb => { const i = ((y + Math.floor(p / w)) * W + x + (p % w)) * 4; return [px[i]!, px[i + 1]!, px[i + 2]!]; };
+  for (let p = 0; p < m.length; p++) if (m[p] && delta(at(p), bg) >= strong) solid[p] = 1;
+  const depth = distance(solid, w, h, 0), depths: number[] = [];
+  for (let p = 0; p < m.length; p++) if (solid[p]) depths.push(depth[p]!);
+  depths.sort((a, b) => a - b);
+  const deep = Math.max(FACE.floor, (depths[Math.floor(depths.length * FACE.pct)] ?? 0) * FACE.share);
+  const rows: number[] = [], cols: number[][] = [[], [], []];
+  for (let p = 0; p < m.length; p++) if (solid[p] && depth[p]! >= deep) {
+    const c = at(p);
+    if (delta(c, ink) <= FACE.hue) { rows.push(y + Math.floor(p / w)); for (let k = 0; k < 3; k++) cols[k]!.push(c[k]!); }
+  }
+  let n = rows.length;
+  if (n < MIN_SAMPLES) return undefined;
+  const raw: [number, number][] = [];
+  let start = 0;
+  for (let i = 1; i <= n; i++) if (i === n || rows[i]! - rows[i - 1]! > 1) { raw.push([start, i]); start = i; }
+  const bands = raw.filter(([a, b]) => b - a >= Math.max(MIN_SAMPLES, n * GRADIENT.share));
+  if (!bands.length) return undefined;
+  let kept = 0; const lineRanges: [number, number][] = [];
+  for (const [a, b] of bands) {
+    for (let i = a; i < b; i++) { rows[kept] = rows[i]!; for (let c = 0; c < 3; c++) cols[c]![kept] = cols[c]![i]!; kept++; }
+    lineRanges.push([kept - (b - a), kept]);
+  }
+  rows.length = kept; for (const c of cols) c.length = kept; n = kept;
+  const block = fit(rows, cols, 0, n);
+  if (!block) return undefined;
+  const ratio = (f: Fit) => f.mag / Math.max(1e-9, f.res);
+  const lines = lineRanges.map(([a, b]) => fit(rows, cols, a, b));
+  if (ratio(block) >= GRADIENT.ratio && block.mono >= GRADIENT.mono && lines.every((l) => l && ratio(l) >= GRADIENT.line)) return { from: block.from, to: block.to };
+  if (lineRanges.length < 2 || lines.some((l) => !l || ratio(l) < GRADIENT.ratio || l.mono < GRADIENT.mono)) return undefined;
+  const fits = lines as Fit[], from: Rgb = [0, 0, 0], to: Rgb = [0, 0, 0];
+  for (let c = 0; c < 3; c++) { from[c] = Math.round(median(fits.map((l) => l.from[c]!))); to[c] = Math.round(median(fits.map((l) => l.to[c]!))); }
+  return { from, to, line: true };
 }

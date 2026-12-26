@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, REACH, rectRegion, settle, sharedSizes, spanRegion, splitWords, tightest, widen, WHOLE_FROM, type Region, type Rows } from "../src/typeset";
+import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, REACH, rectRegion, settle, sharedSizes, spanRegion, splitWords, tightest, widen, WHOLE_FROM, type Region, type Rows, turn, turnedRoom } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -501,4 +501,20 @@ test("the ring of lettering over art is the surface colour only where it contras
   expect(ringColour([255, 255, 255], [4, 4, 4])).toEqual([255, 255, 255]); // far apart: the surface colour stays
   expect(ringColour([60, 60, 60], [100, 100, 100])).toEqual([60, 60, 60]); // exactly 40 levels apart: drawn
   expect(ringColour([61, 61, 61], [100, 100, 100])).toEqual([255, 255, 255]); // 39 apart: not
+});
+
+test("a turned room: what fits in it stays inside the balloon once turned back, and a turned balloon gives all its width", () => {
+  const a = 0.4, step = 2, [px, py] = [200, 150], [hw, hh] = [60, 110]; // a sign of 120 x 220 px, turned by 23°
+  const spans: [number, number][] = [];
+  for (let y = 1; y < 300; y += step) {
+    const xs = Array.from({ length: 400 }, (_, x) => x).filter((x) => { const [u, v] = turn(x, y, -a, px, py); return Math.abs(u - px) <= hw && Math.abs(v - py) <= hh; });
+    spans.push(xs.length ? [xs[0]!, xs.at(-1)!] : [0, 0]);
+  }
+  const room = { y0: 0, step, spans }, level = turnedRoom(room, a, px, py), wide = level.spans.map(([l, r]) => r - l).sort((p, q) => p - q);
+  expect(Math.abs(wide[wide.length >> 1]! - 2 * hw)).toBeLessThan(6);
+  for (const [i, [l, r]] of level.spans.entries()) for (const x of l < r ? [l, (l + r) / 2, r] : []) {
+    const [qx, qy] = turn(x, level.y0 + (i + 0.5) * step, a, px, py), s = spans[Math.floor(qy / step)]!;
+    expect(qx).toBeGreaterThanOrEqual(s[0] - 1); // whole pixels
+    expect(qx).toBeLessThanOrEqual(s[1] + 1);
+  }
 });

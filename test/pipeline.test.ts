@@ -22,6 +22,20 @@ const image = (busy = false): Img => {
   }
   return { data, width, height };
 };
+test("a text is lettered at the tilt its reader measured, and level where that is small, unknown or read from a letter or two", async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "narration", en: "Hello there", same_as: null }], glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  try {
+    const tilt = async (text: string, tilt?: number) => {
+      const env: Env = { settings: normalize({ ...DEFAULTS, provider: "clinepass", providers: { ...DEFAULTS.providers, clinepass: { key: "k", model: "m" } } } as Settings), detect: freeText, log() {}, ocr: async (_img, lang) => ({ text: lang === "auto" ? `korean\n${text}` : text, ruby: [], ...(tilt !== undefined && { tilt }) }), patch: async () => "AA==" };
+      return (await (await analyzeImage(env, image())).translate({ previous: [], glossary: {} }))[0]?.tilt;
+    };
+    expect(await tilt("안녕하세요", -0.2)).toBe(-0.2);
+    expect(await tilt("안녕하세요", 0.05)).toBeUndefined();
+    expect(await tilt("안녕하세요")).toBeUndefined();
+    expect(await tilt("안녕", -0.2)).toBeUndefined();
+  } finally { globalThis.fetch = real; }
+});
 const freeText = async () => ({ labels: [2], boxes: [100, 100, 240, 160], scores: [0.9] });
 const inBubble = async () => ({ labels: [0, 1], boxes: [60, 60, 300, 200, 100, 100, 240, 160], scores: [0.9, 0.9] });
 
