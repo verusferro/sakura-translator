@@ -1,7 +1,7 @@
 // Owns the CharSpot session (~0.2 GB of wasm heap) and nothing else: terminating this worker gives it all back.
 import * as ort from "onnxruntime-web/wasm";
 import { configureOrt, exclusive, serial } from "./ort-wasm";
-import { blankCut, charInput, CHAR_P, glyphs, layout, linesDown, MAX_DEPTH, SMALL_LETTER, SURE_MEAN, type Char, type Reading } from "./charspot";
+import { blankCut, charInput, CHAR_P, clearLines, glyphs, layout, MAX_DEPTH, SMALL_LETTER, SURE_MEAN, type Char, type Reading } from "./charspot";
 import { furigana, rubySheet } from "./furigana";
 import type { Img } from "./pipeline";
 
@@ -23,11 +23,14 @@ export async function createCharspot(model: Uint8Array, vocab: string): Promise<
     return { chars, px: fx };
   };
   // a dense block's letters reach the net too small to be read: it is cut between its lines and the pieces are read, top first or right column first.
-  // Which way the lines run is decided once, from the pixels, so no cut ever goes through them. The stripes looked at are those inside the box around
-  // the letters found: a panel's frame or a balloon's outline crosses every column and would hide the gaps between them.
+  // Which way the lines run is decided once, and only where the whole reading says so and the pixels clearly agree (clearLines): else the crop stays
+  // as read. The stripes looked at are those inside the box around the letters found: a panel's frame or a balloon's outline crosses every column and
+  // would hide the gaps between them.
   const spot = async (img: Img, depth = 0, lines?: boolean): Promise<Char[]> => {
     const { chars, px } = await run(img), kept = chars.filter((c) => c.p >= CHAR_P);
-    if (depth === MAX_DEPTH || !kept.length || layout(kept).size >= SMALL_LETTER * px) return chars;
+    if (depth === MAX_DEPTH || !kept.length) return chars;
+    const laid = layout(kept);
+    if (laid.size >= SMALL_LETTER * px) return chars;
     const { data, width, height } = img;
     const part = (x: number, y: number, w: number, h: number): Img => {
       if (w === width) return { data: data.subarray(y * width * 4, (y + h) * width * 4), width, height: h };
@@ -37,8 +40,8 @@ export async function createCharspot(model: Uint8Array, vocab: string): Promise<
     };
     const x = Math.max(0, Math.floor(Math.min(...kept.map((c) => c.x1)))), y = Math.max(0, Math.floor(Math.min(...kept.map((c) => c.y1))));
     const inside = part(x, y, Math.min(width, Math.ceil(Math.max(...kept.map((c) => c.x2)))) - x, Math.min(height, Math.ceil(Math.max(...kept.map((c) => c.y2)))) - y);
-    const down = lines ?? linesDown(inside);
-    if (down === undefined) return chars;
+    const down = lines ?? laid.down;
+    if (lines === undefined && !clearLines(inside, down)) return chars;
     const found = blankCut(inside, down);
     if (!found) return chars;
     const at = found + (down ? x : y);

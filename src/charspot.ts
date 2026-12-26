@@ -99,20 +99,22 @@ function plainStripes({ data, width, height }: Img, columns: boolean): [from: nu
   }
   return stripes;
 }
+/** Plain paper between lines must be this many times what lies between the letters along them. */
+const CLEAR_LINES = 2;
 /**
- * Which way the lines of a block run, from its pixels alone (a reading of letters too small for the net cannot say): true for columns, false for rows,
- * undefined where the picture does not say. Lines leave plain stripes between them, so their axis has the larger share of plain paper inside the margins,
- * both with and without its widest stripe: one gap the lines share, or the gutter between two paragraphs, is a single stripe.
+ * Whether the pixels clearly show the lines of a block running `down` (columns) or not (rows). A reading of letters too small for the net cannot say
+ * alone, nor can the pixels, so a cut needs both. Lines leave plain stripes between them: inside the margins their axis has over CLEAR_LINES times the
+ * other's share of plain paper, a larger share still without its widest stripe (one gap the lines share, or the gutter between two paragraphs, is a
+ * single stripe), and the wider stripe.
  */
-export function linesDown(img: Img): boolean | undefined {
-  const shares = [true, false].map((columns) => {
+export function clearLines(img: Img, down: boolean): boolean {
+  const [along, across] = [down, !down].map((columns) => {
     const n = columns ? img.width : img.height, stripes = plainStripes(img, columns);
     const first = stripes[0]?.[0] === 0 ? stripes.shift()![1] : 0, end = stripes.at(-1)?.[1] === n ? stripes.pop()![0] : n;
-    const widths = stripes.map(([a, b]) => b - a), sum = widths.reduce((s, w) => s + w, 0), span = Math.max(1, end - first);
-    return { all: sum / span, rest: (sum - Math.max(0, ...widths)) / span };
+    const widths = stripes.map(([a, b]) => b - a), sum = widths.reduce((s, w) => s + w, 0), widest = Math.max(0, ...widths), span = Math.max(1, end - first);
+    return { all: sum / span, rest: (sum - widest) / span, widest };
   });
-  const [columns, rows] = [shares[0]!, shares[1]!];
-  return columns.all > rows.all && columns.rest > rows.rest ? true : rows.all > columns.all && rows.rest > columns.rest ? false : undefined;
+  return along!.all > CLEAR_LINES * across!.all && along!.rest > across!.rest && along!.widest > across!.widest;
 }
 /** Where a crop can be cut in two between its lines: the middle of the widest stripe of plain paper in its middle half (of columns when the lines run `down`, else of rows); 0 where there is none. */
 export function blankCut(img: Img, down: boolean): number {

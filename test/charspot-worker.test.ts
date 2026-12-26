@@ -23,29 +23,39 @@ function page(width: number, height: number, ink: (x: number, y: number) => bool
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if ((x + y) % 2 === 0 && ink(x, y)) data.fill(0, (y * width + x) * 4, (y * width + x) * 4 + 3);
   return { data, width, height };
 }
-// twelve lines of text with a 4 px leading, all sharing one gap of 40 px (and, turned, the same as columns)
-const lines = () => page(400, 240, (x, y) => y % 20 < 16 && !(x >= 180 && x < 220));
-const columns = () => page(240, 400, (x, y) => x % 20 < 16 && !(y >= 180 && y < 220));
+// twelve lines of text with a 4 px leading (and, turned, the same as columns)
+const lines = () => page(400, 240, (_, y) => y % 20 < 16);
+const columns = () => page(240, 400, (x) => x % 20 < 16);
+async function runs(img: { data: Uint8ClampedArray; width: number; height: number }, down: boolean) {
+  const seen: number[] = [];
+  const read = await fakeReader(down, (w, h) => seen.push(w / h));
+  return { seen, chars: (await read(img)).chars };
+}
 
-test("a small-lettered block is cut between its lines whatever the reading says, never through them at a gap they share", async () => {
-  for (const [img, wrong] of [[lines, true], [columns, false]] as const) {
-    const seen: number[] = [];
-    const read = await fakeReader(wrong, (w, h) => seen.push(w / h));
-    const { chars } = await read(img());
-    // cutting between lines makes every piece longer along its lines than the whole; a cut through them shorter
-    for (const ratio of seen.slice(1)) if (wrong) expect(ratio).toBeGreaterThan(seen[0]!); else expect(ratio).toBeLessThan(seen[0]!);
+test("a small-lettered block is cut between its lines where the reading and the pixels agree on their way, else read whole", async () => {
+  for (const [img, down] of [[lines, false], [columns, true]] as const) {
+    const { seen, chars } = await runs(img(), down);
     expect(seen.length).toBeGreaterThan(1);
+    // cutting between lines makes every piece longer along its lines than the whole; a cut through them shorter
+    for (const ratio of seen.slice(1)) if (down) expect(ratio).toBeLessThan(seen[0]!); else expect(ratio).toBeGreaterThan(seen[0]!);
     // rows are read top first, columns right first
-    const at = chars.filter((_, i) => i % 4 === 0).map((c) => (wrong ? c.y1 : -c.x1));
+    const at = chars.filter((_, i) => i % 4 === 0).map((c) => (down ? -c.x1 : c.y1));
     expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect((await runs(img(), !down)).seen.length).toBe(1);
   }
+});
+
+// two columns have one gutter, the gaps between their letters run in line: the rows they make must not win
+test("two columns of letters are never cut across", async () => {
+  const two = page(38, 400, (x, y) => (x < 16 || x >= 22) && y % 20 < 16);
+  for (const down of [true, false]) expect((await runs(two, down)).seen.length).toBe(1);
 });
 
 test("a crop's pieces are cut at most three deep, and a second crop starts only when the first is answered", async () => {
   const events: string[] = [];
   const read = await fakeReader(false, (w, h) => events.push(w > h ? "rows" : "columns"));
-  const many = () => page(400, 800, (_, y) => y % 10 < 6), tall = () => page(800, 400, (x) => x % 10 < 6);
-  await Promise.all([read(many()).then(() => events.push("first answered")), read(tall()).then(() => events.push("second answered"))]);
+  const many = () => page(400, 800, (_, y) => y % 10 < 6);
+  await Promise.all([read(many()).then(() => events.push("first answered")), read(many()).then(() => events.push("second answered"))]);
   const first = events.indexOf("first answered");
   expect(first).toBe(15); // 1 + 2 + 4 + 8 runs
   expect(events.length).toBe(32);
