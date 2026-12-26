@@ -87,3 +87,14 @@ export function unlevel(b: Box, s: Rgba, lv: Rgba, a: number): Box {
   }
   return { x1: Math.max(0, Math.floor(Math.min(...xs))), y1: Math.max(0, Math.floor(Math.min(...ys))), x2: Math.min(s.w, Math.ceil(Math.max(...xs))), y2: Math.min(s.h, Math.ceil(Math.max(...ys))) };
 }
+
+/** Two 32-bit mixes of a model input's words: the same input gets the same answer (`memo`). */
+export const fingerprint = (data: ArrayBufferView): string => {
+  const words = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >> 2);
+  let a = 0x811c9dc5, b = 0x9747b28c;
+  for (let i = 0; i < words.length; i++) {
+    a = Math.imul(a ^ words[i]!, 0x01000193); a ^= a >>> 15;
+    b = Math.imul(b ^ words[i]!, 0x5bd1e995); b ^= b >>> 13;
+  }
+  return `${a >>> 0}.${b >>> 0}`;
+};

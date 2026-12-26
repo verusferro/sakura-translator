@@ -29,7 +29,7 @@ export type PoolHost = {
  */
 export function createPool(host: PoolHost, script: string, modelFile: string, size: number, init: () => Promise<object>, eager = size, idleMs = 0, deadlineMs = 0, bootMs = 0) {
   let boot: Promise<Boot> | null = null, nextId = 0, epoch = 0, idle: ReturnType<typeof setTimeout> | undefined;
-  const slots: Slot[] = [];
+  const slots: Slot[] = [], homes = new Map<string, Slot>(), HOMES = 256; // not tuned: a cache size, not a decision
   const load = () => (boot ??= Promise.all([host.packaged(modelFile), host.ort(), init()]).catch((e) => { boot = null; throw e; }));
   /** Terminates a worker, rejects its pending jobs with `why` and forgets its slot: the next job boots a replacement. */
   const drop = (slot: Slot, why: string) => {
@@ -93,11 +93,15 @@ export function createPool(host: PoolHost, script: string, modelFile: string, si
     if (gen !== epoch) { if (prewarm) return; throw new Error(`${script} stopped while loading`); }
     try { while (slots.length < Math.max(1, n)) spawn(loaded); } finally { rest(); }
   };
-  const run = async <T>(msg: object, transfer: Transferable[]): Promise<T> => {
+  /** `home`: jobs of one name go to the worker that had the last of them, when none is less busy: it kept what its runs made of that input (ocr.ts `memo`). */
+  const run = async <T>(msg: object, transfer: Transferable[], home?: string): Promise<T> => {
     await bounded(start());
     clearTimeout(idle);
     if (!slots.length) throw new Error(`${script} stopped`); // stopped between the boot and here
-    const free = () => slots.reduce((a, b) => (b.busy < a.busy ? b : a));
+    const free = () => {
+      const least = slots.reduce((a, b) => (b.busy < a.busy ? b : a)), had = home === undefined ? undefined : homes.get(home);
+      return had && had.busy <= least.busy && slots.includes(had) ? had : least;
+    };
     let slot = free();
     if (slot.busy > 0 && slots.length < size) {
       const gen = epoch, loaded = await bounded(load());
@@ -105,6 +109,11 @@ export function createPool(host: PoolHost, script: string, modelFile: string, si
       slot = slots.length < size ? spawn(loaded) : free(); // jobs that waited here together share the workers the first of them started
     }
     slot.busy++;
+    if (home !== undefined) {
+      homes.delete(home);
+      if (homes.size >= HOMES) homes.delete(homes.keys().next().value!);
+      homes.set(home, slot);
+    }
     if (slot.busy === 1) watch(slot); // a busy worker's clock already runs
     const id = nextId++, { promise, resolve, reject } = Promise.withResolvers<T>();
     slot.pending.set(id, { resolve, reject });

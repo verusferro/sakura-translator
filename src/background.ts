@@ -13,6 +13,7 @@ import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
+import { fingerprint } from "./resample";
 import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
@@ -51,7 +52,8 @@ const detectors = pool("detector-worker.js", "models/detector.onnx", WORKERS, as
 const detect: Env["detect"] = (chw, w, h) => detectors.run({ chw, w, h }, [chw.buffer]);
 // the balloon shape net (bubble-net.ts) runs in the detector workers
 const shape: Env["shape"] = (job) => detectors.run<{ out: Uint8Array }>({ balloon: job }, [job.crop.d.buffer as ArrayBuffer]).then((r) => r.out);
-const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer]).then(({ text, ruby, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
+// a crop read again (its probe, then the page's language) goes back to the worker that read it
+const ocr: Env["ocr"] = (img, lang) => detectors.run<OcrResult>({ ocr: img, lang }, [img.data.buffer], `${img.width}:${fingerprint(img.data)}`).then(({ text, ruby, mass, letters, weak, garbled, faint, doubt }) => ({ text, ruby, ...(mass !== undefined ? { mass } : {}), ...(letters !== undefined ? { letters } : {}), ...(weak ? { weak } : {}), ...(garbled ? { garbled } : {}), ...(faint ? { faint } : {}), ...(doubt !== undefined ? { doubt } : {}) }));
 // Japanese OCR (charspot.ts). Its sessions live in their own workers, which the first Japanese crops boot and which are terminated after a minute
 // without a read, or when a read gets no answer for 30 s. The first read of a new worker also builds the session.
 /** CharSpot workers (about 200 MB each while they live), started one by one while every other is busy; ended after CHARSPOT_IDLE ms without a read, restarted after CHARSPOT_DEADLINE ms without an answer; its first read gets CHARSPOT_BOOT ms more (session build). Guesses, unmeasured on a phone (above). */

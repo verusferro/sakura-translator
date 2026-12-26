@@ -6,7 +6,7 @@
 import * as ort from "onnxruntime-web/wasm";
 import { exclusive } from "./ort-wasm";
 import { components, exterior, filled, median, outlinedLetters, type Box } from "./pixels";
-import { cjkLine, cut, level, resize, unlevel, type Rgba } from "./resample";
+import { cjkLine, cut, fingerprint, level, resize, unlevel, type Rgba } from "./resample";
 import { UNSURE_FLOOR } from "./unsure";
 
 export type Lang = "korean" | "latin" | "japanese" | "chinese";
@@ -1004,6 +1004,18 @@ export function createOcr(base: string) {
     return (rec[model] ??= Promise.all([session(`rec-${model}.onnx`), fetch(`${base}dict-${model}.txt`).then((r) => r.text()).then((t) => t.replace(/\n$/, "").split("\n"))]));
   };
 
+  // The pipeline reads one crop several times (its probe, then the page's language; a retry over the same strips): what the line finder or a recognizer made of an input
+  // is kept, and the same input is not run again. ponytail: the last MEMO inputs, a page's crops are read within a few hundred runs of each other.
+  const memos = new Map<string, Promise<unknown>>(), MEMO = 512; // not tuned: a cache size, not a decision
+  const memo = <T>(key: string, make: () => Promise<T>): Promise<T> => {
+    let got = memos.get(key) as Promise<T> | undefined;
+    if (got) return got;
+    if (memos.size >= MEMO) memos.delete(memos.keys().next().value!);
+    memos.set(key, (got = make()));
+    got.catch(() => memos.delete(key));
+    return got;
+  };
+
   // text lines of a crop, grouped into rows (words of one line come back as separate boxes) read left to right, plus
   // the median slant of the elongated lines (radians, y down)
   async function lines(img: Rgba, scale = 1): Promise<[Row[], number, Row]> {
@@ -1011,9 +1023,16 @@ export function createOcr(base: string) {
     // short side → DET_SIDE.short (small bubbles), long side ≤ DET_SIDE.long, both multiples of DET_SIDE.stride
     const k = Math.min(DET_SIDE.long / Math.max(img.w, img.h), Math.max(1, DET_SIDE.short / Math.min(img.w, img.h))) * scale;
     const W = Math.max(DET_SIDE.stride, Math.round((img.w * k) / DET_SIDE.stride) * DET_SIDE.stride), H = Math.max(DET_SIDE.stride, Math.round((img.h * k) / DET_SIDE.stride) * DET_SIDE.stride);
-    const out = await exclusive(() => d.run({ [d.inputNames[0]!]: tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]) }));
-    const prob = out[d.outputNames[0]!]!.data as Float32Array;
-    const { boxes, slants } = detections(prob, W, H, k, img.w, img.h);
+    const input = tensor(resize(img, W, H), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
+    const found = await memo(`det:${img.w}x${img.h}:${W}x${H}:${k}:${fingerprint(input.data as Float32Array)}`, async () => {
+      const out = await exclusive(() => d.run({ [d.inputNames[0]!]: input }));
+      return textLines(out[d.outputNames[0]!]!.data as Float32Array, W, H, k, img.w, img.h);
+    });
+    return structuredClone(found); // the caller's own: rows and boxes are sorted and merged in place
+  }
+
+  function textLines(prob: Float32Array, W: number, H: number, k: number, w: number, h: number): [Row[], number, Row] {
+    const { boxes, slants } = detections(prob, W, H, k, w, h);
     const rows: Row[] = [];
     for (const b of boxes.sort((a, c) => a[1] - c[1])) {
       const row = rows.find((r) => {
@@ -1030,7 +1049,14 @@ export function createOcr(base: string) {
   async function recognize(img: Rgba, lang: Lang, stat?: Stat, only?: RegExp): Promise<[string, number, number][]> {
     const [s, chars] = await recOf(lang);
     const W = Math.min(REC_STRIP.maxWidth, Math.max(REC_STRIP.minWidth, Math.round((REC_STRIP.height * img.w) / img.h)));
-    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: tensor((cjk(lang) ? cjkLine : resize)(img, W, REC_STRIP.height), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) }));
+    const input = tensor((cjk(lang) ? cjkLine : resize)(img, W, REC_STRIP.height), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
+    const text = await memo(`${cjk(lang) ? "cjk" : lang}:${W}:${only?.source ?? ""}:${fingerprint(input.data as Float32Array)}`, () => decodeStrip(s, chars, input, W, lang, only));
+    if (stat) for (const [ch, , v] of text) tally(stat, ch, v);
+    return text;
+  }
+
+  async function decodeStrip(s: ort.InferenceSession, chars: string[], input: ort.Tensor, W: number, lang: Lang, only?: RegExp): Promise<[string, number, number][]> {
+    const out = await exclusive(() => s.run({ [s.inputNames[0]!]: input }));
     const o = out[s.outputNames[0]!]!, [, T, C] = o.dims as number[], p = o.data as Float32Array;
     const noEmoji = emoji.get(chars) ?? emoji.set(chars, emojiMask(chars, C!)).get(chars)!;
     const allowed = only && Uint8Array.from({ length: C! }, (_, c) => (c > 0 && only.test(chars[c - 1] ?? " ") ? 1 : 0));
@@ -1044,7 +1070,6 @@ export function createOcr(base: string) {
       if (best && best !== last) {
         const ch = best - 1 < chars.length ? chars[best - 1]! : " ";
         text.push([ch, (t + 0.5) / T!, v]);
-        if (stat) tally(stat, ch, v);
       }
       last = best;
     }
@@ -1261,23 +1286,6 @@ export function createOcr(base: string) {
       const beside = infos.filter((o) => o !== c && o.y1 < c.y2 && o.y2 > c.y1);
       const lo = Math.min(c.x1, Math.max(-Infinity, ...beside.filter((o) => o.cx < c.cx).map((o) => o.x2))), hi = Math.max(c.x2, Math.min(Infinity, ...beside.filter((o) => o.cx > c.cx).map((o) => o.x1)));
       const n = cuts.length - 1, cells: Rgba[] = [], inks: number[] = [];
-      // Latin set sideways in a column (letters turned 90° clockwise, running down it: a band name) is read by upright cells as kana.
-      // The column stood on its side is read by the Latin recognizer; a run of at least three letters it is sure of (not counting
-      // plain strokes, which a turned 一, 二 or 三 also reads as) is a candidate. Whether it is Latin is decided below, by the
-      // kana reading of its cells.
-      const sideRuns: { a: number; b: number; read: [number, string, number][] }[] = [], latin = new Map<number, string>(), latinStat: Stat = { sum: 0, n: 0 }, sides: [number, number][] = [];
-      if (n > 0 && !ruby.has(c.source)) {
-        const cw0 = c.x2 - c.x1, len = c.y2 - c.y1, pad = Math.ceil(0.1 * cw0), turned = blank(len, cw0 + 2 * pad, c.bg);
-        for (let y = 0; y < cw0; y++) for (let x = 0; x < len; x++) {
-          const px = c.x2 - 1 - y, py = c.y1 + x;
-          if (!deadFor(c, px, py) && (!c.sign || (grey(px, py) - c.bg) * c.sign >= 0)) turned.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + pad) * len + x) * 4);
-        }
-        const at = (y: number) => Math.max(0, Math.min(n - 1, cuts.findLastIndex((k) => k <= y - c.y1)));
-        for (const run of sidewaysRuns(await recognize(turned, "latin"), len, cw0)) {
-          const slot = (x: number) => at(c.y1 + x * len), first = run[0], last = run.at(-1) ?? first;
-          sideRuns.push({ a: slot(first[1]), b: slot(last[1]), read: run.map(([ch, x, v]): [number, string, number] => [slot(x), ch, v]) });
-        }
-      }
       // The recognizer reads what it was trained on: horizontal glyphs. Vertical lettering draws the prolonged-sound mark
       // ー (Chinese: the dash) as a thin bar and the ellipsis as a column of dots; those it reads as 1, l, |, : or nothing.
       const kinds: string[] = [], sizes: [number, number][] = [], drops: number[] = [], taken: number[] = [], shapes: Thirds[] = [];
@@ -1330,6 +1338,24 @@ export function createOcr(base: string) {
       // only a reading that is kept says a bar is a digit (`dig`): a retry's guess for a cell whose first reading stands changes nothing
       let { text: cell, per, dig } = await decode(gap);
       for (const i of dig) digit.add(i);
+      // Latin set sideways in a column (letters turned 90° clockwise, running down it: a band name) is read by upright cells as kana.
+      // The column stood on its side is read by the Latin recognizer; a run of at least three letters it is sure of (not counting
+      // plain strokes, which a turned 一, 二 or 三 also reads as) is a candidate. Whether it is Latin is decided below, by the
+      // kana reading of its cells, read above.
+      const sideRuns: { a: number; b: number; read: [number, string, number][] }[] = [], latin = new Map<number, string>(), latinStat: Stat = { sum: 0, n: 0 }, sides: [number, number][] = [];
+      // a run stands only where its cells average at most SIDEWAYS_KANA (below), so some cell of it does: where every cell reads surer, no run can stand and the column is not turned
+      if (n > 0 && !ruby.has(c.source) && per.some((p) => p.sum <= SIDEWAYS_KANA * p.n)) {
+        const cw0 = c.x2 - c.x1, len = c.y2 - c.y1, pad = Math.ceil(0.1 * cw0), turned = blank(len, cw0 + 2 * pad, c.bg);
+        for (let y = 0; y < cw0; y++) for (let x = 0; x < len; x++) {
+          const px = c.x2 - 1 - y, py = c.y1 + x;
+          if (!deadFor(c, px, py) && (!c.sign || (grey(px, py) - c.bg) * c.sign >= 0)) turned.d.set(img.d.subarray((py * img.w + px) * 4, (py * img.w + px) * 4 + 4), ((y + pad) * len + x) * 4);
+        }
+        const at = (y: number) => Math.max(0, Math.min(n - 1, cuts.findLastIndex((k) => k <= y - c.y1)));
+        for (const run of sidewaysRuns(await recognize(turned, "latin"), len, cw0)) {
+          const slot = (x: number) => at(c.y1 + x * len), first = run[0], last = run.at(-1) ?? first;
+          sideRuns.push({ a: slot(first[1]), b: slot(last[1]), read: run.map(([ch, x, v]): [number, string, number] => [slot(x), ch, v]) });
+        }
+      }
       // A run is Latin only where the kana reading of its cells is unsure (mean confidence at most SIDEWAYS_KANA): sure kana are never turned into letters.
       for (const { a, b, read } of sideRuns) {
         const v = per.slice(a, b + 1);
