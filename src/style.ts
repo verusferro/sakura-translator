@@ -110,6 +110,11 @@ const FACE_AGREE = { tol: 30, share: 0.7 };
  * by more than this (a band that shades from one hue to another is chromatic by nature).
  */
 const CHROMATIC = 45;
+/**
+ * The ground beside lettering whose face reads as a gradient (`shadedFace`): pixels `near` 3 px to `reach` 0.3 glyph heights off the outline. Where more than `share`
+ * of them carry the gradient on and the holes are not clearly strokes (`slender`; a narrow O's reaches 14), the "face" is the ground seen through the counters.
+ */
+const GROUND = { near: 3, reach: 0.3, share: 0.7, slender: 15 };
 /** The face must differ from the band by more than `band` 65 and, unless the band is chromatic, from the surface by more than `bg` 35. */
 
 const FACE_DIST = { band: 65, bg: 35 };
@@ -192,17 +197,26 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   // caller's ink white, the face outside the mask) as an outline. Never fired on the 50-page suite; kept for that case.
   if (wallCount < MIN_SAMPLES) return undefined;
   // The enclosed face as a top-to-bottom gradient (no one colour agrees with it). The counters of solid lettering over a shaded ground
-  // read the same, so nearly every glyph must enclose one, and each end must stand off the band.
-  const shadedFace = (inside: Uint8Array, band: Rgb): LetterStyle["gradient"] | undefined => {
+  // read the same, so nearly every glyph must enclose one, each end must stand off the band, and round holes must not show what the ground beside the lettering shows.
+  const shadedFace = (inside: Uint8Array, outside: Uint8Array, band: Rgb): LetterStyle["gradient"] | undefined => {
     if (hollow(wall, inside, w, h) < HOLLOW_MIN) return undefined;
     const deep = distance(inside, w, h, 0), rows: number[] = [], cols = channels();
     for (let p = 0; p < m.length; p++) if (deep[p]! >= FACE.floor) { rows.push(Math.floor(p / w)); append(cols, p); }
     const f = fit(rows, cols, 0, rows.length);
     if (!f || f.mono < GRADIENT.mono || Math.max(delta(f.from, bg), delta(f.to, bg)) <= FACE_DIST.bg || Math.min(delta(f.from, band), delta(f.to, band)) <= FACE_DIST.band) return undefined;
     const y0 = rows[0]!, span = rows.at(-1)! - y0;
+    const at = (y: number) => f.from.map((v, c) => v + (f.to[c]! - v) * (y - y0) / span) as Rgb;
     let near = 0;
-    for (let i = 0; i < rows.length; i++) if (Math.hypot(...cols.map((c, k) => c[i]! - f.from[k]! - (f.to[k]! - f.from[k]!) * (rows[i]! - y0) / span)) < FACE_AGREE.tol) near++;
-    return near / rows.length > FACE_AGREE.share ? { from: f.from, to: f.to } : undefined;
+    for (let i = 0; i < rows.length; i++) if (delta([cols[0][i]!, cols[1][i]!, cols[2][i]!], at(rows[i]!)) < FACE_AGREE.tol) near++;
+    if (near / rows.length <= FACE_AGREE.share) return undefined;
+    const away = distance(wall, w, h, 1), reach = GROUND.near + glyphH * GROUND.reach;
+    let beside = 0, same = 0;
+    for (let p = 0; p < m.length; p++) {
+      const y = Math.floor(p / w);
+      if (!outside[p] || wall[p] || away[p]! < GROUND.near || away[p]! > reach || y < y0 || y > y0 + span) continue;
+      beside++; if (pixelDelta(p, at(y)) <= FACE_DIST.bg) same++;
+    }
+    return same > beside * GROUND.share && slender(inside, w, h) < GROUND.slender ? undefined : { from: f.from, to: f.to };
   };
   const inferOutline = (band: Rgb, kind: "ink" | "band" | "mask"): LetterStyle | undefined => {
     const bandWall = kind === "ink" ? wall : new Uint8Array(m.length);
@@ -234,10 +248,10 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     const chromatic = Math.max(...v) - Math.min(...v) > CHROMATIC;
     // A band that shades from one hue to another is chromatic by nature: solid black or grey glyphs whose counters or halo
     // hold paper-ish pixels are not an outlined light face, however they read after recompression.
-    // Paper inside a coloured line: the strokes of outlined letters are long, the bowls of plain ones (an O) round.
-    if (kind !== "band" && delta(fill, bg) <= FACE_DIST.bg && slender(inside, w, h) < SLENDER) return undefined;
-    const shaded = kind === "ink" && consistent / enclosed <= FACE_AGREE.share ? shadedFace(inside, band) : undefined;
+    const shaded = kind === "ink" && consistent / enclosed <= FACE_AGREE.share ? shadedFace(inside, outside, band) : undefined;
     if (!shaded && (delta(fill, band) <= FACE_DIST.band || consistent / enclosed <= FACE_AGREE.share || (delta(fill, bg) <= FACE_DIST.bg && !chromatic) || (kind === "mask" && !chromatic))) return undefined;
+    // Paper inside a coloured line: the strokes of outlined letters are long, the bowls of plain ones (an O) round.
+    if (!shaded && kind !== "band" && delta(fill, bg) <= FACE_DIST.bg && slender(inside, w, h) < SLENDER) return undefined;
     const solid = outside.map((v) => 1 - v), depth = distance(solid, w, h, 0), widths: number[] = [];
     for (let p = 0; p < m.length; p++) if (inside[p]) widths.push(depth[p]!);
     widths.sort((a, b) => a - b);
@@ -295,7 +309,8 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
   const far = colors[maxR] ?? bg;
   if (delta(far, bg) > GLOW_GATE.far) return result.outline ? result : undefined;
   const vector = fill.map((c, i) => c - far[i]!), norm = vector.reduce((s, v) => s + v * v, 0);
-  if (norm < GLOW_GATE.norm) return result.outline ? result : undefined;
+  const contrasts = norm >= GLOW_GATE.norm; // a face as dark as the ground has no glow in its own colour, but may have one in another
+  if (!contrasts && !result.outline) return undefined;
   /** The gaussian falloff through ring opacities `at` of a halo `v` over `far`, and the share of ring pixels that follow it. */
   const falloff = (at: [number, number][], far: Rgb, v: number[]) => {
     if (at.length < GLOW_FIT.points || at.at(-1)![1] >= at[0]![1] * GLOW_FIT.decay) return undefined;
@@ -324,7 +339,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     let top: Rgb | undefined, reach = 0;
     for (let r = GLOW_FIT.r0; r < GLOW_FIT.r0 + GLOW_FIT.points && r <= maxR; r++) if (colors[r] && delta(colors[r]!, far) > reach) { top = colors[r]!; reach = delta(top, far); }
     if (!top) return undefined;
-    const dir = top.map((c, i) => c - far[i]!), along = dir.reduce((s, v, i) => s + v * vector[i]!, 0) / norm;
+    const dir = top.map((c, i) => c - far[i]!), along = contrasts ? dir.reduce((s, v, i) => s + v * vector[i]!, 0) / norm : 0;
     if (Math.hypot(...dir.map((v, i) => v - along * vector[i]!)) < GLOW_FIT.own) return undefined;
     const stretch = Math.min(...dir.map((v, i) => v > 0 ? (255 - far[i]!) / v : v < 0 ? -far[i]! / v : Infinity));
     const full = dir.map((v) => v * stretch), size = full.reduce((s, v) => s + v * v, 0), at: [number, number][] = [];
@@ -336,7 +351,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     return g && g.coherent > GLOW_FIT.coherent ? { color: full.map((v, i) => Math.round(far[i]! + v)) as Rgb, radius: Math.round(g.sigma * 20) / 10, strength: Math.round(Math.min(g.strength, GLOW_FIT.strengthMax) * 100) / 100 } : undefined;
   };
   const points: [number, number][] = [];
-  for (let r = GLOW_FIT.r0; r <= maxR; r++) {
+  for (let r = GLOW_FIT.r0; contrasts && r <= maxR; r++) {
     const c = colors[r];
     if (!c) continue;
     const alpha = c.reduce((s, v, i) => s + (v - far[i]!) * vector[i]!, 0) / norm;

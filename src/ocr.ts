@@ -58,16 +58,18 @@ const WEAK = 0.4;
  * two instead of five ("之", "c", "VC2Y" at 0.5x): a letter, none above GARBLED_FAINT. THIN.
  */
 const GARBLED_LETTERS = 4, GARBLED_PEAK = 0.6, GARBLED_SURE = 2, GARBLED_FAINT = 0.35;
-export type Stat = { sum: number; n: number; min?: number; letters?: number; peak?: number; sure?: number; ul?: number; doubts?: [number, number][]; sideways?: true; cut?: true }; // confidence mass, weakest emitted glyph; recognized letters, peak and sure count; ul: final letters; doubts: zero-based letter positions and probabilities under UNSURE_FLOOR; sideways Latin run; cut column end
+export type Stat = { sum: number; n: number; own?: number; min?: number; letters?: number; peak?: number; sure?: number; ul?: number; doubts?: [number, number][]; sideways?: true; cut?: true }; // confidence mass; own: the part of it in Han and kana; weakest emitted glyph; recognized letters, peak and sure count; ul: final letters; doubts: zero-based letter positions and probabilities under UNSURE_FLOOR; sideways Latin run; cut column end
 /** A second reading of a crop (the columns retry, the faces-only retry) with its confidence. */
 type Reread = { r: OcrResult; stat: Stat };
 /** One recognized character's confidence `v` into `stat`. */
 export const tally = (stat: Stat, ch: string, v: number) => {
   stat.sum += v; stat.n++; stat.min = Math.min(stat.min ?? 1, v);
+  if (HAN_KANA.test(ch)) stat.own = (stat.own ?? 0) + v;
   if (/\p{L}/u.test(ch)) { stat.letters = (stat.letters ?? 0) + 1; stat.peak = Math.max(stat.peak ?? 0, v); if (v < UNSURE_FLOOR) (stat.doubts ??= []).push([stat.ul ?? 0, v]); stat.ul = (stat.ul ?? 0) + 1; if (v >= GARBLED_PEAK) stat.sure = (stat.sure ?? 0) + 1; }
 };
 const absorb = (to: Stat, from: Stat) => {
   to.sum += from.sum; to.n += from.n;
+  if (from.own) to.own = (to.own ?? 0) + from.own;
   if (from.cut) to.cut = true;
   if (from.min !== undefined) to.min = Math.min(to.min ?? 1, from.min);
   if (from.letters) { to.letters = (to.letters ?? 0) + from.letters; to.peak = Math.max(to.peak ?? 0, from.peak ?? 0); to.sure = (to.sure ?? 0) + (from.sure ?? 0); }
@@ -1104,11 +1106,11 @@ export function createOcr(base: string) {
     return alone.length ? [alone] : rows;
   }
   /** The net's reading of a crop. A heart found by shape says nothing about how well the letters were read: no part of the confidence. */
-  async function korean(img: Rgba): Promise<{ r: OcrResult; stat: Stat }> {
+  async function korean(img: Rgba): Promise<{ r: OcrResult; stat: Stat; line: number }> {
     const rows = await hearted(img), stat: Stat = { sum: 0, n: 0 };
     for (const s of rows.flat()) if (s.c !== "♥") tally(stat, s.c, s.p);
     const tilt = tiltOfLines(rows, false);
-    return { r: flagged({ text: spelled(rows), ruby: [], ...(tilt !== undefined && { tilt }) }, stat, "korean", false), stat };
+    return { r: flagged({ text: spelled(rows), ruby: [], ...(tilt !== undefined && { tilt }) }, stat, "korean", false), stat, line: koreanLine(rows) };
   }
   // --- end of the Korean reader ---
 
@@ -1476,7 +1478,7 @@ export function createOcr(base: string) {
       if (latin.size) absorb(own, latinStat);
       // what `unsure` counts is what the column finally says: not a cell a shape replaced (a bar's guess 'l', dots), a cell recovered with its own reading
       const settled = settledStat(per, kinds, latin, recovered, digit);
-      own.ul = settled.ul; own.doubts = settled.doubts;
+      own.ul = settled.ul; own.doubts = settled.doubts; own.own = settled.own;
       // the ink of this column's x-span that the border flood took in rows [a, b) (see `floodedInk`)
       const past = (a: number, b: number) => floodedInk(Array.from({ length: Math.max(0, b - a) }, (_, i) => {
         let n = 0, x1 = c.x2, x2 = c.x1;
@@ -1791,21 +1793,22 @@ export function createOcr(base: string) {
     // its confidence in them is no evidence of any language
     // a Korean net that fails leaves Korean out: the other two still name the language
     let failed: { e: unknown } | undefined;
-    const got = await korean(source).catch((e): Awaited<ReturnType<typeof korean>> => { failed = { e }; console.warn("korean reader failed", e); return { r: { text: "", ruby: [] }, stat: { sum: 0, n: 0 } }; }), hangul = count(got.r.text, /\p{Script=Hangul}/gu), others = count(got.r.text, /[\p{L}\p{N}]/gu) - hangul;
+    const got = await korean(source).catch((e): Awaited<ReturnType<typeof korean>> => { failed = { e }; console.warn("korean reader failed", e); return { r: { text: "", ruby: [] }, stat: { sum: 0, n: 0 }, line: 0 }; }), hangul = count(got.r.text, /\p{Script=Hangul}/gu), others = count(got.r.text, /[\p{L}\p{N}]/gu) - hangul;
     for (const [model, lang] of [["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Latin keeps the crop as it is
       const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, tilted, false) : await readRows(img, rows, boxes, lang, stat);
       if (model === "cjk") { redo = rowsRead.get(r); cjkStat = stat; }
       reads[model] = { ...r, score: stat.sum, min: stat.min };
     }
-    // ...or where a line of it is Korean alone (an English word over a Korean sentence) and the CJK recognizer found no script of its own
-    reads.korean = hangul && (hangul >= others || (koreanLine(got.r.text) && count(reads.cjk.text, /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) < PICK_LETTERS)) ? { ...got.r, score: got.stat.sum, min: got.stat.min } : { text: "", ruby: [], score: 0 };
+    // ...or where a line of it is surely Korean alone (an English word over a Korean sentence) and the CJK recognizer read less in its own scripts (it reads the English beside them too)
+    const asKorean = (cjkRead: Stat) => (hangul && (hangul >= others || got.line > (cjkRead.own ?? 0)) ? { ...got.r, score: got.stat.sum, min: got.stat.min } : { text: "", ruby: [], score: 0 });
+    reads.korean = asKorean(cjkStat);
     let lang = pickLang(reads), cleaned: Reread | undefined;
     // the faces-only reading (see `cleanRead`) is tried when the CJK reading is the one that could win: its lettering may be what
     // made the crop read as nothing, so the language is decided again with it
     if (lang === "" || lang === "japanese") {
       cleaned = await cleanRead(img, "japanese", scale, tilted, cjkStat, latinOnly(reads.cjk.text), redo);
-      if (cleaned) { reads.cjk = { ...cleaned.r, ...(reads.cjk.tilt !== undefined && { tilt: reads.cjk.tilt }), score: cleaned.stat.sum, min: cleaned.stat.min }; lang = pickLang(reads); }
+      if (cleaned) { reads.cjk = { ...cleaned.r, ...(reads.cjk.tilt !== undefined && { tilt: reads.cjk.tilt }), score: cleaned.stat.sum, min: cleaned.stat.min }; reads.korean = asKorean(cleaned.stat); lang = pickLang(reads); }
     }
     if (!lang && scale === 1) return back(await script(img, RETRY_SCALE));
     // nothing named a language and Korean was never asked: an error, not an empty reading, which the page would keep
@@ -1846,9 +1849,13 @@ export function latinStands(latin: string, ours: string): boolean {
     return a.length >= 2 && a === ours.replace(drop, "").toLowerCase();
   });
 }
-/** Fewest whole syllables of a line of Hangul alone that names a crop Korean beside more Latin letters (`koreanLine`): fewer are strokes of art. */
-const KOREAN_LINE = 3;
-export const koreanLine = (text: string) => text.split("\n").some((l) => { const n = count(l, /[가-힣]/gu); return n >= KOREAN_LINE && n === count(l, /[\p{L}\p{N}]/gu); });
+/** A line of Hangul alone names a crop Korean beside more Latin letters (`koreanLine`) with this many whole syllables, read this surely on average: fewer or fainter are strokes of art. */
+const KOREAN_LINE = { syllables: 3, sure: 0.8 };
+/** The confidence mass of the surest line of `rows` that is Hangul alone, 0 without one. */
+export const koreanLine = (rows: { c: string; p: number }[][]) => rows.reduce((most, r) => {
+  const said = r.filter((s) => /[\p{L}\p{N}]/u.test(s.c)), mass = said.reduce((sum, s) => sum + s.p, 0);
+  return said.length >= KOREAN_LINE.syllables && said.every((s) => /[가-힣]/u.test(s.c)) && mass >= said.length * KOREAN_LINE.sure ? Math.max(most, mass) : most;
+}, 0);
 /** Language from the three recognizers' readings of one crop (`score`: sum of the probabilities of its characters);
  * "" when none reads as anything. Hangul wins only if the Korean model reads it best, kana make Japanese, Han
  * characters alone Chinese, and Latin letters Latin: Han characters alone are no sign of Japanese (Korean crops read as

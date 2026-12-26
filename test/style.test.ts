@@ -387,3 +387,31 @@ test("a second line in another colour is no outline of the first", () => {
   }
   expect(measureStyle(f.px, W, f.mask, bg, [0, 0, 0], 24)?.outline).toBeUndefined();
 });
+
+test("rings over a shaded ground are plain letters, whichever end the surface was sampled at", () => {
+  for (const inner of [26, 20, 14]) for (const bg of [[0, 0, 0], [30, 60, 200]] as Rgb[]) {
+    const f = image([0, 0, 0]);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) f.put(x, y, gradMix([0, 0, 0], [30, 60, 200], Math.max(0, Math.min(1, (y - 20) / 59))));
+    for (const x1 of [14, 58, 102]) for (let y = 20; y < 80; y++) for (let x = x1; x < x1 + inner + 12; x++) {
+      if (x >= x1 + 6 && x < x1 + 6 + inner && y >= 26 && y < 74) continue;
+      f.put(x, y, [255, 255, 255]); f.mask.m[(y - f.mask.y) * f.mask.w + x - f.mask.x] = 1;
+    }
+    const style = measureStyle(f.px, W, f.mask, bg, [255, 255, 255], 60);
+    expect(style?.outline).toBeUndefined();
+    expect(style?.gradient).toBeUndefined();
+  }
+});
+test("a gradient face whose middle matches the ground keeps its outline and a glow of another colour", () => {
+  const bg: Rgb = [50, 8, 125], f = rimLetters((y) => gradMix([10, 5, 20], [90, 10, 230], (y - 20) / 59), bg, [255, 255, 255]);
+  const solid = f.mask.m.slice(), out: [number, number][] = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (!solid[y * W + x] && !(x >= 83 && x < 89 && y >= 35 && y < 65)) out.push([x, y]);
+  for (const [x, y] of out) {
+    const r = Math.hypot(Math.max(20 - x, 0, x - 103), Math.max(20 - y, 0, y - 79)) || 1, a = 0.8 * Math.exp(-(r ** 2) / 60);
+    f.put(x, y, bg.map((v, c) => Math.round(v + ([255, 40, 40][c]! - v) * a)) as Rgb);
+    if (r <= 18) f.mask.m[y * W + x] = 1;
+  }
+  const style = measureStyle(f.px, W, f.mask, bg, [255, 255, 255], 60);
+  expect(style?.gradient).toBeDefined();
+  expect(style?.outline?.color).toEqual([255, 255, 255]);
+  expect(style?.glow && style.glow.color[0] > style.glow.color[2]).toBe(true);
+});

@@ -273,9 +273,18 @@ test("a heart after a tilted line belongs to that line, not to the one under it"
   expect(letterRow([305, 58, 325, 78], [line(0), line(45)])).toBe(0);
 });
 
-test("a whole Korean line names the language beside a longer English word", () => {
-  expect(koreanLine("SYSTEM\n경고합니다.")).toBe(true);
-  expect(koreanLine("그\n굿 악\nES-\nCZ~")).toBe(false); // strokes of art
-  expect(koreanLine("WARNING 경고합니다")).toBe(false);
-  expect(koreanLine("ㅎㅎㅎㅎ")).toBe(false); // what おおお looks like
+test("a surely read Korean line names the language beside a longer English word", () => {
+  const rows = (...lines: [string, number][]) => lines.map(([l, p]) => [...l].map((c) => ({ c, p })));
+  expect(koreanLine(rows(["SYSTEM", 1], ["경고합니다.", 0.95]))).toBeCloseTo(4.75);
+  expect(koreanLine(rows(["SYSTEM", 1], ["경고합", 0.3]))).toBe(0); // the sure letters are the English ones
+  expect(koreanLine(rows(["그", 1], ["굿악", 1], ["ES-", 1]))).toBe(0); // strokes of art
+  expect(koreanLine(rows(["WARNING경고합니다", 1]))).toBe(0);
+  expect(koreanLine(rows(["ㅎㅎㅎㅎ", 1]))).toBe(0); // what おおお looks like
+});
+
+test("the confidence of Han and kana is kept apart from the English read beside them", () => {
+  const stat: Stat = { sum: 0, n: 0 };
+  for (const [c, p] of [...[..."SYSTEM CONFIGURATION"].map((c) => [c, 0.95]), ["一", 0.1], ["あ", 0.1], ["ア", 0.1]] as [string, number][]) tally(stat, c, p);
+  expect(stat.sum).toBeGreaterThan(17);
+  expect(stat.own).toBeCloseTo(0.3); // less than the 2.43 of a line of 위험해 under it
 });
