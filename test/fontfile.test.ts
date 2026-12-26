@@ -80,3 +80,12 @@ test("ALL CAPS sets every font in capitals; an imported font then leads like the
   expect(normalize({ allCaps: true }).allCaps).toBe(true);
   expect(normalize({ allCaps: "yes" }).allCaps).toBe(false);
 });
+
+// Firefox for Android asks for the camera and the microphone before it opens the picker of a file input whose accepted types are empty, or hold an image, video or audio type
+// (android-components MimeType.matches).
+test("choosing a font file asks for no camera or microphone, and every file the import reads can be chosen", async () => {
+  const inputs = [...(await Bun.file(`${import.meta.dir}/../src/options.html`).text()).matchAll(/<input[^>]*type="file"[^>]*>/g)].map(([tag]) => /accept="([^"]*)"/.exec(tag)?.[1]?.split(",") ?? []);
+  expect(inputs).toHaveLength(1);
+  for (const types of inputs) for (const media of ["image/", "video/", "audio/"]) expect(!types.length || types.some((t) => t.startsWith(media))).toBe(false);
+  for (const ending of [".ttf", ".otf", ".woff", ".woff2", ".zip"]) expect(inputs[0]).toContain(ending);
+});
