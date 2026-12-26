@@ -2113,6 +2113,10 @@ The glow (`measure`, a halo round a coloured face): the profile of ring colours 
 
 `coherent` alone refused nearly every soft grey halo round black shouts: those fit on every other check and reach 0.23 to 0.43. `rimmed` takes them where a pale rim parts them from the letters: grainy halos without one came out as a blur (es-strip es-121, ko-strip-116 p1). `rim` bounds that rim: on ja-b1 p104 the white between a shout and its balloon's outline passed for one, the outline for the halo. Not tuned on ja-fix, which has no such halo, but on es-strip es-118 and es-120 and on ko-strip-116 p3; the other works are the check.
 
+### `KOREAN_LINE`
+
+An English word over a Korean sentence ("SYSTEM" over 경고합니다) outnumbered it, so the crop was read as Latin and the Korean lost. A line of 3 or more whole syllables and nothing else now names the crop Korean, unless the CJK recognizer read Han or kana there. Accepted at 5 (ko manlept 1 p128), refused at 2 (art on ja-fix p39). On 657 colour pages of 90 series that one text changed; on the 734-page sweep, at 2 syllables, no text sent to the translator did. Test: `test/ocr.test.ts`.
+
 ### `GLOW_FIT.own`, `SLENDER`, `RIM.round`
 
 Found on a survey of 657 colour pages from 90 series in five languages (2,263 texts, 180 of them coloured, replayed with the 1,080 older ones): 26 series to tune on, 41 looked at afterwards.

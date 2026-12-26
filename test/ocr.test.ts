@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { barGlyph, baselineDrop, bulletAt, digitBar, faint, flagged, kanjiRead, latinStands, letterRow, pickLang, scribble, settledStat, stray, tally, trimmed, waveCell, type Reading, type Stat } from "../src/ocr";
+import { barGlyph, baselineDrop, bulletAt, digitBar, faint, flagged, kanjiRead, koreanLine, latinStands, letterRow, pickLang, scribble, settledStat, stray, tally, trimmed, waveCell, type Reading, type Stat } from "../src/ocr";
 import { unsure } from "../src/unsure";
 import { cjkLine } from "../src/resample";
 import { series } from "../src/series";
@@ -271,4 +271,11 @@ test("a heart on a tilted line's baseline past its end is that line's", () => {
 test("a heart after a tilted line belongs to that line, not to the one under it", () => {
   const line = (top: number) => Array.from({ length: 8 }, (_, i) => ({ x1: i * 40, y1: top + i * 8, x2: i * 40 + 20, y2: top + i * 8 + 20 }));
   expect(letterRow([305, 58, 325, 78], [line(0), line(45)])).toBe(0);
+});
+
+test("a whole Korean line names the language beside a longer English word", () => {
+  expect(koreanLine("SYSTEM\n경고합니다.")).toBe(true);
+  expect(koreanLine("그\n굿 악\nES-\nCZ~")).toBe(false); // strokes of art
+  expect(koreanLine("WARNING 경고합니다")).toBe(false);
+  expect(koreanLine("ㅎㅎㅎㅎ")).toBe(false); // what おおお looks like
 });

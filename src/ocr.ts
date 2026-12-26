@@ -1792,13 +1792,14 @@ export function createOcr(base: string) {
     // a Korean net that fails leaves Korean out: the other two still name the language
     let failed: { e: unknown } | undefined;
     const got = await korean(source).catch((e): Awaited<ReturnType<typeof korean>> => { failed = { e }; console.warn("korean reader failed", e); return { r: { text: "", ruby: [] }, stat: { sum: 0, n: 0 } }; }), hangul = count(got.r.text, /\p{Script=Hangul}/gu), others = count(got.r.text, /[\p{L}\p{N}]/gu) - hangul;
-    reads.korean = hangul && hangul >= others ? { ...got.r, score: got.stat.sum, min: got.stat.min } : { text: "", ruby: [], score: 0 };
     for (const [model, lang] of [["latin", "latin"], ["cjk", "japanese"]] as const) {
       // only the CJK reading stands leaning columns upright: Latin keeps the crop as it is
       const stat: Stat = { sum: 0, n: 0 }, r = model === "cjk" ? await readLeaning(img, rows, boxes, lang, scale, stat, tilted, false) : await readRows(img, rows, boxes, lang, stat);
       if (model === "cjk") { redo = rowsRead.get(r); cjkStat = stat; }
       reads[model] = { ...r, score: stat.sum, min: stat.min };
     }
+    // ...or where a line of it is Korean alone (an English word over a Korean sentence) and the CJK recognizer found no script of its own
+    reads.korean = hangul && (hangul >= others || (koreanLine(got.r.text) && count(reads.cjk.text, /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) < PICK_LETTERS)) ? { ...got.r, score: got.stat.sum, min: got.stat.min } : { text: "", ruby: [], score: 0 };
     let lang = pickLang(reads), cleaned: Reread | undefined;
     // the faces-only reading (see `cleanRead`) is tried when the CJK reading is the one that could win: its lettering may be what
     // made the crop read as nothing, so the language is decided again with it
@@ -1845,6 +1846,9 @@ export function latinStands(latin: string, ours: string): boolean {
     return a.length >= 2 && a === ours.replace(drop, "").toLowerCase();
   });
 }
+/** Fewest whole syllables of a line of Hangul alone that names a crop Korean beside more Latin letters (`koreanLine`): fewer are strokes of art. */
+const KOREAN_LINE = 3;
+export const koreanLine = (text: string) => text.split("\n").some((l) => { const n = count(l, /[가-힣]/gu); return n >= KOREAN_LINE && n === count(l, /[\p{L}\p{N}]/gu); });
 /** Language from the three recognizers' readings of one crop (`score`: sum of the probabilities of its characters);
  * "" when none reads as anything. Hangul wins only if the Korean model reads it best, kana make Japanese, Han
  * characters alone Chinese, and Latin letters Latin: Han characters alone are no sign of Japanese (Korean crops read as
