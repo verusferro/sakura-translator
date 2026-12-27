@@ -18,13 +18,15 @@ export const faceCss = (name: string, url: string) => `@font-face{font-family:${
 const LINE_GAP = 0.37;
 /**
  * Lettering fonts. `stack` is tried in order. `lh` is the line-height ratio the layout breaks lines for. scanlation = the ALL CAPS look of
- * the official English releases, in Bubblegum Sans, the closest free (OFL) face we tested to their Anime Ace.
- * Leading: an all-caps face sets its lines its measured cap height (canvas `actualBoundingBoxAscent` of "H": Boogaloo 0.73 em,
+ * the official English releases, in Comic Neue Bold, the free (OFL) face closest to theirs across 24 series. It is stored for everyone who never
+ * picked a font, so a new face for it reaches them too.
+ * Leading: an all-caps face sets its lines its measured cap height (canvas `actualBoundingBoxAscent` of "H": Boogaloo 0.73 em, Comic Neue 0.68,
  * Patrick Hand 0.66) plus `LINE_GAP` apart, so the visible lines fill the room the layout gives them; the CSS line box
- * does not matter for ink. Official look and Comic Neue (lowercase with descenders) keep their looser leading.
+ * does not matter for ink. Bubblegum Sans and lowercase Comic Neue (descenders) keep their looser leading.
  */
 export const FONTS = {
-  scanlation: { label: "Official look (Bubblegum Sans)", stack: "TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
+  scanlation: { label: "Official look (Comic Neue Bold)", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
+  bubblegum: { label: "Bubblegum Sans, ALL CAPS", stack: "TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
   boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
   patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
   comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
