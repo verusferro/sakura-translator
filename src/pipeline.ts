@@ -531,8 +531,10 @@ const SYSTEM = `You translate manga and webtoon text (Korean, Japanese, Chinese 
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
 
+/** A Japanese reading with the break after a stretched ending removed: a word drawn out over two columns (やぁー/だぁーっ, "I don't wanna") was translated as two noises. Japanese has no spaces, so two phrases joined so still read as two. */
+export const joinStretched = (src: string) => src.replace(/(?<=[ぁぃぅぇぉァィゥェォー]|[\u3041-\u30fe][〜~])\n(?=[\u3041-\u30ff\u4e00-\u9fff])/g, "");
 /** The request's items: what the provider is asked to translate. */
-const itemsOf = (parts: Part[]) => { const run = runsOf(parts); return parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src: cutRuns(src), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })); };
+const itemsOf = (parts: Part[]) => { const run = runsOf(parts); return parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src: joinStretched(cutRuns(src)), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })); };
 /** Which prompt a stored reply answered (FNV-1a of `SYSTEM`): a prompt edit asks the provider again, and the stores drop replies of other prompts. */
 export const PROMPT_ID = [...SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
 /** The key of a window's stored reply within its page (sha256 of the request items, the OCR text): never the model, the context or the extension version, so a new

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { analyzeImage, cutOffDash, drawable, ownText, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, cutOffDash, drawable, joinStretched, ownText, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP } from "../src/providers";
 import { series } from "../src/series";
-import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
+import { DEFAULTS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
 
 /** Settings with only the given providers set up (keys); the others have no key. */
 const config = (provider: ProviderId, keys: Partial<Record<ProviderId, string>>, fallback = false): Settings => ({
@@ -300,7 +300,9 @@ test("saved settings normalize: a replaced default model moves to the current on
   expect(normalize({ rev: 6, providers: { gemini: { key: "g", model: "gemini-3.5-flash-lite" } } }).providers.gemini.model).toBe("gemini-3.5-flash-lite");
   expect(normalize({ providers: { clinepass: { key: "cl", model: "cline-pass/kimi-k3" } } }).providers.clinepass.model).toBe("cline-pass/kimi-k3");
   expect(normalize("junk")).toEqual(DEFAULTS);
-  expect(DEFAULTS.font).toBe("scanlation");
+  expect(FONTS[DEFAULTS.font as keyof typeof FONTS]).toMatchObject({ stack: "TLCN,TLPH", caps: true }); // the default look, also for settings saved while Bubblegum Sans was it
+  expect(normalize({ font: "scanlation" }).font).toBe(DEFAULTS.font);
+  expect(normalize({ font: "bubblegum" }).font).toBe("bubblegum");
   expect(normalize({ font: "unknown" }).font).toBe("scanlation"); // an unknown font falls back to the default
   expect(normalize({ font: "boogaloo" }).font).toBe("boogaloo");
   expect(normalize({ font: "nope" }).font).toBe("scanlation");
@@ -755,6 +757,17 @@ test("a balloon on a join is translated by exactly one of the two images, at any
       expect(painted).toEqual([touching ? 720 : 360]);
     }
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("a word drawn out over two Japanese columns reaches the translator whole", async () => {
+  expect(joinStretched("やぁー\nだぁーっ!!")).toBe("やぁーだぁーっ!!");
+  expect(joinStretched("いやぁ〜\nイイねぇ!")).toBe("いやぁ〜イイねぇ!");
+  for (const kept of ["大丈夫\nおじさん", "そっか~!\nいいね", "야아~\n싫어", "哎呀~\n不要", "あー\n…"]) expect(joinStretched(kept)).toBe(kept);
+  let sent = "";
+  await withNetwork({ "api.cline.bot": (body) => { sent = JSON.stringify(body); return completion(JSON.stringify({ items: [{ id: 1, kind: "shout", en: "No!", same_as: null }] })); } }, async () => {
+    await (await analyzeImage({ settings: config("clinepass", { clinepass: "k" }), detect: inBubble, log() {}, patch: async () => "AA==", ocr: async () => ({ text: "やぁー\nだぁーっ!!", ruby: [] }) }, image())).translate(fresh());
+  });
+  expect(sent).toContain("やぁーだぁーっ!!");
 });
 
 test("the end mark of the text beside a balloon is not read as its first line", () => {
