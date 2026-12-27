@@ -7,7 +7,7 @@ import type { Unit } from "./pipeline";
 import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, turn, turnedRoom, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
-import { aheadLabel, hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, readerImage, readingOrder, sourceKind, type Box } from "./reader";
+import { hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, pagesLabel, pagesReached, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
 import { pressGesture } from "./press";
 import { barAtOf, barKey, DRAG_PX, EDGE, snap, topFor, type BarAt } from "./bar-place";
@@ -24,18 +24,21 @@ const layers = new Map<PageEl, HTMLDivElement>();
 const sources = new WeakMap<PageEl, string>();
 const unreadable = new Error("Reading image failed");
 // Foreground translations awaiting their reply, by image. An entry leaves when its reply is in or its image is abandoned (then the call is stale).
-const working = new Map<PageEl, { src: string; ask: string }>();
+const working = new Map<PageEl, { src: string; ask: string; offScreen?: boolean }>();
 const newAsk = () => `${Date.now()}.${Math.random()}`; // a request's own id, unique across tabs
 let currentPage = location.href.split("#")[0]!;
 let enabledKey = siteKey(currentPage), errorKey = `error:${currentPage}`;
-let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, done = 0, lastError = "";
+let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font, lastError = "";
+const translated = new Set<string>(); // the sources of the pages translated on this address, each once however often it is shown
+let reachedShown = 0;
+const reached = () => translated.size && pagesReached(translated, pagesOnPage().map(({ el, box }) => ({ el: sources.get(el) ?? "", box })), { width: document.documentElement.clientWidth, height: innerHeight });
 // "translate again" (long press on TL): "run" from the press until the new overlay is up, "done" for about 2 s after (see work(), settleRedo)
 let redo: "" | "run" | "done" = "";
 // Speculation, look-ahead and new work run only while the site is on, not paused, the tab shown and no error standing.
 const active = () => auto && !paused && !document.hidden && !lastError;
 let locked = false; // a page-sized canvas here cannot be read (`sigOf`)
 /** What the TL button warns of: an error, or a site with nothing but unreadable pages (which stops no other image). */
-const trouble = () => lastError || (locked && !done && !working.size ? "This site draws its pages in a way Chrome does not let extensions read. Firefox can." : "");
+const trouble = () => lastError || (locked && !translated.size && !working.size ? "This site draws its pages in a way Chrome does not let extensions read. Firefox can." : "");
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 // An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
 // list changes again, e.g. a re-import); `wanted` is the stored choice, kept for when the list changes.
@@ -99,8 +102,8 @@ function paint() {
   autoBtn.className = auto && !paused ? "tl-on" : "";
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
-  const ahead = aheadLabel(aheadReady, aheadTarget);
-  autoBtn.textContent = paused ? "TL off" : trouble() ? "TL ⚠" : redo === "run" ? "TL ↻ Retranslating…" : redo === "done" ? "TL ✓ Retranslated" : busy ? `TL … ${done}${ahead}` : `TL ✓ ${done}${ahead}`;
+  const pages = pagesLabel(reachedShown = reached(), aheadReady, aheadTarget);
+  autoBtn.textContent = paused ? "TL off" : trouble() ? "TL ⚠" : redo === "run" ? "TL ↻ Retranslating…" : redo === "done" ? "TL ✓ Retranslated" : busy ? `TL … ${pages}` : `TL ✓ ${pages}`;
   autoBtn.title = trouble() || (paused ? "Resume translation on this page" : "Pause translation on this page");
   autoBtn.setAttribute("aria-pressed", String(auto && !paused));
   glossary.button.hidden = !glossaryOn;
@@ -1112,7 +1115,7 @@ async function work(img: PageEl, again = false) {
   const page = location.href, activePage = currentPage, activeErrorKey = errorKey, src = srcOf(img);
   const png = src.startsWith("px:") ? seen.get(img)?.png : undefined; // set together with the id
   if (src.startsWith("px:") && !png) return;
-  const flight = { src, ask: newAsk() }, stale = () => currentPage !== activePage || working.get(img) !== flight || srcOf(img) !== src; // a placeholder on screen: this reply is not for it
+  const flight = { src, ask: newAsk(), offScreen: !again && !onScreen(img.getBoundingClientRect()) }, stale = () => currentPage !== activePage || working.get(img) !== flight || srcOf(img) !== src; // a placeholder on screen: this reply is not for it
   sources.set(img, src);
   // what is beside it is decided now, once: a neighbour that shows up later changes nothing
   const near: Near = {}, joinable = !isCanvas(img) && /^https?:/.test(src);
@@ -1148,7 +1151,7 @@ async function work(img: PageEl, again = false) {
       if (draft) addUnits(draft, [u]); else draft = newLayer(img, [u], near);
       put(draft, [[layerUnits.get(draft)!.units.length - 1, patch]]);
     });
-    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }), ask, ...(preview && { early: true as const }), ...besideOf(near) });
+    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }), ask, ...(preview && { early: true as const }), ...(flight.offScreen && { offScreen: true as const }), ...besideOf(near) });
     if (!candidates().length) void pretranslateReader();
     const r = (await translation.finally(() => previews.delete(ask))) as TranslateReply;
     if (stale()) return;
@@ -1199,7 +1202,8 @@ async function work(img: PageEl, again = false) {
       if (unsafe) { layer.dataset.error = "1"; console.warn(`[translator] kept original text in some bubbles of ${src}: no safe erase`); }
       state.set(img, "done");
       layer.dataset.done = "1";
-      if (again) endRedo(true); else done++; // translated again: the page was counted the first time
+      translated.add(src);
+      if (again) endRedo(true);
       paint();
       tick();
       if (!lastError) await browser.storage.local.set({ [activeErrorKey]: "" });
@@ -1245,7 +1249,7 @@ function tick() {
     if (otherSeries) { renames.length = 0; glossary.hide(); } // another work: its panel rows and spelling fixes belong to the one left
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
-    lastError = ""; locked = false; paused = pausedFor(key); original = false; done = 0; redo = "";
+    lastError = ""; locked = false; paused = pausedFor(key); original = false; translated.clear(); redo = "";
     for (const img of layers.keys()) dropLayer(img);
     state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });
@@ -1262,11 +1266,13 @@ function tick() {
   sync();
   place();
   void refreshAhead();
+  if (reached() !== reachedShown) paint(); // scrolled to another page
   if (!active()) return;
+  for (const [img, flight] of working) if (flight.offScreen && onScreen(img.getBoundingClientRect())) { flight.offScreen = false; void browser.runtime.sendMessage({ type: "shown", ask: flight.ask }).catch(() => undefined); }
   joinLate();
   // Pages translate in parallel in the background, with original-language context.
   for (const img of candidates().filter((c) => !loading(c)).slice(0, Math.max(0, 4 - working.size))) void work(img);
-  if (!candidates().length) { if (!working.size && done) void pretranslateReader(); else readAhead(); } // hidden pages need no fetch: look ahead while the visible page still works
+  if (!candidates().length) { if (!working.size && translated.size) void pretranslateReader(); else readAhead(); } // hidden pages need no fetch: look ahead while the visible page still works
   if (readerQueue.length) void sendUpcoming();
 }
 setInterval(tick, 1000);

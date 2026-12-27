@@ -124,7 +124,7 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   openrouter: { label: "OpenRouter", model: "~deepseek/deepseek-flash-latest", keyUrl: "https://openrouter.ai/keys",
     note: "Free lets OpenRouter pick one of its $0 models for each page, so quality varies. 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Some free models keep and train on the text sent; your OpenRouter privacy settings decide which ones may answer.", models: [
     ["~deepseek/deepseek-flash-latest", "DeepSeek Flash, newest (default, fast, cheap)"],
-    ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines, ~5x DeepSeek's cost)"],
+    ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines)"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
     ["openai/gpt-6-luna", "GPT-6 Luna"],
     [OPENROUTER_FREE, "Free (rate-limited, may be slow)"],

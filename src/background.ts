@@ -18,7 +18,7 @@ import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 93; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 94; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -236,8 +236,8 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
           if (unit) job.early.push(unit); else job.early.length = 0;
           for (const watch of job.watchers) watch(unit);
         }), patches: () => a.patches() };
-      }, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
-      const units = analysis.then((a) => network(a.translate, () => !job.foreground, () => job.cancelled));
+      }, () => !job.foreground || job.offScreen, () => job.cancelled, () => job.foreground ? !job.offScreen || !shownUnread() : !foregroundPreparing);
+      const units = analysis.then((a) => network(a.translate, () => !job.foreground || job.offScreen, () => job.cancelled));
       void units.catch(() => undefined); // a window behind a failed one is never awaited (its part never starts)
       windows.push({ top: from, sources: analysis.then((a) => a.sources), open: () => analysis.then((a) => a.open), units, patches: () => analysis.then((a) => a.patches()) });
       if (last) break;
@@ -313,7 +313,9 @@ const strips = { last: 0, parts: new Map<number, Promise<Part>[]>() };
 /** Keys of images whose translation returned all its units (a page still inpainting counts; a tall strip counts once every part is translated): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 /** `whole`: settles when every part of the page is translated (true), or one failed (false): a one-part job is whole at once. */
-type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
+type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; /** asked for from below the screen: the pages on screen go first */ offScreen: boolean; /** every window is read (or the job failed) */ read: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
+/** A page on screen is still being fetched or read: pages below the screen wait, however soon their images arrive. */
+const shownUnread = () => [...translations.values()].some((job) => job.foreground && !job.offScreen && !job.read && !job.cancelled);
 /** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
 const RETRANSLATE_TEMPERATURE = 0.7;
 const translations = new Map<string, Translation>();
@@ -331,7 +333,7 @@ const inFlight = new Map<string, number>();
 const leave = (src: string) => { const left = inFlight.get(src)! - 1; if (left) inFlight.set(src, left); else inFlight.delete(src); };
 /** The user's pinned spellings (glossary.ts) also correct the English of a reply; the job's own units and the cached rows stay as they are. */
 const respelled = async (gKey: string, units: Unit[]) => { const fixes = pinnedFixes((await glossaryOf(gKey)).pinned); return fixes.length ? units.map((u) => respellUnit(u, fixes)) : units; };
-async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }, asked: Beside & { ask?: string } = {}): Promise<TranslateReply> {
+async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }, asked: Beside & { ask?: string; offScreen?: boolean } = {}): Promise<TranslateReply> {
   if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const reachable = (s?: string) => (s && publicUrl(s) ? s : undefined); // the neighbours' addresses come from the page too
   const beside: Beside = { above: reachable(asked.above), below: reachable(asked.below) };
@@ -347,13 +349,13 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     if (again) {
       // An earlier job still writing its inpainted row must not land after the new one. A speculative strip has windows still queued behind the foreground (this request): it is waited for as foreground work, or neither would move.
       const running = translations.get(key);
-      if (running && !running.foreground) { running.foreground = true; analyses.wake(); upcomingDownloads.wake(); }
+      if (running && (!running.foreground || running.offScreen)) { running.foreground = true; running.offScreen = false; analyses.wake(); upcomingDownloads.wake(); }
       await patchJobs.get(key)?.catch(() => undefined);
     }
     let job = translations.get(key);
     if (again || !job || job.cancelled) { // "translate again" never joins a running or finished job
       const sources = Promise.withResolvers<string[]>();
-      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: sources.resolve, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, early: [], watchers: [] };
+      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: (lines) => { entry.read = true; sources.resolve(lines); analyses.wake(); }, read: false, offScreen: !ahead && asked.offScreen === true, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, early: [], watchers: [] };
       job = entry;
       // `sources` is settled by translateUrl once every window is read (a strip's reply comes before that); a job that failed before its windows has none
       entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).then((r) => { if (!("units" in r)) entry.sourceReady([]); else if (!r.more) replied.add(key); return r; });
@@ -362,6 +364,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         if (translations.get(key) === entry) translations.delete(key);
       });
     } else if (!ahead) {
+      job.offScreen = asked.offScreen === true && (job.offScreen || !job.foreground);
       job.foreground = true;
       analyses.wake(); upcomingDownloads.wake();
     }
@@ -638,6 +641,11 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     for (const job of translations.values()) if (job.owner === owner && !job.started && !job.foreground) job.cancelled = true;
     prefetchOwners.delete(msg.owner);
     analyses.wake(); upcomingDownloads.wake();
+    return Promise.resolve();
+  }
+  if (msg.type === "shown") { // a page asked for from below the screen has been scrolled to
+    const job = asks.get(msg.ask);
+    if (job?.offScreen) { job.offScreen = false; analyses.wake(); }
     return Promise.resolve();
   }
   if (msg.type === "abandon") {

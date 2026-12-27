@@ -131,5 +131,10 @@ export function pagesAhead<T>(pages: Page<T>[], view: { width: number; height: n
   const [next, ...rest] = readingOrder(pages).filter((p) => beyond(p.box));
   return (next ? [next, ...rest.filter((p) => near(p.box))] : []).slice(0, limit).map((p) => p.el);
 }
-/** The pill's look-ahead part: `(ready)` pages ahead already have a translation reply; no page ahead (target 0), no bracket. */
-export const aheadLabel = (ready: number, target: number) => (target ? `(${ready})` : "");
+/** How many of the `translated` pages (by source) the reader has got to: all but those still wholly beyond the screen (`pages`: every page in the document, by source). */
+export function pagesReached(translated: ReadonlySet<string>, pages: Page<string>[], view: { width: number; height: number }): number {
+  const beyond = new Set(pagesAhead(pages, view, Infinity, Infinity));
+  return [...translated].filter((src) => !beyond.has(src)).length;
+}
+/** The pill's count: translated pages up to where the reader is (`pagesReached`), then how many of the pages ahead already have a translation reply (no page ahead, target 0: not said). */
+export const pagesLabel = (done: number, ready: number, target: number) => `${done} page${done === 1 ? "" : "s"}${target ? ` · ${ready} ahead` : ""}`;

@@ -55,7 +55,7 @@ It doesn't update itself. To update, replace the files in that folder with the n
 
 Open the extension's settings, pick a provider, add its key, and switch on the site you read.
 
-The **TL** button on the page: tap to pause or resume, hold to translate again, drag to move the buttons (kept per site). `TL ✓ 12(3)` means 12 pages done and 3 ahead ready, `TL …` working, `TL ⚠` an error (tap to read it).
+The **TL** button on the page: tap to pause or resume, hold to translate again, drag to move the buttons (kept per site). `TL ✓ 12 pages · 3 ahead` means 12 pages translated up to where you are and 3 more ready ahead, `TL …` working, `TL ⚠` an error (tap to read it).
 
 For Ollama, start it with `OLLAMA_ORIGINS=moz-extension://*` (Chrome: `chrome-extension://*`); in LM Studio, turn on CORS.
 

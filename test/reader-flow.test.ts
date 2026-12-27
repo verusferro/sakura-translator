@@ -352,6 +352,46 @@ test("a fast speculative download cannot overtake the visible image still fetchi
   expect(b.previous[2]).toEqual(["source 1"]);
 });
 
+test("an image below the screen whose download ends first waits for the one on screen, until it is scrolled to", async () => {
+  const b = background(), below = (id: number) => b.send({ type: "translate", src: `https://images.test/${id}`, page: "https://reader.test/g/123/1", ask: `ask${id}`, offScreen: true }, undefined, 1) as Promise<TranslateReply>;
+  b.hold("fetch", 1);
+  const shown = b.translate(1), second = below(2), third = below(3);
+  await until(() => b.fetched.length >= 3);
+  await quiet();
+  expect([b.counts[2]?.ocr, b.counts[3]?.ocr]).toEqual([undefined, undefined]);
+  await b.send({ type: "shown", ask: "ask3" });
+  expect(await third).toHaveProperty("units"); // on screen now: it waits for nobody
+  expect(b.counts[2]?.ocr).toBeUndefined();
+  b.release("fetch", 1);
+  expect(await shown).toHaveProperty("units");
+  expect(await second).toHaveProperty("units");
+});
+
+test("pages of a long list each get the text of the pages above as context, though the first image arrives last", async () => {
+  const b = background(), below = (id: number) => b.send({ type: "translate", src: `https://images.test/${id}`, page: "https://reader.test/g/123/1", ask: `ask${id}`, offScreen: true }, undefined, 1) as Promise<TranslateReply>;
+  b.hold("fetch", 1); b.hold("provider", 1); // and page 1's translation is the slowest
+  const shown = b.translate(1), rest = [below(2), below(3)];
+  await quiet();
+  b.release("fetch", 1);
+  await Promise.all(rest);
+  expect(b.previous[1]).toEqual([]);
+  expect(b.previous[2]).toEqual(["source 1"]);
+  expect(b.previous[3]).toEqual(["source 1", "source 2"]);
+  b.release("provider", 1);
+  await shown;
+});
+
+test("an image on screen that fails does not hold the ones below it", async () => {
+  const b = background();
+  b.hold("fetch", 1);
+  const shown = b.translate(1), second = b.send({ type: "translate", src: "https://images.test/2", page: "https://reader.test/g/123/1", ask: "ask2", offScreen: true }, undefined, 1) as Promise<TranslateReply>;
+  await quiet();
+  await b.send({ type: "abandon", ask: "ask1" });
+  expect(await second).toHaveProperty("units");
+  b.release("fetch", 1);
+  await shown;
+});
+
 test("promoted reader navigation escapes a blocked unread speculative download without a duplicate pipeline", async () => {
   const b = background();
   await b.translate(1);

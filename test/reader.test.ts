@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { aheadLabel, hiddenAhead, newOwner, nextReader, pagesAhead, readerImage, readingDirection, readingOrder, sourceKind, type Box, type Page } from "../src/reader";
+import { hiddenAhead, newOwner, nextReader, pagesAhead, pagesLabel, pagesReached, readerImage, readingDirection, readingOrder, sourceKind, type Box, type Page } from "../src/reader";
 import { queue } from "../src/queue";
 
 const doc = (links: string[], images = ["https://images.example/2.png"]) => ({
@@ -129,16 +129,25 @@ test("the pill's look-ahead count drops by one when the reader turns a page and 
   const pill = (at: number) => { // page `at` is the shown one: the others are hidden, as on a reader that flips by toggling display
     pages.forEach((p, i) => { p.clientWidth = p.clientHeight = i === at ? 900 : 0; });
     const ahead = hiddenAhead(pages[at] as unknown as HTMLImageElement, pages as unknown as HTMLImageElement[]).map((i) => i.src);
-    return aheadLabel(ahead.filter((s) => replied.has(s)).length, ahead.length);
+    return pagesLabel(at + 1, ahead.filter((s) => replied.has(s)).length, ahead.length);
   };
-  expect(pill(0)).toBe("(0)");
+  expect(pill(0)).toBe("1 page · 0 ahead");
   for (const n of [2, 3, 4]) replied.add(`https://cdn.example/${n}.png`);
-  expect(pill(0)).toBe("(3)");
-  expect(pill(1)).toBe("(2)"); // page 2 is shown: 3 and 4 are ready, 5 is not
+  expect(pill(0)).toBe("1 page · 3 ahead");
+  expect(pill(1)).toBe("2 pages · 2 ahead"); // page 2 is shown: 3 and 4 are ready, 5 is not
   replied.add("https://cdn.example/5.png");
-  expect(pill(1)).toBe("(3)");
-  expect(pill(4)).toBe("(0)"); // only page 6 is left ahead and it is not translated yet
-  expect(pill(5)).toBe(""); // the last page: nothing ahead, no bracket
+  expect(pill(1)).toBe("2 pages · 3 ahead");
+  expect(pill(4)).toBe("5 pages · 0 ahead"); // only page 6 is left ahead and it is not translated yet
+  expect(pill(5)).toBe("6 pages"); // the last page: nothing ahead, not said
+});
+
+test("the pill counts the translated pages up to where the reader is, each once, not the ones translated ahead", () => {
+  const view = { width: 400, height: 800 }, at = (scroll: number) => Array.from({ length: 10 }, (_, i) => ({ el: `p${i + 1}`, box: { left: 0, right: 400, top: i * 900 - scroll, bottom: i * 900 + 880 - scroll } }));
+  const translated = new Set(["p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+  expect(pagesReached(translated, at(1850), view)).toBe(3); // on the third page, four more translated below
+  expect(pagesReached(translated, at(0), view)).toBe(1); // scrolled back up
+  expect(pagesReached(translated, at(6 * 900), view)).toBe(7);
+  expect(pagesReached(translated, at(0).slice(0, 1).map((p) => ({ ...p, el: "p7" })), view)).toBe(7); // one page at a time in the same place: those turned past count
 });
 
 test("owner ids work on plain-http pages, where crypto.randomUUID does not exist (secure contexts only)", () => {
@@ -151,17 +160,17 @@ test("owner ids work on plain-http pages, where crypto.randomUUID does not exist
   } finally { Object.defineProperty(globalThis, "crypto", { value: real, configurable: true }); }
 });
 
-test("the 'Pre-translate ahead' limit bounds look-ahead: 0 sends nothing and shows no bracket, 1 and 10 follow the setting", () => {
+test("the 'Pre-translate ahead' limit bounds look-ahead: 0 sends nothing and says nothing of pages ahead, 1 and 10 follow the setting", () => {
   const box = el(), shown = shownOf(box), rest = Array.from({ length: 12 }, (_, i) => page(box, i + 2));
   const all = [shown, ...rest];
   expect(urls(shown, all, 0)).toEqual([]);
   expect(urls(shown, all, 1)).toEqual(["2.png"]);
   expect(urls(shown, all, 10)).toEqual(["2.png", "3.png", "4.png", "5.png", "6.png", "7.png", "8.png", "9.png", "10.png", "11.png"]);
   expect(urls(shown, all.slice(0, 4), 10)).toEqual(["2.png", "3.png", "4.png"]); // fewer pages than the limit: all of them
-  const label = (limit: number) => { const ahead = urls(shown, all, limit); return aheadLabel(ahead.length, ahead.length); };
-  expect(label(0)).toBe("");
-  expect(label(1)).toBe("(1)");
-  expect(label(10)).toBe("(10)");
+  const label = (limit: number) => { const ahead = urls(shown, all, limit); return pagesLabel(0, ahead.length, ahead.length); };
+  expect(label(0)).toBe("0 pages");
+  expect(label(1)).toBe("0 pages · 1 ahead");
+  expect(label(10)).toBe("0 pages · 10 ahead");
 });
 
 test("page sources: http(s) images are fetched by URL, canvases and blob:/data: images are read as pixels, everything else is no page", () => {

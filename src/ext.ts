@@ -9,10 +9,11 @@ export type Pixels = { png: ArrayBuffer };
 export type Side = "above" | "below";
 export type EarlyMsg = { type: "early"; ask: string; unit?: Unit };
 export type Msg =
-  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** this request's own id: `abandon` names it, and its `EarlyMsg`s come under it */ ask?: string; /** wants `EarlyMsg`s */ early?: true; /** the images drawn directly above and below this one (a strip sliced into images) */ above?: string; below?: string }
+  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the image is below the screen: the ones on it go first, until a `shown` message */ offScreen?: true; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** this request's own id: `abandon` names it, and its `EarlyMsg`s come under it */ ask?: string; /** wants `EarlyMsg`s */ early?: true; /** the images drawn directly above and below this one (a strip sliced into images) */ above?: string; below?: string }
   | { type: "prefetch"; src: string; page: string; owner: string; pixels?: Pixels }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; ask: string }
+  | { type: "shown"; ask: string }
   | { type: "ready"; srcs: string[] }
   | { type: "units"; key: string; /** the strip's job, from the `translate` reply */ job: number; part: number; from: number; page: string }
   | { type: "patches"; key: string; part?: number; job?: number }
