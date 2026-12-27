@@ -223,6 +223,18 @@ const REST_MIN = 8;
  */
 const DILATE_MIN = 1, DILATE_MAX = 4, DILATE_SHARE = 0.1;
 /**
+ * The lettering in `box` of a see-through balloon (paper `bg`), or undefined. The art that shows through is ink against the paper too, and joins the letters it touches to the outside, so no trace against
+ * the paper tells them apart: the lettering is what lies over `faint` levels from the paper, and the pixels touching that (the edge of a stroke), in pieces that lie mostly in the balloon (`room`):
+ * the others are its outline. Not tuned: 1 px of edge, the erase grows the mask by `DILATE_SHARE` as it does any; half is the midpoint.
+ */
+const darkInk = (data: Page["data"], W: number, box: Box, bg: Rgb, faint: number, room: Mask): Mask | undefined => {
+  const w = box.x2 - box.x1, core = new Uint8Array(w * (box.y2 - box.y1));
+  const inRoom = (x: number, y: number) => x >= room.x && y >= room.y && x < room.x + room.w && y < room.y + room.h && room.m[(y - room.y) * room.w + x - room.x];
+  for (let p = 0; p < core.length; p++) { const i = ((box.y1 + ((p / w) | 0)) * W + box.x1 + (p % w)) * 4; core[p] = +(Math.max(Math.abs(data[i]! - bg[0]), Math.abs(data[i + 1]! - bg[1]), Math.abs(data[i + 2]! - bg[2])) > faint); }
+  for (const piece of components(core, w, box.y2 - box.y1, 1).comps) if (piece.filter((p) => inRoom(box.x1 + (p % w), box.y1 + ((p / w) | 0))).length * 2 < piece.length) for (const p of piece) core[p] = 0;
+  return core.includes(1) ? dilate({ x: box.x1, y: box.y1, w, h: box.y2 - box.y1, m: core }, 1) : undefined;
+};
+/**
  * After a net repaints a flat surround it returns that surface a little off (252-254 for 255): pixels of the repainted mask within this many levels of the
  * surface, in every channel, go back to it (pass = snapped). THIN.
  */
@@ -269,8 +281,9 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
     if (interior) interior.mask = exclude(interior.mask, ignore);
     const surround = caption ? { bg: caption.color, flat: 1 } : ringStats(data, W, H, text, ignore);
     const bg = interior?.color ?? surround.bg;
-    const light = luma(...bg) > LIGHT_LUMA, traced = traceLettering(data, W, H, text, padded, bg, ignore, surround.flat, !!interior, !!bubble);
-    const pen = (): Rgb => inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]);
+    const light = luma(...bg) > LIGHT_LUMA, pen = (): Rgb => inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]);
+    const ink = shape?.faint ? darkInk(data, W, padded, shape.color, shape.faint, shape.mask) : undefined;
+    const traced: Traced | null = ink ? { ink: pen(), lineH: lineHeight(ink.m, ink.w, ink.h, text.y2 - text.y1), mask: ink, traced: ink } : traceLettering(data, W, H, text, padded, bg, ignore, surround.flat, !!interior, !!bubble);
     const g = traced ?? (seen && { ink: pen(), lineH: lineHeight(seen.m, seen.w, seen.h, text.y2 - text.y1), mask: seen, traced: seen });
     const out: Cleaned = { box: padded, erased: false, bg, fg: g?.ink ?? pen(), glyphH: g?.lineH, flat: surround.flat >= FLAT_SURROUND };
     if (caption) out.area = caption.area;

@@ -155,6 +155,17 @@ test("a lettering box that art covers by more than 40% leaves source characters 
   expect(bubbleInterior(wide, W, H, BUBBLE, [text], everywhere(W, H))?.shape).toBe(true); // no flat interior: a room only, nothing painted
 });
 
+test("a balloon the art shows through is never painted flat; a stray dark mark in a white one changes nothing", () => {
+  const text = { x1: 140, y1: 90, x2: 220, y2: 170 }, make = (v: number) => {
+    const d = rgba(W, H); balloon(d, W, BUBBLE); strokes(d, W, 150, 210, 100, 160);
+    for (let x = 75; x < 130; x += 9) rect(d, W, x, 100, x + 3, 160, v); // lines of the drawing beside the lettering
+    return d;
+  };
+  const flat = (v: number) => { const found = bubbleInterior(make(v), W, H, BUBBLE, [text], everywhere(W, H)); expect(found).not.toBeNull(); return !found!.shape; };
+  expect(flat(160)).toBe(false); // faint: the drawing under the paper
+  expect(flat(0)).toBe(true); // as dark as the lettering: something the detector missed
+});
+
 test("the colour of the paper comes from pixels away from the lettering: a halo round the lettering box is not the paper", () => {
   const d = rgba(W, H), text = { x1: 110, y1: 90, x2: 250, y2: 150 };
   balloon(d, W, BUBBLE);

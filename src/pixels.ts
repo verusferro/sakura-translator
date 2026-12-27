@@ -1291,8 +1291,14 @@ const BRIDGE = 8;
  */
 const PAPER = 25;
 
-/** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. */
-export type Interior = { mask: Mask; color: Rgb; shape?: true; framed?: true };
+/** A bubble's flooded interior and its colour. `shape`: the paper is not flat, so the mask is for layout only, never painted. `faint`: art shows through the paper, up to this many levels from it (`SEE_THROUGH`). */
+export type Interior = { mask: Mask; color: Rgb; shape?: true; framed?: true; faint?: number };
+
+/**
+ * Tells a see-through balloon from flat paper (`flatInterior`): `share`, of the paper clear of the lettering, how much may be faint art (pass = flat, painted over); `pen`, a piece of ink is
+ * faint when no pixel of it reaches this share of the lettering's contrast (lettering the detector missed has a dark core).
+ */
+const SEE_THROUGH = { share: 0.04, pen: 0.6 } as const;
 
 /**
  * The inside of a speech bubble. `inside` is the balloon net's mask (bubble-net.ts) of the balloon the lettering boxes `texts` are in; without it (the net sees no
@@ -1318,7 +1324,7 @@ export function bubbleInterior(px: Pixels, w: number, h: number, bubble: Box, te
     if (frame) return frame;
   }
   const rim = distance(inside.m, inside.w, inside.h, 0);
-  return { mask: { ...inside, m: inside.m.map((v, p) => +(v && rim[p]! > 1)) }, color, shape: true };
+  return { mask: { ...inside, m: inside.m.map((v, p) => +(v && rim[p]! > 1)) }, color, shape: true, ...(found?.faint && { faint: found.faint }) };
 }
 
 /** A tightly lettered frame can lose a whole side of the net mask. Only recover a single sheet
@@ -1699,8 +1705,20 @@ function flatInterior(px: Pixels, w: number, h: number, bubble: Box, texts: Box[
     for (let p = 0; p < n; p++) if (clear[p] && nearText(p % cw, Math.floor(p / cw))) idx.push(at(p)); // the rest is in it already
     color = flatSurface(px, w, idx, bubble);
   }
-  // the paper is not one flat colour (a faint gradient, noise): nothing may be painted over it, yet the shape is still where the lettering goes
-  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true };
+  // the samples are only what the flood took for paper: art that shows through the paper is holes of the flood, and speaks here
+  let faint: number | undefined;
+  if (color) {
+    const off = (p: number) => Math.max(Math.abs(rgb[p * 3]! - bg[0]), Math.abs(rgb[p * 3 + 1]! - bg[1]), Math.abs(rgb[p * 3 + 2]! - bg[2]));
+    const clear = erode(shut, 3), mark = new Uint8Array(n), ink: number[] = []; // not tuned: 3 px clear of the outline and its antialiasing, as the samples above
+    let room = 0, art = 0;
+    for (let p = 0; p < n; p++) if (clear[p] && !nearText(p % cw, Math.floor(p / cw))) { room++; mark[p] = +(off(p) > PAPER); }
+    for (const t of ts) for (let y = t.y1; y < t.y2; y++) for (let x = t.x1; x < t.x2; x++) { const d = off(y * cw + x); if (d > PAPER) ink.push(d); }
+    const pen = ink.sort((a, b) => a - b)[Math.floor(ink.length * 0.9)] ?? 0; // not tuned: the lettering's full contrast, past its antialiased edges
+    for (const piece of components(mark, cw, ch, 1).comps) if (piece.every((p) => off(p) <= pen * SEE_THROUGH.pen)) art += piece.length;
+    if (art > room * SEE_THROUGH.share) { color = null; faint = pen * SEE_THROUGH.pen; }
+  }
+  // the paper is not one flat colour (a faint gradient, noise, art showing through): nothing may be painted over it, yet the shape is still where the lettering goes
+  return color ? { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color } : { mask: { x: x1, y: y1, w: cw, h: ch, m: inner }, color: bg, shape: true, ...(faint && { faint }) };
 }
 
 /**

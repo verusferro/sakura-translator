@@ -451,6 +451,20 @@ test("a few pixels of lettering past the fill do not send a flat balloon to the 
   expect(await calls(8)).toBeGreaterThan(0); // more than specks: repainted
 });
 
+test("in a balloon the art shows through, only the lettering is erased: the drawing beside it and the outline stay", async () => {
+  const w = 360, h = 260, data = new Uint8ClampedArray(w * h * 4).fill(255), bubble = { x1: 50, y1: 50, x2: 310, y2: 210 }, text = { x1: 140, y1: 90, x2: 220, y2: 170 };
+  const rect = (x1: number, y1: number, x2: number, y2: number, v: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) data.fill(v, (y * w + x) * 4, (y * w + x) * 4 + 3); };
+  rect(50, 50, 310, 53, 0); rect(50, 207, 310, 210, 0); rect(50, 50, 53, 210, 0); rect(307, 50, 310, 210, 0);
+  for (let x = 65; x < 300; x += 12) rect(x, 60, x + 3, 200, 160); // the drawing, under the lettering too
+  for (let x = 150; x < 215; x += 20) rect(x, 100, x + 8, 160, 0);
+  const before = data.slice(), inside: Mask = { x: 53, y: 53, w: 254, h: 154, m: new Uint8Array(254 * 154).fill(1) };
+  const result = await clean({ data, width: w, height: h }, [{ text, free: false, bubble, inside }], { ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(230) } });
+  const at = (x: number, y: number) => data[(y * w + x) * 4]!;
+  expect(await result.finished).toEqual([true]);
+  for (let x = 150; x < 215; x += 20) expect(at(x + 4, 130)).toBeGreaterThan(200); // the letters are gone
+  for (let y = 50; y < 210; y++) for (let x = 50; x < 310; x++) if (x < 140 || x > 226) expect(at(x, y)).toBe(before[(y * w + x) * 4]!);
+});
+
 test("flecks of a bubble's outline just past the fill are left alone, not sent to the inpainter; a thick blob there still is", async () => {
   const scene = (blob: boolean) => {
     const w = 200, h = 200, data = new Uint8ClampedArray(w * h * 4).fill(255);
