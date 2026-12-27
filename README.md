@@ -20,12 +20,26 @@ Translates manga, manhwa and manhua into English in place. Detection, OCR, erasi
 
 ## Install
 
+### Firefox
+
 Get the `.xpi` from [Releases](https://github.com/verusferro/sakura-translator/releases) (Firefox 142+).
 
 - **Desktop:** `about:addons` → gear → *Install Add-on From File…*
 - **Android:** Settings → *About Firefox* → tap the logo five times, then Settings → *Install extension from file*.
 
-Then open the extension's settings, pick a provider, add its key, and switch on the site you read.
+### Chrome (desktop, 140+)
+
+Not in the Chrome Web Store yet, so load it by hand:
+
+1. Build it with `TARGET=chrome bun build.ts` (see [Build](#build)), which makes the `dist-chrome` folder.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and pick `dist-chrome`. Keep the folder: Chrome runs the extension from it.
+
+It doesn't update itself: after a new build, click the reload arrow on its card and reload open comic pages.
+
+### Set up
+
+Open the extension's settings, pick a provider, add its key, and switch on the site you read. Chrome first asks you to agree to what is sent to the provider.
 
 The **TL** button on the page: tap to pause or resume, hold to translate again, drag to move the buttons (kept per site). `TL ✓ 12(3)` means 12 pages done and 3 ahead ready, `TL …` working, `TL ⚠` an error (tap to read it).
 
