@@ -239,7 +239,6 @@ async function removeFont(id: UserFont["id"]) {
 }
 
 $("test").onclick = async () => {
-  if (!agreed) return askConsent(() => $("test").click());
   $("test").disabled = true;
   message($("result"), "Testing…");
   await save();
@@ -247,19 +246,6 @@ $("test").onclick = async () => {
   message($("result"), r.error ?? `Works: ${((r.ms ?? 0) / 1000).toFixed(1)} s, "${r.text}"`, r.error ? "bad" : "ok");
   $("test").disabled = false;
 };
-
-// Chrome's store asks for this before anything is sent; Firefox asks at installation (`data_collection_permissions`)
-let agreed = !inChrome;
-/** Shows what leaves the device; `then` goes on with what the user was doing once they agree. */
-function askConsent(then: () => void) {
-  $("consent").hidden = false;
-  $("consent").scrollIntoView({ block: "nearest" });
-  $("agree").onclick = async () => {
-    await browser.storage.local.set({ agreed: (agreed = true) });
-    $("consent").hidden = true;
-    then();
-  };
-}
 
 // --- this site (the permission is per host; the last error is the one the content script stored for this page)
 const error = $("error");
@@ -278,9 +264,8 @@ async function load() {
     siteDirKey = dirKey(tab.url);
     $<HTMLSelectElement>("dir").disabled = false;
   }
-  const data = await browser.storage.local.get(["settings", "userFonts", "agreed", ...(enabledKey ? [enabledKey, errorKey!, siteDirKey!] : [])]);
+  const data = await browser.storage.local.get(["settings", "userFonts", ...(enabledKey ? [enabledKey, errorKey!, siteDirKey!] : [])]);
   s = normalize(data.settings);
-  agreed ||= data.agreed === true;
   userFonts = userFontsOf(data.userFonts);
   if (isUserFont(s.font) && !userFonts.some((f) => f.id === s.font)) s.font = DEFAULTS.font;
   showSettings();
@@ -339,7 +324,6 @@ $("clear-glossaries").onclick = async () => {
 
 enabled.onchange = async () => {
   if (!enabledKey) return;
-  if (enabled.checked && !agreed) { enabled.checked = false; return askConsent(() => enabled.click()); }
   await browser.storage.local.set({ [enabledKey]: enabled.checked, [errorKey!]: "" });
   showError("");
 };

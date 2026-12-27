@@ -53,7 +53,7 @@ It doesn't update itself. To update, replace the files in that folder with the n
 
 ### Set up
 
-Open the extension's settings, pick a provider, add its key, and switch on the site you read. Chrome first asks you to agree to what is sent to the provider.
+Open the extension's settings, pick a provider, add its key, and switch on the site you read.
 
 The **TL** button on the page: tap to pause or resume, hold to translate again, drag to move the buttons (kept per site). `TL ✓ 12(3)` means 12 pages done and 3 ahead ready, `TL …` working, `TL ⚠` an error (tap to read it).
 
