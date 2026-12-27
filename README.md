@@ -18,6 +18,20 @@ Translates manga, manhwa and manhua into English in place. Detection, OCR, erasi
 
 ![Settings page](readme-assets/settings.webp)
 
+## Our own models
+
+Five of the models inside were trained or retrained for this extension, to be small enough to run on a phone. Together they are 56 MB, and they are all in [`models/`](models).
+
+| Model | Size | What it does |
+|---|---|---|
+| **Korean reader** (`spotter.onnx`) | 6.3 MB | Reads Korean lettering with its spaces and dots. In our blind comparison on speech and captions it beat the PP-OCRv5 reader it replaced in 70 of 77 places and lost in 3. |
+| **Balloon net** (`bubble-net.onnx`) | 3.9 MB | Finds the exact inside of a speech balloon, so the English fits its shape. |
+| **Lettering net** (`glyph-net.onnx`) | 3.9 MB | Marks which pixels are lettering, outlines and glows included, so only those are erased. |
+| **Eraser** (`eraser.onnx`) | 29.8 MB | Redraws the art under the lettering, screentones and hatching included. Cut down from LaMa-manga to half its size and retrained; a large area takes about 1.1 s instead of 8.5 s on a desktop. |
+| **Japanese reader** (`charspot.onnx`) | 12.4 MB | CharSpot, trained further on slanted lettering: it reads 254 of 300 leaning test crops right, up from 224, and upright ones as well as before. |
+
+The Korean reader, balloon net and lettering net are our own, on MobileNetV3 backbones. The eraser and the Japanese reader build on the work of dreMaz and muscgab (see [Credits](#credits)). What each was trained on is in [`licenses/`](licenses).
+
 ## Install
 
 ### Firefox
