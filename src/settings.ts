@@ -109,20 +109,20 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   // both DeepSeek ids accept reasoning_effort "none" (0 reasoning tokens); a short line took 1.2 s plain, 0.6 s Fast. Plain is the default: Go's monthly
   // allowance covers $100 of it against $20 of Fast (https://opencode.ai/inference/go/v1/models, `go.monthly_usage`).
   opencode: { label: "OpenCode Go", model: "deepseek-v4.1-flash", keyUrl: "https://opencode.ai/console",
-    note: "Needs a Go subscription and a personal API key (oc_sk_…) from the OpenCode Console. OpenCode says Go is meant for coding agents and watches traffic for abuse, so heavy translation use may be flagged.", models: [
+    note: "Use a personal key (oc_sk_…) with a Go subscription. Go is for coding agents, so heavy translation use may be flagged.", models: [
     ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash (default)"],
     ["deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast (about 2x faster, uses about 5x more of the Go allowance)"],
   ] },
   // Verified against the docs 2026-10-25 (no live request): Haiku 5.5 is `claude-haiku-5-5` at $0.10/$0.50 per MTok, Sonnet 5.5 `claude-sonnet-5-5` at $2/$10.
   // https://platform.claude.com/docs/en/models/overview. Max 5x/20x include $100/$200 of API credits a month, spent by any key of the linked Console organization.
   claude: { label: "Claude (API key; Max plans include monthly API credits)", model: "claude-haiku-5-5", keyUrl: "https://platform.claude.com/settings/keys",
-    note: "A Max plan's monthly API credits are spent by keys from the Console organization linked to it (claude.ai, Settings, Billing); the plan login itself cannot be used here.", models: [
+    note: "To use Max credits, create a key in the Console organization linked under Claude Settings → Billing.", models: [
     ["claude-haiku-5-5", "Claude Haiku 5.5 (default, fast)"],
     ["claude-sonnet-5-5", "Claude Sonnet 5.5 (more accurate, slower, about 20x the price)"],
   ] },
   // OpenRouter's alias for DeepSeek's newest Flash (1214 on 2026-12-27: 7 lines in 0.8-1.3 s on OpenRouter's own routing, 0 reasoning tokens).
   openrouter: { label: "OpenRouter", model: "~deepseek/deepseek-flash-latest", keyUrl: "https://openrouter.ai/keys",
-    note: "Free lets OpenRouter pick one of its $0 models for each page, so quality varies. 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Some free models keep and train on the text sent; your OpenRouter privacy settings decide which ones may answer.", models: [
+    note: "Free can switch models between pages. Limit: 20 requests per minute and 50 per day, or 1,000 per day after you buy $10 in credits.", models: [
     ["~deepseek/deepseek-flash-latest", "DeepSeek Flash, newest (default, fast, cheap)"],
     ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines)"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
@@ -131,12 +131,12 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   ] },
   // Gemini API key through Google's OpenAI-compatible endpoint (providers.ts). 3.1 Flash-Lite was the best of the 2026-10-25 model sweep (PLAN.md §3.5).
   gemini: { label: "Google Gemini (API key)", model: "gemini-3.1-flash-lite", keyUrl: "https://aistudio.google.com/apikey",
-    note: "A Google AI Pro/Ultra plan includes a monthly Google Cloud credit that pays for this key once its project has billing enabled (Google AI Studio, Billing). Without billing the key runs on the free tier: strict rate limits, and Google may use the text sent to improve its products.", models: [
+    note: "Free keys have lower limits. To use Google AI Pro or Ultra credits, enable billing for the key’s project in AI Studio.", models: [
     ["gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (default, fast, about $0.001 a page)"],
   ] },
   // Any OpenAI-compatible server: a hosted service not listed here, or a model served on this computer or network. No default model: the user names one.
   custom: { label: "Custom (OpenAI-compatible)", model: "", models: [],
-    note: "Any server with an OpenAI-style /v1/chat/completions endpoint: another hosted service, or a local one (Ollama, LM Studio, llama.cpp, vLLM). The key is optional for a local server. Ollama only answers browser extensions when started with OLLAMA_ORIGINS=moz-extension://* set (in Chrome: chrome-extension://*, and a server on another machine needs an https address); in LM Studio, switch on CORS in the server settings." },
+    note: "For Ollama, set OLLAMA_ORIGINS=moz-extension://* before startup (chrome-extension://* in Chrome). For LM Studio, enable CORS. Chrome requires HTTPS for remote servers." },
 };
 
 const model = (id: ProviderId) => PROVIDERS[id].model;
