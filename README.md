@@ -27,15 +27,15 @@ Get the `.xpi` from [Releases](https://github.com/verusferro/sakura-translator/r
 - **Desktop:** `about:addons` → gear → *Install Add-on From File…*
 - **Android:** Settings → *About Firefox* → tap the logo five times, then Settings → *Install extension from file*.
 
-### Chrome (desktop, 140+)
+### Chrome
 
-Not in the Chrome Web Store yet, so load it by hand:
+Needs Chrome 140+ on a computer. Not in the Chrome Web Store yet, so load it by hand:
 
-1. Build it with `TARGET=chrome bun build.ts` (see [Build](#build)), which makes the `dist-chrome` folder.
-2. Open `chrome://extensions` and turn on **Developer mode**.
-3. Click **Load unpacked** and pick `dist-chrome`. Keep the folder: Chrome runs the extension from it.
+1. Download [sakura-translator-chrome.zip](https://github.com/verusferro/sakura-translator/releases/latest/download/sakura-translator-chrome.zip) and unzip it into a folder you'll keep: Chrome runs the extension from there.
+2. Open `chrome://extensions` and turn on **Developer mode** (top right).
+3. Click **Load unpacked** and pick that folder (the one with `manifest.json` in it).
 
-It doesn't update itself: after a new build, click the reload arrow on its card and reload open comic pages.
+It doesn't update itself. To update, replace the files in that folder with the new zip's, click the reload arrow on the extension's card and reload open comic pages.
 
 ### Set up
 
