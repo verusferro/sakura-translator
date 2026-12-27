@@ -171,7 +171,7 @@ type Beside = { above?: string; below?: string };
  * parallel instead of waiting for the previous page's English.
  * Returns once the windows are queued: one promise per window, top first, resolving when that window and every one before it is translated (a failed window fails its own part and the later ones). An image no taller than one window is one part.
  */
-async function translateUrl(url: string, env: Env, context: () => Promise<Context>, job: Translation, pixels?: Pixels, beside: Beside = {}): Promise<Promise<Part>[]> {
+async function translateUrl(url: string, env: Env, context: () => Promise<Story>, job: Translation, pixels?: Pixels, beside: Beside = {}): Promise<Promise<Part>[]> {
   // A page's logo, spinner or ad may be an SVG or broken image: that failure belongs to the image, not the whole page.
   const page = () => (pixels ? createImageBitmap(new Blob([pixels.png])) : get(url).then((b) => createImageBitmap(b)))
     .catch((e: unknown) => { throw Object.assign(new Error(e instanceof Error ? e.message : String(e)), { image: true }); });
@@ -220,9 +220,9 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Contex
           job.story.lang = a.lang;
           if (a.lang !== lastLang) void browser.storage.local.set({ lang: (lastLang = a.lang) });
         }
-        // translated again: this page's own lines are already in the story (they are not history for themselves, and not added twice)
-        const previous = (job.again ? ctx.previous.filter((s) => !a.sources.includes(s)) : ctx.previous).slice(-HISTORY);
-        if (!job.again) ctx.previous = [...ctx.previous, ...a.sources].slice(-HISTORY);
+        // Its history is the story without the pages after it. Translated again: this page's own lines are already in the story (they are not history for themselves, and not added twice)
+        const previous = ctx.previous.filter((s, i) => !job.after.has(ctx.from[i]!) && !(job.again && a.sources.includes(s)));
+        if (!job.again) tell(ctx, job.src, a.sources, job.after);
         // Record only this page's provider writes, never the whole speculative context (which later pages also edit).
         const glossary = new Proxy(ctx.glossary, { set(target, name, value: string) {
           if (typeof name === "string") job.story.glossary[name] = value;
@@ -266,10 +266,19 @@ async function patch(img: Img, b: Box, masks: Mask[]): Promise<string> {
   return btoa(s);
 }
 
-// Per series: the story so far (`ctx<version>:<model tag>:<series>`, original-language lines and language: versioned, per model) and the glossary
+// Per series: the story so far (`ctx:<series>`, original-language lines, the page each came from, and language) and the glossary
 // (`gloss:<series>`: never versioned, never per model; see glossary.ts). Both are loaded once and shared, so entries from parallel translations land in
 // one object. The Context handed out holds the series' one glossary object: every model tag and every running job sees the same entries and pins.
-const contexts = new Map<string, Promise<Context>>();
+const contexts = new Map<string, Promise<Story>>();
+/** A series context and, for each line of `previous`, the source of its page (`""`: stored before that was kept). The lines of one address are in page order. */
+type Story = Context & { from: string[] };
+/** Adds a page's lines to the story, ahead of those of the pages `after` it. Over `HISTORY` the oldest lines go, but never the ones just added. */
+function tell(ctx: Story, src: string, lines: string[], after: ReadonlySet<string>) {
+  const found = ctx.from.findIndex((s) => after.has(s)), at = found < 0 ? ctx.from.length : found;
+  const start = Math.max(0, Math.min(at, ctx.previous.length + lines.length - HISTORY));
+  ctx.previous = ctx.previous.toSpliced(at, 0, ...lines).slice(start, start + HISTORY);
+  ctx.from = ctx.from.toSpliced(at, 0, ...lines.map(() => src)).slice(start, start + HISTORY);
+}
 const glossaries = new Map<string, Promise<Glossary>>();
 // getKeys() (Firefox 143+) reads no values; before it, `get(null)` loads every row once.
 const allKeys = async () => (browser.storage.local.getKeys ? browser.storage.local.getKeys() : Object.keys(await browser.storage.local.get(null)));
@@ -283,15 +292,15 @@ const glossaryOf = (key: string) => {
 };
 const contextOf = (key: string, glossKey: string) => {
   let c = contexts.get(key);
-  if (!c) contexts.set(key, (c = Promise.all([browser.storage.local.get(key), glossaryOf(glossKey)]).then(([r, g]): Context => {
-    const row = r[key] as Partial<Context> | undefined;
-    return { previous: row?.previous ?? [], lang: row?.lang, glossary: g.glossary, pinned: g.pinned };
+  if (!c) contexts.set(key, (c = Promise.all([browser.storage.local.get(key), glossaryOf(glossKey)]).then(([r, g]): Story => {
+    const row = r[key] as Partial<Story> | undefined, previous = row?.previous ?? [];
+    return { previous, from: row?.from ?? previous.map(() => ""), lang: row?.lang, glossary: g.glossary, pinned: g.pinned };
   })));
   return c;
 };
 /** Both rows of a series' context: the story (without the glossary) and the glossary. */
-const saveContext = (key: string, glossKey: string, ctx: Context) => browser.storage.local.set({ [key]: { previous: ctx.previous, lang: ctx.lang }, [glossKey]: { glossary: ctx.glossary, pinned: ctx.pinned ?? {} } });
-type PrefetchOwner = { cancelled: boolean; contexts: Map<string, Promise<Context>> };
+const saveContext = (key: string, glossKey: string, ctx: Story) => browser.storage.local.set({ [key]: { previous: ctx.previous, from: ctx.from, lang: ctx.lang }, [glossKey]: { glossary: ctx.glossary, pinned: ctx.pinned ?? {} } });
+type PrefetchOwner = { cancelled: boolean; contexts: Map<string, Promise<Story>> };
 const prefetchOwners = new Map<string, PrefetchOwner>();
 
 const loadSettings = async () => normalize((await browser.storage.local.get("settings")).settings);
@@ -313,7 +322,7 @@ const strips = { last: 0, parts: new Map<number, Promise<Part>[]>() };
 /** Keys of images whose translation returned all its units (a page still inpainting counts; a tall strip counts once every part is translated): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 /** `whole`: settles when every part of the page is translated (true), or one failed (false): a one-part job is whole at once. */
-type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; /** asked for from below the screen: the pages on screen go first */ offScreen: boolean; /** every window is read (or the job failed) */ read: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
+type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; /** asked for from below the screen: the pages on screen go first */ offScreen: boolean; /** every window is read (or the job failed) */ read: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** the sources of the pages after it on its address */ after: ReadonlySet<string>; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
 /** A page on screen is still being fetched or read: pages below the screen wait, however soon their images arrive. */
 const shownUnread = () => [...translations.values()].some((job) => job.foreground && !job.offScreen && !job.read && !job.cancelled);
 /** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
@@ -333,10 +342,11 @@ const inFlight = new Map<string, number>();
 const leave = (src: string) => { const left = inFlight.get(src)! - 1; if (left) inFlight.set(src, left); else inFlight.delete(src); };
 /** The user's pinned spellings (glossary.ts) also correct the English of a reply; the job's own units and the cached rows stay as they are. */
 const respelled = async (gKey: string, units: Unit[]) => { const fixes = pinnedFixes((await glossaryOf(gKey)).pinned); return fixes.length ? units.map((u) => respellUnit(u, fixes)) : units; };
-async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }, asked: Beside & { ask?: string; offScreen?: boolean } = {}): Promise<TranslateReply> {
+async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }, asked: Beside & { ask?: string; offScreen?: boolean; after?: string[] } = {}): Promise<TranslateReply> {
   if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const reachable = (s?: string) => (s && publicUrl(s) ? s : undefined); // the neighbours' addresses come from the page too
   const beside: Beside = { above: reachable(asked.above), below: reachable(asked.below) };
+  const after = new Set(asked.after);
   const ahead = owner !== undefined;
   let preparing = !ahead;
   if (preparing) foregroundPreparing++;
@@ -355,7 +365,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
     let job = translations.get(key);
     if (again || !job || job.cancelled) { // "translate again" never joins a running or finished job
       const sources = Promise.withResolvers<string[]>();
-      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: (lines) => { entry.read = true; sources.resolve(lines); analyses.wake(); }, read: false, offScreen: !ahead && asked.offScreen === true, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, early: [], watchers: [] };
+      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: (lines) => { entry.read = true; sources.resolve(lines); analyses.wake(); }, read: false, offScreen: !ahead && asked.offScreen === true, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, after, early: [], watchers: [] };
       job = entry;
       // `sources` is settled by translateUrl once every window is read (a strip's reply comes before that); a job that failed before its windows has none
       entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).then((r) => { if (!("units" in r)) entry.sourceReady([]); else if (!r.more) replied.add(key); return r; });
@@ -373,7 +383,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       const previous = owner.contexts.get(ctxKey), joined = job;
       owner.contexts.set(ctxKey, job.sources.then(async (lines) => {
         const ctx = previous ? await previous : structuredClone(await contextOf(ctxKey, gKey));
-        ctx.previous = [...ctx.previous, ...lines.filter((s) => !ctx.previous.includes(s))].slice(-HISTORY);
+        tell(ctx, src, lines.filter((s) => !ctx.previous.includes(s)), joined.after);
         if (joined.story.lang) ctx.lang = joined.story.lang;
         return ctx;
       }));
@@ -404,7 +414,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
           const lines = await job.sources;
           const ctx = await contextOf(ctxKey, gKey), fresh = lines.filter((s) => !ctx.previous.includes(s));
           if (fresh.length || (job.story.lang && ctx.lang !== job.story.lang)) {
-            ctx.previous = [...ctx.previous, ...fresh].slice(-HISTORY);
+            tell(ctx, src, fresh, after);
             if (job.story.lang) ctx.lang = job.story.lang;
             await saveContext(ctxKey, gKey, ctx);
           }
@@ -441,8 +451,8 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         Object.assign(entry.story, hit.story);
         entry.sourceReady(lines);
         if (owner) await analyses(async () => {
-          const ctx = await context(), fresh = lines.filter((s) => !ctx.previous.includes(s));
-          ctx.previous = [...ctx.previous, ...fresh].slice(-HISTORY);
+          const ctx = await context();
+          tell(ctx, src, lines.filter((s) => !ctx.previous.includes(s)), entry.after);
           mergeGlossary(ctx, entry.story.glossary);
           if (entry.story.lang) ctx.lang = entry.story.lang;
         }, () => !entry.foreground, () => entry.cancelled);

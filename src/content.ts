@@ -1048,6 +1048,20 @@ const pagesOnPage = () => [...document.querySelectorAll<PageEl>("img, canvas")].
 function readingAhead(pages = pagesOnPage()) {
   return pagesAhead(pages.filter((p) => state.get(p.el) !== "error"), { width: document.documentElement.clientWidth, height: innerHeight }, lookahead);
 }
+/** The pages seen on this address, by source, in reading order: a viewer that drops the nodes of pages read still leaves them known to come before or after the ones it shows. */
+let order: string[] = [];
+/** The pages after `src` (`Msg.after`). A look at the document that shares no page with `order` replaces it, so a reader that shows one page at a time names none.
+ *  ponytail: a later page not yet laid out at page width is not named, nor one a viewer dropped before a jump past everything it showed; their stored text counts as earlier. */
+function afterOf(src: string): { after?: string[] } {
+  const now = readingOrder(pagesOnPage()).map((p) => srcOf(p.el));
+  if (!now.some((s) => order.includes(s))) order = now;
+  else {
+    let at = order.length;
+    for (const s of now.toReversed()) { const i = order.indexOf(s); if (i < 0) order.splice(at, 0, s); else at = i; }
+  }
+  const i = order.indexOf(src), after = i < 0 ? [] : order.slice(i + 1);
+  return after.length ? { after } : {};
+}
 function candidates() {
   const pages = pagesOnPage(), ahead = new Set(readingAhead(pages));
   return readingOrder(pages).filter(({ el, box }) => !(state.has(el) && sources.get(el) === srcOf(el)) && (onScreen(box) || ahead.has(el))).map((p) => p.el);
@@ -1082,7 +1096,7 @@ async function rejoin(img: HTMLImageElement, near: Near) {
   working.set(img, flight);
   paint();
   try {
-    const r = (await browser.runtime.sendMessage({ type: "translate", src, page, ask: flight.ask, ...besideOf(near) })) as TranslateReply;
+    const r = (await browser.runtime.sendMessage({ type: "translate", src, page, ask: flight.ask, ...besideOf(near), ...afterOf(src) })) as TranslateReply;
     if ("error" in r) return;
     const units: Unit[] = [], patches: Patches = [], open = [...(r.open ?? [])];
     for (let part = 0, got = r.units, more = r.more === true; ; part++) {
@@ -1151,7 +1165,7 @@ async function work(img: PageEl, again = false) {
       if (draft) addUnits(draft, [u]); else draft = newLayer(img, [u], near);
       put(draft, [[layerUnits.get(draft)!.units.length - 1, patch]]);
     });
-    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }), ask, ...(preview && { early: true as const }), ...(flight.offScreen && { offScreen: true as const }), ...besideOf(near) });
+    const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }), ask, ...(preview && { early: true as const }), ...(flight.offScreen && { offScreen: true as const }), ...besideOf(near), ...afterOf(src) });
     if (!candidates().length) void pretranslateReader();
     const r = (await translation.finally(() => previews.delete(ask))) as TranslateReply;
     if (stale()) return;
@@ -1249,7 +1263,7 @@ function tick() {
     if (otherSeries) { renames.length = 0; glossary.hide(); } // another work: its panel rows and spelling fixes belong to the one left
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
-    lastError = ""; locked = false; paused = pausedFor(key); original = false; translated.clear(); redo = "";
+    lastError = ""; locked = false; paused = pausedFor(key); original = false; translated.clear(); order = []; redo = "";
     for (const img of layers.keys()) dropLayer(img);
     state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });

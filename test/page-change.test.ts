@@ -28,7 +28,7 @@ class El {
 type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El } };
 let hook: Hook, early: (m: { type: "early"; ask: string; unit?: Unit }) => void;
 const beside = new El("body"); // what the script puts next to the images
-const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
+const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string; after?: string[] }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
 const world = { open: undefined as string[] | undefined, page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false, fails: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined, decodeGate: undefined as Promise<void> | undefined };
 const leftovers = new El("body"), oldLayer = new El("div"); // what a dead script of the version before an update left in the page
 oldLayer.className = "tl-layer"; leftovers.append(oldLayer);
@@ -235,6 +235,42 @@ test("the early balloons go with their page when the reader turns it while the r
   held.pop()?.resolve();
   await flush(50);
   world.units = undefined; world.holdReplies = false;
+});
+
+// A long list is one address with all its pages in the document; a reader may open it in the middle.
+test("a long list asks for nothing above the screen until it is there, and names the pages after each one, also those the viewer has since dropped", async () => {
+  let at = 5;
+  const src = (n: number) => `https://img.test/long/${n}.jpg`;
+  const list = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => Object.assign(image(src(n)), { getBoundingClientRect: () => ({ left: 0, top: (n - at) * 1300, right: 800, bottom: (n - at) * 1300 + 1200 }) }));
+  const asked = () => sent.filter((m) => m.type === "translate" && m.src!.includes("/long/"));
+  const settle = async () => { for (let i = 0; i < 4; i++) { hook.tick(); await flush(20); } };
+  world.page = "https://reader.test/g/20/1";
+  world.images = list;
+  await settle();
+  expect(asked().map((m) => m.src)).toContain(src(6)); // the pages below are translated ahead
+  expect([1, 2, 3, 4].map((n) => translations(src(n)))).toEqual([0, 0, 0, 0]);
+  at = 4;
+  await settle();
+  expect(asked().find((m) => m.src === src(4))!.after).toEqual([5, 6, 7, 8, 9].map(src));
+  for (const img of list.slice(5)) img.isConnected = false; // the viewer drops the pages far below
+  at = 3;
+  await settle();
+  expect(asked().find((m) => m.src === src(3))!.after).toEqual([4, 5, 6, 7, 8, 9].map(src));
+});
+
+test("a reader that shows one page at a time on one address names no pages after it, forward or back", async () => {
+  const img = image("https://img.test/single/1.jpg");
+  world.page = "https://reader.test/g/21/1";
+  world.images = [img];
+  for (const n of [1, 2, 1]) {
+    img.src = img.currentSrc = `https://img.test/single/${n}.jpg`;
+    hook.sync();
+    hook.tick();
+    await flush(20);
+  }
+  const asked = sent.filter((m) => m.type === "translate" && m.src!.includes("/single/"));
+  expect(asked.length).toBeGreaterThanOrEqual(2);
+  expect(asked.filter((m) => m.after)).toEqual([]);
 });
 
 // A strip the site sliced into images: the image shown right above and below a page is sent with it, so a balloon cut by the join is read whole.

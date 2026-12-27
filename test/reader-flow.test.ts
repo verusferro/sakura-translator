@@ -163,6 +163,8 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
     earlies, told, translate: (id: number, tab?: number, ask = `ask${id}`) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, ask, ...(tab !== undefined && { early: true as const }) }, undefined, tab) as Promise<TranslateReply>),
     again: (id: number) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, again: true }) as Promise<TranslateReply>),
+    /** A long list: every page on one address, each request naming the pages after it (content.ts `afterOf`). */
+    inList: (id: number, again?: true) => send({ type: "translate", src: `https://images.test/${id}`, page: "https://reader.test/g/123", after: [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((n) => n > id).map((n) => `https://images.test/${n}`), ...(again && { again }) }) as Promise<TranslateReply>,
     prefetch: (id: number, owner = "reader1") => send({ type: "prefetch", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, owner }),
     hold: (stage: string, id: number, top?: number) => { gates.set(`${stage}:${top === undefined ? id : `${id}@${top}`}`, Promise.withResolvers<void>()); },
     release: (stage: string, id: number, top?: number) => { gates.get(`${stage}:${top === undefined ? id : `${id}@${top}`}`)!.resolve(); },
@@ -217,6 +219,33 @@ test("the series context keeps more earlier lines than the model is sent", async
   const b = background();
   for (let id = 1; id <= 45; id++) expect("units" in await b.translate(id)).toBe(true);
   expect(b.previous[45]).toHaveLength(44);
+});
+
+test("a long list read from the middle: a page gets the text of the pages before it, in page order, never of those after it, and the names learnt anywhere", async () => {
+  const b = background({ "ctx:https://reader.test/g/123": { previous: ["older chapter"] } }); // a row from before lines named their page
+  b.glossaryAdds[5] = { "名": "Aiko" };
+  b.tall[4] = strip14000(); // four windows
+  for (const id of [5, 6, 7, 4]) expect("units" in await b.inList(id)).toBe(true);
+  await until(() => b.counts[4]?.provider === 4);
+  expect(b.previous[4]).toEqual(["older chapter", "source 4", "source 4", "source 4"]); // its own windows above the last one
+  expect(b.glossSeen[4]).toEqual({ "名": "Aiko" });
+  await b.inList(8);
+  const inOrder = ["older chapter", "source 4", "source 4", "source 4", "source 4", "source 5", "source 6", "source 7"];
+  expect(b.previous[8]).toEqual(inOrder);
+  // the order outlives the background, and "translate again" leaves out the later pages and the page's own lines
+  const restarted = background(b.data, true, b.pages);
+  await restarted.inList(6, true);
+  expect(restarted.previous[6]).toEqual(inOrder.slice(0, 6));
+  await restarted.inList(3);
+  expect(restarted.previous[3]).toEqual(["older chapter"]);
+});
+
+test("a full story drops the lines of later pages before those of the page just read", async () => {
+  const later = Array(1000).fill("later");
+  const b = background({ "ctx:https://reader.test/g/123": { previous: later, from: later.map(() => "https://images.test/9") } });
+  await b.inList(1);
+  await b.inList(2);
+  expect(b.previous[2]).toEqual(["source 1"]);
 });
 
 test("a page with a unit left as drawn because the glyph net was busy is shown but not cached", async () => {
