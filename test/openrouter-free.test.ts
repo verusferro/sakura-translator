@@ -37,7 +37,7 @@ test("Free sends one request to the free router: reasoning off, no provider pin,
   expect(b.model).toBe(FREE_ROUTER);
   expect(b.models).toBeUndefined();
   expect(b.reasoning).toEqual({ enabled: false });
-  expect(b.provider).toBeUndefined(); // the 1017 host preference must not leak onto the free models
+  expect(b.provider).toBeUndefined(); // the default model's host rule must not leak onto the free models
   expect(b.temperature).toBe(0);
   expect(b.stream).toBe(true);
   expect(b.max_tokens).toBeUndefined();

@@ -174,12 +174,12 @@ test("every provider gets its own endpoint, credentials and request shape", asyn
       return calls[0]!;
     };
     expect(await request("clinepass")).toMatchObject({ path: "/api/v1/chat/completions", headers: { Authorization: "Bearer k-cline" }, body: { model: PROVIDERS.clinepass.model, reasoning: { enabled: false } } });
-    expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "deepseek/deepseek-v4.1-flash-1017", reasoning: { effort: "none" }, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
+    expect(await request("openrouter")).toMatchObject({ headers: { Authorization: "Bearer k-or" }, body: { model: "~deepseek/deepseek-flash-latest", reasoning: { effort: "none" }, messages: [{ role: "system", content: "sys" }, { role: "user", content: "usr" }] } });
     expect(PROVIDER_IDS).toEqual(["opencode", "clinepass", "claude", "openrouter", "gemini", "custom"]); // Claude's plan-included credits come before pay-per-token OpenRouter; custom is selectable last, not a default
   });
 });
 
-test("OpenRouter: 1017 asks for reasoning off and a preferred host order; another model gets reasoning off only", async () => {
+test("OpenRouter: the default asks for reasoning off on a host that honours it; another model gets reasoning off only", async () => {
   await withNetwork({ "openrouter.ai": () => completion("ok") }, async (calls) => {
     const sent = async (model: string) => {
       calls.length = 0;
@@ -187,7 +187,7 @@ test("OpenRouter: 1017 asks for reasoning off and a preferred host order; anothe
       await complete({ ...c, providers: { ...c.providers, openrouter: { key: "k", model } } }, "s", "u", (t) => t);
       return calls[0]!.body;
     };
-    expect(await sent("deepseek/deepseek-v4.1-flash-1017")).toMatchObject({ reasoning: { effort: "none" }, provider: { order: ["sail-research/fp4", "deepinfra/fp8"], allow_fallbacks: true, require_parameters: true } });
+    expect(await sent("~deepseek/deepseek-flash-latest")).toMatchObject({ reasoning: { effort: "none" }, provider: { require_parameters: true } });
     const other = await sent("google/gemini-3.5-flash-lite");
     expect(other.reasoning).toEqual({ effort: "none" });
     expect(other.provider).toBeUndefined();
@@ -203,7 +203,7 @@ test("a request field the model refuses is dropped and the call still succeeds",
     expect(await complete(config("openrouter", { openrouter: "k" }), "s", "u", (t) => t)).toBe("ok");
     expect(bodies.some((b) => b.reasoning)).toBe(true);
     expect(bodies.at(-1)!.reasoning).toBeUndefined();
-    expect(bodies.at(-1)!.provider.order).toEqual(["sail-research/fp4", "deepinfra/fp8"]); // the 1017 host preference survives the step-down
+    expect(bodies.at(-1)!.provider).toEqual({ require_parameters: true }); // the host rule survives the step-down
   });
 });
 
@@ -281,13 +281,18 @@ test("saved settings normalize: a replaced default model moves to the current on
   expect(normalize(chosen).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
   // ClinePass settings saved under rev 2 (that model chosen after its swap) are not moved by the OpenRouter bump
   expect(normalize({ rev: 2, providers: { clinepass: { key: "cl", model: "cline-pass/deepseek-v4.1-flash" } } }).providers.clinepass.model).toBe("cline-pass/deepseek-v4.1-flash");
-  // OpenRouter: the September snapshot (old default, removed from the menu in REV 5) moves to 1017 once; typed as a custom id since, or any other model, stays
+  // OpenRouter: the September snapshot (old default, removed from the menu in REV 5) moves to the current default once; typed as a custom id since, or any other model, stays
   const orOld = { rev: 2, providers: { openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash" } } };
-  expect(PROVIDERS.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
-  expect(normalize(orOld).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
-  expect(normalize({ providers: orOld.providers }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017"); // no rev: pre-REV settings
-  expect(normalize(normalize(orOld)).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
-  expect(normalize({ ...orOld, rev: 4 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
+  const latest = "~deepseek/deepseek-flash-latest";
+  expect(PROVIDERS.openrouter.model).toBe(latest);
+  expect(normalize(orOld).providers.openrouter.model).toBe(latest);
+  expect(normalize({ providers: orOld.providers }).providers.openrouter.model).toBe(latest); // no rev: pre-REV settings
+  expect(normalize(normalize(orOld)).providers.openrouter.model).toBe(latest);
+  expect(normalize({ ...orOld, rev: 4 }).providers.openrouter.model).toBe(latest);
+  // 1017 (default of REV 5 and 6) moves too; picked again after the swap, it stays
+  const or1017 = { providers: { openrouter: { key: "or", model: "deepseek/deepseek-v4.1-flash-1017" } } };
+  expect(normalize({ ...or1017, rev: 6 }).providers.openrouter.model).toBe(latest);
+  expect(normalize({ ...or1017, rev: 7 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash-1017");
   expect(normalize({ ...orOld, rev: 5 }).providers.openrouter.model).toBe("deepseek/deepseek-v4.1-flash");
   expect(normalize({ rev: 2, providers: { openrouter: { key: "or", model: "anthropic/claude-haiku-5.5" } } }).providers.openrouter.model).toBe("anthropic/claude-haiku-5.5");
   // Gemini 3.5 Flash Lite left both menus in REV 6 (worse than 3.1 in the sweep): a saved choice moves to the default; typed as a custom id since, it stays

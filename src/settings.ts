@@ -62,8 +62,8 @@ export type ProviderConfig = { key: string; model: string; url?: string };
  * under an older REV that still hold it move to the current default; a model chosen at or after that REV stays. Swapping a default: add
  * the old one with the new REV, bump REV, change `PROVIDERS[id].model`.
  */
-const REV = 6;
-const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 5, "google/gemini-3.5-flash-lite": 6 }, gemini: { "gemini-3.5-flash-lite": 6 } };
+const REV = 7;
+const REPLACED: Partial<Record<ProviderId, Record<string, number>>> = { clinepass: { "cline-pass/deepseek-v4.1-flash": 2, "cline-pass/deepseek-v4-pro": 4 }, openrouter: { "deepseek/deepseek-v4.1-flash": 5, "google/gemini-3.5-flash-lite": 6, "deepseek/deepseek-v4.1-flash-1017": 7 }, gemini: { "gemini-3.5-flash-lite": 6 } };
 export type Settings = {
   /** the provider every translation starts with */
   provider: ProviderId;
@@ -120,10 +120,10 @@ export const PROVIDERS: Record<ProviderId, Info> = {
     ["claude-haiku-5-5", "Claude Haiku 5.5 (default, fast)"],
     ["claude-sonnet-5-5", "Claude Sonnet 5.5 (more accurate, slower, about 20x the price)"],
   ] },
-  // 1017 with reasoning off: 0 reasoning tokens, first text 0.6-1.4 s, whole 7-bubble page 1.7-5.4 s at about $0.0002 on Sail fp4 (providers.ts sets the host preference).
-  openrouter: { label: "OpenRouter", model: "deepseek/deepseek-v4.1-flash-1017", keyUrl: "https://openrouter.ai/keys",
+  // OpenRouter's alias for DeepSeek's newest Flash (1214 on 2026-12-27: 7 lines in 0.8-1.3 s on OpenRouter's own routing, 0 reasoning tokens).
+  openrouter: { label: "OpenRouter", model: "~deepseek/deepseek-flash-latest", keyUrl: "https://openrouter.ai/keys",
     note: "Free lets OpenRouter pick one of its $0 models for each page, so quality varies. 20 requests a minute and 50 a day (1,000 a day once 10 credits were ever bought). Some free models keep and train on the text sent; your OpenRouter privacy settings decide which ones may answer.", models: [
-    ["deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017 (default, fast, cheap)"],
+    ["~deepseek/deepseek-flash-latest", "DeepSeek Flash, newest (default, fast, cheap)"],
     ["google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (fixes some tricky lines, ~5x DeepSeek's cost)"],
     ["anthropic/claude-haiku-5.5", "Claude Haiku 5.5"],
     ["openai/gpt-6-luna", "GPT-6 Luna"],

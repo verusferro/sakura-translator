@@ -205,12 +205,11 @@ const CHAT: Record<ProviderId, Chat> = {
   // Gemini 3 cannot turn thinking off; "minimal" is its lowest level. A model that refuses the field steps down to none.
   gemini: (c, system, user, o) => lenient(`gemini:${c.model}`, [{ reasoning_effort: "minimal" }, {}],
     (x) => completions("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", c, system, user, x, o)),
-  // `effort:"none"` verified on the wire to give 0 reasoning tokens on deepseek-v4.1-flash-1017; a model that refuses it steps down to no field.
-  // The 1017 snapshot is only fast and cheap on some hosts (Sail fp4, DeepInfra fp8: 2.9 s whole page, about $0.0002), so prefer them but allow any
-  // other host; `require_parameters` keeps a fallback host from ignoring reasoning-off (every listed 1017 endpoint supports `reasoning`).
+  // `effort:"none"` verified on the wire to give 0 reasoning tokens on DeepSeek Flash; a model that refuses it steps down to no field.
+  // `require_parameters` keeps OpenRouter from picking a host that ignores it.
   openrouter: (c, system, user, o) => {
     if (c.model === OPENROUTER_FREE) return openrouterFree(c, system, user, o);
-    const host = c.model === "deepseek/deepseek-v4.1-flash-1017" ? { provider: { order: ["sail-research/fp4", "deepinfra/fp8"], allow_fallbacks: true, require_parameters: true } } : {};
+    const host = c.model === PROVIDERS.openrouter.model ? { provider: { require_parameters: true } } : {};
     return lenient(`openrouter:${c.model}`, [{ reasoning: { effort: "none" }, ...host }, host],
       (x) => completions("OpenRouter", OPENROUTER, c, system, user, x, o));
   },
