@@ -29,7 +29,7 @@ Then open the extension's settings, pick a provider, add its key, and switch on 
 
 The **TL** button on the page: tap to pause or resume, hold to translate again, drag to move the buttons (kept per site). `TL ✓ 12(3)` means 12 pages done and 3 ahead ready, `TL …` working, `TL ⚠` an error (tap to read it).
 
-For Ollama, start it with `OLLAMA_ORIGINS=moz-extension://*`; in LM Studio, turn on CORS.
+For Ollama, start it with `OLLAMA_ORIGINS=moz-extension://*` (Chrome: `chrome-extension://*`); in LM Studio, turn on CORS.
 
 ## Privacy
 
@@ -42,6 +42,7 @@ Page images never leave the device. The provider gets the page's recognised text
 ```
 bun install
 bun build.ts    # dist/ and sakura-translator.xpi
+TARGET=chrome bun build.ts    # dist-chrome/ and sakura-translator-chrome.zip (desktop Chrome 140+)
 bun test ./test/*.test.ts
 ```
 

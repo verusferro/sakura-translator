@@ -76,6 +76,8 @@
   input[type="checkbox"][role="switch"]:checked { background: var(--accent); }
   input[type="checkbox"][role="switch"]:checked::before { transform: translateX(18px); background: var(--on-accent); }
   input[type="checkbox"][role="switch"]:disabled { opacity: 0.4; cursor: default; }
+  #consent { margin: 10px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--card); font-size: 14px; }
+  #consent p { margin: 0 0 8px; }
   #error { margin: 10px 0 0; padding: 8px 10px; border-radius: 8px; color: var(--danger); overflow-wrap: anywhere;
     background: color-mix(in srgb, var(--danger) 12%, transparent); }
   #site { overflow-wrap: anywhere; }
@@ -151,6 +153,12 @@
   <section class="card hero">
     <label class="switch"><span><b id="site">No page open</b><small id="site-hint">Open a web page to translate it.</small></span><input id="enabled" type="checkbox" role="switch" disabled /></label>
     <div class="line"><label class="field" for="dir">Reading direction</label><select id="dir" disabled><option value="">Auto</option><option value="rtl">Right to left</option><option value="ltr">Left to right</option></select></div>
+    <div id="consent" role="alert" hidden>
+      <p><b>What leaves this device</b></p>
+      <p>To translate a page, the text recognised on it, up to 40 earlier lines of the series and the series' name list go to the AI provider you set up, together with your key for it. With fallback switched on they may also go to the other providers you set up. Free plans (Gemini without billing, free OpenRouter models) may keep the text, train on it or have people read it.</p>
+      <p>Page images, translated pages, the sites you switch on and the addresses of pages you open there stay on this device. The author of this extension receives nothing. <a href="https://github.com/verusferro/sakura-translator/blob/main/PRIVACY.md" target="_blank" rel="noreferrer">Privacy policy</a></p>
+      <button id="agree" type="button">Agree</button>
+    </div>
     <p id="error" role="alert" hidden></p>
   </section>
 

@@ -33,6 +33,9 @@ let auto = false, paused = false, original = false, font: FontId = DEFAULTS.font
 let redo: "" | "run" | "done" = "";
 // Speculation, look-ahead and new work run only while the site is on, not paused, the tab shown and no error standing.
 const active = () => auto && !paused && !document.hidden && !lastError;
+let locked = false; // a page-sized canvas here cannot be read (`sigOf`)
+/** What the TL button warns of: an error, or a site with nothing but unreadable pages (which stops no other image). */
+const trouble = () => lastError || (locked && !done && !working.size ? "This site draws its pages in a way Chrome does not let extensions read. Firefox can." : "");
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 // An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
 // list changes again, e.g. a re-import); `wanted` is the stored choice, kept for when the list changes.
@@ -97,8 +100,8 @@ function paint() {
   let busy = working.size > 0;
   if (!busy) for (const img of layers.keys()) if (state.get(img) === "working") { busy = true; break; }
   const ahead = aheadLabel(aheadReady, aheadTarget);
-  autoBtn.textContent = paused ? "TL off" : lastError ? "TL ⚠" : redo === "run" ? "TL ↻ Retranslating…" : redo === "done" ? "TL ✓ Retranslated" : busy ? `TL … ${done}${ahead}` : `TL ✓ ${done}${ahead}`;
-  autoBtn.title = lastError || (paused ? "Resume translation on this page" : "Pause translation on this page");
+  autoBtn.textContent = paused ? "TL off" : trouble() ? "TL ⚠" : redo === "run" ? "TL ↻ Retranslating…" : redo === "done" ? "TL ✓ Retranslated" : busy ? `TL … ${done}${ahead}` : `TL ✓ ${done}${ahead}`;
+  autoBtn.title = trouble() || (paused ? "Resume translation on this page" : "Pause translation on this page");
   autoBtn.setAttribute("aria-pressed", String(auto && !paused));
   glossary.button.hidden = !glossaryOn;
   if (!glossaryOn) glossary.hide();
@@ -210,8 +213,8 @@ const loadBar = (key: string) => browser.storage.local.get(barKey(key)).then((s)
 
 autoBtn.onclick = () => {
   if (!press.tap()) return; // the click that ends a long press is not a tap
-  if (lastError && !paused) {
-    alert(`Translator: ${lastError}`);
+  if (trouble() && !paused) {
+    alert(`Translator: ${trouble()}`);
     lastError = "";
     for (const img of document.querySelectorAll<PageEl>("img, canvas")) if (state.get(img) === "error") state.delete(img);
   } else setPaused(!paused);
@@ -751,14 +754,17 @@ function textEl({ u, lay, cx, cy, stroke, tilt }: Placed, W: number, H: number) 
 function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
   if (layers.get(s.img) !== layer) return; // taken down while its erase was on the way: a copy made now would never go (`mirror`)
   const erased = [...units].filter((i) => s.erase.get(i)), firstText = layer.querySelector(".tl-text");
-  for (const i of erased) {
-    if (s.patched.has(i)) continue;
+  const fresh = erased.filter((i) => !s.patched.has(i));
+  for (const i of fresh) {
     const { x1, y1, x2, y2 } = s.units[i]!.box, patch = document.createElement("div");
     patch.className = "tl-patch";
     Object.assign(patch.style, { left: pct(x1, s.W), top: pct(y1, s.H), width: pct(x2 - x1, s.W), height: pct(y2 - y1, s.H), backgroundImage: `url("${s.erase.get(i)}")` });
-    layer.insertBefore(patch, firstText);
     s.patched.set(i, patch);
   }
+  // Chrome holds a background image to the site's own policy (many allow no data: images), unless this script is what makes it work out the element's style. So that
+  // happens here, once, where the element is surely displayed: the layer may be hidden now, by us or by the reader. The element keeps its loaded image when it moves.
+  if (fresh.length) { document.documentElement.append(...fresh.map((i) => s.patched.get(i)!)); void document.documentElement.offsetHeight; }
+  for (const i of fresh) layer.insertBefore(s.patched.get(i)!, firstText);
   for (const i of erased) for (const p of [s.placed[i]!, ...(s.placed[i]!.more ?? [])]) layer.append(textEl(p, s.W, s.H));
   unmirror(s);
   mirror(layer);
@@ -793,7 +799,7 @@ function place() {
     layer.style.setProperty("--u", `${w / widthOf(img)}px`); // layout is in image pixels: resizing only rescales
     unmirror(layerUnits.get(layer)!); // copies of the old size
   }
-  for (const layer of layers.values()) mirror(layer);
+  for (const layer of layers.values()) if (layer.isConnected) mirror(layer); // Chrome leaves the script of a replaced version running: its layers are gone from the page
 }
 const resized = new ResizeObserver(place);
 
@@ -846,8 +852,8 @@ async function showInpainted(activePage: string, layer: HTMLDivElement, pending:
 // this script may call on a canvas the page tainted, while drawing it onto a copy and reading the copy back (getImageData) is refused.
 type Pixel = { sig: string; id: string; png?: ArrayBuffer; at: number };
 const seen = new WeakMap<PageEl, Pixel>();
-const thumb = document.createElement("canvas");
-thumb.width = 64; thumb.height = 96;
+const newThumb = () => Object.assign(document.createElement("canvas"), { width: 64, height: 96 });
+let thumb = newThumb();
 const blankThumb = thumb.toDataURL();
 /** The whole page as PNG bytes. */
 async function pngOf(el: PageEl): Promise<ArrayBuffer | undefined> {
@@ -880,7 +886,11 @@ function sigOf(el: PageEl): string {
     cx.drawImage(el, 0, 0, thumb.width, thumb.height);
     const url = thumb.toDataURL();
     return url === blankThumb ? "" : `${el.width}x${el.height}:${url}`;
-  } catch { return ""; }
+  } catch { // Chrome lets no extension read a canvas holding another site's image (Firefox does)
+    thumb = newThumb(); // that image made the old one unreadable too
+    if (!locked) { locked = true; paint(); }
+    return "";
+  }
 }
 /**
  * The id of a pixel source, "" while it has nothing to translate or is still being encoded (the encoding finishes within a few tens of ms and nudges the
@@ -1235,7 +1245,7 @@ function tick() {
     if (otherSeries) { renames.length = 0; glossary.hide(); } // another work: its panel rows and spelling fixes belong to the one left
     const key = siteKey(page), changedSite = key !== enabledKey;
     enabledKey = key; errorKey = `error:${page}`;
-    lastError = ""; paused = pausedFor(key); original = false; done = 0; redo = "";
+    lastError = ""; locked = false; paused = pausedFor(key); original = false; done = 0; redo = "";
     for (const img of layers.keys()) dropLayer(img);
     state = new WeakMap();
     if (auto && !changedSite) void browser.storage.local.set({ [errorKey]: "" });

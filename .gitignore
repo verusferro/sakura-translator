@@ -4,6 +4,9 @@ node_modules
 # output
 out
 dist
+dist-chrome
+sakura-translator-chrome.zip
+chrome-store/
 *.tgz
 *.xpi
 models/*

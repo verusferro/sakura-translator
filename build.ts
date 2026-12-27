@@ -1,23 +1,29 @@
-// Build the extension into dist/ and pack dist/sakura-translator.xpi.
+// Build the extension into dist/ and pack dist/sakura-translator.xpi. TARGET=chrome bun build.ts → dist-chrome/ and sakura-translator-chrome.zip.
 // BAKE_KEYS=1 bun build.ts → embeds your .env keys (OR_KEY, CLINE) as defaults. Personal builds only: anyone
 // with the .xpi can read them, and `web-ext sign` uploads it to Mozilla.
 import { cp, mkdir, rm, exists } from "node:fs/promises";
 import { FACES } from "./src/settings";
 
-const out = process.env.OUT_DIR ?? "dist"; // OUT_DIR: parallel test builds; release builds use dist
+const chrome = process.env.TARGET === "chrome";
+const out = process.env.OUT_DIR ?? (chrome ? "dist-chrome" : "dist"); // OUT_DIR: parallel test builds; release builds use dist
 await rm(out, { recursive: true, force: true });
 await mkdir(`${out}/ort`, { recursive: true });
 
 const baked = process.env.BAKE_KEYS === "1" ? { orKey: process.env.OR_KEY ?? "", clineKey: process.env.CLINE ?? "" } : { orKey: "", clineKey: "" };
 if (process.env.BAKE_KEYS === "1") console.log(`baking keys: OR ${baked.orKey ? "yes" : "MISSING"}, Cline ${baked.clineKey ? "yes" : "missing"}`);
-const define = { __BAKED_KEYS__: JSON.stringify(baked) };
+const define = { __BAKED_KEYS__: JSON.stringify(baked), ...(chrome && { browser: "sakuraBrowser" }) };
+// Chrome: src/chrome.ts, which makes `sakuraBrowser`, runs in front of every script that uses it
+const adapter = chrome ? await Bun.build({ entrypoints: ["src/chrome.ts"], target: "browser", format: "iife", minify: true }) : undefined;
+if (adapter && !adapter.success) { for (const l of adapter.logs) console.error(l); process.exit(1); }
+const front = adapter ? await adapter.outputs[0]!.text() : "";
 
 // background and the workers are ES modules (onnxruntime-web loads its wasm glue with import()); content
 // scripts must be classic
-const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/charspot-worker.ts", "src/ort-loader.ts"], outdir: out, target: "browser", format: "esm", minify: true, define });
-const options = await Bun.build({ entrypoints: ["src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define });
+const bg = await Bun.build({ entrypoints: ["src/background.ts", "src/detector-worker.ts", "src/inpaint-worker.ts", "src/charspot-worker.ts", "src/ort-loader.ts", ...(chrome ? ["src/chrome-worker.ts"] : [])], outdir: out, target: "browser", format: "esm", minify: true, define });
+if (chrome && bg.success) await Bun.write(`${out}/background.js`, front + await Bun.file(`${out}/background.js`).text()); // not a banner: the workers of this build have no `chrome`
+const options = await Bun.build({ entrypoints: ["src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: front });
 // background.ts may put the content script into a page that already has it: the second copy does nothing
-const content = await Bun.build({ entrypoints: ["src/content.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: "if(!globalThis.sakuraTranslator){globalThis.sakuraTranslator=true;", footer: "}" });
+const content = await Bun.build({ entrypoints: ["src/content.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: `if(!globalThis.sakuraTranslator){globalThis.sakuraTranslator=true;${front}`, footer: "}" });
 for (const r of [bg, options, content]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
 
 // Text detector (ogkalu, Apache-2.0) and on-device OCR (PP-OCRv5 mobile ONNX exports of RapidOCR's own release, Apache-2.0; the Chinese and Japanese
@@ -92,13 +98,23 @@ for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/f
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
 for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "SPOTTER-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
-await cp("manifest.json", `${out}/manifest.json`);
+if (chrome) {
+  const { browser_specific_settings: _, browser_action, content_security_policy, web_accessible_resources: resources, permissions, ...same } = await Bun.file("manifest.json").json();
+  await Bun.write(`${out}/manifest.json`, JSON.stringify({
+    ...same, manifest_version: 3, minimum_chrome_version: "140", // Uint8Array.fromBase64
+    permissions: [...permissions.filter((p: string) => p !== "<all_urls>"), "scripting", "offscreen"], host_permissions: ["<all_urls>"],
+    background: { service_worker: "chrome-worker.js", type: "module" }, action: browser_action, content_security_policy: { extension_pages: content_security_policy },
+    web_accessible_resources: [{ resources, matches: ["<all_urls>"], use_dynamic_url: true }], // a fixed address would let any site see that the extension is installed
+  }, null, 2));
+  await Bun.write(`${out}/offscreen.html`, '<!doctype html><meta charset="utf-8"><script type="module" src="background.js"></script>\n');
+} else await cp("manifest.json", `${out}/manifest.json`);
 await cp("LICENSE", `${out}/LICENSE`);
 await cp("src/options.html", `${out}/options.html`);
 await cp("src/options.html", `${out}/popup.html`); // the toolbar popup: the same page, options.ts shows only the quick settings there
 await cp("icons", `${out}/icons`, { recursive: true });
 
-// .xpi is a plain zip with manifest.json at the root (python's zipfile: no `zip` binary here)
+// a plain zip with manifest.json at the root (python's zipfile: no `zip` binary here)
+const packed = chrome ? "sakura-translator-chrome.zip" : "sakura-translator.xpi";
 const entries = (await Array.fromAsync(new Bun.Glob("*").scan({ cwd: out, onlyFiles: false }))).sort();
-const zip = Bun.spawnSync(["python3", "-m", "zipfile", "-c", "../sakura-translator.xpi", ...entries], { cwd: out });
-console.log(zip.exitCode === 0 ? "built dist/ and sakura-translator.xpi" : `built dist/ (zip failed: ${zip.stderr.toString().trim()})`);
+const zip = Bun.spawnSync(["python3", "-m", "zipfile", "-c", `../${packed}`, ...entries], { cwd: out });
+console.log(zip.exitCode === 0 ? `built ${out}/ and ${packed}` : `built ${out}/ (zip failed: ${zip.stderr.toString().trim()})`);

@@ -136,7 +136,7 @@ export const PROVIDERS: Record<ProviderId, Info> = {
   ] },
   // Any OpenAI-compatible server: a hosted service not listed here, or a model served on this computer or network. No default model: the user names one.
   custom: { label: "Custom (OpenAI-compatible)", model: "", models: [],
-    note: "Any server with an OpenAI-style /v1/chat/completions endpoint: another hosted service, or a local one (Ollama, LM Studio, llama.cpp, vLLM). The key is optional for a local server. Ollama only answers browser extensions when started with OLLAMA_ORIGINS=moz-extension://* set; in LM Studio, switch on CORS in the server settings." },
+    note: "Any server with an OpenAI-style /v1/chat/completions endpoint: another hosted service, or a local one (Ollama, LM Studio, llama.cpp, vLLM). The key is optional for a local server. Ollama only answers browser extensions when started with OLLAMA_ORIGINS=moz-extension://* set (in Chrome: chrome-extension://*, and a server on another machine needs an https address); in LM Studio, switch on CORS in the server settings." },
 };
 
 const model = (id: ProviderId) => PROVIDERS[id].model;
@@ -212,14 +212,18 @@ const wholeOrder = (order: unknown, provider: ProviderId): ProviderId[] =>
 export const fallbackList = (s: Settings): ProviderId[] => wholeOrder(s.fallbackOrder, s.provider);
 /** The providers the fallback may try, in order: the list minus the ones switched off (not yet checked for being set up). */
 export const fallbackEnabled = (s: Settings): ProviderId[] => fallbackList(s).filter((id) => !s.fallbackOff.includes(id));
+/** This is a page of the extension in Chrome (chrome.ts). */
+export const inChrome = globalThis.location?.protocol === "chrome-extension:";
 /**
  * The custom provider's chat-completions URL, or undefined when `url` is not an absolute http(s) address. A base URL (`http://localhost:11434/v1`)
- * gets `/chat/completions` added to its path, a full one is kept; a query (`?api-version=…`) stays as it is.
+ * gets `/chat/completions` added to its path, a full one is kept; a query (`?api-version=…`) stays as it is. In Chrome plain http is only for this
+ * computer: its store wants page text and keys encrypted on the way.
  */
 export function customEndpoint(url = ""): string | undefined {
   let u: URL;
   try { u = new URL(url.trim()); } catch { return undefined; }
   if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+  if (inChrome && u.protocol === "http:" && !/^(?:localhost|127(?:\.\d+){3}|\[::1\])$/.test(u.hostname)) return undefined;
   const path = u.pathname.replace(/\/+$/, "");
   u.pathname = path.endsWith("/chat/completions") ? path : `${path}/chat/completions`;
   return u.href;
