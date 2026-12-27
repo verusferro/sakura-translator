@@ -25,7 +25,7 @@ class El {
   getContext() { return { font: "", measureText(s: string) { return { width: s.length * 50 }; } }; }
   toDataURL() { return ""; }
 }
-type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El } };
+type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El }; layOut(units: Unit[], W: number, H: number, font: string): { tilt: number }[] };
 let hook: Hook, early: (m: { type: "early"; ask: string; unit?: Unit }) => void;
 const beside = new El("body"); // what the script puts next to the images
 const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string; after?: string[] }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
@@ -45,7 +45,7 @@ beforeAll(async () => {
   const built = await Bun.build({
     entrypoints: [file], target: "browser", format: "iife",
     plugins: [{ name: "expose-content", setup(b) {
-      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__content = { work, tick, sync, renames, respell, glossary };` }));
+      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__content = { work, tick, sync, renames, respell, glossary, layOut };` }));
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
@@ -285,6 +285,11 @@ async function read(page: string, images: Img[]) {
   hook.tick(); // the new page
   for (let i = 0; i < 4; i++) { hook.tick(); await flush(50); }
 }
+
+test("turned lettering outside a balloon stays turned, whatever kind the translator calls it", () => {
+  const turned = (kind: string) => hook.layOut([{ ...unit, kind, tilt: 0.15 }], 800, 1200, "comic")[0]!.tilt;
+  expect([turned("narration"), turned("speech"), turned("shout")]).toEqual([0.15, 0.15, 0.15]);
+});
 
 test("only the images that touch a page are sent as its neighbours", async () => {
   const u = (n: string) => `https://img.test/strip/${n}.jpg`;

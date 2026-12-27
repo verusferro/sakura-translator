@@ -446,10 +446,10 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
   type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean; /** laid out in its room turned level about this point (`turnedRoom`), and turned back by `place` */ about?: [number, number] };
-  // Lettering that was turned is laid out in the turned balloon, or in the turned area of free text. One with no readable size there, a balloon whose inside was not
-  // measured, and the parts of one balloon (lobes, or several utterances, which may lean apart) are lettered level.
+  // Lettering that was turned is laid out in the turned balloon, or in the turned area of free text (the kind says nothing about which: a handwritten aside outside
+  // any balloon is often "speech"). One with no readable size there, and the parts of one balloon (lobes, or several utterances, which may lean apart) are lettered level.
   const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => {
-    if (u.tilt && !u.spread && (u.interior || !isBubble(u.kind))) {
+    if (u.tilt && !u.spread) {
       const { x1, y1, x2, y2 } = u.area, step = 4, room = u.interior ?? { y0: y1, step, spans: Array.from({ length: Math.floor((y2 - y1) / step) }, (): [number, number] => [x1, x2]) }; // not tuned: rows of a rectangle
       const r = regionOf(u, W, H), about: [number, number] = [r.cx, r.cy];
       const p = level({ ...u, interior: turnedRoom(room, u.tilt, ...about) }, shared, [], lettered, r);

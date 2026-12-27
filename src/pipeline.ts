@@ -1115,6 +1115,8 @@ const markCaptions = (img: Img, parts: Part[], ignore: Box[]) => {
  * outline and the tail lie inside the box's edge. An allowance, not a decision, so it has no pass or fail side.
  */
 const LAYOUT_INSET = 0.12;
+/** A reading without a first line of nothing but ! and ? above its text: no sentence starts so, it is the end of the text beside it, cut into the crop. */
+export const ownText = (src: string) => src.replace(/^[\s!?！？‼⁉⁇⁈]*[!?！？‼⁉⁇⁈][ \t]*\n(?=[^]*[\p{L}\p{N}])/u, "");
 /** One chunk's parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as). Ids come from `id`, one counter for the whole page. */
 function chunkParts(pg: Page, k: number, id: () => number) {
   const { img, final, garbled, unsure, ignore } = pg, regions = pg.regions[k]!, read = pg.read[k]!, bubbles = pg.dets[k]!.filter((d) => d.cls === 0);
@@ -1125,7 +1127,8 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     balloon.members.set(i, { box: d.box, owned: [...pg.texts, ...regions.map((r) => r.box)].filter((t) => bubbleOf(t, bubbles) === d) });
   });
   const parts: Part[] = [], byUtterance: Record<number, Part> = {};
-  const add = (idx: number, text: Box, src: string, ruby: Box[]) => {
+  const add = (idx: number, text: Box, reading: string, ruby: Box[]) => {
+    const src = ownText(reading);
     const tilt = (src.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= TILT_LETTERS ? pg.tilt.get(key(text)) ?? 0 : 0;
     if (!src.trim() || isCredit(src) || (pg.strip && inEdgeStrip(text, img.width))) return;
     // `unsure` (ocr.ts): outside a bubble it is as good as scribble (nothing says what the text should be); in a bubble the translator is told it is dialogue and reads it from the story
@@ -1398,7 +1401,7 @@ function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior |
   // the patch covers whatever was painted, which can poke past the text box
   const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
   const text = round(ps.map((q) => q.text).reduce(union)), tilt = ps.map((q) => q.tilt).reduce(flatter);
-  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(!chat && Math.abs(tilt) >= TILT_LEAST && { tilt }) };
+  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
   return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
 }
 /** The erase of a text reaches at most this many px past its box (the tracing margins, the growth, the seam), and further only where it glows: `GLOW_REACH` lines of text, here its box's longer side. A size. */

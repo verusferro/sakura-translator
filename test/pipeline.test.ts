@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { analyzeImage, cutOffDash, drawable, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, cutOffDash, drawable, ownText, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP } from "../src/providers";
 import { series } from "../src/series";
 import { DEFAULTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
@@ -755,4 +755,10 @@ test("a balloon on a join is translated by exactly one of the two images, at any
       expect(painted).toEqual([touching ? 720 : 360]);
     }
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("the end mark of the text beside a balloon is not read as its first line", () => {
+  expect(ownText("!\n大丈夫\nおじさん\n何もしない!!")).toBe("大丈夫\nおじさん\n何もしない!!");
+  expect(ownText("！？\nけど私")).toBe("けど私");
+  for (const kept of ["!?", "!\n!", "大丈夫!\nおじさん", "!大丈夫", "¡Hola!\nAmigo", "?!\n…"]) expect(ownText(kept)).toBe(kept);
 });
