@@ -190,7 +190,7 @@
     <h2>Reading</h2>
     <div class="row between"><label class="field" for="ahead">Pages translated ahead</label><output id="ahead-value" for="ahead">3</output></div>
     <input id="ahead" type="range" min="0" max="10" step="1" value="3" />
-    <details class="plain full"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. More pages use more of your provider's quota and device memory.</p></details>
+    <details class="plain full"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. Long strips count up to this many screens, or one strip if it is longer. More pages use more of your provider's quota and device memory.</p></details>
     <span class="field sep full" id="fonts-label">Lettering font</span>
     <div id="fonts" class="full" role="radiogroup" aria-labelledby="fonts-label"></div>
     <div class="row full" style="margin-top: 8px"><button id="font-import" type="button">Import font</button><!-- without accept, Firefox for Android asks for the camera and the microphone before it opens the file picker --><input id="font-file" type="file" accept=".ttf,.otf,.woff,.woff2,.zip" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>

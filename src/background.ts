@@ -4,9 +4,10 @@ import "./ext";
 import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, Side, TranslateReply } from "./ext";
 import { analyzeImage, PROMPT_ID, shifted, STRIP, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
 import { flatRow } from "./strip";
+import { joinRows } from "./join";
 import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, respellUnit, type Glossary, type Rename } from "./glossary";
 import { ping } from "./providers";
-import { dirKey, dirOf, normalize, PROVIDERS, siteKey, tryOrder, type Dir } from "./settings";
+import { aheadOf, dirKey, dirOf, normalize, PROVIDERS, siteKey, tryOrder, type Dir } from "./settings";
 import { pageKeys } from "./pagecache";
 import { dropPages, getPage, putPage, type PageStory } from "./pagestore";
 import { series } from "./series";
@@ -18,7 +19,7 @@ import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 95; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 96; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -147,8 +148,6 @@ async function get(url: string, tries = IMAGE_TRIES, timeout = IMAGE_TIMEOUT, re
  * 4096 is a guess (the size a 9000 px page was once cut into: 6.6–9.8 s for three, in series); 512 was never measured.
  */
 const WINDOW = 4096, OVERLAP = 512;
-/** Rows of the image above or below that may be read with a page where the art runs through their join (content.ts `neighbour`; pipeline.ts `JOIN_EDGE`): this many page widths, at most the neighbour's height. A balloon reaching further past the join is cut; the farthest measured reaches 0.3. */
-const JOIN_MARGIN = 0.5;
 /**
  * Provider (translate) calls at once, one per analysed window; unmeasured. The analyses and speculative-download queues are serial by design (`queue(1)`: local
  * analyses one at a time, foreground first).
@@ -163,8 +162,8 @@ let foregroundPreparing = 0;
 type Part = { from: number; units: Unit[]; open: Side[]; patches: () => Promise<Record<number, string | null>> };
 /** How long (ms) the parts of a tall page that was not cached are kept for a reader still asking for them. A guess, a memory bound. */
 const STRIP_KEEP = 5 * 60_000;
-/** The images drawn directly above and below the one being translated (content.ts), when it is a slice of a longer strip. */
-type Beside = { above?: string; below?: string };
+/** The images drawn directly above and below the one being translated (content.ts), when it is a slice of a longer strip. `above`/`below` are URLs, or `px:` ids when the rows were cropped from a canvas. */
+type Beside = { above?: string; below?: string; aboveRows?: string; belowRows?: string };
 /**
  * Fetch, decode, analyse every window, and translate each window as soon as it is analysed. The context a window gets
  * is the original text of everything analysed before it (analyses finish in request order), so translations run in
@@ -176,7 +175,17 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Story>
   const page = () => (pixels ? createImageBitmap(new Blob([pixels.png])) : get(url).then((b) => createImageBitmap(b)))
     .catch((e: unknown) => { throw Object.assign(new Error(e instanceof Error ? e.message : String(e)), { image: true }); });
   // A neighbour that can't be read is left out, never the page's error; the page is then not cached, so a later visit reads the join. One try: it is on screen beside the page, so it is normally in the HTTP cache.
-  const neighbour = (src?: string) => src === undefined ? undefined : get(src, 1, NEIGHBOUR_TIMEOUT, "error").then((b) => createImageBitmap(b)).catch((e: unknown) => { env.log(`neighbour image not read: ${e}`); env.partial?.(); return undefined; });
+  const decodeRows = async (data: string) => {
+    const prefix = "data:image/png;base64,";
+    if (!data.startsWith(prefix)) return Promise.reject(new Error("not a PNG data URL"));
+    const bytes = Uint8Array.from(atob(data.slice(prefix.length)), (c) => c.charCodeAt(0));
+    return createImageBitmap(new Blob([bytes], { type: "image/png" }));
+  };
+  const neighbour = (src?: string, rows?: string) => {
+    if (rows !== undefined) return decodeRows(rows).catch((e: unknown) => { env.log(`neighbour rows not read: ${e}`); env.partial?.(); return undefined; });
+    if (src === undefined || /^px:/.test(src)) return undefined;
+    return get(src, 1, NEIGHBOUR_TIMEOUT, "error").then((b) => createImageBitmap(b)).catch((e: unknown) => { env.log(`neighbour image not read: ${e}`); env.partial?.(); return undefined; });
+  };
   const flat = (b: ImageBitmap, y: number) => {
     const cx = new OffscreenCanvas(b.width, 1).getContext("2d")!;
     cx.drawImage(b, 0, y, b.width, 1, 0, 0, b.width, 1);
@@ -185,7 +194,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Story>
   // The page's own edge rows are looked at first: nothing crosses a flat one, and the neighbour past it is not even fetched.
   const download = async () => {
     const bmp = await page(), flatTop = flat(bmp, 0), flatBottom = flat(bmp, bmp.height - 1);
-    const [above, below] = await Promise.all([flatTop ? undefined : neighbour(beside.above), flatBottom ? undefined : neighbour(beside.below)]);
+    const [above, below] = await Promise.all([flatTop ? undefined : neighbour(beside.above, beside.aboveRows), flatBottom ? undefined : neighbour(beside.below, beside.belowRows)]);
     return { bmp, above, below, flatTop, flatBottom };
   };
   const { bmp, above, below, flatTop, flatBottom } = job.foreground ? await download() : await upcomingDownloads(download, () => !job.foreground, () => job.cancelled, () => job.foreground || !foregroundPreparing);
@@ -194,7 +203,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Story>
   const windows: { top: number; units: Promise<Unit[]>; sources: Promise<string[]>; open: () => Promise<Side[]>; patches: () => Promise<Record<number, string | null>> }[] = [];
   try {
     // Rows of a neighbour that may be read with this image, where the art runs through the join. A join with a flat row on either side is blank: nothing crosses it.
-    const margin = (n: ImageBitmap, y: number) => n.width === W && !flat(n, y) ? Math.min(Math.round(JOIN_MARGIN * W), n.height) : 0;
+    const margin = (n: ImageBitmap, y: number) => n.width === W && !flat(n, y) ? joinRows(W, n.height) : 0;
     const top = above ? margin(above, above.height - 1) : 0, bottom = below ? margin(below, 0) : 0;
     const overlap = Math.max(OVERLAP, W), size = H > STRIP * W ? Math.max(WINDOW, 2 * overlap) : H;
     for (let y0 = 0; ; y0 += size - overlap) {
@@ -345,7 +354,9 @@ const respelled = async (gKey: string, units: Unit[]) => { const fixes = pinnedF
 async function translate(src: string, page: string, owner?: PrefetchOwner, pixels?: Pixels, again = false, watcher?: { tab: number; ask: string }, asked: Beside & { ask?: string; offScreen?: boolean; after?: string[] } = {}): Promise<TranslateReply> {
   if (pixels ? !/^px:/.test(src) || !pixels.png.byteLength : !publicUrl(src)) return { error: "Refused: the image is not at a public web address", image: true };
   const reachable = (s?: string) => (s && publicUrl(s) ? s : undefined); // the neighbours' addresses come from the page too
-  const beside: Beside = { above: reachable(asked.above), below: reachable(asked.below) };
+  const side = (src?: string, rows?: string) => rows !== undefined && src && /^px:/.test(src) ? { src, rows } : { src: reachable(src), rows: undefined };
+  const above = side(asked.above, asked.aboveRows), below = side(asked.below, asked.belowRows);
+  const beside: Beside = { above: above.src, below: below.src, aboveRows: above.rows, belowRows: below.rows };
   const after = new Set(asked.after);
   const ahead = owner !== undefined;
   let preparing = !ahead;
@@ -581,28 +592,54 @@ async function partOf(key: string, job: number, part: number, from: number, page
 }
 
 // The content script runs only on the sites the user switched on: no other page gets a script, a timer or an observer. One registration per site (`site:` key); they
-// end with this background page, so each start makes them anew. A registration reaches only pages loaded after it, so the site's open tabs get the script by hand;
-// build.ts wraps content.js so that a second copy in one page does nothing.
-const CONTENT_SCRIPT = "/content.js";
+// end with this background page, so each start makes them anew. A registration reaches only pages loaded after it, so the site's open tabs get content.js by hand;
+// ahead.js must run before the page's own scripts, so it reaches only later documents (an open tab needs a reload). build.ts wraps content.js so that a second copy in one page does nothing.
+const CONTENT_SCRIPT = "/content.js", AHEAD_SCRIPT = "/ahead.js";
 const sites = new Map<string, Promise<{ unregister(): Promise<void> }>>();
+const aheads = new Map<string, Promise<{ unregister(): Promise<void> }>>();
+let aheadOn = true; // the page-world observer wrapper is registered only while `ahead` > 0
+const matchesOf = (key: string) => { const host = key.slice("site:".length); return [`*://${host}/*`, `*://www.${host}/*`]; }; // `siteKey` drops the www.
 const inject = (tab: number) => browser.tabs.executeScript(tab, { file: CONTENT_SCRIPT, runAt: "document_idle" }).catch(() => undefined); // the tab was closed, or shows a page no extension may script
+function enableAhead(key: string) {
+  if (!aheadOn || aheads.has(key)) return;
+  const host = key.slice("site:".length), registered = browser.contentScripts.register({ matches: matchesOf(key), js: [{ file: AHEAD_SCRIPT }], runAt: "document_start", world: "MAIN" });
+  aheads.set(key, registered);
+  registered.catch((e) => { if (aheads.get(key) === registered) aheads.delete(key); console.warn(`[translator] ${host} cannot widen preloading:`, e); });
+}
+function disableAhead(key: string) {
+  const registered = aheads.get(key);
+  aheads.delete(key);
+  void registered?.then((r) => r.unregister()).catch(() => undefined);
+}
 function enableSite(key: string) {
   if (sites.has(key)) return;
-  const host = key.slice("site:".length), matches = [`*://${host}/*`, `*://www.${host}/*`]; // `siteKey` drops the www.
+  const host = key.slice("site:".length), matches = matchesOf(key);
   const registered = browser.contentScripts.register({ matches, js: [{ file: CONTENT_SCRIPT }], runAt: "document_idle" });
   sites.set(key, registered);
+  enableAhead(key);
   registered.then(() => browser.tabs.query({ url: matches })).then((tabs) => { if (sites.get(key) === registered) for (const t of tabs) if (t.id !== undefined) void inject(t.id); }) // not when switched off meanwhile
-    .catch((e) => { sites.delete(key); console.warn(`[translator] ${host} cannot be translated:`, e); });
+    .catch((e) => { sites.delete(key); disableAhead(key); console.warn(`[translator] ${host} cannot be translated:`, e); });
 }
 function disableSite(key: string) {
+  disableAhead(key);
   const registered = sites.get(key);
   sites.delete(key);
   void registered?.then((r) => r.unregister()).catch(() => undefined); // open pages see the same storage change and take their overlay down
 }
-void allKeys().then((keys) => browser.storage.local.get(keys.filter((k) => k.startsWith("site:")))).then((saved) => { for (const [key, on] of Object.entries(saved)) if (on === true) enableSite(key); });
+void allKeys().then((keys) => browser.storage.local.get([...keys.filter((k) => k.startsWith("site:")), "ahead"])).then((saved) => {
+  aheadOn = aheadOf(saved.ahead) > 0;
+  for (const [key, on] of Object.entries(saved)) if (key.startsWith("site:") && on === true) enableSite(key);
+});
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
+  if (changes.ahead) {
+    const on = aheadOf(changes.ahead.newValue) > 0;
+    if (on !== aheadOn) {
+      aheadOn = on;
+      for (const key of sites.keys()) if (aheadOn) enableAhead(key); else disableAhead(key);
+    }
+  }
   for (const [key, { newValue }] of Object.entries(changes)) if (key.startsWith("site:")) {
     if (newValue !== true) { disableSite(key); continue; }
     enableSite(key);

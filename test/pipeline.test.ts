@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { analyzeImage, cutOffDash, drawable, joinStretched, ownText, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
+import { analyzeImage, cutOffDash, drawable, joinStretched, shifted, type Context, type Env, type Img, type Unit } from "../src/pipeline";
 import { complete, FIRST_TEXT, STREAM_GAP } from "../src/providers";
 import { series } from "../src/series";
 import { DEFAULTS, FONTS, normalize, PROVIDER_IDS, PROVIDERS, siteKey, type ProviderId, type Settings } from "../src/settings";
@@ -101,6 +101,24 @@ test("pipeline with on-device OCR and translator labels", async () => {
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("a stat box whose ink runs include a bar rule splits into its value lines as rows", async () => {
+  const width = 600, height = 400, data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) data.fill(255, i * 4, i * 4 + 4);
+  const ink = (x1: number, y1: number, x2: number, y2: number) => { for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) data.fill(0, (y * width + x) * 4, (y * width + x) * 4 + 3); };
+  ink(110, 110, 200, 140); ink(120, 170, 260, 200); ink(105, 215, 395, 225); // two text lines and a thin bar rule below them
+  const box = { x1: 100, y1: 100, x2: 400, y2: 260 }, rows = ["サンラクM1", "HP30/30"];
+  let row = 0;
+  const env: Env = {
+    settings, log() {},
+    detect: async () => ({ labels: [2], boxes: [box.x1, box.y1, box.x2, box.y2], scores: [0.9] }),
+    ocr: async (_img, lang) => ({ text: lang === "auto" ? `japanese\n${rows.join("\n")}` : (rows[row++] ?? ""), ruby: [] }),
+    patch: async () => "AA==",
+  };
+  const analysis = await analyzeImage(env, { data, width, height });
+  expect(analysis.sources).toEqual(rows);
+  expect(analysis.regions.map((r) => r.box)).toHaveLength(2);
 });
 
 test("pipeline translates through the default provider and its fallback", async () => {
@@ -539,6 +557,27 @@ test("on a page whose language nothing voted, a faint Korean-first reading is dr
   expect((await analyzeImage(env("이거 너"), image())).sources).toEqual(["이거 너"]); // three Hangul letters make the page Korean
 });
 
+// A page of a series no language is known for can vote Latin on a big title while a Japanese bubble sits below the page's Latin-reading floor:
+// the Latin recognizer then reads that bubble as a lone mark (`*`), and a mark is no word, so it must be asked again as `"auto"` rather than sent as noise.
+test("a bubble the page's language read as a lone mark is re-read as auto, not kept as noise", async () => {
+  const boxes = [20, 20, 660, 140, 20, 160, 660, 280, 20, 300, 660, 420, /* bubble */ 40, 440, 360, 580, /* its text */ 100, 460, 300, 560];
+  const detect = async () => ({ labels: [2, 2, 2, 0, 1], boxes, scores: [0.9, 0.9, 0.9, 0.9, 0.9] });
+  let auto = 0;
+  const env: Env = {
+    settings, detect, log() {}, patch: async () => "AA==",
+    ocr: async (img, lang) => {
+      if (lang === "auto") return ++auto <= 3
+        ? { text: "latin\nFAGRIA CHRONICLE", ruby: [], mass: 30 } // the three largest boxes vote Latin
+        : { text: "japanese\n恨みは\n晴らさせて\nもらったぁぜ!!!", ruby: [], mass: 13 };
+      if (lang === "latin") return img.width < 300 ? { text: "*", ruby: [] } : { text: "FAGRIA", ruby: [] };
+      return { text: "", ruby: [] };
+    },
+  };
+  const { sources } = await analyzeImage(env, image());
+  expect(sources).toContain("恨みは\n晴らさせて\nもらったぁぜ!!!");
+  expect(sources).not.toContain("*");
+});
+
 // A name read once from garbled OCR is how invented names ("Sam", a misread kanji pair) reached the series glossary.
 test("glossary names need two separate source occurrences, or to be known already", async () => {
   const add = (glossary_add: Record<string, string>) => completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hi", same_as: null }], glossary_add }));
@@ -770,8 +809,14 @@ test("a word drawn out over two Japanese columns reaches the translator whole", 
   expect(sent).toContain("やぁーだぁーっ!!");
 });
 
-test("the end mark of the text beside a balloon is not read as its first line", () => {
-  expect(ownText("!\n大丈夫\nおじさん\n何もしない!!")).toBe("大丈夫\nおじさん\n何もしない!!");
-  expect(ownText("！？\nけど私")).toBe("けど私");
-  for (const kept of ["!?", "!\n!", "大丈夫!\nおじさん", "!大丈夫", "¡Hola!\nAmigo", "?!\n…"]) expect(ownText(kept)).toBe(kept);
+test("a balloon without a letter stays as drawn; one with words is lettered", async () => {
+  const lettered = async (src: string) => {
+    let units: Unit[] = [];
+    await withNetwork({ "api.cline.bot": () => completion(JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hey?!", same_as: null }] })) }, async () => {
+      units = await (await analyzeImage({ settings: config("clinepass", { clinepass: "k" }), detect: inBubble, log() {}, patch: async () => "AA==", ocr: async () => ({ text: src, ruby: [] }) }, image())).translate(fresh());
+    });
+    return units.length;
+  };
+  for (const src of ["……", "!?", "！？", "♥", "50%"]) expect(await lettered(src)).toBe(0);
+  for (const src of ["え!?", "……あ", "JUJU ♥"]) expect(await lettered(src)).toBe(1);
 });

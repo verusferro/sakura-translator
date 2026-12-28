@@ -22,7 +22,7 @@ beforeAll(async () => {
 type Pages = Record<string, { units: { en: string }[]; story: object }>;
 function background(saved: Record<string, unknown> = {}, keysApi = true, savedPages: Pages = {}) {
   const pages = structuredClone(savedPages), pagesOf = (id?: number) => Object.keys(pages).filter((k) => id === undefined || k.endsWith(`/${id}`)); // the page store's rows
-  const scripts: string[] = [], injected: number[] = [], tabs: { id: number; url: string }[] = []; // the match patterns content.js is registered for; the tabs it was put into by hand; the open tabs
+  const scripts: string[] = [], aheadScripts: string[] = [], regs: { matches: string[]; js: { file: string }[]; runAt?: string; world?: string }[] = [], injected: number[] = [], tabs: { id: number; url: string }[] = []; // the match patterns content.js and ahead.js are registered for; the tabs it was put into by hand; the open tabs
   let updated: (id: number, info: { status?: string }, tab: { url?: string }) => void;
   const changed: ((c: Record<string, unknown>, area: string) => void)[] = [];
   const data = structuredClone(saved) as Record<string, any>, counts: Record<number, { ocr: number; provider: number; inpaint: number }> = {};
@@ -92,7 +92,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
   }
   runInNewContext(code, {
     fixture, pages, writes, console, navigator: { hardwareConcurrency: 8, userAgent: "Android fixture" }, Promise, structuredClone,
-    OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, // crypto is a real background-page global
+    OffscreenCanvas: Canvas, WebAssembly, URL, AbortController, crypto, Blob, atob, // crypto is a real background-page global
     indexedDB: { deleteDatabase() {} }, // the old model store is dropped at start
     clearTimeout: (handle: Timer) => { const i = timeouts.findIndex((t) => t.handle === handle); if (i >= 0) timeouts.splice(i, 1); clearTimeout(handle); },
     setTimeout: (fn: () => void, ms = 0) => {
@@ -116,9 +116,10 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
       await wait("fetch", Number(url.split("/").pop()));
       return { ok: true, blob };
     },
-    createImageBitmap: async (blob: { id: number }) => {
-      if (Number.isNaN(blob.id)) throw new Error("The image could not be decoded"); // an SVG logo
-      return { id: blob.id, width: widths[blob.id] ?? 720, height: tall[blob.id]?.height ?? 1000, close() {} };
+    createImageBitmap: async (blob: { id?: number } | Blob) => {
+      const id = blob instanceof Blob ? new Uint8Array(await blob.arrayBuffer())[0]! : blob.id;
+      if (Number.isNaN(id)) throw new Error("The image could not be decoded"); // an SVG logo
+      return { id: id!, width: widths[id!] ?? 720, height: tall[id!]?.height ?? 1000, close() {} };
     },
     browser: { runtime: { getURL: (p: string) => `asset:${p}`, onMessage: { addListener: (fn: typeof listener) => { listener = fn; } } },
       storage: { local: {
@@ -127,7 +128,7 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
         set: async (values: Record<string, unknown>) => { writes.push(...Object.keys(values)); Object.assign(data, structuredClone(values)); },
         remove: async (keys: string | string[]) => { removals.push([keys].flat().length); for (const k of [keys].flat()) delete data[k]; },
       }, onChanged: { addListener: (fn: (c: Record<string, unknown>, area: string) => void) => { changed.push(fn); } } },
-      contentScripts: { register: async ({ matches }: { matches: string[] }) => { scripts.push(...matches); return { unregister: async () => { for (const m of matches) scripts.splice(scripts.indexOf(m), 1); } }; } },
+      contentScripts: { register: async (s: { matches: string[]; js: { file: string }[]; runAt?: string; world?: string }) => { regs.push(s); const list = s.world === "MAIN" ? aheadScripts : scripts; list.push(...s.matches); return { unregister: async () => { const at = regs.indexOf(s); if (at >= 0) regs.splice(at, 1); for (const m of s.matches) list.splice(list.indexOf(m), 1); } }; } },
       tabs: { onUpdated: { addListener: (fn: typeof updated) => { updated = fn; } }, executeScript: async (id: number) => { injected.push(id); }, sendMessage: async (tab: number, m: { ask: string; unit?: { en: string } }) => { told.push([tab, m.ask, m.unit?.en]); },
         query: async ({ url }: { url: string[] }) => tabs.filter((t) => url.some((m) => t.url.startsWith(m.replace("*", "https").slice(0, -1)))) },
     },
@@ -157,8 +158,11 @@ function background(saved: Record<string, unknown> = {}, keysApi = true, savedPa
     const at = (n?: number | string) => (typeof n === "number" ? `https://images.test/${n}` : n);
     return reply(send({ type: "translate", src: `https://images.test/${id}`, page: page(id), above: at(above), below: at(below) }) as Promise<TranslateReply>);
   };
-  return { ends, followed, beside, widths, blank, reads, data, pages, pagesOf, scripts, injected, tabs, updated: (id: number, status: string, url: string) => updated(id, { status }, { url }),
+  const besideRows = (id: number, above: string, aboveRows: string, below: string, belowRows: string) =>
+    reply(send({ type: "translate", src: `https://images.test/${id}`, page: page(id), above, aboveRows, below, belowRows }) as Promise<TranslateReply>);
+    return { ends, followed, beside, besideRows, widths, blank, reads, data, pages, pagesOf, scripts, aheadScripts, regs, injected, tabs, updated: (id: number, status: string, url: string) => updated(id, { status }, { url }),
     site: (host: string, on: boolean) => { data[`site:${host}`] = on; for (const fn of changed) fn({ [`site:${host}`]: { newValue: on } }, "local"); }, // the popup's switch
+    setAhead: (n: number) => { data.ahead = n; for (const fn of changed) fn({ ahead: { newValue: n } }, "local"); },
     counts, previous, glossSeen, temps, dirs, replyEn, failures, failuresAt, writes, strip, more, patchKeys, patchFailures, busy, analysisFailures, fetched, replies, glossaryAdds, langs, send, removals, sleeps, tall, stalls, timeouts, expire,
     changed: (key: string) => { for (const fn of changed) fn({ [key]: {} }, "local"); },
     earlies, told, translate: (id: number, tab?: number, ask = `ask${id}`) => reply(send({ type: "translate", src: `https://images.test/${id}`, page: `https://reader.test/g/123/${id}`, ask, ...(tab !== undefined && { early: true as const }) }, undefined, tab) as Promise<TranslateReply>),
@@ -606,6 +610,24 @@ test("the content script runs only on the sites switched on: registered at start
   await flush();
   expect(b.injected).toEqual([7, 9]);
   expect(b.scripts).toEqual(["*://on.test/*", "*://www.on.test/*"]);
+});
+
+test("the page-world ahead script is registered at document_start in MAIN only while the look-ahead setting is above zero", async () => {
+  const b = background({ "site:on.test": true, ahead: 0 });
+  await until(() => b.scripts.length === 2);
+  expect(b.aheadScripts).toEqual([]);
+  expect(b.regs.filter((r) => r.world === "MAIN")).toEqual([]);
+  b.setAhead(3);
+  await until(() => b.aheadScripts.length === 2);
+  expect(b.aheadScripts).toEqual(["*://on.test/*", "*://www.on.test/*"]);
+  expect(b.regs.filter((r) => r.world === "MAIN")).toEqual([{ matches: ["*://on.test/*", "*://www.on.test/*"], js: [{ file: "/ahead.js" }], runAt: "document_start", world: "MAIN" }]);
+  b.setAhead(0);
+  await until(() => b.aheadScripts.length === 0);
+  b.site("on.test", false);
+  await until(() => b.scripts.length === 0);
+  b.setAhead(2);
+  await flush();
+  expect(b.aheadScripts).toEqual([]); // off sites do not get it back
 });
 
 test("a page the reader moved past is cancelled before it starts, so the new page is next; a started page, or one another reader still waits for, is not", async () => {
@@ -1078,6 +1100,26 @@ test("a page is read with its neighbours' rows at a join that is not blank, its 
   // half a page width (360) of each neighbour, at most its height: all 200 rows of the one above
   expect(b.reads).toEqual([{ id: 70, height: 200 + 1000 + 360, own: [200, 1200], page: [200, 1200], draws: [[71, 0, 200, 0], [70, 0, 1000, 200], [72, 0, 360, 1200]] }]);
   expect(reply.units).toMatchObject([{ box: { y1: -200, y2: -190 } }]); // moved up by the rows read above the page
+});
+
+test("a canvas neighbour's edge rows are cropped and decoded like a neighbour image, never fetched by URL, and its pixel id keys the cache", async () => {
+  const b = background(), row = (id: number) => `data:image/png;base64,${btoa(String.fromCharCode(id))}`;
+  const first = await b.besideRows(70, "px:720x2800:aaa", row(71), "px:720x800:bbb", row(72));
+  if (!("units" in first)) throw new Error(first.error);
+  // Half a page width (360 rows) of each canvas neighbour; the whole 1000 px tall neighbour is not sent or read.
+  expect(b.reads).toEqual([{ id: 70, height: 1720, own: [360, 1360], page: [360, 1360], draws: [[71, 640, 360, 0], [70, 0, 1000, 360], [72, 0, 360, 1360]] }]);
+  expect(b.fetched).toEqual(["https://images.test/70"]);
+  expect(first.units).toMatchObject([{ box: { y1: -360, y2: -350 } }]);
+  await quiet();
+  const changed = await b.besideRows(70, "px:720x2800:ccc", row(71), "px:720x800:bbb", row(72));
+  if (!("units" in changed)) throw new Error(changed.error);
+  expect(changed.key).not.toBe(first.key); // a different canvas above is a different page and join
+  expect(b.reads).toHaveLength(2);
+  await quiet();
+  const cached = await b.besideRows(70, "px:720x2800:ccc", row(71), "px:720x800:bbb", row(72));
+  if (!("units" in cached)) throw new Error(cached.error);
+  expect(cached.key).toBe(changed.key);
+  expect(b.reads).toHaveLength(2); // the same canvas pixels reuse the cache
 });
 
 test("a blank join adds no rows: nothing crosses a flat row on either side", async () => {

@@ -14,10 +14,10 @@ const page = (paint: [number, number, number, number, number][] = []): Img => {
   return { data, width, height };
 };
 type Det = { labels: number[]; boxes: number[]; scores: number[] };
-const env = (det: Det, text: (img: Img, lang: string) => string, lang?: Env["lang"]): Env => ({
+const env = (det: Det, text: (img: Img, lang: string, spot?: Img) => string, lang?: Env["lang"]): Env => ({
   settings, lang, log() {}, patch: async () => "AA==",
   shape: async (j) => new Uint8Array(j.crop.w * j.crop.h).fill(1), detect: async () => det,
-  ocr: async (img, l) => { const t = text(img, l); return { text: l === "auto" ? `japanese\n${t}` : t, ruby: [] }; },
+  ocr: async (img, l, _s, spot) => { const t = text(img, l, spot); return { text: l === "auto" ? `japanese\n${t}` : t, ruby: [] }; },
 });
 
 // The detector's box can stop short of the lettering and OCR takes ink touching the crop edge for outline: the margin
@@ -33,26 +33,37 @@ test("OCR crops carry a margin proportional to the box's short side", async () =
   expect(sizes.every(([w]) => w === 42)).toBe(true); // a narrow box keeps the 6 px floor
 });
 
-// A big box's 15% margin reaches into a text box beside it (a logo's 34 px took in the banner above and the tagline below, which were read with it): a box the margin takes in whole is painted over with the crop's border colour.
+// The 15% margin reaches into a text box beside it (a logo's 34 px took in the banner above and the tagline below, which were read with it; a sliver of the balloon beside was read as a first line, "！" or "いしえ"): what lies of that box in the margin is painted over with the crop's border colour. PP-OCR keeps the take-in >= `CROP_NEIGHBOUR` rule; CharSpot gets the slivers painted too.
 test("an OCR crop's margin shows paper where a text box lies in it, and keeps the box's own ink", async () => {
   const dark = async (paint: [number, number, number, number, number][], boxes: number[]) => {
-    let rows: number[] = []; // dark pixels per row of the 130 x 330 crop of the 100 x 300 box
-    await analyzeImage(env({ labels: boxes.map(() => 2), boxes, scores: boxes.map(() => 0.9) }, (img) => {
-      if (img.width === 130 && img.height === 330) rows = Array.from({ length: 330 }, (_, y) => { let n = 0; for (let x = 0; x < 130; x++) if (img.data[(y * 130 + x) * 4]! < 100) n++; return n; });
+    let base: number[] = [], spot: number[] = []; // dark pixels per row of the 130 x 330 crop of the 100 x 300 box
+    await analyzeImage(env({ labels: boxes.map(() => 2), boxes, scores: boxes.map(() => 0.9) }, (img, _l, s) => {
+      const rows = (m: Img) => Array.from({ length: 330 }, (_, y) => { let n = 0; for (let x = 0; x < 130; x++) if (m.data[(y * 130 + x) * 4]! < 100) n++; return n; });
+      if (img.width === 130 && img.height === 330) base = rows(img);
+      if (s && s.width === 130 && s.height === 330) spot = rows(s);
       return "そもそも";
     }), page(paint));
-    return rows;
+    return { base, spot: spot.length ? spot : base };
   };
   const own: [number, number, number, number, number] = [110, 200, 190, 220, 0]; // the box's own ink (crop rows 115-135)
   const near = [100, 100, 200, 400, 100, 402, 200, 412] as number[]; // a 10 px box 2 px below: all of it inside the 15 px margin
-  const rows = await dark([own, [100, 402, 200, 412, 0]], near);
-  expect(rows.slice(115, 135).every((n) => n === 80)).toBe(true); // the box's ink is kept
-  expect(rows.slice(315).reduce((a, b) => a + b, 0)).toBe(0); // the neighbour's ink in the margin is gone
-  const apart = await dark([own, [100, 402, 200, 440, 0]], [100, 100, 200, 400, 100, 402, 200, 440]); // 38 px tall: 13 of its 38 rows in the margin, it is not taken in
-  expect(apart.slice(315).reduce((a, b) => a + b, 0)).toBeGreaterThan(0);
+  const taken = await dark([own, [100, 402, 200, 412, 0]], near);
+  for (const rows of [taken.base, taken.spot]) {
+    expect(rows.slice(115, 135).every((n) => n === 80)).toBe(true); // the box's ink is kept
+    expect(rows.slice(315).reduce((a, b) => a + b, 0)).toBe(0); // the neighbour's ink in the margin is gone
+  }
+  const sliver = await dark([own, [100, 402, 200, 500, 0]], [100, 100, 200, 400, 100, 402, 200, 500]); // 98 px tall: 13 of its rows lie in the margin; PP-OCR keeps them, CharSpot's crop paints them
+  expect(sliver.base.slice(315).reduce((a, b) => a + b, 0)).toBeGreaterThan(0);
+  expect(sliver.spot.slice(315).reduce((a, b) => a + b, 0)).toBe(0);
+  const tips = await dark([[110, 200, 212, 220, 0], [203, 300, 213, 320, 0]], [100, 100, 200, 400, 190, 150, 260, 450]); // the box stops 12 px short of its own glyph; the next box's ink in the sliver goes, its stroke does not
+  expect(tips.spot.slice(115, 135).every((n) => n === 102)).toBe(true);
+  expect(tips.spot.slice(215, 235).reduce((a, b) => a + b, 0)).toBe(0);
   const inside = await dark([own, [100, 392, 200, 416, 0]], [100, 100, 200, 400, 100, 392, 200, 416]); // 8 of its 24 rows lie in the box itself: that ink stays
-  expect(inside.slice(307, 315).every((n) => n === 100)).toBe(true);
-  expect(inside.slice(315).reduce((a, b) => a + b, 0)).toBe(0); // …and the rows in the margin go
+  expect(inside.spot.slice(307, 315).every((n) => n === 100)).toBe(true);
+  expect(inside.spot.slice(315).reduce((a, b) => a + b, 0)).toBe(0); // …and the rows in the margin go
+  const art = await dark([[100, 200, 200, 300, 180], [100, 300, 200, 400, 110], [100, 402, 200, 500, 0]], [100, 100, 200, 400, 100, 402, 200, 500]); // most of the box differs from its median: art, no pieces, the sliver goes as a rectangle
+  expect(art.base.slice(317).reduce((a, b) => a + b, 0)).toBeGreaterThan(0);
+  expect(art.spot.slice(317).reduce((a, b) => a + b, 0)).toBe(0);
 });
 
 // A title logo (pink and blue lettering in a swash) is boxed as text and as a bubble and read as a few of its words; lettering in one pen colour is text. Two saturated hues in the ink is a logo.
@@ -158,7 +169,7 @@ test("a free line does not grow over another detected text box", async () => {
 test("a wide CJK paragraph is read line by line", async () => {
   const ticks = (y: number) => Array.from({ length: 50 }, (_, i): [number, number, number, number, number] => [100 + i * 10, y, 104 + i * 10, y + 25, 0]);
   const lines = [100, 135, 170].flatMap(ticks);
-  const text = (img: Img, l: string) => (l === "auto" ? "あいうえお" : img.height > 60 ? "縦縦\n縦縦" : `行${Math.round(img.height)}`);
+  const text = (img: Img, l: string) => (l === "auto" ? "あいうえお" : img.height > 60 ? "縦縦\n縦縦" : `${Math.round(img.height)}行`);
   const e = env({ labels: [2], boxes: [100, 100, 600, 195], scores: [0.9] }, text, "japanese");
   const sources = (await analyzeImage(e, page(lines))).sources;
   expect(sources).toHaveLength(1);

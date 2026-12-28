@@ -75,6 +75,80 @@ const patches = (layer: El) => layer.querySelectorAll(".tl-patch").map((p) => Nu
 /** The texts with the balloon's English: one block holds both utterances. */
 const block = (layer: El) => texts(layer).filter((t) => t.includes("inch"));
 
+test("a list's row with no readable size for its English keeps its original: no lettering, no erase", async () => {
+  const cramped = (en: string, row?: true): Unit => ({ ...unit(400, 300, en), area: { x1: 390, y1: 296, x2: 410, y2: 304 }, kind: "sign", ...(row && { row }) });
+  const shown = async (u: Unit) => { const layer = hook.newLayer(img, [unit(200, 700, "Nice to see you again"), u]); await hook.show(layer, ok(0, 1)); return { texts: texts(layer).length, patches: patches(layer) }; };
+  expect(await shown(cramped("Mercenary's twin blades", true))).toEqual({ texts: 1, patches: [0] });
+  expect(await shown(cramped("Mercenary's twin blades"))).toEqual({ texts: 2, patches: [0, 1] }); // any other text is lettered as small as it must be
+});
+
+test("rows of one list share the largest readable size and keep the original left edge", async () => {
+  const rowOf = { x1: 80, y1: 100, x2: 420, y2: 300 };
+  const row = (en: string, x1: number, x2: number, y: number, h = 30): Unit => ({
+    ...unit(250, y, en), kind: "sign", row: true, rowOf, rowBox: { x1, y1: y - h / 2, x2, y2: y + h / 2 },
+    box: { x1, y1: y - h / 2, x2, y2: y + h / 2 }, area: { x1: 80, y1: y - h / 2, x2: 420, y2: y + h / 2 },
+  });
+  const short = row("NONE", 100, 150, 140), long = row("Mercenary's Twin Blades", 100, 340, 170);
+  const layer = hook.newLayer(img, [short, long]);
+  await hook.show(layer, ok(0, 1));
+  const els = layer.querySelectorAll(".tl-text");
+  expect(els).toHaveLength(2);
+  expect(String(els[0]!.style["--s"])).toBe(String(els[1]!.style["--s"])); // one size for the list
+  expect(els.every((e) => e.style.textAlign === "left")).toBe(true);
+  // the cramped row does not make the list unreadable: it stays drawn, the other keeps the readable minimum
+  const tiny = row("A long label that cannot fit in this sliver of a row at any readable size", 100, 380, 200, 6);
+  const layer2 = hook.newLayer(img, [row("NONE", 100, 150, 140), tiny]);
+  await hook.show(layer2, ok(0, 1));
+  expect(layer2.querySelectorAll(".tl-text")).toHaveLength(1);
+  expect(patches(layer2)).toEqual([0]);
+});
+
+test("a skipped row keeps its original under neighbouring patches, also when patches arrive one at a time", async () => {
+  const rowOf = { x1: 80, y1: 100, x2: 420, y2: 300 };
+  const row = (en: string, y: number, h: number): Unit => ({
+    ...unit(250, y, en), kind: "sign", row: true, rowOf, rowBox: { x1: 100, y1: y - h / 2, x2: 340, y2: y + h / 2 },
+    box: { x1: 100, y1: y - h / 2, x2: 340, y2: y + h / 2 }, area: { x1: 80, y1: y - h / 2, x2: 420, y2: y + h / 2 },
+  });
+  const top = row("Mercenary's Twin Blades", 160, 48), tiny = row("A long label that cannot fit in this sliver of a row at any readable size", 176, 6);
+  const bottom = row("Mercenary's Twin Blades", 230, 30);
+  const layer = hook.newLayer(img, [top, tiny, bottom]);
+  const patchOf = (i: number) => layer.querySelectorAll(".tl-patch").find((p) => String(p.style.backgroundImage).includes(`ok:${i}`));
+  await hook.show(layer, ok(0)); // top patch first, before the skipped row's own patch arrives
+  // the top patch's box overlaps the skipped row's original: it is cut around it
+  const y = (v: number) => `${((v - 136) / 48) * 100}%`, clip = String(patchOf(0)!.style.clipPath);
+  expect(clip).toContain(`polygon(evenodd, 0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%, 0% ${y(173)}, 100% ${y(173)}, 100% ${y(179)}, 0% ${y(179)}, 0% ${y(173)}, 0% 0%)`);
+  await hook.show(layer, ok(1)); // the skipped row's patch arrives too, hidden
+  expect(patches(layer)).toEqual([0]);
+  expect(String(patchOf(0)!.style.clipPath)).toBe(clip);
+  await hook.show(layer, ok(2));
+  expect(patches(layer)).toEqual([0, 2]);
+  expect(patchOf(2)!.style.clipPath).toBeFalsy(); // no overlap with the skipped row
+  const els = layer.querySelectorAll(".tl-text");
+  expect(els).toHaveLength(2);
+  expect(els.every((e) => e.style.textAlign === "left")).toBe(true);
+  expect(els[0]!.style.left).toBe(els[1]!.style.left); // the visible rows stay aligned to their column
+  expect(String(els[0]!.style["--s"])).toBe(String(els[1]!.style["--s"]));
+});
+
+test("a weak label on a table row shares its size and stays in its column", async () => {
+  const left = [["Vitality 30", 140], ["Stamina 20", 170], ["Strength 10", 200], ["Dexterity 15", 230], ["Endurance 3", 260]] as const;
+  const right = [["Magic 10", 140, true], ["Agility 10", 200, false], ["Skill 15", 230, false], ["Luck 30", 260, false]] as const;
+  const cell = (en: string, x: number, y: number, label = false): Unit => ({
+    ...unit(x, y, en), kind: "sign", box: { x1: x - 60, y1: y - 12, x2: x + 60, y2: y + 12 }, area: { x1: x - 70, y1: y - 12, x2: x + 70, y2: y + 12 },
+    text: { x1: x - 50, y1: y - 10, x2: x + 50, y2: y + 10 }, ...(label ? { label: true as const } : { row: true as const, rowOf: { x1: x - 70, y1: 120, x2: x + 70, y2: 280 }, rowBox: { x1: x - 50, y1: y - 10, x2: x + 50, y2: y + 10 } }),
+  });
+  const units = [...left.map(([en, y]) => cell(en, 220, y)), ...right.map(([en, y, label]) => cell(en, 480, y, label))];
+  const layer = hook.newLayer(img, units);
+  await hook.show(layer, ok(...units.map((_, i) => i)));
+  const els = layer.querySelectorAll(".tl-text");
+  expect(els).toHaveLength(units.length);
+  expect(new Set(els.map((e) => String(e.style["--s"]))).size).toBe(1); // one size for the whole table, weak label included
+  expect(els.every((e) => e.style.textAlign === "left")).toBe(true);
+  const mag = els.find((e) => e.textContent === "Magic 10")!;
+  const skill = els.find((e) => e.textContent === "Skill 15")!;
+  expect(mag.style.left).toBe(skill.style.left); // same length and column edge, not the left column's place
+});
+
 test("two utterances of one balloon are one block in its room, shown with the balloon's erase", async () => {
   const layer = hook.newLayer(img, page());
   await hook.show(layer, ok(...OTHERS));
@@ -561,7 +635,7 @@ test("the next strip is a candidate however far down it starts, once it has a so
   const strip = (src: string, top: number) => pageEl(src, top, 8000);
   const first = strip("https://images.test/1", 0), second = strip("https://images.test/2", 8000), third = strip("https://images.test/3", 16000);
   site.els = [first, second, third];
-  expect(hook.candidates()).toEqual([first, second]); // 10 screens down is not "within 8", it is the next page
+  expect(hook.candidates()).toEqual([first, second]); // a 10-screen strip is one page ahead, so the next strip is picked up
   second.src = second.currentSrc = ""; // its canvas is not encoded yet: no source, no page
   site.els = [first, second];
   expect(hook.candidates()).toEqual([first]);

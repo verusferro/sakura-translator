@@ -8,7 +8,7 @@ import { balloonInside, cleaner as makeCleaner, type Cleaned, type Interior, typ
 import { foreignHan, kanaPoor, TILT_LETTERS } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, meet, without, type Rows } from "./typeset";
 import { panelFrames } from "./panels";
-import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, median, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
+import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, INK, median, medianRgb, MOSTLY_INK, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
 import { cut as copyOf } from "./resample";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
@@ -41,7 +41,7 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number };
+export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number; /** a row of a list or table: left as drawn where its English has no readable size; `rowOf`: the list's own box (rows of one list share a size and an edge), `rowBox`: the line's own ink extent */ row?: true; rowOf?: Box; rowBox?: Box; label?: true };
 /** `area` moved down or up (not resized, not sideways: a glow reaches about as far to either side, but further below or above the glyphs than the other way when art or a gradient shapes it) so that its middle row is the middle row of `face`, as far as the rows `top` to `bottom` allow (the page, or the art that ended the area: `paperRoom`). */
 export const centreOn = (area: Box, face: Box, top: number, bottom: number): Box => {
   const dy = Math.max(top - area.y1, Math.min(bottom - area.y2, (face.y1 + face.y2 - area.y1 - area.y2) / 2));
@@ -50,7 +50,7 @@ export const centreOn = (area: Box, face: Box, top: number, bottom: number): Box
 /** `u` moved `dy` px down: a window of a taller image is analysed in its own coordinates. */
 export const shifted = (u: Unit, dy: number): Unit => {
   const down = (b: Box): Box => ({ ...b, y1: b.y1 + dy, y2: b.y2 + dy }), rows = (r: Rows): Rows => ({ ...r, y0: r.y0 + dy }), each = (l: { en: string; room: Rows }[]) => l.map((p) => ({ ...p, room: rows(p.room) }));
-  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.style?.ink && { style: { ...u.style, ink: down(u.style.ink) } }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: u.rooms.map((p) => ({ ...p, box: down(p.box), room: rows(p.room) })) }) };
+  return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.rowOf && { rowOf: down(u.rowOf) }), ...(u.rowBox && { rowBox: down(u.rowBox) }), ...(u.style?.ink && { style: { ...u.style, ink: down(u.style.ink) } }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: u.rooms.map((p) => ({ ...p, box: down(p.box), room: rows(p.room) })) }) };
 };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
 export interface Env {
@@ -60,7 +60,7 @@ export interface Env {
   /** `text`: the crop's text (lines joined with \n); `"auto"` instead returns the language of its text ("" when unreadable),
    * optionally followed by `\n` and the text as that language reads it (what `ocr(img, lang)` would return). `ruby`:
    * furigana columns beside it, in crop pixels. `garbled`: scribble, no text to translate (see ocr.ts). `mass` (`"auto"`): how confidently that language read it, the vote's weight; `letters` (`"auto"`, Chinese): the letters of the reading that comes back without its text. `series`: with `"auto"`, the language of the series so far, a first guess that saves asking every recognizer. The image's pixels may be transferred away */
-  ocr(img: Img, lang: Lang | "auto", series?: Lang): Promise<OcrResult>;
+  ocr(img: Img, lang: Lang | "auto", series?: Lang, spot?: Img): Promise<OcrResult>;
   /** base64 lossless PNG (no data: prefix), opaque only where the cleaning painted */
   patch(img: Img, box: Box, masks: Mask[]): Promise<string>;
   /** the eraser for text over art; absent: such text gets a solid box */
@@ -82,9 +82,10 @@ export interface Env {
 }
 
 /** `cut`: the detector's own box, kept when `growGlyphs` grew `box` (the OCR crop's margin is measured on it). */
-type Det = { box: Box; cls: number; score: number; cut?: Box }; // cls 0 bubble, 1 text_bubble, 2 text_free
+/** cls 0 bubble, 1 text_bubble, 2 text_free. `row`: a row of a list or table, its own text; `vouched`: a label taken under `TEXT_FLOOR` (`weakLabels`). */
+type Det = { box: Box; cls: number; score: number; cut?: Box; row?: true; rowOf?: Box; rowBox?: Box; vouched?: true };
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
-type Part = { id: number; kind: string; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page is lettered in columns (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true };
+type Part = { id: number; kind: string; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page reads as manga (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true; row?: true; rowOf?: Box; rowBox?: Box; label?: true };
 /** A drawn balloon, decided once per page: the detector bubbles that are one balloon, each with its box and every lettering box in it.
  * Its translated parts (one per utterance, see `analyzeImage`) are erased and lettered together, over the members they sit in. */
 type Balloon = { members: Map<number, { box: Box; owned: Box[] }> };
@@ -285,6 +286,7 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
     kept.push(d);
   }
   const columns = weakColumns(img, raw, kept);
+```
   const bubbles = kept.filter((k) => k.cls === 0);
   const hugged = (k: Det) => {
     const own = kept.filter((t) => t.cls !== 0 && bubbleOf(t.box, bubbles) === k).map((t) => t.box);
@@ -292,7 +294,83 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
     const t = own.reduce(union), b = k.box;
     return t.x2 - t.x1 > HUGGED * (b.x2 - b.x1) && t.y2 - t.y1 > HUGGED * (b.y2 - b.y1);
   };
-  return [...kept.filter((k) => k.cls === 0 ? !hugged(k) : !columns.some((c) => overlap(k.box, c.box) >= DUP_CONTAIN * area(k.box) && k.box.x2 - k.box.x1 <= WEAK_RUBY * (c.box.x2 - c.box.x1))), ...columns];
+  const found = [...kept.filter((k) => k.cls === 0 ? !hugged(k) : !columns.some((c) => overlap(k.box, c.box) >= DUP_CONTAIN * area(k.box) && k.box.x2 - k.box.x1 <= WEAK_RUBY * (c.box.x2 - c.box.x1))), ...columns];
+  const lists = found.map((d) => (d.cls !== 0 && !bubbleOf(d.box, bubbles) ? listRows(img, raw, d) : undefined)), rows = lists.flatMap((r) => r ?? []);
+  // a row the detector also kept on its own is the list's row, not a second box
+  const rowSame = (r: Det, d: Det) => sameDet(r, d) || (!!r.row && overlap(r.box, d.box) > 0.5 * Math.min(area(r.box), area(d.box)));
+  const listed = rows.length ? found.flatMap((d, i) => lists[i] ?? (rows.some((r) => rowSame(r, d)) ? [] : [d])) : found;
+  return [...listed, ...weakLabels(img, raw, listed)];
+}
+
+/**
+ * A free text box is a list, and its rows are read, translated and lettered each in its place, when it holds `LIST_ROWS` lines of ink or more, every two of them
+ * at least `ROW_GAP` of a line's height apart, and the detector boxes every one of them on its own too (at `WEAK_FLOOR` or more: a menu's rows score 0.3-0.45
+ * beside the box round all of them). A wrapped sentence or caption is set tighter, and the detector rarely boxes each of its lines. Kept as one box, a menu's
+ * rows were lettered as one centred paragraph beside their icons. THIN.
+ */
+const LIST_ROWS = 3, ROW_GAP = 0.75;
+/** A row line's ink extent inside `box`: its left and right edges, for the list's alignment (no change to the box read or erased). Ink that runs on above or below the row (a gauge or frame beside it) is none of its lettering. */
+export const inkBox = (img: Img, box: Box): Box => {
+  const W = img.width, x1 = Math.max(0, Math.round(box.x1)), y1 = Math.max(0, Math.round(box.y1)), x2 = Math.min(W, Math.round(box.x2)), y2 = Math.min(img.height, Math.round(box.y2)), w = x2 - x1, h = y2 - y1;
+  const grey = (x: number, y: number) => { const i = (y * W + x) * 4; return (img.data[i]! + img.data[i + 1]! + img.data[i + 2]!) / 3; };
+  const sample: number[] = [];
+  for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) sample.push(grey(x, y));
+  const bg = median(sample), inked = (x: number, y: number) => y >= 0 && y < img.height && Math.abs(grey(x, y) - bg) > LINE_INK;
+  const mask = new Uint8Array(w * h), todo: number[] = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (inked(x1 + x, y1 + y)) mask[y * w + x] = 1;
+  const drop = (x: number, y: number) => { if (x >= 0 && x < w && y >= 0 && y < h && mask[y * w + x]) { mask[y * w + x] = 0; todo.push(y * w + x); } };
+  for (let x = 0; x < w; x++) for (const [edge, beyond] of [[0, y1 - 1], [h - 1, y2]] as const) if (inked(x1 + x, beyond)) drop(x, edge);
+  while (todo.length) { const p = todo.pop()!, x = p % w, y = (p - x) / w; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) drop(x + dx, y + dy); }
+  let l = w, r = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) { l = Math.min(l, x); r = Math.max(r, x + 1); }
+  return l < r ? { x1: x1 + l, y1: box.y1, x2: x1 + r, y2: box.y2 } : box;
+};
+/** The rows of the text box `d` if it is a list (`LIST_ROWS`, `ROW_GAP`), `raw`: every detection of its chunk. */
+function listRows(img: Img, raw: Det[], d: Det): Det[] | undefined {
+  const lines = textLines(img, d.box);
+  if (lines.length < LIST_ROWS) return;
+  const height = median(lines.map((l) => l.y2 - l.y1));
+  if (lines.some((l, i) => i > 0 && l.y1 - lines[i - 1]!.y2 < ROW_GAP * height)) return;
+  const inner = raw.filter((r) => r.cls !== 0 && r.score >= WEAK_FLOOR && inside(r.box, d.box));
+  // a detection boxes a line when that is the only line it reaches into
+  const boxed = (line: Box) => inner.some((r) => lines.every((l) => (l === line) === (r.box.y1 < l.y2 && r.box.y2 > l.y1)));
+  return lines.every(boxed) ? lines.map((box): Det => ({ box, cls: d.cls, score: d.score, row: true, rowOf: d.box, rowBox: inkBox(img, box) })) : undefined;
+}
+/**
+ * A short label under `TEXT_FLOOR` (a button, a stat in a status window) is taken only when a kept free text box vouches for it (`weakLabels`): in the same window
+ * (the paper round both is one area, `sharePaper` at `SENTENCE_WALL`), lettered at the same size (`LINE_ALIKE`), and on its row (their middles level) or in its
+ * column (their left sides or their middles in line, as menus set them), no further off than `LABEL_ALIGN` of its height and no further apart than `LABEL_GAP` of
+ * its heights. Its reading must be sure too (`read1` in `readPage`). Art read as text is worse than a missed label. THIN.
+ */
+const LABEL_ALIGN = 0.5, LABEL_GAP = 2;
+/** Whether the label `b` stands on the row of `k` or in its column (`LABEL_ALIGN`, `LABEL_GAP`). */
+const beside = (b: Box, k: Box) => {
+  const off = LABEL_ALIGN * (b.y2 - b.y1), near = LABEL_GAP * (b.y2 - b.y1);
+  const row = Math.abs(b.y1 + b.y2 - k.y1 - k.y2) / 2 < off && Math.max(b.x1 - k.x2, k.x1 - b.x2) <= near;
+  return row || (Math.min(Math.abs(b.x1 - k.x1), Math.abs(b.x1 + b.x2 - k.x1 - k.x2) / 2) < off && Math.max(b.y1 - k.y2, k.y1 - b.y2) <= near);
+};
+/** The height of the ink of a box's lines (the box's own when it shows none). */
+const inkHeight = (img: Img, b: Box) => { const runs = inkRuns(img, b); return runs.length ? median(runs.map(([y1, y2]) => y2 - y1)) : b.y2 - b.y1; };
+/** The detections under `TEXT_FLOOR` (at least `WEAK_FLOOR`) that are labels of a window: wider than tall, in no bubble and no kept box, and vouched for by a kept free text box that is wider than tall (`LABEL_ALIGN`). */
+function weakLabels(img: Img, raw: Det[], kept: Det[]): Det[] {
+  const bubbles = kept.filter((k) => k.cls === 0), texts = kept.filter((k) => k.cls !== 0);
+  const peers = texts.filter((k) => k.box.x2 - k.box.x1 > k.box.y2 - k.box.y1 && !bubbleOf(k.box, bubbles));
+  const out: Det[] = [], tried: Det[] = [];
+  for (const d of raw.filter((d) => d.cls === 2 && d.score >= WEAK_FLOOR && d.score < TEXT_FLOOR).sort((a, b) => b.score - a.score)) {
+    const b = d.box;
+    // the best view of a label is the one judged: a weaker view of the same lettering, cut short, would stand where the whole line was not vouched for
+    if (tried.some((k) => sameDet(k, d))) continue;
+    tried.push(d);
+    if (b.x2 - b.x1 <= b.y2 - b.y1 || bubbleOf(b, bubbles) || texts.some((k) => sameDet(k, d))) continue;
+    let height: number | undefined;
+    const vouches = (k: Det) => {
+      if (!beside(b, k.box)) return false;
+      const ratio = inkHeight(img, k.box) / (height ??= inkHeight(img, b));
+      return ratio >= LINE_ALIKE.min && ratio <= LINE_ALIKE.max && sharePaper(img, b, k.box, SENTENCE_WALL);
+    };
+    if (peers.some(vouches)) out.push({ ...d, vouched: true });
+  }
+  return out;
 }
 
 /**
@@ -395,7 +473,9 @@ const withoutLogos = (img: Img) => (ds: Det[]): Det[] => {
 };
 /** Kinds that get no lettering. A bubble holds dialogue even when it is a lone sound ("아!", "아흣♥"): only a drawn sfx is junk. */
 const blank = (kind: string, free: boolean) => kind === "credit" || kind === "watermark" || kind === "noise" || (kind === "sfx" && free);
-const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u, CJK_LETTER = new RegExp(CJK, "gu");
+/** The CJK letters a label taken under the detector's floor must read as (`weakLabels`): one glyph read off a button or art is no label. */
+const LABEL_LETTERS = 2;
 const KANA = "あa いi うu えe おo かka きki くku けke こko さsa しshi すsu せse そso たta ちchi つtsu てte とto なna にni ぬnu ねne のno はha ひhi ふfu へhe ほho まma みmi むmu めme もmo やya ゆyu よyo らra りri るru れre ろro わwa をo んn がga ぎgi ぐgu げge ごgo ざza じji ずzu ぜze ぞzo だda ぢji づzu でde どdo ばba びbi ぶbu べbe ぼbo ぱpa ぴpi ぷpu ぺpe ぽpo ゔvu ぁa ぃi ぅu ぇe ぉo";
 const kanaRoman = new Map(KANA.split(" ").map((s) => [s[0]!, s.slice(1)]));
 /** Hepburn spelling of kana-only text (marks, sokuon and long marks ignored); null when src holds anything else. */
@@ -663,34 +743,89 @@ const regionsOf = (img: Img, ds: Det[], isWatermark: (d: Det) => boolean, ignore
 const CROP_MARGIN = 0.15, CROP_PAD_MIN = 6;
 /**
  * A text box that the OCR margin of another one (`crop`) takes in for at least this share of its area, and that lies mostly outside that other box, is lettering
- * of its own (read, translated and lettered on its own): it is not part of the margin's paper. THIN.
+ * of its own: what of it lies in the margin is painted over with the crop's border colour even when the box is read for PP-OCR.
  */
 const CROP_NEIGHBOUR = 0.78;
 /**
  * The pixels of `b` plus a margin, for OCR, and the margin's origin. The detector's box can stop a few px short of the lettering, and the OCR takes ink touching
- * the crop's edge for outline: the margin is 15% of the box's short side (a fixed 6 px read two clean vertical bubbles as 2-3 stray glyphs). In the margin, a text
- * box of `others` that it takes in (`CROP_NEIGHBOUR`) is painted over with the crop's border colour: a big logo's 34 px took in the banner above and the tagline
- * below, which were read with it and lettered as one text. `cut`: the detector's box of a `b` that `growGlyphs` grew over glyphs.
+ * the crop's edge for outline: the margin is 15% of the box's short side (a fixed 6 px read two clean vertical bubbles as 2-3 stray glyphs). A text box of
+ * `others` that lies mostly outside `b` is lettering of its own: what of it lies in the margin is painted over with the crop's border colour, else its last
+ * characters are read as this box's first column (the margin stays as large, so the crop keeps its size). PP-OCR keeps the old >= `CROP_NEIGHBOUR` painting;
+ * CharSpot reads the returned `spot` crop where slivers of any neighbour in the margin are painted too (on a flat surface, only the neighbour's ink pieces
+ * outside `b`; on art, the whole sliver when its box does not overlap `b`). This box's own ink pieces are never painted. `cut`: the detector's box of a `b`
+ * that `growGlyphs` grew over glyphs.
  */
-const crop = (img: Img, b: Box, others: Box[] = [], cut: Box = b): [Img, number, number] => {
+const crop = (img: Img, b: Box, others: Box[] = [], cut: Box = b): [Img, number, number, Img?] => {
   const W = img.width, H = img.height, pad = Math.max(CROP_PAD_MIN, Math.round(CROP_MARGIN * Math.min(cut.x2 - cut.x1, cut.y2 - cut.y1))), side = (grown: boolean) => (grown ? CROP_PAD_MIN : pad);
   const x1 = Math.max(0, Math.round(b.x1) - side(b.x1 < cut.x1)), y1 = Math.max(0, Math.round(b.y1) - side(b.y1 < cut.y1));
   const x2 = Math.min(W, Math.round(b.x2) + side(b.x2 > cut.x2)), y2 = Math.min(H, Math.round(b.y2) + side(b.y2 > cut.y2)), w = x2 - x1, h = y2 - y1;
   const data = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) data.set(img.data.subarray(((y1 + y) * W + x1) * 4, ((y1 + y) * W + x2) * 4), y * w * 4);
   const padded: Box = { x1, y1, x2, y2 };
-  const taken = others.filter((n) => !sameBox(b, n) && overlap(b, n) < 0.5 * area(n) && overlap(padded, n) >= CROP_NEIGHBOUR * area(n));
-  if (taken.length) {
+  const near = others.filter((n) => !sameBox(b, n) && overlap(b, n) < 0.5 * area(n) && overlap(padded, n) > 0);
+  const taken = near.filter((n) => overlap(padded, n) >= CROP_NEIGHBOUR * area(n));
+  const slivers = near.filter((n) => !taken.includes(n)), sliverAt = slivers.map((n) => near.indexOf(n));
+  const border = () => {
     const frame: number[][] = [[], [], []];
     for (let x = 0; x < w; x++) for (const y of [0, h - 1]) for (let k = 0; k < 3; k++) frame[k]!.push(data[(y * w + x) * 4 + k]!);
     for (let y = 1; y < h - 1; y++) for (const x of [0, w - 1]) for (let k = 0; k < 3; k++) frame[k]!.push(data[(y * w + x) * 4 + k]!);
-    const bg = frame.map((v) => median(v));
-    for (const n of taken) for (let y = Math.max(y1, Math.floor(n.y1)); y < Math.min(y2, Math.ceil(n.y2)); y++) for (let x = Math.max(x1, Math.floor(n.x1)); x < Math.min(x2, Math.ceil(n.x2)); x++) {
-      if (x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2) continue; // the box's own pixels stay
-      data.set(bg, ((y - y1) * w + (x - x1)) * 4);
+    return frame.map((v) => median(v));
+  };
+  const bg = near.length ? border() : [];
+  const inBox = (px: number, py: number, n: Box) => px >= n.x1 && px < n.x2 && py >= n.y1 && py < n.y2;
+  // On a flat surface, a sliver box's lettering is erased piece by piece, not as a rectangle: pieces that are this box's own or another bubble's
+  // background stay. On art or a box mostly ink (`undefined`), the sliver is painted as a rectangle only where it does not overlap the box.
+  const sliverPieces = (): Uint8Array | undefined => {
+    const idx: number[] = [];
+    for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) { const px = x + x1, py = y + y1; if (inBox(px, py, b)) idx.push((y * w + x) * 4); }
+    if (!idx.length) return undefined;
+    const paper = medianRgb(data, idx), dist = (i: number) => Math.abs(data[i]! - paper[0]) + Math.abs(data[i + 1]! - paper[1]) + Math.abs(data[i + 2]! - paper[2]);
+    if (idx.filter((i) => dist(i) > INK).length > idx.length * MOSTLY_INK) return undefined;
+    const ink = new Uint8Array(w * h);
+    for (let p = 0; p < ink.length; p++) if (dist(p * 4) > INK) ink[p] = 1;
+    const pieces = components(ink, w, h, 1).comps.map((pixels) => {
+      const inN = near.map(() => 0);
+      let inB = 0;
+      for (const p of pixels) {
+        const px = (p % w) + x1, py = ((p / w) | 0) + y1;
+        if (inBox(px, py, b)) inB++;
+        near.forEach((n, i) => { if (inBox(px, py, n)) inN[i]!++; });
+      }
+      let owner = -1, max = 0;
+      for (let i = 0; i < near.length; i++) if (inN[i]! > max) { max = inN[i]!; owner = i; }
+      return { pixels, inB, owner: inB >= max ? -1 : owner };
+    });
+    const paint = new Uint8Array(w * h), keep = new Uint8Array(w * h);
+    for (const pc of pieces) {
+      if (sliverAt.includes(pc.owner)) for (const p of pc.pixels) paint[p] = 1;
+      if (pc.inB) for (const p of pc.pixels) keep[p] = 1;
     }
-  }
-  return [{ data, width: w, height: h }, x1, y1];
+    const out = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) if (paint[p]) {
+      const x = p % w, y = (p / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const qx = x + dx, qy = y + dy;
+        if (qx < 0 || qy < 0 || qx >= w || qy >= h) continue;
+        const q = qy * w + qx, px = qx + x1, py = qy + y1;
+        if (!keep[q] && !inBox(px, py, b)) out[q] = 1;
+      }
+    }
+    return out;
+  };
+  const prep = slivers.length ? sliverPieces() : undefined;
+  const paint = (to: Uint8ClampedArray, boxes: Box[]) => {
+    for (const n of boxes) for (let y = Math.max(y1, Math.floor(n.y1)); y < Math.min(y2, Math.ceil(n.y2)); y++) for (let x = Math.max(x1, Math.floor(n.x1)); x < Math.min(x2, Math.ceil(n.x2)); x++) {
+      if (inBox(x, y, b)) continue; // the box's own pixels stay
+      to.set(bg, ((y - y1) * w + (x - x1)) * 4);
+    }
+  };
+  if (taken.length) paint(data, taken);
+  if (!slivers.length) return [{ data, width: w, height: h }, x1, y1];
+  const spot = new Uint8ClampedArray(data);
+  if (prep) {
+    for (let p = 0; p < prep.length; p++) if (prep[p]) spot.set(bg, p * 4);
+  } else paint(spot, slivers.filter((n) => overlap(b, n) === 0));
+  return [{ data, width: w, height: h }, x1, y1, { data: spot, width: w, height: h }];
 };
 /** `lineStrips` cuts a box only when it is at least this many times wider than tall (a tall narrow box is vertical columns, which the recognizer reads). THIN. */
 const LINES_WIDE = 2;
@@ -708,12 +843,9 @@ const LINE_MIN_H = 8;
  * beside a paragraph, a stamp over art).
  */
 const LINE_ALIKE = { min: 0.5, max: 2 };
-/** A wide box of CJK text is horizontal lines (an afterword, a caption), but the recognizer reads a block of tight
- * lines as stacked vertical columns and returns garbage for it. Its lines are cut at the blank rows between them and
- * each read alone. Returns nothing unless the box holds ≥2 lines of alike height. */
-export const lineStrips = (img: Img, d: Det): Det[] => {
-  const W = img.width, H = img.height, x1 = Math.max(0, Math.round(d.box.x1)), y1 = Math.max(0, Math.round(d.box.y1)), x2 = Math.min(W, Math.round(d.box.x2)), y2 = Math.min(H, Math.round(d.box.y2));
-  if (x2 - x1 < LINES_WIDE * (y2 - y1)) return [];
+/** The runs of rows of a box that hold ink (`LINE_INK`, `LINE_INK_PX`, `LINE_MIN_H`), top first: its lines of lettering. */
+const inkRuns = (img: Img, b: Box): [number, number][] => {
+  const W = img.width, x1 = Math.max(0, Math.round(b.x1)), y1 = Math.max(0, Math.round(b.y1)), x2 = Math.min(W, Math.round(b.x2)), y2 = Math.min(img.height, Math.round(b.y2));
   const grey = (x: number, y: number) => { const i = (y * W + x) * 4; return (img.data[i]! + img.data[i + 1]! + img.data[i + 2]!) / 3; };
   const sample: number[] = [];
   for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) sample.push(grey(x, y)); // not tuned: geometry, the median grey is taken on every second pixel
@@ -725,10 +857,49 @@ export const lineStrips = (img: Img, d: Det): Det[] => {
     if (ink >= LINE_INK_PX && start < 0) start = y;
     else if (ink < LINE_INK_PX && start >= 0) { if (y - start >= LINE_MIN_H) runs.push([start, y]); start = -1; }
   }
-  const med = median(runs.map(([a, b]) => b - a));
-  // not tuned: `runs.length >= 2` is the definition of "lines" (one run is the whole box, there is nothing to cut); with the box holding one line the cut is the box trimmed to its ink rows, which only moved crops (L409.lines -1: 2 worse examples)
-  return runs.length >= 2 && runs.every(([a, b]) => b - a >= LINE_ALIKE.min * med && b - a <= LINE_ALIKE.max * med) ? runs.map(([a, b]): Det => ({ box: { x1, y1: a, x2, y2: b }, cls: d.cls, score: d.score })) : [];
+  return runs;
 };
+/** The lines of a box, each as wide as the box: nothing unless it holds ≥2 lines of alike height (`LINE_ALIKE`). */
+const textLines = (img: Img, b: Box): Box[] => {
+  const runs = inkRuns(img, b), med = median(runs.map(([y1, y2]) => y2 - y1));
+  const x1 = Math.max(0, Math.round(b.x1)), x2 = Math.min(img.width, Math.round(b.x2));
+  // not tuned: `runs.length >= 2` is the definition of "lines" (one run is the whole box, there is nothing to cut); with the box holding one line the cut is the box trimmed to its ink rows, which only moved crops (L409.lines -1: 2 worse examples)
+  return runs.length >= 2 && runs.every(([y1, y2]) => y2 - y1 >= LINE_ALIKE.min * med && y2 - y1 <= LINE_ALIKE.max * med) ? runs.map(([y1, y2]) => ({ x1, y1, x2, y2 })) : [];
+};
+/**
+ * A row of a table crop is lettering when at least this share of its width (or `LINE_INK_PX` px, whichever is more) differs from its paper: a box round a
+ * window's text also holds its frame and art, whose stray pixels inked every row and joined the lines into one run. THIN.
+ */
+const TABLE_ROW_INK = 0.02;
+/** Table lines: like `textLines`, but a rule or bar far shorter than a line's median height is no line of its text (a stat window's bar inside its text box). */
+const tableLines = (img: Img, b: Box): Box[] => {
+  const W = img.width, x1 = Math.max(0, Math.round(b.x1)), y1 = Math.max(0, Math.round(b.y1)), x2 = Math.min(W, Math.round(b.x2)), y2 = Math.min(img.height, Math.round(b.y2));
+  const grey = (x: number, y: number) => { const i = (y * W + x) * 4; return (img.data[i]! + img.data[i + 1]! + img.data[i + 2]!) / 3; };
+  const sample: number[] = [];
+  for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) sample.push(grey(x, y));
+  const bg = median(sample), minInk = Math.max(LINE_INK_PX, (x2 - x1) * TABLE_ROW_INK), runs: [number, number][] = [];
+  let start = -1;
+  for (let y = y1; y <= y2; y++) {
+    let ink = 0;
+    if (y < y2) for (let x = x1; x < x2; x++) if (Math.abs(grey(x, y) - bg) > LINE_INK) ink++;
+    if (ink >= minInk && start < 0) start = y;
+    else if (ink < minInk && start >= 0) { if (y - start >= LINE_MIN_H) runs.push([start, y]); start = -1; }
+  }
+  const med = median(runs.map(([a, c]) => c - a));
+  const lines = runs.filter(([a, c]) => c - a >= LINE_ALIKE.min * med && c - a <= LINE_ALIKE.max * med); // a bar, frame or art run is no line of its text
+  return lines.length >= 2 ? lines.map(([a, c]) => ({ x1, y1: a, x2, y2: c })) : [];
+};
+/** A wide box of CJK text is horizontal lines (an afterword, a caption), but the recognizer reads a block of tight
+ * lines as stacked vertical columns and returns garbage for it. Its lines are cut at the blank rows between them and
+ * each read alone (`textLines`). */
+export const lineStrips = (img: Img, d: Det): Det[] =>
+  d.box.x2 - d.box.x1 < LINES_WIDE * (d.box.y2 - d.box.y1) ? [] : textLines(img, d.box).map((box): Det => ({ box, cls: d.cls, score: d.score }));
+/**
+ * A line of a table: a label and the value it ends in ("体力 30", "敏捷:10→25", "髪型43"). A free text box whose every line reads so is a table, and each line is its
+ * own text, like a list's row (`listRows`): joined, the labels and numbers were re-wrapped as one paragraph. A wrapped sentence does not end each of its lines in a
+ * number.
+ */
+const VALUE_LINE = /\p{L}.*\p{N}$/u;
 
 const letters = (s: string) => (s.match(/\p{L}/gu) ?? []).length;
 const hangul = (s: string) => (s.match(/\p{Script=Hangul}/gu) ?? []).length;
@@ -791,9 +962,9 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   // Only when no crop of the page was read at all does the page fail (an engine that is down must not give an empty page, cached as one).
   let calls = 0, failures = 0, firstError: unknown;
   const read1 = async (d: Det, lang: Lang | "auto", series?: Lang) => {
-    const [crop1, ox, oy] = crop(img, d.box, regions.flatMap((rs) => rs.map((o) => o.box)), d.cut);
+    const [crop1, ox, oy, spot] = crop(img, d.box, regions.flatMap((rs) => rs.map((o) => o.box)), d.cut);
     calls++;
-    const r = await env.ocr(crop1, lang, series).catch((e): OcrResult => { env.log(`ocr failed: ${e}`); if (!failures++) firstError = e; return { text: "", ruby: [] }; });
+    const r = await env.ocr(crop1, lang, series, spot).catch((e): OcrResult => { env.log(`ocr failed: ${e}`); if (!failures++) firstError = e; return { text: "", ruby: [] }; });
     ruby.set(key(d.box), r.ruby.map((b): Box => ({ x1: b.x1 + ox, y1: b.y1 + oy, x2: b.x2 + ox, y2: b.y2 + oy })));
     if (r.garbled || (r.faint && crop1.width * crop1.height >= FAINT_SCRIBBLE * W * W)) garbled.add(key(d.box)); else garbled.delete(key(d.box));
     if (r.faint) faint.add(key(d.box)); else faint.delete(key(d.box));
@@ -801,6 +972,8 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     if (r.tilt) tilt.set(key(d.box), r.tilt); else tilt.delete(key(d.box));
     if (r.checked) checked.add(key(d.box));
     if (lang === "auto") auto.set(key(d.box), r);
+    // a label taken under the detector's floor (`weakLabels`) stands only on a sure reading of LABEL_LETTERS CJK letters or more
+    if (d.vouched && (r.garbled || r.faint || r.weak || r.doubt !== undefined || (r.text.match(CJK_LETTER)?.length ?? 0) < LABEL_LETTERS)) return "";
     return r.text;
   };
   const ocr = async (d: Det, lang: Lang | "auto", series?: Lang) => {
@@ -849,9 +1022,11 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
       if (letters(alt) > letters(read[k]![i]!)) { read[k]![i] = alt; rs[i] = { ...d, box: inset(b.box, BUBBLE_INSET) }; }
     }
     // Nothing, or less than its own probe read, in the page's language: the lettering may be another one (a title, signs, borrowed words, a bubble in a
-    // second language), which a page-language vote must not discard. Only an identified different language counts; a region nobody probed is asked now when it read nothing.
+    // second language), which a page-language vote must not discard. Only an identified different language counts; a region nobody probed is asked now when it
+    // read no letter or digit and its mark (`*`) came from a reader of a language that cannot read Japanese/CJK lettering (on a CJK page a mark is a mark).
+    const unread = !/[\p{L}\p{N}]/u.test(read[k]![i]!) && (!read[k]![i]!.trim() || !READS[final].includes("japanese"));
     let a = own.get(d);
-    if (!a && !read[k]![i]!.trim() && !(checked.has(key(d.box)) && final === "japanese" && env.lang === final)) { // in a series known to be Japanese both of its readers found nothing: the others would only find strokes
+    if (!a && unread && !(checked.has(key(d.box)) && final === "japanese" && env.lang === final)) { // in a series known to be Japanese both of its readers found nothing: the others would only find strokes
       const [l, ...text] = (await ocr(d, "auto")).split("\n");
       if (l === "chinese") { if (!READS[final].includes("chinese") && auto.get(key(d.box))?.letters) a = snap(d, await ocr(d, "chinese")); } // a CJK page's recognizer has read it already; a bare id is all "auto" says of Chinese
       else if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
@@ -862,6 +1037,24 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
       if (a.doubt !== undefined) doubt.set(key(d.box), a.doubt); else doubt.delete(key(d.box));
     }
   })));
+  // A free box whose every line is a label with its value is a table (`VALUE_LINE`): its lines are read alone and each is its own region. A table read as columns
+  // gives its numbers as columns of digits, so any CJK reading with a digit is tried.
+  if (cjk(final)) await Promise.all(regions.map(async (rs, k) => {
+    const bubbles = dets[k]!.filter((x) => x.cls === 0);
+    const split = await Promise.all(rs.map(async (d, i): Promise<[Det, string][]> => {
+      const s = read[k]![i]!, lines = !d.row && /\p{N}/u.test(s) && !bubbleOf(d.box, bubbles) ? tableLines(img, d.box) : [];
+      if (!lines.length) return [[d, s]];
+      const rows = lines.map((box): Det => ({ box, cls: d.cls, score: d.score, row: true, rowOf: d.box, rowBox: inkBox(img, box) }));
+      // a row is one line of ink: what else its reading holds is a sliver of a neighbour or of the window's frame
+      const said = (await Promise.all(rows.map((r) => ocr(r, final)))).map((t) => t.split("\n").find((l) => VALUE_LINE.test(l.normalize("NFKC").trim())));
+      return said.every((l) => l !== undefined) ? rows.map((r, j) => [r, said[j]!]) : [[d, s]];
+    }));
+    if (!split.some((rows) => rows.length > 1)) return;
+    // Band ordering expects top edges in order, including rows from adjacent columns.
+    const found = split.flat().sort(([a], [b]) => a.box.y1 - b.box.y1 || a.box.x1 - b.box.x1);
+    rs.splice(0, rs.length, ...found.map(([d]) => d));
+    read[k] = found.map(([, s]) => s);
+  }));
   // No language voted and the Korean guess found no language either (fewer than VOTE_LETTERS Hangul): a reading it was unsure of (`faint`) is a stray glyph at any crop size; FAINT_SCRIBBLE spares small crops only where the page's language is known
   if (!lang) for (const rs of regions) for (const d of rs) if (faint.has(key(d.box))) garbled.add(key(d.box));
   // `unsure` (ocr.ts) is judged on the text that stands: its letters, and the weakest letter any part of it was read with
@@ -970,10 +1163,11 @@ function balloonSets(img: Img, bubbles: Det[], regions: Det[], read: string[]) {
   return { utterance, whole };
 }
 
-// Vertical lettering is manga: the panels (`panelFrames`) read one after another, rows top to bottom, a row right to left; inside a panel, bands of
-// boxes with overlapping heights (a row of bubbles) read top to bottom, each band right to left. Bands over the whole page put a bubble of the left
-// panel of a row ahead of the lower bubbles of the right panel; sorting every tall box by x alone put the bubbles of a page's lower rows ahead of its
-// upper ones. A page with no panels found reads in bands over the page. Everything else reads top to bottom, left to right.
+// A Japanese book, and any CJK page lettered in columns, is manga: the panels (`panelFrames`) read one after another, rows top to bottom, a row right
+// to left; inside a panel, bands of boxes with overlapping heights (a row of bubbles) read top to bottom, each band right to left, stacked boxes
+// (`STACKED`) top to bottom. Bands over the whole page put a bubble of the left panel of a row ahead of the lower bubbles of the right panel; sorting
+// every tall box by x alone put the bubbles of a page's lower rows ahead of its upper ones. A page with no panels found reads in bands over the page.
+// Everything else reads by top edge.
 /**
  * A box is a vertical column when it is at least this many times as high as wide, and a row when it is at least this many times as wide as high (`readingOrder`;
  * `growFree` leaves a tall free box alone: it already spans its column). THIN.
@@ -987,17 +1181,35 @@ const TALL_BOX = 1.6;
  */
 const VERTICAL_PAGE = 0.5;
 /**
- * In a vertical page a box joins the band above it when it overlaps the band's lowest edge by more than this share of its own height; otherwise it starts the next
- * band. THIN.
+ * In a vertical page a box joins the band above it when it overlaps the band's lowest edge by more than this share of its own height, or is level with the box that
+ * began the band (`LEVEL_START`); otherwise it starts the next band. Two speech bubbles join when their lettering overlaps by more than this share of the shorter
+ * box, so a tall balloon beside a shorter one is read in the same row. In a wide horizontal frame, boxes whose top edges differ by less than this share of the
+ * shorter box's height are one row, read left to right (tall vertical boxes keep their own top-edge positions). THIN.
  */
 const BAND_OVERLAP = 0.25;
+/**
+ * A frame (or a page without frames) whose boxes are at least half wide horizontal ones, with wide boxes outnumbering tall ones and at least this many wide and
+ * this many other boxes, reads in rows top to bottom, each row left to right: menus, stat tables and caption collages are rows of horizontal text, not
+ * right-to-left columns; a frame with a single caption beside one other box keeps the band order.
+ */
+const HORIZONTAL_FRAME = 2;
+/**
+ * A box that starts less than this share of the band's first box down that box is level with it, however tall it is: a balloon 4 px below a short 'あ' was a band of
+ * its own, read after it. THIN.
+ */
+const LEVEL_START = 0.5;
+/**
+ * Two boxes of a band are stacked, one over the other and not beside it, when their middles are at most this share of the narrower width apart: each middle lies
+ * within the other box. THIN.
+ */
+const STACK_SHIFT = 0.5;
 const tall = (b: Box) => b.y2 - b.y1 >= TALL_BOX * (b.x2 - b.x1);
 const wide = (b: Box) => b.x2 - b.x1 >= TALL_BOX * (b.y2 - b.y1);
 /**
- * A box that overlaps this many rows (boxes stacked one above another that would not join a band together: each starts below the one above it, up to
- * `BAND_OVERLAP` of its own height) spans rows: a margin strip (an ad or credit column down the page edge), not a bubble. It stands alone in the order at its top
- * edge and never joins or lengthens a band: it chained the rows of panels it ran along into one band, read right to left across all of them (a row's lower bubbles
- * came after the next row's).
+ * A free box (in no bubble) that overlaps this many rows (boxes stacked one above another that would not join a band together: each starts below the one above it,
+ * up to `BAND_OVERLAP` of its own height) spans rows: a margin strip (an ad or credit column down the page edge). It stands alone in the order at its top edge and
+ * never joins or lengthens a band: it chained the rows of panels it ran along into one band, read right to left across all of them (a row's lower bubbles came
+ * after the next row's). A tall balloon beside as many rows is dialogue and keeps its place in its band.
  */
 const SPAN_ROWS = 3;
 const spansRows = (box: Box, others: Box[]) => {
@@ -1006,15 +1218,41 @@ const spansRows = (box: Box, others: Box[]) => {
   return rows >= SPAN_ROWS;
 };
 type Ordered = readonly [Det, number];
-/** `items` (top edge first) in bands: boxes of overlapping heights are one band, read right to left (left to right when `!rtl`); bands read top to bottom. */
-const bandOrder = (items: Ordered[], rtl: boolean) => {
+const stacked = (a: Box, b: Box) => Math.abs(a.x1 + a.x2 - b.x1 - b.x2) / 2 <= STACK_SHIFT * Math.min(a.x2 - a.x1, b.x2 - b.x1);
+/**
+ * `items` (top edge first) in bands: boxes of overlapping heights are one band; bands read top to bottom. A band reads right to left (left to right when `!rtl`),
+ * and a box stacked on every box of a column (a skill's title over its description, one crowd shout over another, chained into the band by a tall neighbour) is
+ * read in that column, top to bottom: by x alone a few px decided which of the two came first. A wide horizontal frame (`HORIZONTAL_FRAME`) reads rows top to
+ * bottom and each row left to right instead.
+ */
+const bandOrder = (items: Ordered[], bubbles: Det[], rtl: boolean) => {
+  const horizontal = items.filter(([d]) => wide(d.box)).length;
+  if (horizontal > items.filter(([d]) => tall(d.box)).length && horizontal >= HORIZONTAL_FRAME && items.length - horizontal >= HORIZONTAL_FRAME && horizontal >= items.length - horizontal) {
+    const rows: Ordered[][] = [];
+    let row: Ordered[] | undefined;
+    for (const r of items) {
+      const box = r[0].box, first = row?.[0]![0].box;
+      if (row && first && !tall(first) && !tall(box) && box.y1 - first.y1 < BAND_OVERLAP * Math.min(first.y2 - first.y1, box.y2 - box.y1)) row.push(r);
+      else rows.push(row = [r]);
+    }
+    return rows.flatMap((line) => line.sort((a, b) => a[0].box.x1 - b[0].box.x1));
+  }
   const bands: Ordered[][] = [];
   let open: Ordered[] | undefined;
   for (const r of items) {
-    if (spansRows(r[0].box, items.filter((o) => o !== r).map(([d]) => d.box))) { bands.push([r]); continue; }
-    if (open && r[0].box.y1 < Math.max(...open.map(([d]) => d.box.y2)) - BAND_OVERLAP * (r[0].box.y2 - r[0].box.y1)) open.push(r); else bands.push(open = [r]);
+    const { box } = r[0];
+    if (!bubbleOf(box, bubbles) && spansRows(box, items.filter((o) => o !== r).map(([d]) => d.box))) { bands.push([r]); continue; }
+    const first = open?.[0]![0].box, paired = bubbleOf(box, bubbles) && open?.some(([d]) => bubbleOf(d.box, bubbles) && Math.min(box.y2, d.box.y2) - Math.max(box.y1, d.box.y1) > BAND_OVERLAP * Math.min(box.y2 - box.y1, d.box.y2 - d.box.y1));
+    if (open && (paired || box.y1 < first!.y1 + LEVEL_START * (first!.y2 - first!.y1) || box.y1 < Math.max(...open.map(([d]) => d.box.y2)) - BAND_OVERLAP * (box.y2 - box.y1))) open.push(r); else bands.push(open = [r]);
   }
-  return bands.flatMap((band) => band.sort((a, b) => (b[0].box.x1 - a[0].box.x1) * (rtl ? 1 : -1)));
+  return bands.flatMap((band) => {
+    const columns: Ordered[][] = [];
+    for (const r of band.sort((a, b) => (b[0].box.x1 - a[0].box.x1) * (rtl ? 1 : -1))) {
+      const column = columns.find((c) => c.every(([d]) => stacked(d.box, r[0].box)));
+      if (column) column.push(r); else columns.push([r]);
+    }
+    return columns.flatMap((c) => c.sort((a, b) => a[0].box.y1 - b[0].box.y1));
+  });
 };
 /** The panel (`panelFrames`) a box overlaps most, -1 when it overlaps none. */
 const panelOf = (box: Box, frames: Box[]) => {
@@ -1025,22 +1263,27 @@ const panelOf = (box: Box, frames: Box[]) => {
   });
   return best;
 };
-/** Whether a page is lettered in columns (`VERTICAL_PAGE`), which are read right to left in any language. */
-const inColumns = (regions: Det[], final: Lang) => {
+/**
+ * Whether a page reads as manga (panels and bands, right to left unless the site's `dir` says otherwise). A page of a Japanese book does, whatever the shape of its
+ * boxes: balloons of short columns are squarish and a game screen's labels are wide, and such pages read by top edge put a left panel before the right one. A strip,
+ * and a Chinese page (which may be a left to right manhua), only when lettered in columns (`VERTICAL_PAGE`).
+ */
+const inColumns = (regions: Det[], final: Lang, strip: boolean) => {
+  if (final === "japanese" && !strip) return true;
   const columns = regions.filter((d) => tall(d.box)).length, rows = regions.filter((d) => wide(d.box)).length;
   return cjk(final) && columns > VERTICAL_PAGE * (columns + rows);
 };
-const readingOrder = (regions: Det[], vertical: boolean, panels: () => Box[], rtl: boolean) => {
+const readingOrder = (regions: Det[], bubbles: Det[], vertical: boolean, panels: () => Box[], rtl: boolean) => {
   const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
   if (!vertical) return order;
   const frames = panels();
-  if (!frames.length) return bandOrder(order, rtl);
+  if (!frames.length) return bandOrder(order, bubbles, rtl);
   // panels in reading order, each read in bands; a box in no panel (a margin strip, a masthead) stands at its top edge among the panels
   const inside = frames.map(() => [] as Ordered[]), loose: Ordered[] = [], out: Ordered[] = [];
   for (const r of order) { const k = panelOf(r[0].box, frames); (k < 0 ? loose : inside[k]!).push(r); }
   frames.forEach((f, k) => {
     while (loose.length && loose[0]![0].box.y1 <= f.y1) out.push(loose.shift()!);
-    out.push(...bandOrder(inside[k]!, rtl));
+    out.push(...bandOrder(inside[k]!, bubbles, rtl));
   });
   return [...out, ...loose];
 };
@@ -1069,6 +1312,7 @@ const mergeBlocks = (parts: Part[]) => {
     const a = parts[i]!, b = parts.find((x) => x !== a && sameBlock(x, a));
     if (!b) continue;
     if (a.src.length > b.src.length) { b.src = a.src; b.kind = a.kind; } // not tuned: keeps the longer of the two readings
+    if (a.row && !b.row) { b.row = true; b.rowOf = a.rowOf; b.rowBox = a.rowBox; }
     b.text = union(b.text, a.text); b.layout = union(b.layout, a.layout); b.ruby.push(...a.ruby); b.garbled &&= a.garbled; b.tilt = flatter(b.tilt, a.tilt);
     parts.splice(i, 1);
   }
@@ -1084,9 +1328,14 @@ const GROW_MAX = 4, GROW_NEST = 0.25;
  * 552 px and the figure's face was erased with it). */
 const growFree = (img: Img, parts: Part[], final: Lang, ignore: Box[]) => {
   const before = new Map(parts.map((p) => [p, p.text]));
-  for (const p of parts.filter((p) => p.free && !(cjk(final) && tall(p.text)))) {
-    const g = growBlock(img.data, img.width, img.height, round(p.text), ignore);
+  for (const p of parts.filter((p) => p.free && !p.row && !(cjk(final) && tall(p.text)))) {
+    const box = round(p.text), g = growBlock(img.data, img.width, img.height, box, ignore);
     if (area(g) > GROW_MAX * area(p.text)) continue;
+    // the growth must bridge to other lines of the same block, not to a bar, frame or drawn line: lines of one box are alike in height (`LINE_ALIKE`)
+    if (g.y1 !== box.y1 || g.y2 !== box.y2) {
+      const runs = inkRuns(img, g), h = median(runs.map(([y1, y2]) => y2 - y1));
+      if (runs.length < 2 || !runs.every(([y1, y2]) => y2 - y1 >= LINE_ALIKE.min * h && y2 - y1 <= LINE_ALIKE.max * h)) continue;
+    }
     // …nor over another text box: the detector already boxed that line, and the two boxes then nested on a paragraph page
     if (parts.some((q) => q !== p && overlap(g, before.get(q)!) > GROW_NEST * area(before.get(q)!))) continue;
     p.text = p.layout = g;
@@ -1101,10 +1350,10 @@ const CONTINUE_OVERLAP = 0.3;
  * captions stacked on a black page were merged and the white boxes were painted black under the joined English). */
 const markCaptions = (img: Img, parts: Part[], ignore: Box[]) => {
   const flat = (b: Box) => ringStats(img.data, img.width, img.height, round(b), ignore).flat >= CAPTION_FLAT;
-  for (const p of parts) if (p.free) p.caption = flat(p.text);
+  for (const p of parts) if (p.free) p.caption = !p.row && flat(p.text); // a row of a list is no sentence's part: in no run, continuing nothing
   for (const [i, p] of parts.entries()) {
     const q = parts[i - 1];
-    if (!q || !q.free || !p.free) continue;
+    if (!q || !q.free || !p.free || p.row || q.row) continue;
     const lineH = Math.min(q.text.y2 - q.text.y1, p.text.y2 - p.text.y1);
     const xOverlap = Math.min(q.text.x2, p.text.x2) - Math.max(q.text.x1, p.text.x1);
     // not tuned: geometry, the line below starts less than one (shorter) line height under the one above
@@ -1117,20 +1366,17 @@ const markCaptions = (img: Img, parts: Part[], ignore: Box[]) => {
  * outline and the tail lie inside the box's edge. An allowance, not a decision, so it has no pass or fail side.
  */
 const LAYOUT_INSET = 0.12;
-/** A reading without a first line of nothing but ! and ? above its text: no sentence starts so, it is the end of the text beside it, cut into the crop. */
-export const ownText = (src: string) => src.replace(/^[\s!?！？‼⁉⁇⁈]*[!?！？‼⁉⁇⁈][ \t]*\n(?=[^]*[\p{L}\p{N}])/u, "");
 /** One chunk's parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as). Ids come from `id`, one counter for the whole page. */
 function chunkParts(pg: Page, k: number, id: () => number) {
   const { img, final, garbled, unsure, ignore } = pg, regions = pg.regions[k]!, read = pg.read[k]!, bubbles = pg.dets[k]!.filter((d) => d.cls === 0);
-  const { utterance, whole } = balloonSets(img, bubbles, regions, read), columns = inColumns(regions, final);
+  const { utterance, whole } = balloonSets(img, bubbles, regions, read), columns = inColumns(regions, final, pg.strip);
   const balloons = new Map<number, Balloon>();
   bubbles.forEach((d, i) => {
     const g = whole.root(i), balloon = balloons.get(g) ?? balloons.set(g, { members: new Map() }).get(g)!;
     balloon.members.set(i, { box: d.box, owned: [...pg.texts, ...regions.map((r) => r.box)].filter((t) => bubbleOf(t, bubbles) === d) });
   });
   const parts: Part[] = [], byUtterance: Record<number, Part> = {};
-  const add = (idx: number, text: Box, reading: string, ruby: Box[]) => {
-    const src = ownText(reading);
+  const add = (idx: number, text: Box, src: string, ruby: Box[]) => {
     const tilt = (src.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= TILT_LETTERS ? pg.tilt.get(key(text)) ?? 0 : 0;
     if (!src.trim() || isCredit(src) || (pg.strip && inEdgeStrip(text, img.width))) return;
     // `unsure` (ocr.ts): outside a bubble it is as good as scribble (nothing says what the text should be); in a bubble the translator is told it is dialogue and reads it from the story
@@ -1151,11 +1397,12 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     }
     const b = own >= 0 ? bubbles[own]!.box : null;
     // provisional kind; the translator labels the real one
-    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], columns, tilt, caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }) };
+    const rd = regions[idx]!;
+    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], columns, tilt, caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }), ...(rd.row && { row: true }), ...(rd.rowOf && { rowOf: rd.rowOf }), ...(rd.rowBox && { rowBox: rd.rowBox }), ...(rd.vouched && { label: true }) };
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
-  for (const [d, i] of readingOrder(regions, columns, pg.frames, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
+  for (const [d, i] of readingOrder(regions, bubbles, columns, pg.frames, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
   mergeBlocks(parts);
   // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
@@ -1403,7 +1650,7 @@ function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior |
   // the patch covers whatever was painted, which can poke past the text box
   const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
   const text = round(ps.map((q) => q.text).reduce(union)), tilt = ps.map((q) => q.tilt).reduce(flatter);
-  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
+  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(p.row && { row: true }), ...(p.rowOf && { rowOf: p.rowOf }), ...(p.rowBox && { rowBox: p.rowBox }), ...(p.label && { label: true }), ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
   return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
 }
 /** The erase of a text reaches at most this many px past its box (the tracing margins, the growth, the seam), and further only where it glows: `GLOW_REACH` lines of text, here its box's longer side. A size. */
@@ -1465,11 +1712,14 @@ function earlyUnits(env: Env, img: Img, parts: Part[], { planned, ready }: Retur
  * One unit per balloon (its translated parts together, in reading order: one erase, one block of lettering) and per free part. A
  * balloon the erase cannot flood as one room (a lobe with no validated interior, or glyphs left to rebuild as art: that is inpainted with
  * the lobes beside it, which then smear) is erased and lettered one utterance at a time. Free text that is already English (a game UI
- * line) stays as drawn; a bubble is always redrawn, so a laugh the translator echoes ("JUJU ♥") isn't left untranslated.
+ * line) stays as drawn, and so does a balloon or a line without one letter ("……", "!?", "♥", "50%"): it reads the same in English. Any other bubble is
+ * redrawn, so a laugh the translator echoes ("JUJU ♥") isn't left untranslated.
  */
 async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jobOf, planned, ready, failed }: ReturnType<typeof planner>) {
   const W = img.width, H = img.height;
-  const todo = parts.filter((p) => p.en?.trim() && (!p.free || p.en.trim().toLowerCase() !== p.src.replace(/\s+/g, " ").trim().toLowerCase()));
+  const bare = (t: string) => t.replace(/\s+/g, "").toLowerCase(); // "HP30/30" and "HP 30/30" are the same text
+  const worded = new Set(parts.filter((p) => letters(p.src)).map((p) => p.balloon ?? p)); // a balloon with words is erased and lettered whole, its marks too
+  const todo = parts.filter((p) => p.en?.trim() && worded.has(p.balloon ?? p) && (!p.free || bare(p.en) !== bare(p.src)));
   // Text that stays as drawn (a credit, a watermark, noise, free English) is no erase's to take, wherever a neighbouring unit's trace or flood reaches: a job keeps the boxes of
   // every such part but those of its own balloons (the leftovers of its own lettering) and of parts merged into it, minus its own text box (what lies inside that is its to erase).
   const balloons = new Set(todo.flatMap((p) => p.balloon ?? [])), keeps = parts.filter((p) => !todo.includes(p) && !p.merged && !(p.balloon && balloons.has(p.balloon))).map((p) => round(p.text));

@@ -24,7 +24,7 @@ const calls: Calls = {
   "tabs.query": (query) => chrome.tabs.query(query),
   "tabs.sendMessage": (tab, msg) => chrome.tabs.sendMessage(tab, msg),
   "tabs.executeScript": async (tab, { file }) => { await chrome.scripting.executeScript({ target: { tabId: tab }, files: [file] }); },
-  "contentScripts.register": (id: string, s: { matches: string[]; js: { file: string }[] }) => chrome.scripting.registerContentScripts([{ id, matches: s.matches, js: s.js.map((f) => f.file), runAt: "document_idle", persistAcrossSessions: false }]),
+  "contentScripts.register": (id: string, s: { matches: string[]; js: { file: string }[]; runAt?: "document_start" | "document_end" | "document_idle"; world?: "MAIN" | "ISOLATED" }) => chrome.scripting.registerContentScripts([{ id, matches: s.matches, js: s.js.map((f) => f.file), runAt: s.runAt ?? "document_idle", ...(s.world && { world: s.world }), persistAcrossSessions: false }]),
   "contentScripts.unregister": (id: string) => chrome.scripting.unregisterContentScripts({ ids: [id] }),
 };
 // what content.ts reads and writes, never `settings`
@@ -45,7 +45,7 @@ chrome.runtime.onMessage.addListener((msg: Relay | object, sender: { url?: strin
 chrome.storage.onChanged.addListener((changes: Record<string, { newValue?: unknown }>, area: string) => {
   if (area !== "local") return;
   const keys = Object.keys(changes);
-  if (keys.some((k) => k.startsWith("site:"))) event("storage", changes, area); // all that background.ts listens for
+  if (keys.some((k) => k.startsWith("site:") || k === "ahead")) event("storage", changes, area); // all that background.ts listens for
   // open pages: the values they may read, but not a font's bytes, and of the settings only the fact that they changed
   const told = Object.fromEntries(keys.filter((k) => k === "settings" || (READS.test(k) && !k.startsWith("userfont:"))).map((k) => [k, k === "settings" ? {} : changes[k]]));
   if (Object.keys(told).length) void chrome.tabs.query({ url: ["http://*/*", "https://*/*"] }).then((tabs: { id?: number }[]) => { for (const t of tabs) void chrome.tabs.sendMessage(t.id, { relay: "event", name: "storage", args: [told, area] } satisfies Relay).catch(() => undefined); }); // a tab without our script

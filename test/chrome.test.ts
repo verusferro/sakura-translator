@@ -79,6 +79,18 @@ test("failures and a missing background page reach the sender; a message without
   expect(await b.page.runtime.sendMessage({ type: "cancel" })).toBeUndefined(); // it is opened again
 });
 
+test("Chrome keeps runAt and world for a page-world registration and forwards an ahead setting change", async () => {
+  const registered = Promise.withResolvers<void>(), changed = Promise.withResolvers<Record<string, unknown>>();
+  const b = browserOf((browser) => {
+    browser.storage.onChanged.addListener((c: Record<string, unknown>) => { if ("ahead" in c) changed.resolve(c); });
+    void browser.contentScripts.register({ matches: [ID], js: [{ file: "/ahead.js" }], runAt: "document_start", world: "MAIN" }).then(() => registered.resolve());
+  });
+  await registered.promise;
+  expect([...b.registered.values()]).toContainEqual({ id: expect.any(String), matches: [ID], js: ["/ahead.js"], runAt: "document_start", world: "MAIN", persistAcrossSessions: false });
+  await b.area.set({ ahead: 0 });
+  expect(await changed.promise).toEqual({ ahead: { newValue: 0 } });
+});
+
 test("a site switched off and on at once stays registered; one switched off while the background page was gone does not", async () => {
   let on: any;
   const reopened = Promise.withResolvers<void>();

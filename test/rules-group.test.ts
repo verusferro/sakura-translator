@@ -131,29 +131,47 @@ test("a dark straight line down the gap keeps two caption boxes apart; a short s
   expect(await sides(...small, [[212, 100, 215, 132, 100]])).toBe(2); // 32 px
 });
 
-// Vertical lettering is manga: on a page where more than half the boxes are tall (TALL_BOX: at least 1.6 times as high as wide), boxes whose heights
-// overlap (BAND_OVERLAP: by more than a quarter of the lower one's height) form a band read right to left, bands top to bottom. Otherwise the
-// detector's order (by top edge) stands. The OCR answers a letter by the crop's width, so each box is known by its width.
+// Manga order: boxes whose heights overlap (BAND_OVERLAP: by more than a quarter of the lower one's height) form a band read right to left, bands top
+// to bottom. A Japanese page always reads so; a Chinese one only when more than half the boxes are tall (TALL_BOX: at least 1.6 times as high as wide),
+// else in the detector's order (by top edge). The OCR answers a letter by the crop's width, so each box is known by its width.
 const letter = (img: Img) => (img.width < 100 ? "あ" : img.width < 160 ? "い" : img.width < 200 ? "う" : "え");
-const reads = async (...boxes: [number, number, number, number][]) => (await analyzeImage(env(det(...boxes.map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), page([], 720, 720))).sources.join("");
+const readsIn = (lang: Env["lang"]) => async (...boxes: [number, number, number, number][]) => (await analyzeImage(env(det(...boxes.map((b) => [...b, 2] as [number, number, number, number, number])), letter, lang), page([], 720, 720))).sources.join("");
+const reads = readsIn("japanese"), readsZh = readsIn("chinese");
 test("on a page of tall boxes the bands read right to left, each band below the last", async () => {
   // (x1, y1, x2, y2) widths 60 あ, 100 い, 140 う, 180 え
   const band1: [number, number, number, number][] = [[540, 20, 600, 300], [350, 40, 450, 320]], band2: [number, number, number, number][] = [[460, 380, 600, 680], [220, 400, 400, 700]];
   expect(await reads(...band1, ...band2)).toBe("あいうえ"); // by x alone the lower row's right box would come before the upper row's left one
 });
-test("a page of which exactly half the boxes are tall keeps the detector's order; more than half is read in bands", async () => {
+test("a Chinese page of which exactly half the boxes are tall keeps the detector's order; more than half is read in bands", async () => {
   const left = [350, 20, 450, 340] as [number, number, number, number], right = [540, 40, 600, 360] as [number, number, number, number];
   const wide = [[100, 420, 400, 480], [420, 440, 570, 500]] as [number, number, number, number][];
-  expect(await reads(left, right, ...wide)).toBe("いあえう"); // two of four: not more than half; left first by its top edge
-  expect(await reads(left, right, wide[0]!)).toBe("あいえ"); // two of three
+  expect(await readsZh(left, right, ...wide)).toBe("いあえう"); // two of four: not more than half; left first by its top edge
+  expect(await readsZh(left, right, wide[0]!)).toBe("あいえ"); // two of three
+  expect(await reads(left, right, ...wide)).toBe("あいうえ"); // a Japanese page reads right to left whatever its boxes' shape
 });
 test("boxes that are neither tall nor wide (a title line of single characters) do not outvote the tall ones", async () => {
   const left = [350, 20, 450, 340] as [number, number, number, number], right = [540, 40, 600, 360] as [number, number, number, number];
   const squares = [[20, 420, 200, 600], [250, 420, 430, 600], [470, 420, 650, 600]] as [number, number, number, number][];
-  expect(await reads(left, right, ...squares)).toBe("あいえええ"); // two tall of five boxes, but no box is wide: read in bands
-  expect(await reads(left, right, ...squares, [100, 640, 400, 700], [420, 650, 640, 710])).toBe("いあえええええ"); // two tall, two wide: a tie, the detector's order
+  expect(await readsZh(left, right, ...squares)).toBe("あいえええ"); // two tall of five boxes, but no box is wide: read in bands
+  expect(await readsZh(left, right, ...squares, [100, 640, 400, 700], [420, 650, 640, 710])).toBe("いあえええええ"); // two tall, two wide: a tie, the detector's order
 });
-// A margin strip (an ad or credit column down the page edge) overlaps the rows of panels it runs along: SPAN_ROWS (3) rows. It stands alone at its
+test("a Japanese page of squarish balloons is read panel by panel, right to left", async () => {
+  // no box is tall or wide; the left panel's balloon (い) sits higher than the right panel's (あ)
+  const right = [600, 200, 660, 270] as const, left = [100, 100, 200, 200] as const;
+  const d = det([...right, 2], [...left, 2]), paint = [...framed(380, 700), ...framed(20, 340)];
+  expect((await analyzeImage(env(d, letter, "japanese"), page(paint, 720, 720))).sources.join("")).toBe("あい");
+  expect((await analyzeImage(env(d, letter, "chinese"), page(paint, 720, 720))).sources.join("")).toBe("いあ"); // a manhua of this shape may read left to right: by top edge
+});
+test("two boxes stacked in one band are read top to bottom, however a few px of their left edges compare", async () => {
+  // a tall balloon on the right chains a title (う, 140 wide) and its description below (い, 100 wide, starting further right) into one band
+  expect(await reads([600, 100, 660, 500], [200, 120, 340, 220], [230, 260, 330, 340])).toBe("あうい");
+});
+test("a tall balloon beside three rows keeps its place in the band; only a free box is a margin strip", async () => {
+  const rows = [[600, 100, 660, 180], [600, 250, 660, 330], [600, 400, 660, 480]] as const, tall = [300, 90, 400, 620] as const;
+  const d = det([280, 70, 420, 640, 0], [...tall, 1], ...rows.map((b) => [...b, 2] as [number, number, number, number, number]));
+  expect((await analyzeImage(env(d, letter, "japanese"), page([], 720, 720))).sources.join("")).toBe("あああい"); // the right column, then the balloon
+});
+// A margin strip (a free ad or credit column down the page edge) overlaps the rows of panels it runs along: SPAN_ROWS (3) rows. It stands alone at its
 // top edge and does not chain those rows into one band (which would read all of them right to left across the rows).
 test("a margin strip down the page does not chain the rows of panels into one band", async () => {
   const strip = [20, 105, 80, 705] as [number, number, number, number]; // 60 x 600, 10 to 1: under MARGIN_STRIP's 12 (a 12 to 1 column is dropped before any reading, detection.test.ts)
@@ -187,6 +205,26 @@ test("a box joins a band only when it overlaps the band by more than a quarter o
   const left = [350, 20, 450, 340] as [number, number, number, number];
   expect(await reads(left, [540, 260, 600, 660])).toBe("いあ"); // 80 of 400 px: a new band, read after the first
   expect(await reads(left, [540, 220, 600, 620])).toBe("あい"); // 120 of 400 px: the same band, right to left
+});
+
+test("a box starting above the middle of the box that began the band is in that band, however tall it is", async () => {
+  const short = [350, 100, 450, 140] as [number, number, number, number]; // 40 px high
+  expect(await reads(short, [540, 115, 600, 400])).toBe("あい"); // starts 15 of 40 px down, overlapping less than a quarter of its own height
+  expect(await reads(short, [540, 125, 600, 400])).toBe("いあ"); // 25 of 40 px down: a new band
+});
+test("two speech bubbles in one band overlap by a quarter of the shorter box, not only of the taller one", async () => {
+  // The left bubble is 60 high and the right 180: their lettering overlaps 20 px (a third of the shorter box, an eighth of the taller).
+  const d = det([330, 80, 480, 180, 0], [530, 125, 610, 335, 0], [340, 100, 460, 160, 1], [540, 140, 600, 320, 1]);
+  expect((await analyzeImage(env(d, letter, "japanese"), page([], 720, 420))).sources.join("")).toBe("あい");
+});
+test("a wide horizontal page keeps its boxes' top-edge order", async () => {
+  // Two wide captions (う) above and below two squarish boxes (い left, あ right): reading bands right to left puts あ before い.
+  expect(await reads([200, 20, 360, 60], [100, 120, 220, 280], [300, 180, 360, 260], [200, 580, 360, 620])).toBe("ういあう");
+});
+test("a horizontal row reads left to right regardless of which box is a few px higher", async () => {
+  // Two wide boxes (い left, う right) jittered around the same row; two squarish boxes make the frame horizontal.
+  expect(await reads([280, 20, 360, 80], [100, 96, 230, 146], [340, 104, 510, 154], [300, 250, 380, 310])).toBe("あいうあ");
+  expect(await reads([280, 20, 360, 80], [100, 104, 230, 154], [340, 96, 510, 146], [300, 250, 380, 310])).toBe("あいうあ");
 });
 
 // Free text grows over the rest of its block (growBlock), but past GROW_MAX (4) times its own area it was a list under a title line: the box stays.

@@ -7,16 +7,40 @@ import type { Unit } from "./pipeline";
 import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, turn, turnedRoom, widen, type Layout, type Metrics, type Region } from "./typeset";
 import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
-import { hiddenAhead, newOwner, nextReader, PAGE_MIN_WIDTH, pagesAhead, pagesLabel, pagesReached, readerImage, readingOrder, sourceKind, type Box } from "./reader";
+import { hiddenAhead, newOwner, nextReader, PAGE_MIN_ASPECT, PAGE_MIN_WIDTH, pagesAhead, pagesLabel, pagesReached, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
+import { backgroundFills, backgroundUrl } from "./pageimage";
+import { joinRows } from "./join";
 import { pressGesture } from "./press";
 import { barAtOf, barKey, DRAG_PX, EDGE, snap, topFor, type BarAt } from "./bar-place";
 import { glossaryCss, glossaryUi } from "./glossary-panel";
 
-// A page of the comic: an <img>, or a <canvas> a viewer draws its pages on.
-type PageEl = HTMLImageElement | HTMLCanvasElement;
+// A page of the comic: an <img>, a <canvas> a viewer draws its pages on, or an element that paints
+// one page as an inline CSS background picture (strict: one public URL, no children, portrait box).
+type PageEl = HTMLImageElement | HTMLCanvasElement | HTMLElement;
 const isCanvas = (el: PageEl): el is HTMLCanvasElement => el.localName === "canvas";
-const widthOf = (el: PageEl) => isCanvas(el) ? el.width : el.naturalWidth, heightOf = (el: PageEl) => isCanvas(el) ? el.height : el.naturalHeight;
+const isImg = (el: PageEl): el is HTMLImageElement => el.localName === "img" || !el.localName;
+type Background = { src: string; w: number; h: number };
+const backgrounds = new WeakMap<HTMLElement, Background>();
+function backgroundOf(el: HTMLElement): Background | undefined {
+  const src = backgroundUrl(el.style?.backgroundImage);
+  if (!src) return;
+  const known = backgrounds.get(el);
+  if (known?.src === src) return known;
+  const info: Background = { src, w: 0, h: 0 };
+  backgrounds.set(el, info);
+  const probe = new Image();
+  probe.onload = () => {
+    if (backgrounds.get(el) !== info) return;
+    info.w = probe.naturalWidth;
+    info.h = probe.naturalHeight;
+    nudge();
+  };
+  probe.src = src;
+  return info;
+}
+const widthOf = (el: PageEl) => isCanvas(el) ? el.width : isImg(el) ? el.naturalWidth : backgroundOf(el)?.w ?? 0;
+const heightOf = (el: PageEl) => isCanvas(el) ? el.height : isImg(el) ? el.naturalHeight : backgroundOf(el)?.h ?? 0;
 type State = "working" | "done" | "error";
 let state = new WeakMap<PageEl, State>();
 const layers = new Map<PageEl, HTMLDivElement>();
@@ -338,7 +362,7 @@ function regionOf(u: Unit, W: number, H: number, airShare = AIR_DEFAULT, shortTe
   return rectRegion(cx - hw, cy - hh, cx + hw, cy + hh);
 }
 
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; /** turned about its middle like the original (radians, clockwise) */ tilt: number; at: (size: number) => Layout | null; more?: Placed[] };
+type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; /** turned about its middle like the original (radians, clockwise) */ tilt: number; /** a row whose English has no readable size in it: the original stays */ drawn?: true; /** a row aligned to its list's edge instead of centred */ align?: "left" | "right"; at: (size: number) => Layout | null; more?: Placed[] };
 /**
  * The glyph sizes `sourceEm` assumes: `default` px for a unit with no measured glyph height, `em` the factor from the glyph's ink height to its em where no halo
  * measurement gives it.
@@ -445,7 +469,30 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const biggest = (at: (size: number) => Layout | null, min: number, max: number) => largest(at, min, max, true);
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
-  type Plan = { u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean; /** laid out in its room turned level about this point (`turnedRoom`), and turned back by `place` */ about?: [number, number] };
+  type Plan = { drawn?: true; u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean; /** laid out in its room turned level about this point (`turnedRoom`), and turned back by `place` */ about?: [number, number] };
+  // The lines of a list or table (`row`) come from one detected box each column (`rowOf`): they keep the edge their lettering shares, and columns side by side are one table with
+  // one size. A weak label (`label`: a stat the detector scored low) joins the column it stands in.
+  type Column = { box: Unit["box"]; units: Unit[]; table: Unit[]; align?: "left" | "right"; anchor: number };
+  const columns: Column[] = [], columnOf = new Map<Unit, Column>(), ink = (u: Unit) => u.rowBox ?? u.text ?? u.box;
+  for (const u of units) if (u.row && u.rowOf) {
+    const o = u.rowOf, c = columns.find(({ box: b }) => b.x1 === o.x1 && b.y1 === o.y1 && b.x2 === o.x2 && b.y2 === o.y2);
+    if (c) c.units.push(u); else columns.push({ box: o, units: [u], table: [], anchor: 0 });
+  }
+  for (const u of units) if (u.label) {
+    const b = ink(u);
+    columns.find(({ box: c }) => Math.min(b.x2, c.x2) - Math.max(b.x1, c.x1) > (b.x2 - b.x1) / 2 && Math.max(c.y1 - b.y2, b.y1 - c.y2) <= 2 * (b.y2 - b.y1))?.units.push(u);
+  }
+  for (const [n, c] of columns.entries()) {
+    const beside = columns.slice(0, n).find(({ box: b }) => 2 * (Math.min(b.y2, c.box.y2) - Math.max(b.y1, c.box.y1)) >= Math.min(b.y2 - b.y1, c.box.y2 - c.box.y1));
+    if (beside) c.table = beside.table;
+    c.table.push(...c.units);
+    const boxes = c.units.map(ink), spread = (v: number[]) => Math.max(...v) - Math.min(...v), mean = (v: number[]) => v.reduce((a, x) => a + x, 0) / v.length;
+    const [left, middle, right] = [boxes.map((b) => b.x1), boxes.map((b) => (b.x1 + b.x2) / 2), boxes.map((b) => b.x2)] as const;
+    const align = spread(left) <= Math.min(spread(middle), spread(right)) ? "left" : spread(right) < spread(middle) ? "right" : undefined; // not tuned: the edge the lines share best
+    Object.assign(c, { align, anchor: mean(align === "left" ? left : align === "right" ? right : middle) });
+    for (const u of c.units) columnOf.set(u, c);
+  }
+  const rowSize = new Map<Unit, number>();
   // Lettering that was turned is laid out in the turned balloon, or in the turned area of free text (the kind says nothing about which: a handwritten aside outside
   // any balloon is often "speech"). One with no readable size there, and the parts of one balloon (lobes, or several utterances, which may lean apart) are lettered level.
   const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => {
@@ -506,6 +553,12 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
       return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
     };
+    // a row's room runs from the edge its column shares (or to it), as far as the column's box
+    const column = columnOf.get(u);
+    if (column) {
+      const { box: b, align, anchor } = column, half = Math.min(anchor - b.x1, b.x2 - anchor);
+      region = align === "left" ? rectRegion(anchor, region.top, b.x2, region.bottom) : align === "right" ? rectRegion(b.x1, region.top, anchor, region.bottom) : rectRegion(anchor - half, region.top, anchor + half, region.bottom);
+    }
     let fit = biggest(at(region), min, Math.max(min, cap)), base: Region | undefined, reach = 0;
     // A part of a balloon (a lobe, or one utterance of several) is centred like a long tall dialogue: its cut is slanted, which pulls its centroid off its midline.
     if (shared || tall) {
@@ -525,6 +578,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
         if (f) { region = q; fit = f; }
       }
     }
+    const drawn = !fit && u.row;
     if (!fit) {
       const tinyAt = (q: Region) => largest(at(q), 0.1, min); // not tuned: any positive size under the minimum will do. Impossible at readable size: keep all text inside the region, the largest layout that fits (a cut where it is bigger: no whole-word layout is readable either)
       // a tall or shared unit is centred in the room it has even then (`centred` above found no readable fit, so the block stayed on the interior's centroid, off its midline)
@@ -544,15 +598,24 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // the 5% under the layout's limit never takes a unit that reads at the minimum below it (whole words win down to the minimum, so a
     // unit just above it must not end just under it)
     const fill = filled && Math.min(Math.max(filled, Math.min(min, full)), Math.max(POSTER * orig, fit.size));
-    return { u, region, fit, base, reach, at, fill, orig, stroke: !!u.stroke, narrowDialogue, shared };
+    return { u, region, fit, base, reach, at, fill, orig, stroke: !!u.stroke, narrowDialogue, shared, ...(drawn && { drawn }) };
   };
   type Item = Plan & { scale?: number };
   const known = new Map<Unit, Item>(), planned = new Map<object, Item>(), group = new Map<number, number[]>();
   const place = (its: Item[], i: number, together?: number[]): Placed => {
-    const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue, about } = its[i]!;
+    const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue, about, drawn } = its[i]!;
+    const row = rowSize.get(u), info = columnOf.get(u);
+    if (u.row && drawn) return { u, lay: fit, cx: found.cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), drawn };
+    if (row !== undefined && info) {
+      const lay = atIn(found)(row);
+      if (!lay) return { u, lay: fit, cx: found.cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), drawn: true };
+      const { align } = info, cx = align === "left" ? info.anchor + lay.w / 2 : align === "right" ? info.anchor - lay.w / 2 : info.anchor;
+      return { u, lay, cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), ...(align && { align }) };
+    }
     // The parts of a balloon share a size (typeset.ts `sharedSizes`). A unit that is not filling is kept to 1.3 times its source's size.
     const members = together ?? (u.spread ? group.get(i) ?? [i] : [i]); // the parts of one balloon (`together`: those `chosen` is still lettering) and one utterance spread over lobes share a size
-    const size = (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? (o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!;
+    const single = !u.chat && !isBubble(u.kind) && !u.contained && !u.label && !!u.text && u.src.split("\n").filter((l) => l.trim()).length === 1; // its English is no taller than the line was
+    const size = Math.min(single ? u.text!.y2 - u.text!.y1 : Infinity, (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? (o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!);
     // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
     // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
     // block again for that size where it does.
@@ -562,12 +625,13 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
     const lay = u.chat ? fit : narrowDialogue ? at(size) ?? fit : settle(at, size) ?? fit;
     const tilt = about ? u.tilt! : 0, [cx, cy] = about ? turn(region.cx, region.cy, tilt, ...about) : [u.chat ? region.cx - lay.edge! : region.cx, region.cy];
-    return { u, lay, cx, cy, bottom: region.bottom, stroke, tilt, at };
+    return { u, lay, cx, cy, bottom: region.bottom, stroke, tilt, at, ...(drawn && { drawn }) };
   };
   // each line of a block as a rectangle, outline and glow included (lines are centred; a layout without line widths, a chat's, is one rectangle)
   const lines = (p: Placed) => p.lay.lines.map((_, k) => {
     const pad = effectShare(p.u) * p.lay.size, lh = p.lay.h / p.lay.lines.length, w = p.lay.ws?.[k] ?? p.lay.w, y = p.cy - p.lay.h / 2 + k * lh;
-    return [p.cx - w / 2 - pad, y - pad, p.cx + w / 2 + pad, y + lh + pad] as const;
+    const x = p.align === "left" ? p.cx - p.lay.w / 2 : p.align === "right" ? p.cx + p.lay.w / 2 - w : p.cx - w / 2;
+    return [x - pad, y - pad, x + w + pad, y + lh + pad] as const;
   });
   const rect = (p: Placed) => {
     const pad = effectShare(p.u) * p.lay.size, x = p.u.chat ? p.cx : p.cx - p.lay.w / 2;
@@ -616,6 +680,11 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     for (const j of members) group.set(j, members);
   });
   const items = own.map((u, i) => known.get(u) ?? plan(u, !!u.spread && group.has(i), own.filter((_, j) => j !== i)));
+  for (const table of new Set(columns.map((c) => c.table))) {
+    const fits = table.map((u) => items[own.indexOf(u)]!).map((it) => (it.drawn ? 0 : it.fit.size)), size = Math.max(min, Math.min(...fits));
+    for (const u of table) rowSize.set(u, size);
+  }
+  // Rows of one list or table share the largest size that fits every readable row of it; a row that cannot fit at that size stays as drawn.
   const placed = items.map((_, i) => place(items, i));
   // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down
   // past it while it stays in its area, the way English runs longer than the Japanese it replaces; otherwise the later
@@ -623,7 +692,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const clash = (a: Placed, b: Placed) => { const r = rect(a), s = rect(b); return r[0] < s[2] && s[0] < r[2] && r[1] < s[3] && s[1] < r[3]; };
   for (let i = 0; i < placed.length; i++) {
     const p = placed[i]!;
-    for (let n = 0, other: Placed | undefined; n < CLASH_TRIES && !p.u.chat && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint
+    for (let n = 0, other: Placed | undefined; n < CLASH_TRIES && !p.u.chat && !p.u.row && (other = placed.slice(0, i).find((o, j) => !group.get(i)?.includes(j) && clash(p, o))); n++) { // parts of one balloon are disjoint; rows keep the list's shared size
       const dy = rect(other!)[3] - rect(p)[1];
       if (!isBubble(p.u.kind) && !p.tilt && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy; // not tuned: half the block's height
       else { // 8% smaller, never under the readable minimum (which itself is tried before stopping)
@@ -647,13 +716,40 @@ const ring = (color: string, width: number) => {
 // per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
 // first view matches a cache replay); `erase`: each unit's decoded erase patch once known (null: it has none, the original stays);
 // `patched`: the patches in the layer. A unit appears with its erase, never before.
-type Layer = { img: PageEl; /** the neighbours the page was read with */ near: Near; /** sides without one where a neighbour that shows up later has the page read again (`joinLate`) */ open: Side[]; units: Unit[]; W: number; H: number; placed: Placed[]; erase: Map<number, string | null>; patched: Map<number, HTMLDivElement>; mirrors: Partial<Record<Side, HTMLDivElement>> };
+type Layer = { img: PageEl; /** the neighbours the page was read with */ near: Near; /** sides the page can join: a neighbour that shows up later or changes has the page read again (`joinLate`); `tried`: the last neighbour source asked for a side, so a failed ask is not repeated until it changes */ open: Side[]; tried: Partial<Record<Side, string>>; units: Unit[]; W: number; H: number; placed: Placed[]; erase: Map<number, string | null>; patched: Map<number, HTMLDivElement>; mirrors: Partial<Record<Side, HTMLDivElement>> };
 const layerUnits = new WeakMap<HTMLDivElement, Layer>();
 
 // --- a strip sliced into images: the image right above or below is read with this one (background.ts), and a balloon on the join is lettered by one of the two
 const SIDES: Side[] = ["above", "below"];
-type Neighbour = { el: HTMLImageElement; src: string };
+/** `src`: URL, or a pixel page's `px:` id; `rows`: a canvas neighbour's edge rows as a PNG data URL (never the whole strip). */
+type Neighbour = { el: PageEl; src: string; rows?: string };
 type Near = Partial<Record<Side, Neighbour>>;
+const rowCrops = new WeakMap<HTMLCanvasElement, Partial<Record<Side, { src: string; rows: string }>>>();
+/** The edge rows of a canvas neighbour that can meet a join, cropped to `JOIN_MARGIN` widths (a blank/tainted canvas has none). The crop belongs to the pixel version `src`: the 400 ms cache can return an old id after a repaint, so the canvas is checked against the hashed pixels before cropping or reusing live edge rows. */
+function canvasRows(el: HTMLCanvasElement, side: Side): string | undefined {
+  let src = srcOf(el);
+  if (!/^px:/.test(src)) return;
+  const entry = seen.get(el);
+  if (!entry?.id || entry.id !== src || entry.sig !== sigOf(el)) {
+    src = pixelSrc(el, true);
+    if (!/^px:/.test(src)) return;
+  }
+  const known = rowCrops.get(el)?.[side];
+  if (known?.src === src) return known.rows;
+  const rows = joinRows(el.width, el.height);
+  if (!rows) return;
+  try {
+    const cv = document.createElement("canvas");
+    cv.width = el.width; cv.height = rows;
+    const cx = cv.getContext("2d");
+    if (!cx) return;
+    cx.drawImage(el, 0, side === "above" ? el.height - rows : 0, el.width, rows, 0, 0, el.width, rows);
+    const data = cv.toDataURL("image/png");
+    if (!data.startsWith("data:image/png;base64,")) return;
+    rowCrops.set(el, { ...rowCrops.get(el), [side]: { src, rows: data } });
+    return data;
+  } catch { return; }
+}
 /**
  * Two images are slices of one strip, one directly above the other, when their shown widths and left edges differ by at most `skew` css px and the lower starts at
  * most `gap` px under the upper ends, or `over` px above that (fractional layout). Spaced pages, a side-by-side spread and a page laid over another are none.
@@ -666,15 +762,19 @@ function touches(r: DOMRect, q: DOMRect, side: Side) {
 }
 function neighbour(img: PageEl, side: Side): Neighbour | undefined {
   const r = img.getBoundingClientRect();
-  for (const el of document.images) {
-    if (el === img || !touches(r, el.getBoundingClientRect(), side) || !pageSized(el)) continue;
+  for (const { el, box } of pagesOnPage()) {
+    if (el === img || !touches(r, box, side)) continue;
     const src = srcOf(el);
     if (/^https?:/.test(src)) return { el, src };
+    if (isCanvas(el) && /^px:/.test(src)) {
+      const rows = canvasRows(el, side);
+      if (rows) return { el, src, rows };
+    }
   }
 }
 /** An image off screen waits while its own file, or that of the image before or after it, is still loading: the reader is elsewhere, and its neighbours are known once those have a size. */
 function loading(img: PageEl) {
-  if (isCanvas(img)) return false;
+  if (!isImg(img)) return false;
   const all = document.images, i = Array.prototype.indexOf.call(all, img) as number, r = img.getBoundingClientRect();
   if (onScreen(r)) return false;
   let waits = false;
@@ -720,7 +820,7 @@ function mirror(layer: HTMLDivElement) {
     });
   }
 }
-function textEl({ u, lay, cx, cy, stroke, tilt }: Placed, W: number, H: number) {
+function textEl({ u, lay, cx, cy, stroke, tilt, align }: Placed, W: number, H: number) {
   const el = document.createElement("div");
   el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
   el.textContent = lay.lines.join("\n");
@@ -731,6 +831,7 @@ function textEl({ u, lay, cx, cy, stroke, tilt }: Placed, W: number, H: number) 
   }
   el.style.left = pct(cx, W);
   el.style.top = pct(cy, H);
+  if (align) el.style.textAlign = align;
   el.style.setProperty("--s", String(lay.size));
   if (tilt) el.style.transform = `translate(-50%,-50%) rotate(${tilt.toFixed(3)}rad)`;
   // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
@@ -753,10 +854,40 @@ function textEl({ u, lay, cx, cy, stroke, tilt }: Placed, W: number, H: number) 
   if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
   return el;
 }
+/** `a` without `b`. */
+function cutOut(a: Unit["box"], b: Unit["box"]): Unit["box"][] {
+  const x1 = Math.max(a.x1, b.x1), y1 = Math.max(a.y1, b.y1), x2 = Math.min(a.x2, b.x2), y2 = Math.min(a.y2, b.y2);
+  if (x1 >= x2 || y1 >= y2) return [a];
+  const out: Unit["box"][] = [];
+  if (a.y1 < y1) out.push({ ...a, y2: y1 });
+  if (a.y2 > y2) out.push({ ...a, y1: y2 });
+  if (a.x1 < x1) out.push({ x1: a.x1, y1, x2: x1, y2 });
+  if (a.x2 > x2) out.push({ x1: x2, y1, x2: a.x2, y2 });
+  return out;
+}
+/** Cuts `patch` around the boxes of rows kept as drawn: a neighbouring crop cut from the erased page carries their masks too. */
+function clipPatch(patch: HTMLDivElement, box: Unit["box"], drawn: Unit["box"][]) {
+  const holes: Unit["box"][] = [];
+  for (const b of drawn) {
+    let rest = [{ x1: Math.max(box.x1, b.x1), y1: Math.max(box.y1, b.y1), x2: Math.min(box.x2, b.x2), y2: Math.min(box.y2, b.y2) }];
+    if (rest[0]!.x1 >= rest[0]!.x2 || rest[0]!.y1 >= rest[0]!.y2) continue;
+    for (const h of holes) rest = rest.flatMap((r) => cutOut(r, h));
+    holes.push(...rest);
+  }
+  if (!holes.length) { patch.style.clipPath = ""; return; }
+  const x = (v: number) => pct(v - box.x1, box.x2 - box.x1), y = (v: number) => pct(v - box.y1, box.y2 - box.y1);
+  const pts = ["0% 0%", "100% 0%", "100% 100%", "0% 100%", "0% 0%"];
+  for (const h of holes) { // out and back along the same bridge: even-odd cancels the bridge and keeps the hole
+    const ring = [`${x(h.x1)} ${y(h.y1)}`, `${x(h.x2)} ${y(h.y1)}`, `${x(h.x2)} ${y(h.y2)}`, `${x(h.x1)} ${y(h.y2)}`];
+    pts.push(...ring, ring[0]!, "0% 0%");
+  }
+  patch.style.clipPath = `polygon(evenodd, ${pts.join(", ")})`;
+}
 /** Puts up what `s.erase` now lets show of `units`: the erase patches (below all text, lettering of earlier batches included) and then the lettering. */
 function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
   if (layers.get(s.img) !== layer) return; // taken down while its erase was on the way: a copy made now would never go (`mirror`)
-  const erased = [...units].filter((i) => s.erase.get(i)), firstText = layer.querySelector(".tl-text");
+  for (const [i, patch] of s.patched) if (s.placed[i]!.drawn) { patch.remove(); s.patched.delete(i); } // a row the layout cannot letter shows its original
+  const erased = [...units].filter((i) => s.erase.get(i) && !s.placed[i]!.drawn), firstText = layer.querySelector(".tl-text");
   const fresh = erased.filter((i) => !s.patched.has(i));
   for (const i of fresh) {
     const { x1, y1, x2, y2 } = s.units[i]!.box, patch = document.createElement("div");
@@ -769,6 +900,8 @@ function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
   if (fresh.length) { document.documentElement.append(...fresh.map((i) => s.patched.get(i)!)); void document.documentElement.offsetHeight; }
   for (const i of fresh) layer.insertBefore(s.patched.get(i)!, firstText);
   for (const i of erased) for (const p of [s.placed[i]!, ...(s.placed[i]!.more ?? [])]) layer.append(textEl(p, s.W, s.H));
+  const drawn = s.placed.flatMap((p, i) => (p.drawn ? [s.units[i]!.box] : []));
+  for (const [i, patch] of s.patched) clipPatch(patch, s.units[i]!.box, drawn);
   unmirror(s);
   mirror(layer);
 }
@@ -817,7 +950,7 @@ function newLayer(img: PageEl, units: Unit[], near: Near = {}): HTMLDivElement {
   layer.translate = false;
   layer.lang = "en";
   styleFont(layer);
-  layerUnits.set(layer, { img, near, open: [], units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map(), mirrors: {} });
+  layerUnits.set(layer, { img, near, open: [], tried: {}, units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map(), mirrors: {} });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
@@ -863,6 +996,7 @@ async function pngOf(el: PageEl): Promise<ArrayBuffer | undefined> {
   try {
     let from = el as HTMLCanvasElement;
     if (!isCanvas(el)) {
+      if (!isImg(el)) return undefined;
       from = document.createElement("canvas");
       from.width = el.naturalWidth; from.height = el.naturalHeight;
       from.getContext("2d")!.drawImage(el, 0, 0);
@@ -881,7 +1015,7 @@ function pixelId(png: ArrayBuffer, width: number, height: number) {
 }
 /** A cheap stand-in for the pixels, to notice a page changing without encoding all of it every second: an <img>'s src, a 64x96 thumbnail of a canvas. "" = nothing to translate yet (not loaded, not drawn: transparent). */
 function sigOf(el: PageEl): string {
-  if (!isCanvas(el)) return el.complete && el.naturalWidth ? el.currentSrc || el.src : "";
+  if (!isCanvas(el)) return isImg(el) && el.complete && el.naturalWidth ? el.currentSrc || el.src : "";
   if (!el.width || !el.height) return "";
   try {
     const cx = thumb.getContext("2d")!;
@@ -899,9 +1033,9 @@ function sigOf(el: PageEl): string {
  * The id of a pixel source, "" while it has nothing to translate or is still being encoded (the encoding finishes within a few tens of ms and nudges the
  * tick). The signature is checked at most every 400 ms; the page is encoded again only when it changed, and a changed page has no id until then.
  */
-function pixelSrc(el: PageEl): string {
+function pixelSrc(el: PageEl, fresh = false): string {
   const known = seen.get(el), now = performance.now();
-  if (known && now - known.at < 400) return known.id; // not tuned: the interval of the pixel-source recheck, reader plumbing with no pass or fail
+  if (!fresh && known && now - known.at < 400) return known.id; // not tuned: the interval of the pixel-source recheck, reader plumbing with no pass or fail
   const sig = sigOf(el);
   if (known?.sig === sig) { known.at = now; return known.id; }
   const entry: Pixel = { sig, id: "", at: now };
@@ -918,6 +1052,7 @@ function pixelSrc(el: PageEl): string {
 // With srcset or <picture> the candidate actually shown (currentSrc) stays authoritative.
 const srcOf = (el: PageEl): string => {
   if (isCanvas(el)) return pixelSrc(el);
+  if (!isImg(el)) return backgroundOf(el)?.src ?? "";
   const src = (el.srcset || el.parentElement?.localName === "picture" ? el.currentSrc : "") || el.src || el.currentSrc || el.dataset.src || "";
   return sourceKind("img", src) === "pixels" ? pixelSrc(el) : src;
 };
@@ -977,7 +1112,7 @@ function readAhead() {
   void sendUpcoming();
 }
 /**
- * Look-ahead shown in the pill. Ahead = a long strip's reading-sized images below the screen (the next one, and those within the 8 screens translated ahead; ready = done: every part of a tall strip is up;
+ * Look-ahead shown in the pill. Ahead = a long strip's reading-sized images below the screen (nearest pages, capped at `lookahead` pages or their screens' worth; ready = done: every part of a tall strip is up;
  * unreadable ones are not counted); else a linked reader's next pages, up to `lookahead` (ready = the background has the reply); else a single-page reader's
  * `hiddenAhead` pages (same). A failed page is not ready. Where nothing is ahead the target is 0 and the pill shows no count.
  */
@@ -1037,14 +1172,22 @@ addEventListener("pagehide", stopReader);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopReader(); });
 /** Reading-sized and not a known placeholder: what the translator takes for a comic page. Covers, thumbnails and ads are small files shown large on narrow screens; comic pages are at least PAGE_W px wide. */
 function pageSized(el: PageEl) {
+  if (!isImg(el) && !isCanvas(el)) {
+    if (!wide(el) || el.childElementCount || el.closest("a[href]")) return false;
+    const pic = backgroundOf(el);
+    if (!pic || pic.w < PAGE_W || pic.h < pic.w * PAGE_MIN_ASPECT) return false;
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : el.style;
+    const box = el.getBoundingClientRect();
+    return backgroundFills(style, box.width, box.height, pic.w, pic.h);
+  }
   const w = widthOf(el);
   if (!wide(el) || (w && w < PAGE_W)) return false; // cheap checks first: a canvas is read only once it is page-sized
   const src = srcOf(el);
   return /^(?:https?:|px:)/.test(src) && !small.has(src);
 }
 const onScreen = ({ left, top, right, bottom }: Box) => right > 0 && left < document.documentElement.clientWidth && bottom > 0 && top < innerHeight;
-const pagesOnPage = () => [...document.querySelectorAll<PageEl>("img, canvas")].filter(pageSized).map((el) => ({ el, box: el.getBoundingClientRect() }));
-/** The pages not yet reached: below the screen, or past its side in the reading direction (left, in a right-to-left viewer; see pagesAhead): the next one however far it starts (a webtoon page is a strip of ~10 screens), the others within ~8 screens (translation takes 6–17 s per image: that keeps it in front of normal reading without chasing the far end), at most `lookahead` of them, nearest first. */
+const pagesOnPage = () => [...document.querySelectorAll<PageEl>('img, canvas, [style*="background-image" i]')].filter(pageSized).map((el) => ({ el, box: el.getBoundingClientRect() }));
+/** The pages not yet reached: below the screen, or past its side in the reading direction (left, in a right-to-left viewer; see pagesAhead): nearest first, up to `lookahead` pages or `lookahead` screens' worth along that direction (a tall strip counts as one page when it alone fills that), at most `lookahead` of them. */
 function readingAhead(pages = pagesOnPage()) {
   return pagesAhead(pages.filter((p) => state.get(p.el) !== "error"), { width: document.documentElement.clientWidth, height: innerHeight }, lookahead);
 }
@@ -1078,25 +1221,35 @@ function abandon(img: PageEl) {
 /** By `translate` request (`ask`): takes the balloons that come before its reply (`EarlyMsg`). */
 const previews = new Map<string, (u?: Unit) => Promise<void>>();
 browser.runtime.onMessage.addListener((m) => { if (m.type === "early") previews.get(m.ask)?.(m.unit).catch((e) => console.warn("[translator] early balloon not shown:", e)); return undefined; });
-const besideOf = ({ above, below }: Near) => ({ ...(above && { above: above.src }), ...(below && { below: below.src }) });
-/** A neighbour can show up after its page was read (a lazy placeholder, the first screen): where the page shows something at that edge, it is read again with it, once per side. */
+const besideOf = ({ above, below }: Near) => ({
+  ...(above && { above: above.src, ...(above.rows && { aboveRows: above.rows }) }),
+  ...(below && { below: below.src, ...(below.rows && { belowRows: below.rows }) }),
+});
+/** A neighbour can show up after its page was read (a lazy placeholder, the first screen) or show another image (a canvas repaint): where the page can join that side, it is read again with what is there now, once per neighbour source. */
 function joinLate() {
   for (const [img, layer] of layers) {
     const s = layerUnits.get(layer)!;
-    if (!s.open.length || working.size >= 4 || working.has(img) || state.get(img) !== "done" || isCanvas(img)) continue;
+    if (!s.open.length || working.size >= 4 || working.has(img) || state.get(img) !== "done") continue;
     const found: Near = {};
-    s.open = s.open.filter((side) => !(found[side] = neighbour(img, side)));
+    for (const side of s.open) {
+      const n = neighbour(img, side);
+      if (!n || n.src === s.near[side]?.src || n.src === s.tried[side]) continue;
+      s.tried[side] = n.src;
+      found[side] = n;
+    }
     if (found.above || found.below) void rejoin(img, { ...s.near, ...found });
   }
 }
 /** `work` for a page that already has its lettering: it stays up until the new one is whole, erases included, and stays for good if the reading fails. */
-async function rejoin(img: HTMLImageElement, near: Near) {
+async function rejoin(img: PageEl, near: Near) {
   const page = location.href, activePage = currentPage, src = sources.get(img)!, old = layers.get(img)!, flight = { src, ask: newAsk() };
+  const png = src.startsWith("px:") ? seen.get(img)?.png : undefined;
+  if (src.startsWith("px:") && !png) return;
   const stale = () => currentPage !== activePage || working.get(img) !== flight || srcOf(img) !== src || layers.get(img) !== old;
   working.set(img, flight);
   paint();
   try {
-    const r = (await browser.runtime.sendMessage({ type: "translate", src, page, ask: flight.ask, ...besideOf(near), ...afterOf(src) })) as TranslateReply;
+    const r = (await browser.runtime.sendMessage({ type: "translate", src, page, ask: flight.ask, ...(png && { pixels: { png } }), ...besideOf(near), ...afterOf(src) })) as TranslateReply;
     if ("error" in r) return;
     const units: Unit[] = [], patches: Patches = [], open = [...(r.open ?? [])];
     for (let part = 0, got = r.units, more = r.more === true; ; part++) {
@@ -1113,10 +1266,10 @@ async function rejoin(img: HTMLImageElement, near: Near) {
     respell(units);
     const shown = await decodeAll(patches);
     if (stale() || (!old.dataset.error && shown.some(([, url]) => !url))) return; // a page that lost an erase is no better than the one that is up
-    const still = layerUnits.get(old)!.open, swapped = SIDES.filter((side) => near[side] && srcOf(near[side].el) !== near[side].src);
-    if (swapped.length) { still.push(...swapped); return; } // read with an image that is gone: the one there now is tried
+    const swapped = SIDES.filter((side) => near[side] && srcOf(near[side].el) !== near[side].src);
+    if (swapped.length) return; // read with an image that is gone: the open side tries the one there now next tick
     const layer = newLayer(img, units, near);
-    layerUnits.get(layer)!.open = open.filter((side) => !near[side] && still.includes(side)); // a side is tried once
+    layerUnits.get(layer)!.open = open; // keep a joined side open: a neighbour that changes is read again with this page
     if (put(layer, shown)) layer.dataset.error = "1";
     layer.dataset.done = "1";
   } catch (e) { console.warn(`[translator] ${src} not read again with its neighbour: ${e}`); } finally {
@@ -1132,11 +1285,11 @@ async function work(img: PageEl, again = false) {
   const flight = { src, ask: newAsk(), offScreen: !again && !onScreen(img.getBoundingClientRect()) }, stale = () => currentPage !== activePage || working.get(img) !== flight || srcOf(img) !== src; // a placeholder on screen: this reply is not for it
   sources.set(img, src);
   // what is beside it is decided now, once: a neighbour that shows up later changes nothing
-  const near: Near = {}, joinable = !isCanvas(img) && /^https?:/.test(src);
+  const near: Near = {}, joinable = /^(?:https?:|px:)/.test(src);
   if (joinable) for (const side of SIDES) { const n = neighbour(img, side); if (n) near[side] = n; }
   working.set(img, flight);
   state.set(img, "working");
-  if (!isCanvas(img)) img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
+  if (isImg(img)) img.loading = "eager"; // Browser lazy loading must not leave queued translation waiting for an image forever.
   let later = false, redoOpen = again, draft: HTMLDivElement | undefined; // the overlay of the balloons that came before the reply, the image's own until the page's takes its place
   const dropDraft = () => { if (draft && layers.get(img) === draft) dropLayer(img); draft = undefined; };
   const { ask } = flight, preview = !again; // asked again: the old lettering stays up until the new is whole
@@ -1144,7 +1297,7 @@ async function work(img: PageEl, again = false) {
   paint();
   try {
     const ready = (async () => {
-      if (!isCanvas(img) && !(img.complete && (img.src || img.currentSrc))) { // an image without a source yet (only `data-src`) calls itself complete
+      if (isImg(img) && !(img.complete && (img.src || img.currentSrc))) { // an image without a source yet (only `data-src`) calls itself complete
         const loaded = Promise.withResolvers<void>();
         img.addEventListener("load", () => loaded.resolve(), { once: true });
         img.addEventListener("error", () => loaded.reject(unreadable), { once: true });
@@ -1208,7 +1361,7 @@ async function work(img: PageEl, again = false) {
       more = next.more === true;
       open.push(...(next.open ?? []));
     }
-    if (joinable) layerUnits.get(layer)!.open = open.filter((side) => !near[side]);
+    if (joinable) layerUnits.get(layer)!.open = open; // a joined side stays open: a neighbour that changes is read again with this page
     const finish = async (unsafe: boolean) => {
       if (currentPage !== activePage || layers.get(img) !== layer) return endRedo(false);
       // A bubble that could not be erased safely keeps its original lettering. That is local to this image: later pages
@@ -1295,7 +1448,8 @@ setInterval(tick, 1000);
 let nudged = false;
 const nudge = () => { if (!nudged) { nudged = true; setTimeout(() => { nudged = false; tick(); }, 50); } };
 new MutationObserver((muts) => {
-  const imgs = muts.some((m) => m.type === "childList" ? [...m.addedNodes].some((n) => n.nodeName === "IMG" || n.nodeName === "CANVAS" || (n as Element).querySelector?.("img, canvas")) : /^(?:img|canvas)$/.test((m.target as Element).localName));
+  const pageLike = (n: Node) => n.nodeName === "IMG" || n.nodeName === "CANVAS" || (n instanceof Element && (n.matches('[style*="background-image" i]') || !!n.querySelector('img, canvas, [style*="background-image" i]')));
+  const imgs = muts.some((m) => m.type === "childList" ? [...m.addedNodes].some(pageLike) : pageLike(m.target));
   if (!imgs) return;
   sync();
   nudge();

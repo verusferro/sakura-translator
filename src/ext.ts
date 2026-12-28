@@ -9,7 +9,7 @@ export type Pixels = { png: ArrayBuffer };
 export type Side = "above" | "below";
 export type EarlyMsg = { type: "early"; ask: string; unit?: Unit };
 export type Msg =
-  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the image is below the screen: the ones on it go first, until a `shown` message */ offScreen?: true; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** this request's own id: `abandon` names it, and its `EarlyMsg`s come under it */ ask?: string; /** wants `EarlyMsg`s */ early?: true; /** the images drawn directly above and below this one (a strip sliced into images) */ above?: string; below?: string; /** the sources of the pages after this one on this address (content.ts `afterOf`): their text is no history for it */ after?: string[] }
+  | { type: "translate"; src: string; page: string; pixels?: Pixels; /** the image is below the screen: the ones on it go first, until a `shown` message */ offScreen?: true; /** the user asked for this page again: not from the cache, another wording */ again?: true; /** this request's own id: `abandon` names it, and its `EarlyMsg`s come under it */ ask?: string; /** wants `EarlyMsg`s */ early?: true; /** the images drawn directly above and below this one (a strip sliced into images); a canvas neighbour also sends its edge rows as a PNG data URL */ above?: string; below?: string; aboveRows?: string; belowRows?: string; /** the sources of the pages after this one on this address (content.ts `afterOf`): their text is no history for it */ after?: string[] }
   | { type: "prefetch"; src: string; page: string; owner: string; pixels?: Pixels }
   | { type: "cancel-prefetch"; owner: string }
   | { type: "abandon"; ask: string }
@@ -56,7 +56,7 @@ declare global {
       };
       onChanged: { addListener(fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void): void };
     };
-    contentScripts: { register(script: { matches: string[]; js: { file: string }[]; runAt: "document_idle" }): Promise<{ unregister(): Promise<void> }> };
+    contentScripts: { register(script: { matches: string[]; js: { file: string }[]; runAt?: "document_start" | "document_end" | "document_idle"; world?: "MAIN" | "ISOLATED" }): Promise<{ unregister(): Promise<void> }> };
     tabs: {
       query(query: { active?: boolean; currentWindow?: boolean; url?: string[] }): Promise<{ id?: number; url?: string }[]>;
       sendMessage(tab: number, msg: EarlyMsg): Promise<unknown>;

@@ -211,6 +211,17 @@ test("plain coloured lettering is coloured as it averages, not as the darker hal
   }
 });
 
+test("white glow in the bowls of thin black letters on grey is not their face", () => {
+  const bg: Rgb = [205, 205, 205], ink: Rgb = [0, 0, 0], f = image(bg);
+  // An O between two solid strokes. The glow overlaps inside the O, well above the grey ground.
+  for (let y = 30; y < 50; y++) for (let x = 40; x < 74; x++) {
+    const stroke = x < 42 || x >= 72 || (x >= 48 && x < 66 && (x < 50 || x >= 64 || y < 32 || y >= 48));
+    f.put(x, y, stroke ? ink : [245, 245, 245]);
+    f.mask.m[y * W + x] = Number(stroke);
+  }
+  expect(measureStyle(f.px, W, f.mask, bg, ink, 20)?.fill ?? ink).toEqual(ink);
+});
+
 test("solid black glyphs with light halos and grey counters never become a white face in an outline", () => {
   const bg: Rgb = [255, 255, 255], f = image(bg);
   // bold black bars, each with a lighter patch inside (a recompressed highlight) so the glyphs enclose paper-ish pixels

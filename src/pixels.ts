@@ -116,7 +116,7 @@ export const HALO = 8;
  * `haloedGlyphs`, `leavesExtremes`), the ink colour of a box (`inkOf`), furigana (`rubyInk`) and the block growth (`growBlock`) all ask it, and each had its own
  * literal 60.
  */
-const INK = 60;
+export const INK = 60;
 
 /**
  * Width (px) of the ring `ringStats` samples just outside a text box as its surface. A detector box sits on the glyphs within a few px: 4 px reaches past the
@@ -317,7 +317,7 @@ const GLYPH_BAR = 0.4;
  * Share of the padded box that strong ink may fill before `bg` is taken to come from outside a differently coloured panel (a dark game-UI box on a pink gradient:
  * nothing was erased and the English was drawn over the original); the pale glow of pink lettering filled 55% of its bubble, so only strong ink counts.
  */
-const MOSTLY_INK = 0.5;
+export const MOSTLY_INK = 0.5;
 /**
  * The factor of `tol` (INK) by which the traced face colour must differ from the surface: ink barely unlike the surface means the real glyphs joined an outline or
  * panel through their glow and were kept, only the glow would be erased (pink streaks under near-white English).

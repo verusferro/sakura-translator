@@ -24,7 +24,9 @@ if (chrome && bg.success) await Bun.write(`${out}/background.js`, front + await 
 const options = await Bun.build({ entrypoints: ["src/options.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: front });
 // background.ts may put the content script into a page that already has it: the second copy does nothing
 const content = await Bun.build({ entrypoints: ["src/content.ts"], outdir: out, target: "browser", format: "iife", minify: true, define, banner: `if(!globalThis.sakuraTranslator){globalThis.sakuraTranslator=true;${front}`, footer: "}" });
-for (const r of [bg, options, content]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
+// page world: widens positive-bottom IntersectionObserver margins on sites the user switched on (see src/ahead.ts)
+const ahead = await Bun.build({ entrypoints: ["src/ahead.ts"], outdir: out, target: "browser", format: "iife", minify: true });
+for (const r of [bg, options, content, ahead]) if (!r.success) { for (const l of r.logs) console.error(l); process.exit(1); }
 
 // Text detector (ogkalu, Apache-2.0) and on-device OCR (PP-OCRv5 mobile ONNX exports of RapidOCR's own release, Apache-2.0; the Chinese and Japanese
 // dictionary is PP-OCRv6's, its model is committed, see below): fetched once into models/ (gitignored),

@@ -2,7 +2,7 @@
 // `watermarks`, `lineStrips`, `readPage`). Each case stands on both sides of its cut-off by a few percent, so a moved or deleted value
 // flips it. Synthetic images and detector replies only.
 import { expect, test } from "bun:test";
-import { analyzeImage, languageVote, lineStrips, watermarks, type Env, type Img } from "../src/pipeline";
+import { inkBox, analyzeImage, languageVote, lineStrips, watermarks, type Env, type Img } from "../src/pipeline";
 import { DEFAULTS } from "../src/settings";
 import { gutterRows, planCuts, quietRow } from "../src/strip";
 import type { Lang } from "../src/ocr";
@@ -302,4 +302,64 @@ test("on a strip a lone box ending within 15% of the left edge, or starting with
   expect(await sources([616, 1000, 710, 1040])).toEqual([]); // left edge at 0.856 W
   expect(await sources([608, 1000, 710, 1040])).toEqual(["HELLO"]); // 0.844 W
   expect(await sources([10, 600, 100, 640], 1000)).toEqual(["HELLO"]); // 1.4 widths tall: a page
+});
+
+// --- lists, tables and labels of a window
+type Box4 = [number, number, number, number];
+/** A page of black lines of lettering, one per box (bars with blank columns between them). */
+const inked = (lines: Box4[]) => page(600, lines.flatMap(([x1, y1, x2, y2]) => Array.from({ length: Math.ceil((x2 - x1) / 20) }, (_, i): [number, number, number, number, number] => [x1 + i * 20, y1, x1 + i * 20 + 4, y2, 0])));
+/** What is read off `img` when the detector finds `found` (class 2) and a crop of it reads as `read` says. */
+const readOf = async (img: Img, found: [Box4, number][], read: (crop: Img) => { text: string; weak?: true }) => {
+  const env: Env = {
+    settings: DEFAULTS, log() {}, patch: async () => "AA==",
+    detect: async () => ({ labels: found.map(() => 2), boxes: found.flatMap(([b]) => b), scores: found.map(([, s]) => s) }),
+    ocr: async (crop, l) => { const r = read(crop); return { ...r, text: l === "auto" ? `japanese\n${r.text}` : r.text, ruby: [] }; },
+  };
+  return await analyzeImage(env, img);
+};
+
+test("a box whose 3 or more widely spaced lines the detector also boxed one by one is a list of rows", async () => {
+  const rows = async (gap: number, boxed = 3) => {
+    const lines: Box4[] = [0, 1, 2].map((i) => [100, 100 + i * (30 + gap), 400, 130 + i * (30 + gap)]), whole: Box4 = [100, 100, 400, lines[2]![3]];
+    const found: [Box4, number][] = [[whole, 0.45], ...lines.slice(0, boxed).map((l): [Box4, number] => [l, 0.2])];
+    return (await readOf(inked(lines), found, () => ({ text: "そもそも" }))).regions.length;
+  };
+  expect(await rows(24)).toBe(3); // 0.8 of a line apart
+  expect(await rows(21)).toBe(1); // 0.7: a paragraph's leading
+  expect(await rows(30, 2)).toBe(1); // a line the detector did not box on its own
+});
+
+test("a free box whose every line reads as a label with its value is a table, read line by line", async () => {
+  const img = inked([[100, 100, 240, 130], [100, 145, 240, 175]]); // under twice as wide as tall: not read line by line otherwise
+  const sources = async (...lines: string[]) => (await readOf(img, [[[100, 100, 240, 175], 0.9]], (crop) => ({ text: crop.height < 60 ? lines.shift()! : "0 5\n1 0" }))).sources;
+  expect(await sources("敏捷 10", "技量 15\nBE")).toEqual(["敏捷 10", "技量 15"]); // the whole box read as columns of digits; a sliver beside a line is left out
+  expect(await sources("敏捷 10", "技量")).toEqual(["0 5\n1 0"]); // one line ends in no value
+  expect(await sources("10", "15")).toEqual(["0 5\n1 0"]); // numbers without labels
+});
+
+test("splitting adjacent table columns keeps readings with their rows in top-edge order", async () => {
+  const img = inked([[100, 100, 240, 130], [100, 145, 240, 175], [360, 105, 500, 135], [360, 150, 500, 180]]);
+  const { regions } = await readOf(img, [[[100, 100, 240, 175], 0.9], [[360, 105, 500, 180], 0.9]],
+    (crop) => ({ text: crop.height < 60 ? "敏捷 10" : "0 5\n1 0" }));
+  expect(regions.map((r) => r.box.y1)).toEqual([100, 105, 145, 150]);
+});
+
+test("a row's edge is its lettering's, not that of a gauge running past the row", () => {
+  const img = page(600, [[100, 90, 104, 185, 0], ...Array.from({ length: 6 }, (_, i): [number, number, number, number, number] => [120 + i * 20, 102, 124 + i * 20, 128, 0])]);
+  expect(inkBox(img, { x1: 95, y1: 100, x2: 260, y2: 130 })).toEqual({ x1: 120, y1: 100, x2: 224, y2: 130 });
+});
+
+test("a label under the text floor is taken only beside a kept text of its size, on its row or column, and on a sure reading", async () => {
+  const peer: Box4 = [300, 200, 364, 232];
+  const sources = async (label: Box4, score = 0.25, reading: { text: string; weak?: true } = { text: "確認" }) =>
+    // the ink stands clear of the boxes' edges, so the paper round both is one
+    (await readOf(inked([peer, label].map(([x1, y1, x2, y2]): Box4 => [x1, y1 + 5, x2, y2 - 5])), [[peer, 0.45], [label, score]], (crop) => (crop.width > 88 ? reading : { text: "終了" }))).sources;
+  const label: Box4 = [180, 200, 260, 232];
+  expect((await sources(label)).sort()).toEqual(["確認", "終了"]);
+  expect(await sources(label, 0.14)).toEqual(["終了"]); // under the weakest score counted
+  expect(await sources([150, 200, 230, 232])).toEqual(["終了"]); // 70 px off: more than 2 of its heights
+  expect(await sources([180, 218, 260, 250])).toEqual(["終了"]); // off the row, in no column
+  expect(await sources([300, 260, 380, 292])).toEqual(["終了", "確認"]); // under it, left sides in line
+  expect(await sources(label, 0.25, { text: "確認", weak: true })).toEqual(["終了"]); // unsure reading
+  expect(await sources(label, 0.25, { text: "認" })).toEqual(["終了"]); // one letter
 });

@@ -237,6 +237,15 @@ test("withCharspot: both readers get the pixels whole though each takes them awa
   for (const [lang, text] of [["korean", "안녕"], ["chinese", "你好"], ["latin", "Hola"], ["auto", "korean\n안녕"]] as const)
     expect(await withCharspot(async () => ({ text, ruby: [] }), async () => { throw new Error("not Japanese"); })(crop(), lang)).toEqual({ text, ruby: [] });
 });
+test("withCharspot: CharSpot reads the clean spot crop while PP-OCR reads the original crop", async () => {
+  const seen: string[] = [];
+  const ocr = async (i: Img, lang: string): Promise<OcrResult> => { seen.push(`pp ${i.data[0]}`); i.data.fill(0); return { text: lang === "auto" ? "japanese\n旧い" : "旧い", ruby: [] }; };
+  const read = async (i: Img) => { seen.push(`charspot ${i.data[0]}`); i.data.fill(0); return { chars: glyph("危険危険"), ruby: [] }; };
+  const crop = (v: number) => ({ data: new Uint8ClampedArray(16).fill(v), width: 2, height: 2 });
+  await withCharspot(ocr, read)(crop(7), "japanese", undefined, crop(9));
+  await withCharspot(ocr, read)(crop(7), "auto", undefined, crop(9));
+  expect(seen).toEqual(["charspot 9", "pp 7", "pp 7", "charspot 9"]);
+});
 
 test("withCharspot: a probe PP-OCR names Chinese is Japanese where CharSpot's kana outvote it, and names nothing in a Japanese series where CharSpot cannot read it", async () => {
   const probe = (read: () => Promise<Reading>, series?: "japanese" | "chinese") => withCharspot(async () => ({ text: "chinese", ruby: [] }), read)(img(), "auto", series);

@@ -226,14 +226,14 @@ function weigh({ chars: all, ruby }: Reading) {
  * its result stands for other languages, for a Latin word it is sure of and CharSpot has not (`latinWords`), for a sure reading without kana (`kanaPoor`) and where CharSpot fails or is unsure; a crop that both are unsure
  * of (PP-OCR's: `weak`) is scribble, `garbled`. Furigana is written after its kanji in the reading that stands.
  * PP-OCR names Chinese for kana it reads as Han (ふ as 不) and for scribble it reads as Han: a probe it names Chinese is Japanese where CharSpot's kana outvote it (`outvotes`), and in a series known to be
- * Japanese it names nothing where CharSpot cannot read it surely.
+ * Japanese it names nothing where CharSpot cannot read it surely. `spot` is the crop for CharSpot when its margin differs from PP-OCR's (`crop`).
  */
 export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Reading | undefined>): Env["ocr"] {
   const copy = (img: Img): Img => ({ data: img.data.slice(), width: img.width, height: img.height }); // both readers take the pixels away
-  return async (img, lang, series) => {
+  return async (img, lang, series, spot) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
-    const head = lang === "auto" ? "japanese\n" : "", known = lang === "japanese" || series === "japanese", spare = known ? undefined : copy(img);
-    let got = known ? await read(copy(img)) : undefined, mine = got && weigh(got);
+    const chars = spot ?? img, head = lang === "auto" ? "japanese\n" : "", known = lang === "japanese" || series === "japanese", spare = known ? undefined : copy(chars);
+    let got = known ? await read(copy(chars)) : undefined, mine = got && weigh(got);
     const own = mine?.sure && (lang === "japanese" || mine.japanese) ? { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true as const } : undefined;
     if (own && mine!.alone) return own;
     const r = await ocr(img, lang).catch((e: unknown) => { if (own) return undefined; throw e; });

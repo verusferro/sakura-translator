@@ -89,8 +89,8 @@ const ENCLOSED = { min: 24, share: 0.3, shareMask: 0.2 };
  */
 const BAND_FACE = 30;
 /**
- * Counters alone are not a face: a whole-mask band (`kind` "mask") is outlined lettering only when at least this share of the glyph area lies in pieces with a
- * counter (`hollow`): nearly all outlined lettering has one (an I, an E has none), solid lettering does not.
+ * To read a face from the holes in an ink or whole-mask band (`kind` "ink" or "mask"), at least this share of the band's glyph area must lie in pieces enclosing
+ * holes (`hollow`). An outline encloses its face even on an I or E; solid lettering only traps the ground or a glow inside round counters like an O's.
  */
 const HOLLOW_MIN = 0.75;
 /**
@@ -234,8 +234,7 @@ function measure(px: Uint8Array | Uint8ClampedArray, W: number, mask: Mask, bg: 
     const fill = color(samples);
     // A secondary band must enclose the caller's actual face colour, not unrelated artwork.
     if (kind === "band" && delta(fill, ink) > BAND_FACE) return undefined;
-    // Counters alone (an O, an A) are not a face: nearly all of outlined lettering encloses one (an I, an E), solid lettering does not.
-    if (kind === "mask" && hollow(m, inside, w, h) < HOLLOW_MIN) return undefined;
+    if (kind !== "band" && hollow(bandWall, inside, w, h) < HOLLOW_MIN) return undefined;
     if (kind === "mask") {
       let near = 0;
       for (let p = 0; p < m.length; p++) if (m[p] && pixelDelta(p, band) <= MASK_BAND.near) near++;

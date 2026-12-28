@@ -219,6 +219,6 @@ test("pages ahead are the ones beyond the viewport in the reading direction, nea
   expect(pagesAhead(at(96, -634, -1172), view, 3)).toEqual([1, 2]); // the first page alone on screen: both others are ahead, none behind
   expect(pagesAhead(at(96, 634, 1172, 1710, 2248), view, 2)).toEqual([3, 4]); // left-to-right: to the right
   const strip = [0, 700, 1400, 2100, 20000].map((top, el) => ({ el, box: box(0, top) }));
-  expect(pagesAhead(strip, view, 3)).toEqual([2, 3]); // a strip: below the screen, not as far as 8 screens, none above
+  expect(pagesAhead(strip, view, 3)).toEqual([2, 3, 4]); // three short pages below the screen, none above
   expect(pagesAhead(at(96, -634, -1172), view, 3).includes(0)).toBe(false); // the shown page is never ahead of itself
 });

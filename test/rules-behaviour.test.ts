@@ -62,16 +62,37 @@ test("pages differing by 2 px are one size, 3 px are not", () => {
   expect(readingDirection(sideways([538, 538, 538], [765, 768, 765]))).toBe("down");
 });
 
-test("a page is ahead within 8 viewports of the reader, and the next page always", () => {
+test("look-ahead takes up to the limit in pages, capped by limit screens along the reading direction; one tall strip is one page", () => {
   const view = { width: 1280, height: 900 };
-  const strip = (tops: number[]): Page<number>[] => tops.map((top, el) => ({ el, box: box(0, 538, 765, top) }));
-  expect(pagesAhead(strip([0, 1000, 7110]), view, 10)).toEqual([1, 2]); // 7.9 screens
-  expect(pagesAhead(strip([0, 1000, 7200]), view, 10)).toEqual([1]); // exactly 8: the page after the next is too far
-  // tall strips (a webtoon page is ~10 screens): the next one starts 10 screens down and is ahead anyway, the one after it is not
-  expect(pagesAhead(strip([0, 9000, 18000]), view, 10)).toEqual([1]);
-  expect(pagesAhead(strip([0, 9000, 18000]), view, 0)).toEqual([]); // the user's look-ahead of 0 still means none
-  expect(pagesAhead(strip([-8000, 1000]), view, 10)).toEqual([1]); // two screens into a strip: the next page, as before
-  expect(pagesAhead(strip([-12000, -1000]), view, 10)).toEqual([]); // nothing beyond the screen: pages behind are never ahead
+  const pages = (boxes: Box[]): Page<number>[] => boxes.map((box, el) => ({ el, box }));
+  const down = (width: number, height: number, tops: number[]) => pages(tops.map((top) => ({ left: 0, top, right: width, bottom: top + height })));
+  // phone ordinary pages (412 x 915 viewport, page 1.5x its width): limit pages
+  const phone = { width: 412, height: 915 };
+  const ordinaryPhone = down(412, 618, [0, 1000, 1618, 2236, 2854, 3472]);
+  expect(pagesAhead(ordinaryPhone, phone, 3)).toEqual([1, 2, 3]);
+  expect(pagesAhead(ordinaryPhone, phone, 1)).toEqual([1]);
+  expect(pagesAhead(ordinaryPhone, phone, 0)).toEqual([]);
+  // desktop ordinary pages (1.42x and 1.5x width tall): still all limit pages, not cut to 2 by the 900 px viewport
+  for (const height of [1136, 1200]) {
+    const desktop = down(800, height, [0, 1200, 2400, 3600, 4800, 6000]);
+    expect(pagesAhead(desktop, view, 3)).toEqual([1, 2, 3]);
+  }
+  // one 8.8-screen strip is one page ahead, however many follow
+  const tall = down(412, 8011, [0, 8500, 17000, 25500]);
+  expect(pagesAhead(tall, phone, 3)).toEqual([1]);
+  // short slices: the page limit still rules
+  const short = down(412, 200, [0, 1000, 1200, 1400, 1600, 1800]);
+  expect(pagesAhead(short, phone, 3)).toEqual([1, 2, 3]);
+  // sideways viewer: limit viewport widths of pages, nearest first; a single huge page can stop at one
+  const sideways = (lefts: number[], width: number) => pages(lefts.map((left) => ({ left, top: 0, right: left + width, bottom: 765 })));
+  const lefts = [0, 1300, 2600, 3900, 5200, 6500];
+  expect(pagesAhead(sideways(lefts, 538), view, 3)).toEqual([1, 2, 3]);
+  expect(pagesAhead(sideways(lefts, 2000), view, 3)).toEqual([1, 2]); // 2 x 2000 >= 3 x 1280
+  expect(pagesAhead(sideways(lefts, 4000), view, 3)).toEqual([1]); // 4000 >= 3 x 1280
+  expect(pagesAhead(sideways(lefts, 538), view, 0)).toEqual([]);
+  // nearest always taken even alone; pages behind are never ahead
+  expect(pagesAhead(down(412, 9000, [0, 10000]), phone, 3)).toEqual([1]);
+  expect(pagesAhead(down(412, 9000, [0, -11000]), phone, 3)).toEqual([]);
 });
 
 // ---- providers.ts

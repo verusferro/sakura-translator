@@ -5,7 +5,8 @@ import type { Unit } from "../src/pipeline";
 // The content script as built, over a small fake DOM, driven through its own `tick`/`sync`: what a page does when its image
 // nodes leave and return, and when the reader moves on to another series without a reload. (layer-join.test.ts runs the overlay code in the same way.)
 class El {
-  localName: string; className = ""; textContent = ""; hidden = false; title = ""; parent?: El; children: El[] = [];
+  localName: string; className = ""; textContent = ""; hidden = false; title = ""; parent?: El; children: El[] = []; width = 0; height = 0;
+  draws: unknown[][] = [];
   style: Record<string, unknown> & { setProperty(k: string, v: string): void } = { setProperty(k: string, v: string) { this[k] = v; } };
   dataset: Record<string, string> = {};
   classList = { toggle() {}, add() {}, remove() {} };
@@ -22,14 +23,20 @@ class El {
   get isConnected() { return !!this.parent; }
   after(n: El) { this.parent?.append(n); }
   cloneNode(): El { const copy = Object.assign(new El(this.localName), { className: this.className, textContent: this.textContent }); Object.assign(copy.style, this.style); copy.append(...this.children.map((c) => c.cloneNode())); return copy; }
-  getContext() { return { font: "", measureText(s: string) { return { width: s.length * 50 }; } }; }
-  toDataURL() { return ""; }
+  get childElementCount() { return this.children.length; }
+  closest() { return null; }
+  getContext() { return { font: "", measureText(s: string) { return { width: s.length * 50 }; }, clearRect: () => { this.draws = []; }, drawImage: (...args: unknown[]) => { this.draws.push(args); } }; }
+  toDataURL() {
+    const from = this.draws.map((args) => args[0] instanceof El ? args[0].draws.length : "x").join(".");
+    return this.localName === "canvas" && this.draws.length ? `data:image/png;base64,${this.width}x${this.height}:${this.draws.length}${from ? `:${from}` : ""}` : "";
+  }
+  toBlob(cb: (b: { arrayBuffer(): Promise<ArrayBuffer> } | null) => void) { cb({ arrayBuffer: async () => new Uint8Array([this.width & 255, this.height & 255, this.draws.length]).buffer }); }
 }
-type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El }; layOut(units: Unit[], W: number, H: number, font: string): { tilt: number }[] };
+type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El }; layOut(units: Unit[], W: number, H: number, font: string): { tilt: number }[]; srcOf(el: object): string; canvasRows(el: object, side: "above" | "below"): string | undefined; neighbour(img: object, side: "above" | "below"): { el: object; src: string; rows?: string } | undefined };
 let hook: Hook, early: (m: { type: "early"; ask: string; unit?: Unit }) => void;
 const beside = new El("body"); // what the script puts next to the images
-const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string; after?: string[] }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
-const world = { open: undefined as string[] | undefined, page: "https://reader.test/g/1/5", images: [] as Img[], holdReplies: false, fails: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined, decodeGate: undefined as Promise<void> | undefined };
+const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string; aboveRows?: string; belowRows?: string; after?: string[] }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
+const world = { open: undefined as string[] | undefined, page: "https://reader.test/g/1/5", images: [] as Img[], extra: [] as El[], holdReplies: false, fails: false, units: undefined as Unit[] | undefined, patchGate: undefined as Promise<void> | undefined, decodeGate: undefined as Promise<void> | undefined, now: 0 };
 const leftovers = new El("body"), oldLayer = new El("div"); // what a dead script of the version before an update left in the page
 oldLayer.className = "tl-layer"; leftovers.append(oldLayer);
 type Img = ReturnType<typeof image>;
@@ -45,20 +52,20 @@ beforeAll(async () => {
   const built = await Bun.build({
     entrypoints: [file], target: "browser", format: "iife",
     plugins: [{ name: "expose-content", setup(b) {
-      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__content = { work, tick, sync, renames, respell, glossary, layOut };` }));
+      b.onLoad({ filter: /\/content\.ts$/ }, async () => ({ loader: "ts", contents: `${await Bun.file(file).text()}\n;globalThis.__content = { work, tick, sync, renames, respell, glossary, layOut, srcOf, canvasRows, neighbour };` }));
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
   const nothing = () => {};
   class Observer { observe() {} unobserve() {} }
-  class Picture { src = ""; decode() { return world.decodeGate ?? Promise.resolve(); } }
+  class Picture { _src = ""; naturalWidth = 800; naturalHeight = 1200; onload?: () => void; get src() { return this._src; } set src(v: string) { this._src = v; queueMicrotask(() => this.onload?.()); } decode() { return world.decodeGate ?? Promise.resolve(); } }
   // Firefox content scripts see the page's URL through Xrays: searchParams.keys() there returns an iterator that is not iterable (spreading it throws).
   class XrayURL extends URL { constructor(url: string | URL, base?: string | URL) { super(url, base); const sp = this.searchParams, keys = sp.keys.bind(sp); Object.defineProperty(sp, "keys", { value: () => { const it = keys(); return { next: () => it.next() }; } }); } }
   const sandbox: Record<string, unknown> = {
-    console, crypto, Promise, URL: XrayURL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
+    console, crypto, performance: { now: () => world.now }, Promise, URL: XrayURL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image: Picture, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     get location() { return { href: world.page }; }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
-    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.startsWith("img") ? world.images.filter((i) => i.isConnected) : leftovers.querySelectorAll(sel.slice(0, sel.indexOf("["))), get images() { return world.images.filter((i) => i.isConnected); } },
+    document: { createElement: (tag: string) => { const e = new El(tag); created.push(e); return e; }, createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.includes("background-image") ? [...world.images, ...world.extra].filter((e) => e.isConnected) : sel.startsWith("img") ? world.images.filter((i) => i.isConnected) : leftovers.querySelectorAll(sel.slice(0, sel.indexOf("["))), get images() { return world.images.filter((i) => i.isConnected); } },
     browser: {
       runtime: { getURL: (p: string) => p, onMessage: { addListener: (fn: typeof early) => { early = fn; } }, sendMessage: async (m: { type: string; src?: string }) => {
         sent.push(m);
@@ -291,6 +298,50 @@ test("turned lettering outside a balloon stays turned, whatever kind the transla
   expect([turned("narration"), turned("speech"), turned("shout")]).toEqual([0.15, 0.15, 0.15]);
 });
 
+test("a canvas or CSS-background page touching an image is a neighbour; a canvas sends only its cropped edge rows", async () => {
+  const top = slice("https://img.test/join/top.jpg", 0, { width: 720, height: 1200 });
+  const cv = new El("canvas");
+  Object.assign(cv, { width: 720, height: 2800, clientWidth: 720, offsetWidth: 720, offsetHeight: 2800,
+    getBoundingClientRect: () => ({ left: 0, top: 1200, right: 720, bottom: 4000, width: 720, height: 2800 }) });
+  beside.append(cv);
+  world.images = [top]; world.extra = [cv];
+  hook.neighbour(top, "below"); // first look starts encoding the canvas pixels
+  await flush(20);
+  const next = hook.neighbour(top, "below");
+  expect(next).toMatchObject({ el: cv, src: expect.stringMatching(/^px:720x2800:/) });
+  expect(next?.rows).toMatch(/^data:image\/png;base64,/);
+  const cropBelow = created.filter((e) => e.localName === "canvas").at(-1)!;
+  expect([cropBelow.width, cropBelow.height]).toEqual([720, 360]); // half a page width, never the 2800 px strip
+  expect(cropBelow.draws[0]).toEqual([cv, 0, 0, 720, 360, 0, 0, 720, 360]);
+  const before = created.length;
+  const above = hook.canvasRows(cv, "above");
+  expect(above).toMatch(/^data:image\/png;base64,/);
+  expect(created.length).toBe(before + 1);
+  const cropAbove = created.at(-1)!;
+  expect([cropAbove.width, cropAbove.height]).toEqual([720, 360]);
+  expect(cropAbove.draws[0]).toEqual([cv, 0, 2440, 720, 360, 0, 0, 720, 360]);
+  expect(hook.canvasRows(cv, "above")).toBe(above); // cropped once per side and pixel version
+  expect(created.length).toBe(before + 1); // cached, not cropped again
+  cv.remove();
+  expect(hook.neighbour(top, "below")).toBeUndefined(); // an unmounted canvas is not a neighbour
+  beside.append(cv);
+  expect(hook.neighbour(top, "below")).toMatchObject({ el: cv, src: expect.stringMatching(/^px:720x2800:/) });
+  cv.remove();
+
+  const top2 = slice("https://img.test/join/top2.jpg", 5000, { width: 720, height: 1200 });
+  const bg = new El("div");
+  bg.style.backgroundImage = 'url("https://img.test/join/bg.png")';
+  Object.assign(bg, { clientWidth: 720, offsetWidth: 720, offsetHeight: 1200,
+    getBoundingClientRect: () => ({ left: 0, top: 6200, right: 720, bottom: 7400, width: 720, height: 1200 }) });
+  beside.append(bg);
+  world.images = [top2]; world.extra = [bg];
+  hook.neighbour(top2, "below"); // first look starts loading the background image's size
+  await flush(20);
+  expect(hook.neighbour(top2, "below")).toEqual({ el: bg, src: "https://img.test/join/bg.png" });
+  bg.remove();
+  world.images = []; world.extra = [];
+});
+
 test("only the images that touch a page are sent as its neighbours", async () => {
   const u = (n: string) => `https://img.test/strip/${n}.jpg`;
   await read("https://reader.test/g/4/1", [slice(u("a"), 0), slice(u("b"), 1201), slice(u("spaced"), 2425), slice(u("aside"), 1201, { left: 800 }), slice(u("narrow"), 3625, { width: 700 })]);
@@ -418,4 +469,55 @@ test("a page read again with its late neighbour keeps the old lettering when the
   for (let i = 0; i < 3; i++) { hook.tick(); await flush(50); }
   expect(swapped.asked()).toEqual([undefined, "https://img.test/kept2/2.jpg", other]);
   world.units = undefined; world.open = undefined;
+});
+
+test("a canvas repaint within the 400 ms id recheck is hashed again before its first edge crop", async () => {
+  const top = slice("https://img.test/rehash/top.jpg", 0, { width: 720, height: 1200 });
+  const cv = new El("canvas");
+  Object.assign(cv, { width: 720, height: 2800, clientWidth: 720, offsetWidth: 720, offsetHeight: 2800,
+    getBoundingClientRect: () => ({ left: 0, top: 1200, right: 720, bottom: 4000, width: 720, height: 2800 }) });
+  beside.append(cv);
+  world.page = "https://reader.test/g/22/1";
+  world.images = [top]; world.extra = [cv];
+  hook.neighbour(top, "below"); // starts encoding the old pixels
+  await flush(20);
+  const old = hook.srcOf(cv);
+  expect(old).toMatch(/^px:720x2800:/);
+  const crops = () => created.filter((e) => e.localName === "canvas").length;
+  const before = crops();
+  cv.draws.push(["repaint"]); // repaint while performance.now() is still inside the old id's recheck window
+  expect(hook.neighbour(top, "below")).toBeUndefined(); // no crop bound to the old id from the new pixels
+  expect(crops()).toBe(before);
+  await flush(20);
+  const next = hook.neighbour(top, "below");
+  expect(next).toMatchObject({ el: cv, src: expect.stringMatching(/^px:720x2800:/) });
+  expect(next!.src).not.toBe(old);
+  expect(crops()).toBe(before + 1); // cropped once, for the hashed new pixels
+  cv.remove();
+  world.images = []; world.extra = [];
+});
+
+test("a completed join with a canvas is read again when it repaints, once per pixel version", async () => {
+  const top = slice("https://img.test/repaint/top.jpg", 0, { width: 720, height: 1200 });
+  const cv = new El("canvas");
+  Object.assign(cv, { width: 720, height: 2800, clientWidth: 720, offsetWidth: 720, offsetHeight: 2800,
+    getBoundingClientRect: () => ({ left: 0, top: 1200, right: 720, bottom: 4000, width: 720, height: 2800 }) });
+  beside.append(cv);
+  world.extra = [cv]; world.units = [{ ...atJoin }]; world.open = ["below"];
+  await read("https://reader.test/g/23/1", [top]);
+  const asked = () => sent.filter((m) => m.type === "translate" && m.src === top.src);
+  const old = asked().at(-1)!;
+  expect(old).toMatchObject({ below: expect.stringMatching(/^px:720x2800:/), belowRows: expect.stringMatching(/^data:image\/png;base64,/) });
+  expect(asked()).toHaveLength(2); // alone, then joined with the canvas
+  cv.draws.push(["repaint"]);
+  world.now += 400;
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(asked()).toHaveLength(3); // once for the new pixel version
+  const joined = asked().at(-1)!;
+  expect(joined.below).not.toBe(old.below);
+  expect(joined.belowRows).not.toBe(old.belowRows);
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(asked()).toHaveLength(3); // same pixels and open side: no loop
+  cv.remove();
+  world.images = []; world.extra = []; world.units = undefined; world.open = undefined; world.now = 0;
 });

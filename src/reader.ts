@@ -48,7 +48,7 @@ export const PAGE_MIN_WIDTH = 400;
 /** A hidden page is within 1/this. this times the shown page's width: one reader shows one scan width, so a banner, cover or thumbnail of another size fails. */
 const PAGE_WIDTH_RATIO = 2;
 /** A hidden page's height is at least this share of its width: portrait and squarish pages pass, landscape banners fail. A guess. */
-const PAGE_MIN_ASPECT = 0.6;
+export const PAGE_MIN_ASPECT = 0.6;
 /** Hidden pages needed before any counts: a reader keeps many pages hidden, a lone lightbox, ad or preload is not a page list. Structural (PLAN 0.3.6), not measured; synthetic, test/rules-behaviour.test.ts "one hidden page is no page list, two are". */
 const HIDDEN_PAGES_MIN = 2;
 /** Hidden pages taken ahead when the caller gives no limit. */
@@ -114,26 +114,37 @@ export function readingOrder<T>(pages: Page<T>[]): Page<T>[] {
   return pages.toSorted((a, b) => dir === "rtl" ? b.box.left - a.box.left : dir === "ltr" ? a.box.left - b.box.left : a.box.top - b.box.top);
 }
 /**
- * How far ahead (in viewport widths or heights) a page after the nearest one still counts as "ahead": a page needs 6-17 s to translate (content.ts), and 8 screens
- * keeps the translation in front of normal reading without chasing the far end of a long strip.
+ * Ordinary page height in page widths: a vertical reader takes up to `limit` pages ahead while their summed height is under
+ * `limit` x max(viewport height, this x page width), so ordinary desktop pages (up to ~1.5x as tall as wide) still give the full
+ * page count while one very tall strip counts as one page (docs/cutoffs.md `AHEAD_WIDTH_RATIO`).
  */
-const AHEAD_SCREENS = 8;
+const AHEAD_WIDTH_RATIO = 1.5;
 /**
  * Pages the reader has not reached yet: wholly beyond the viewport in the reading direction (below, or to the left in a right-to-left
- * viewer), nearest first, at most `limit`. The nearest of them is always ahead, however far it starts (a webtoon page is a strip of ~10 screens, so
- * the next one starts further away than `screens` until the reader is two screens into the current one); the others only within `screens` viewport sizes.
+ * viewer), nearest first, at most `limit` pages or `limit` screens' worth along that direction: `limit` x max(viewport height, 1.5 x page
+ * width) vertically, `limit` x viewport width sideways. A long strip taller than that counts as one page; the nearest page is always taken.
  * Pages behind the reader are never ahead.
  */
-export function pagesAhead<T>(pages: Page<T>[], view: { width: number; height: number }, limit: number, screens = AHEAD_SCREENS): T[] {
+export function pagesAhead<T>(pages: Page<T>[], view: { width: number; height: number }, limit: number): T[] {
+  if (!(limit > 0)) return [];
   const dir = readingDirection(pages.map((p) => p.box));
   const beyond = ({ left, top, right }: Box) => dir === "rtl" ? right <= 0 : dir === "ltr" ? left >= view.width : top >= view.height;
-  const near = ({ left, top, right }: Box) => dir === "rtl" ? -right < view.width * screens : dir === "ltr" ? left < view.width * screens : top < view.height * screens;
-  const [next, ...rest] = readingOrder(pages).filter((p) => beyond(p.box));
-  return (next ? [next, ...rest.filter((p) => near(p.box))] : []).slice(0, limit).map((p) => p.el);
+  const after = readingOrder(pages).filter((p) => beyond(p.box));
+  if (!after.length) return [];
+  const pageWidth = after[0]!.box.right - after[0]!.box.left;
+  const target = limit * (dir === "down" ? Math.max(view.height, AHEAD_WIDTH_RATIO * pageWidth) : view.width);
+  const out: T[] = [];
+  let extent = 0;
+  for (const p of after) {
+    out.push(p.el);
+    extent += dir === "down" ? p.box.bottom - p.box.top : p.box.right - p.box.left;
+    if (out.length >= limit || extent >= target) break;
+  }
+  return out;
 }
 /** How many of the `translated` pages (by source) the reader has got to: all but those still wholly beyond the screen (`pages`: every page in the document, by source). */
 export function pagesReached(translated: ReadonlySet<string>, pages: Page<string>[], view: { width: number; height: number }): number {
-  const beyond = new Set(pagesAhead(pages, view, Infinity, Infinity));
+  const beyond = new Set(pagesAhead(pages, view, Infinity));
   return [...translated].filter((src) => !beyond.has(src)).length;
 }
 /** The pill's count: translated pages up to where the reader is (`pagesReached`), then how many of the pages ahead already have a translation reply (no page ahead, target 0: not said). */
