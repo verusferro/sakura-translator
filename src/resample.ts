@@ -1,7 +1,41 @@
-// Pixel resampling and rotation for the OCR crops. No onnxruntime import: charspot.ts (bundled into the background page) shares it.
-import type { Box } from "./pixels";
+// Pixel resampling and rotation for the OCR crops and the panel net's page input. No onnxruntime import: charspot.ts and background.ts share it.
+import { luma, type Box } from "./pixels";
 
 export type Rgba = { d: Uint8Array | Uint8ClampedArray; w: number; h: number };
+/** The panel net's input sheet, px: 640 high × 480 wide, stride 4 (not tuned: model contract, training `fit`). */
+export const PANEL_INPUT = { h: 640, w: 480, stride: 4 } as const;
+/**
+ * The panel net's input: the page scaled to fit `PANEL_INPUT`, anchored top-left and padded right and bottom with 255 as training's `fit` does, as one grey
+ * channel in -1..1, row by row. Shrinking takes the area average (`cv2.INTER_AREA`); enlarging takes the nearest sample.
+ */
+export function panelInput(page: { data: Uint8Array | Uint8ClampedArray; width: number; height: number }): Float32Array {
+  // Python's round: half to even, as training's fit builds the sheet.
+  const rounded = (v: number) => { const f = Math.floor(v), d = v - f; return d > 0.5 || (d === 0.5 && (f & 1)) ? f + 1 : f; };
+  const { data, width: sw, height: sh } = page, s = Math.min(PANEL_INPUT.h / sh, PANEL_INPUT.w / sw), w = rounded(sw * s), h = rounded(sh * s);
+  const out = new Float32Array(PANEL_INPUT.h * PANEL_INPUT.w).fill(1); // padded 255 -> +1
+  const grey = (x: number, y: number) => { const i = (y * sw + x) * 4; return luma(data[i]!, data[i + 1]!, data[i + 2]!); };
+  const sx = sw / w, sy = sh / h;
+  if (sx < 1 || sy < 1) {
+    for (let y = 0; y < h; y++) {
+      const iy = Math.min(sh - 1, Math.floor((y + 0.5) * sy));
+      for (let x = 0; x < w; x++) out[y * PANEL_INPUT.w + x] = grey(Math.min(sw - 1, Math.floor((x + 0.5) * sx)), iy) / 127.5 - 1;
+    }
+    return out;
+  }
+  for (let y = 0; y < h; y++) {
+    const fy0 = y * sy, fy1 = (y + 1) * sy, y0 = Math.floor(fy0), y1 = Math.min(sh - 1, Math.ceil(fy1) - 1);
+    for (let x = 0; x < w; x++) {
+      const fx0 = x * sx, fx1 = (x + 1) * sx, x0 = Math.floor(fx0), x1 = Math.min(sw - 1, Math.ceil(fx1) - 1);
+      let sum = 0;
+      for (let iy = y0; iy <= y1; iy++) {
+        const wy = Math.min(iy + 1, fy1) - Math.max(iy, fy0);
+        for (let ix = x0; ix <= x1; ix++) sum += grey(ix, iy) * (Math.min(ix + 1, fx1) - Math.max(ix, fx0)) * wy;
+      }
+      out[y * PANEL_INPUT.w + x] = Math.min(255, Math.max(0, Math.round(sum / (sx * sy)))) / 127.5 - 1;
+    }
+  }
+  return out;
+}
 
 export function resize(s: Rgba, w: number, h: number): Rgba {
   const d = new Uint8ClampedArray(w * h * 4);

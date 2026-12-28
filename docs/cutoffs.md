@@ -103,6 +103,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | COLUMNS_MARGIN | src/ocr.ts | 0.05 | 15% | rules/COLUMNS_MARGIN/ |
 | CONTINUE_OVERLAP | src/pipeline.ts | 0.3 of the narrower line | THIN both sides | rules/CONTINUE_OVERLAP/ |
 | CORE | src/ocr.ts | 0.25 | n/a | rules/CORE/ |
+| CORE_LOGIT | src/panel-net.ts | logit 0 (probability 0.5) | the training decoder's threshold; a continuum | synthetic test |
 | CORE_DEPTH.floor | src/style.ts | 1.5 (px) | - | none |
 | CORE_DEPTH.share | src/style.ts | 0.035 x glyph height | - | none |
 | CORE_TOL | src/style.ts | 30 (RGB) | -1.85% / +3.9% THIN (continuum, 5.3M pixels) | rules/CORE_TOL/ |
@@ -115,7 +116,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | CUT_MIN | src/pixels.ts | 32 (px: the trace's 8 px pad + `GLYPH_MARGIN`) | +16% (ja-b3 p1, 37) / -12% (ja-fix p80, 28); passes: ja-fix p61 (47), ja-b2 p17 (90), ja-b3 p1 (37), THIN on a held-out page | rules/CUT_MIN/ |
 | CUT_REACH | src/pixels.ts | 0.2 of the box's longer side | a window size: the nearest tip is at 0.10 | rules/CUT_REACH/ |
 | CUT_SHARE | src/pixels.ts | 0.02 of the box's ink | +60% (ja-fix p61, 0.032) / -80% (zh-b1 p9, 0.004); THIN, four pieces | rules/CUT_SHARE/ |
-| DARK_GUTTER | src/panels.ts | 20 | -25% / +115%, not THIN | rules/DARK_GUTTER/ |
 | DASH.fill | src/ocr.ts | 0.8 | 6.4%: within 10%, a continuum (see the doc) | rules/DASH.fill/ |
 | DASH.max | src/ocr.ts | 3.5 | 5.6%: within 10%, a continuum (see the doc) | rules/DASH.max/ |
 | DASH.min | src/ocr.ts | 1.3 | 0.0%: within 10%, a continuum (see the doc) | rules/DASH.min/ |
@@ -254,9 +254,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | GROW.gap (pixels/L1190, two sites) | src/pixels.ts | 1.2 (× glyph line height) | 0.00% / 0.11% THIN | rules/GROW_GAP/ |
 | GROW.line (pixels/L1195) | src/pixels.ts | 1.6 (× glyph line height) | -1.3% / +1.85% THIN | rules/GROW_LINE/ |
 | GROW.margin (pixels/L1170.margin) | src/pixels.ts | 0.1 (of the box width, each side) | - | rules/GROW_MARGIN/ |
-| GUTTER_CELLS | src/panels.ts | 2 cells | integer; one cell = 50% | rules/GUTTER_CELLS/ |
 | GUTTER_MIN_RUN | src/strip.ts | 8 | pass 0%, fail 12.5% = THIN | rules/GUTTER_MIN_RUN/ |
-| GUTTER_SHARE | src/panels.ts | 0.97 | THIN: -0.01% / +0.007% on all 131 pages; ja-fix alone -0.1%… | rules/GUTTER_SHARE/ |
 | GUTTER_TOL | src/strip.ts | 12 | pass 0%, fail 8% = THIN | rules/GUTTER_TOL/ |
 | HALO | src/pixels.ts (exported; clean.ts haloMask reads it) | 8 px | - | none |
 | HALO_FLAT_LEVEL | src/clean.ts | 12 levels | continuum per pixel, 787 of 120,717 decisions within 10% =… | rules/HALO_FLAT_LEVEL/ |
@@ -288,6 +286,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | HOLE_MIN | src/style.ts | 24 (px) | -16.7% / +8.3% THIN | rules/HOLE_MIN/ |
 | HOLLOW_MIN | src/style.ts | 0.75 | -26.7% / +25% | rules/HOLLOW_MIN/ |
 | JOIN_EDGE | src/pipeline.ts | 0.02 page widths | pass 0.003 W; misses only two sound effects (0.45 W, none) | synthetic test |
+| JOIN_IOU | src/panel-net.ts | 0.7 | the training decoder's join cut; pieces of one panel score 1, distinct panels under 0.7 | synthetic test |
 | JOIN_MARGIN | src/join.ts | 0.5 page widths | farthest reach 0.30 W of 130 (-40%) | synthetic test |
 | NEIGHBOUR_TIMEOUT | src/background.ts | 5 000 ms | unmeasured | synthetic test |
 | SEED_INSET | src/pixels.ts | 0.15 of a box side | ±10% changes pages | rules/SEED_INSET/ |
@@ -312,7 +311,6 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | LETTERING_SHARE | src/pixels.ts | 0.5 | +2% / -6%, THIN by distance; ±10% changes nothing (0.45 and… | rules/LETTERING_SHARE/ |
 | LEVEL_SLANT | src/ocr.ts | 0.05 rad | 0.7%: within 10%, a continuum (see the doc) | rules/LEVEL_SLANT/ |
 | LEVEL_START | src/pipeline.ts | 0.5 of the first box's height | -3% / +2.6% THIN | synthetic test |
-| LIGHT_GUTTER | src/panels.ts | 235 | THIN: -0.4% / +0.9%; one level each side; order (310 sweep… | rules/LIGHT_GUTTER/ |
 | LIGHT_LUMA | src/clean.ts | 128 | never in band | rules/LIGHT_LUMA/ |
 | LIMITS | src/glossary.ts | entries 300, term 80, English 200 | unmeasured | n/a |
 | LINE_ALIKE.max | src/pipeline.ts | 2 | 14% / - | rules/LINE_ALIKE_MAX/ |
@@ -355,11 +353,11 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | MAX_FACES_SHARE | src/ocr.ts | 0.3 | -30% / +47% | none |
 | MAX_RUN | src/pipeline.ts | 12 (repeated characters) | longest answered run 9 (-25%), unanswered run 61; nothing between | rules/MAX_RUN/ |
 | MAX_WORKERS | src/background.ts | 6 (of cores - 1) | unmeasured on a phone | n/a |
+| MIN_CELLS | src/panel-net.ts | 8 cells | the training decoder's floor | synthetic test |
 | MIN_CONTRAST | src/style.ts | 45 (RGB) | -92% / +76% (ja-fix +816%) | rules/MIN_CONTRAST/ |
 | MIN_GLYPH_H | src/style.ts | 6 (px) | -16.7% / 0.0% THIN (whole px) | rules/MIN_GLYPH_H/ |
 | MIN_INK | src/ocr.ts | 2 | 0.0%: within 10%, a continuum (see the doc) | rules/MIN_INK/ |
 | MIN_INK.gap | src/ocr.ts | 2 | 0.0%: within 10%, a continuum (see the doc) | rules/MIN_INK.gap/ |
-| MIN_PANEL | src/panels.ts | 0.015 of the page area | THIN: +1.2% / -1.3%; ja-fix page-level +1.3% / -15% (p6 pie… | rules/MIN_PANEL/ |
 | MIN_SAMPLES (6 sites) | src/style.ts | 20 (px) | L56 -15% / +60%; L124 -25% / +40% (-10% THIN); L108 -65% /… | rules/MIN_SAMPLES/ |
 | MIN_SIZE.px | src/content.ts | 6 px | - | n/a |
 | MIN_SIZE.share | src/content.ts | 0.011 of the page width | - | rules/MIN_SIZE_SHARE/ |
@@ -400,6 +398,8 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | PAGE_MIN_ASPECT | src/reader.ts | 0.6 (height >= 0.6 x width) | pass +25% real (not THIN); fail side unmeasured | synthetic test |
 | PAGE_MIN_WIDTH | src/reader.ts | 400 px natural width | no real page within 10%: unmeasured (not THIN-checkable) | synthetic test |
 | PAGE_WIDTH_RATIO | src/reader.ts | 2 (width 0.5x..2x of the shown page) | unmeasured; no real page near the edges | synthetic test |
+| PANEL_APART | src/panels.ts | 0.3 of the shorter box | geometry from order-model; synthetic pass 0.031 / fail 1.0, no corpus mutation measured | synthetic test |
+| PANEL_INSET | src/panels.ts | 0.8 of the smaller panel | geometry from order-model; synthetic pass 1.0 / fail 0, no corpus mutation measured | synthetic test |
 | PRELOAD_SCREENS | src/ahead.ts | 3 viewports | local chapter: page 3 mounts at 2735 px (3.00 screens at a 50 px scroll step) with ahead on, 385 px (0.42) with ahead off; peak 2 canvases (80.6 MB) | synthetic test, ahead.test.ts; local Chrome chapter |
 | PALE_FACE | src/style.ts | deep 2, share 0.1 | gap; one case, kept on the user's call | none |
 | PAPER | src/pixels.ts | 25 levels | 0-4% (continuum, 1.09M within 10%); `layoutRoom` shade site (0.5.6): nearest pass 25 (0%), fail 26 (+4%), one page (ja-b3 p2): THIN | rules/PAPER/ |
@@ -595,7 +595,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 
 ### `CACHE_VERSION`
 
-98: Latin-script pages with detected panels read panel by panel in the site's direction; 97: a written gap between stacked digits in a vertical column stays a space (`4 5歳`); 96: a neighbour's ink in the margin is painted out of CharSpot's crop only (PP-OCR keeps the old crop), so its last mark or column is not read as this box's first line (the ownText fallback of 95 is gone); 95: tilted lettering outside a balloon is turned whatever kind the translator calls it, and the end mark of the text beside a balloon is not read as its first line; 94: a see-through balloon keeps the art under its lettering; 93: coloured glows, gradient faces inside an outline, a Korean line under a longer English word; 92: tilt, fill gradients and soft halos; 91: our own Korean reader; 90: a short Latin line beside a line of Chinese or Japanese no longer turns its rows into columns, and a first page PP-OCR takes for Chinese is Japanese where CharSpot reads kana; 89: a small-lettered Japanese block is cut between its lines as its pixels show them, at most three deep; 88: PP-OCRv6 small reads Chinese and Japanese in place of PP-OCRv5; 87: each tile of a large erase sees the ones before it; 86: Japanese is read by CharSpot fine-tuned on slanted lettering, which needs no second read of a leaning sign; 0.6.12: one pruned eraser in place of AOT and LaMa (83); 0.6.11: the utterances of a balloon stay parts where one block would be bigger (82); 0.6.10: loose text taken for a balloon is lettered at its own size (81); 0.6.9: a corrected reply keeps the good items of the first (80); 0.6.8: a better trained glyph net (79); 0.6.7: a balloon's inside is found with the balloon net (78); 0.6.3: Japanese is read by CharSpot (75); 0.6.2: art beside lettering is no longer erased with it, and what stands on a plain surface is filled in instead of guessed (74); lettering over art is found by the trace and the glyph net together, and lettering no trace finds by the net (73); 0.6.0: a dark plate/background behind white vertical titles stays as the ground the faces sit on (72); 0.6.0: the prompt keeps coarse words coarse without explicit examples (71); 0.5.6: a letterless manga-ocr reading needs SURE_P, a see-through balloon keeps its room, a balloon box covers its lettering (70); 0.5.5: no emoji read or lettered, a lettering gap is no balloon waist, a text box grows over the big glyph it cuts (69); 0.5.3: tall strips are translated in 4096 px windows (other units than one 16384 px window gave), a Chinese sign on another-language page is read (68); phase 10: English with CJK letters stays as drawn and CJK brackets become quotes, wide edge credits make no ignore column, lettering tied to the outline by a faint line is traced (67); phase 9 fixes: publisher text stays as drawn, logos and margin strips are not read, long crops are read in windows, free text keeps air from art (66); a free reading of few letters one of them hardly read stays as drawn (`unsure`, 65); restructure: line gap 0.17 → 0.37 em (`LINE_GAP`, 64); phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
+99: panels come from the panel net on column-reader pages, with Latin-script pages using their detected panels too; 98: Latin-script pages with detected panels read panel by panel in the site's direction; 97: a written gap between stacked digits in a vertical column stays a space (`4 5歳`); 96: a neighbour's ink in the margin is painted out of CharSpot's crop only (PP-OCR keeps the old crop), so its last mark or column is not read as this box's first line (the ownText fallback of 95 is gone); 95: tilted lettering outside a balloon is turned whatever kind the translator calls it, and the end mark of the text beside a balloon is not read as its first line; 94: a see-through balloon keeps the art under its lettering; 93: coloured glows, gradient faces inside an outline, a Korean line under a longer English word; 92: tilt, fill gradients and soft halos; 91: our own Korean reader; 90: a short Latin line beside a line of Chinese or Japanese no longer turns its rows into columns, and a first page PP-OCR takes for Chinese is Japanese where CharSpot reads kana; 89: a small-lettered Japanese block is cut between its lines as its pixels show them, at most three deep; 88: PP-OCRv6 small reads Chinese and Japanese in place of PP-OCRv5; 87: each tile of a large erase sees the ones before it; 86: Japanese is read by CharSpot fine-tuned on slanted lettering, which needs no second read of a leaning sign; 0.6.12: one pruned eraser in place of AOT and LaMa (83); 0.6.11: the utterances of a balloon stay parts where one block would be bigger (82); 0.6.10: loose text taken for a balloon is lettered at its own size (81); 0.6.9: a corrected reply keeps the good items of the first (80); 0.6.8: a better trained glyph net (79); 0.6.7: a balloon's inside is found with the balloon net (78); 0.6.3: Japanese is read by CharSpot (75); 0.6.2: art beside lettering is no longer erased with it, and what stands on a plain surface is filled in instead of guessed (74); lettering over art is found by the trace and the glyph net together, and lettering no trace finds by the net (73); 0.6.0: a dark plate/background behind white vertical titles stays as the ground the faces sit on (72); 0.6.0: the prompt keeps coarse words coarse without explicit examples (71); 0.5.6: a letterless manga-ocr reading needs SURE_P, a see-through balloon keeps its room, a balloon box covers its lettering (70); 0.5.5: no emoji read or lettered, a lettering gap is no balloon waist, a text box grows over the big glyph it cuts (69); 0.5.3: tall strips are translated in 4096 px windows (other units than one 16384 px window gave), a Chinese sign on another-language page is read (68); phase 10: English with CJK letters stays as drawn and CJK brackets become quotes, wide edge credits make no ignore column, lettering tied to the outline by a faint line is traced (67); phase 9 fixes: publisher text stays as drawn, logos and margin strips are not read, long crops are read in windows, free text keeps air from art (66); a free reading of few letters one of them hardly read stays as drawn (`unsure`, 65); restructure: line gap 0.17 → 0.37 em (`LINE_GAP`, 64); phase 9 root-cause fixes (OCR readings, erase, layout and lettering change) (63); a short weak reading manga-ocr doubts is scribble (62); the page language votes by confidence (61); one unit per balloon (`Unit.parts`, `rooms` = `{ en, box, src, room }`, `contained`, no `interior.lobes`); cached rows of 58 lack the source of each utterance, those of 57 have the old shape.
 
 ### Notes
 
@@ -1257,39 +1257,33 @@ Every other test is relative: a model wins the language when its mass is at leas
 
 A crop is magnified at most 4 times to fill the net's square. The box round a balloon's "..." alone (82x39) was shown 4.6 times its size and read as ㅠ: the net never saw dots as large as letters. Dots-only crops that read as a letter or digit, without the cap and with it: 4 from Korean pages 2 and 1 (the one left is a "." read as "UI…"), 144 rendered ones 26 and 0 (38 and 3 read nothing), 68 labelled ones 0 and 0. Korean crops under 94 px a side: 3 from pages and 12 labelled, no reading changed. 3 and 2.5 did as well on the rendered dots and read one more page crop wrong.
 
+## `panel-net.ts`
+
+### The panel net
+
+`models/panel-net.onnx` (SHA-256 pinned in build.ts) finds a page's panels as boxes: connected cores of the predicted panel interior, each box the median of its cells' left/top/right/bottom extents, pieces of one panel (IoU at least `JOIN_IOU`) joined. It runs in the detector workers, once per page that reads as manga in columns (`inColumns`, not a strip); its boxes go through `orderPanels` (panels.ts). Input (resample.ts `panelInput`) is the page scaled to fit 640 x 480 and letterboxed at the top left with 255, as training's `fit` builds it, one grey channel in -1..1; output is a 160 x 120 grid of core logits and four distances in units of 640. Boxes map back by the inverse scale and are clamped to the page. If the net is absent or fails there are no panels and the page reads in bands; the failure is logged once per page. Tests: panel-net.test.ts (decode on synthetic outputs), rules-group.test.ts (order through Env.panels, failing net).
+
+### `CORE_LOGIT`
+
+A core cell is a cell whose logit is above 0 (probability above 0.5), the training decoder's cut (`train.py decode`). No per-cell margin was measured here: the model accepts a continuum of logits around it. Test: panel-net.test.ts.
+
+### `MIN_CELLS`
+
+A connected core of fewer than this many cells (4 x 4 px stride) is dropped, the training decoder's floor. Whole cells; no measurement here. Test: panel-net.test.ts.
+
+### `JOIN_IOU`
+
+Two decoded boxes with this IoU or more are pieces of one panel cut apart by an inset and join (the larger first, sorted by core area), the training decoder's cut. Test: panel-net.test.ts ("two pieces of one panel cut apart by a small one join into its single box").
+
 ## `panels.ts`
 
-### Notes
+### `PANEL_APART`
 
-Panel frames of a manga page, found from its gutters (the empty strips between panels), for the reading order of vertical Japanese and Chinese pages. One pass over a coarse sampled grid, then a recursive cut: every full-width horizontal gutter of a region splits it into rows, else every full-height vertical gutter splits it into columns, else the region is one panel. A page without gutters (a full-bleed spread, a coloured or toned page) gives []. Order result of the whole feature (all constants together; tuning set = ja-fix, held out = every other page): 7 of the 90 ja-fix pages change order, all better; of the 54 other changed pages 39 are better, 14 the same, 1 worse (ja-b2 p44: a cut runs through a balloon); 60 of the 512 sweep pages and 7 of the 60 suite pages change order; truth pairs in the wrong order 12/331 -> 10/331. Panels are found on 57 of the 90 ja-fix pages and 33 of the 41 other pages of the 131 below.
+Two panels stand apart along an axis when they overlap there by at most this share of the shorter one: the boxes of slanted panels reach into each other. Copied from the order-model experiment; no per-page mutation was measured in this tree. Synthetic test: panels.test.ts ("slanted panels that overlap a little in height are still one row, right to left").
 
-### `PANEL_GRID`
+### `PANEL_INSET`
 
-The grid has about this many cells across the page: a cell is `floor(width / PANEL_GRID)` px square (1 px under 1280 px wide, 2 px to 1919, 6 px at 4102; never more than `3 * PANEL_GRID` cells down, so a 16384 px window of a strip stays near a million cells), so a gutter of 0.3% of the page's width is about two cells. Cost per page: 30-95 ms for 1114-1280 px pages and 50 ms at 4102 px (Bun on a loaded 8-core box; the grid read is most of it, a phone is 2-4 times slower), against 4-80 s of OCR for the same page. Of 131 pages (ja-fix 90, validation 41) the panels differ by more than 2% of the page at 576 on 3 (all validation), at 704 on 20 (ja-fix 18), at 512 on 18 (all validation), at 800 on 20 (ja-fix 18) (finer cells find the 3-4 px gutters of a few scans): a continuum, no gap. ja-fix (all 1280 px, so 2 px cells) is unchanged for 448 to 640 and 640 is the top of that plateau (641 makes the cells 1 px and changes 18 of its 90 pages, unjudged): a resolution choice, not a tuned point.
-
-### `CELL_SAMPLES`
-
-A cell is sampled at this many pixels across and down (fewer when it is narrower): any sample off the page colour makes it ink, so a frame line a few px thick is not stepped over. 2 changes the panels of 4 of the 131 pages, 4 none, 6 changes 3, 1 changes 20 (ja-fix 13): only pages with cells wider than 2 px see a value above 2 (ja-fix cells are 2 px: it never saw 3), so the 6 ja-b2 pages (6 px cells) alone separate 3 from 2 or 6.
-
-### `LIGHT_GUTTER`
-
-A white gutter: every sample of the cell is at least this light (luma). Separates the paper of a gutter (pure white, 255, in these scans) from light screentone and grey page edges. Mutation, pages of 131 changed (ja-fix/validation): 225 16 (4/12), 230 10 (3/7), 240 6 (0/6), 245 20 (5/15) (the page edge and light toned art count as gutter); -10% (211) 31 (11/20); above 255 no cell is white, 256 changes 82 (52/30). Panels are stable only from 235 to 236: nearest fail below 234 (-0.4%): ja-fix p34 gains 2 panels (its gutter columns hold cells whose darkest sample is 234: share 0.977 at 234, 0.959 at 235) and 4 validation pages change (ja-b2 p18, zh-soshiki-2 p2, p5, ja-chainsaw-man-1 p1); nearest fail above 237 (+0.9%): zh-soshiki-2 p32 (a gutter row of cells at 236: share 0.970 at 235, 0.965 at 237). THIN on both sides; ja-fix alone is stable from 235 to 241 (it changes at 242: p43, p88), so the upper end rests on validation.
-
-### `DARK_GUTTER`
-
-A black gutter (tried only when the white one finds no panels): every sample of the cell is at most this dark. 8 of the 131 pages are cut by it (ja-fix 5, jump 3). Mutation, pages changed (ja-fix/validation): 0 changes 4 (1/3), 8 changes 2 (0/2), 10 to 14 change 1, 16 to 40 and +-10% (18, 22) none, 44 to 60 change 1 (ja-fix p86). Stable from 15 to 43: nearest fail below 14 (-30%): jump ja-dandadan-1 p7 loses both panels (a gutter column's share is 0.968 at 14, 0.984 from 15 to 20: the lightest samples of its gutter cells read 15); nearest fail above 44 (+120%): ja-fix p86 (a row of dark art at luma 44 reads as gutter: share 0.966 at 20, 0.970 at 44). Not THIN; ja-fix alone is stable from 2 to 43, so the lower end rests on the one validation page.
-
-### `GUTTER_SHARE`
-
-A row or column of a region is gutter when at least this share of its cells is: a scan's edge shading and a tall ad strip along the margin are a few percent of the width. Of the 1.73 M lines the cut tests on the 131 pages the nearest pass is 0.97 (194 of 200 cells, ja-b2 p18) and the nearest fail 0.96996 (1453 of 1498, zh-soshiki-2 p18); in ja-fix alone 0.97003 (356 of 367, p88) and 0.96983 (225 of 232, p19): THIN on both sides, a continuum. Panels are stable only from 0.9699 to 0.97007: they change at 0.9698 (zh-soshiki-2 p5, ja-chainsaw-man-1 p1) and at 0.9701 (ja-b2 p6); ja-fix alone is stable from 0.9691 to 0.9718 (p6 changes at 0.96905, -0.1%; p50 at 0.972, +0.2%). Mutation, pages of 131 changed (ja-fix/validation): 0.95 46 (19/27), 0.96 38 (16/22), 0.98 25 (6/19), 0.99 53 (29/24), -10% (0.873) 74 (42/32); +10% is above 1, no line is gutter and all 90 pages with panels lose them (57/33).
-
-### `GUTTER_CELLS`
-
-A gutter is at least this many cells thick (a frame line is thinner; a cell is 2 px on the 1280 px pages, 1 px under 1280, 6 px at 4102). Of the 972 runs of gutter lines the cut tests on the 131 pages, 262 are 1 cell thick (fail; ja-fix 141, validation 121), 95 are 2 (pass; 28, 67) and 615 are thicker (208, 407): an integer count, one cell is 50% of the cut-off, so there is no finer margin. Mutation: 1 changes the panels of 20 of the 131 pages (ja-fix 10, validation 10; 4 of them gain or lose all their panels: ja-fix p20, p65, p80, ja-spyxfamily-1 p7), 3 of 12 (4/8; ja-fix p43, p67, p7, p88 lose their 2-cell gutters), 4 of 21 (8/13), 5 of 34. Both sides hold on ja-fix and on validation.
-
-### `MIN_PANEL`
-
-A panel covers at least this share of the page's area: the gaps between the text columns of a balloon and the white inside a panel make pieces smaller than this, and are not cut. Of the 1,052 pieces a candidate cut would make on the 131 pages, 552 pass (nearest 0.01518, 1.2% above: zh-soshiki-2 p5) and 500 fail (nearest 0.01481, 1.3% below: zh-soshiki-2 p32): THIN on both sides, a continuum; in ja-fix alone pass 0.01519 (p10) and fail 0.01472 (p88). Mutation, pages of 131 changed (ja-fix/validation): 0.0075 19 (6/13), 0.0135 (-10%) 3 (0/3), 0.0165 (+10%) 5 (2/3), 0.03 23 (6/17). Panels are stable from 0.0149 to 0.01518: they change at 0.0148 (zh-soshiki-2 p32) and 0.0152 (ja-fix p10); ja-fix alone is stable from 0.0128 (p6's piece is 0.01274, -15%) to 0.01518, validation from 0.0149 to 0.0155 (zh-soshiki-2 p37's piece is 0.01559, +3.9%).
+A panel is laid over a bigger one when at least this share of it lies inside that one (and the bigger panel has the larger area); it is read right after its host. Copied from the order-model experiment; no per-page mutation was measured in this tree. Synthetic test: panels.test.ts ("an inset panel follows the bigger panel it lies in").
 
 ## `pipeline.ts`
 

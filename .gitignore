@@ -15,6 +15,7 @@ models/*
 !models/spotter.txt
 !models/glyph-net.onnx
 !models/bubble-net.onnx
+!models/panel-net.onnx
 !models/charspot.onnx
 !models/charspot-vocab.json
 !models/rec-cjk.onnx

@@ -157,15 +157,15 @@ test("boxes that are neither tall nor wide (a title line of single characters) d
 });
 test("a Japanese page of squarish balloons is read panel by panel, right to left", async () => {
   // no box is tall or wide; the left panel's balloon (い) sits higher than the right panel's (あ)
-  const right = [600, 200, 660, 270] as const, left = [100, 100, 200, 200] as const;
-  const d = det([...right, 2], [...left, 2]), paint = [...framed(380, 700), ...framed(20, 340)];
-  expect((await analyzeImage(env(d, letter, "japanese"), page(paint, 720, 720))).sources.join("")).toBe("あい");
-  expect((await analyzeImage(env(d, letter, "chinese"), page(paint, 720, 720))).sources.join("")).toBe("いあ"); // a manhua of this shape may read left to right: by top edge
+  const right = [600, 200, 660, 270] as const, left = [100, 100, 200, 200] as const, d = det([...right, 2], [...left, 2]);
+  const panels: Env["panels"] = async () => [{ x1: 380, y1: 20, x2: 700, y2: 700 }, { x1: 20, y1: 20, x2: 340, y2: 700 }];
+  expect((await analyzeImage({ ...env(d, letter, "japanese"), panels }, page([], 720, 720))).sources.join("")).toBe("あい");
+  expect((await analyzeImage({ ...env(d, letter, "chinese"), panels }, page([], 720, 720))).sources.join("")).toBe("いあ"); // a manhua of this shape may read left to right: by top edge
 });
 test("a Latin-script manga page uses its panels in the site's direction", async () => {
   const right = [500, 150, 640, 190] as const, left = [100, 40, 200, 80] as const;
-  const d = det([...right, 2], [...left, 2]), paint = [...framed(380, 700), ...framed(20, 340)];
-  const read = async (dir?: Env["dir"]) => (await analyzeImage({ ...env(d, (img) => img.width < 120 ? "HOLA" : "ADIOS", "latin"), dir }, page(paint, 720, 720))).sources.join("");
+  const d = det([...right, 2], [...left, 2]), panels: Env["panels"] = async () => [{ x1: 380, y1: 20, x2: 700, y2: 700 }, { x1: 20, y1: 20, x2: 340, y2: 700 }];
+  const read = async (dir?: Env["dir"]) => (await analyzeImage({ ...env(d, (img) => img.width < 120 ? "HOLA" : "ADIOS", "latin"), panels, dir }, page([], 720, 720))).sources.join("");
   expect(await read()).toBe("ADIOSHOLA"); // right panel first by default
   expect(await read("ltr")).toBe("HOLAADIOS"); // a site set left to right reads the left panel first
 });
@@ -187,24 +187,45 @@ test("a margin strip down the page does not chain the rows of panels into one ba
   expect(await reads(...row1, strip, ...row2, last)).toBe("あいあうえい"); // row 1, the strip, row 2, the last box
   expect(await reads(...row1, strip, ...row2)).toBe("あういえあ"); // the strip overlaps only two stacked boxes: it chains both rows, read right to left
 });
-// Panels (panelFrames: gutters of the page colour between the frames) are read one after another, right to left in a row, rows top to bottom, each in bands
+// Panels (Env.panels: the panel net's boxes) are read one after another, right to left in a row, rows top to bottom, each in bands
 // of its own. Two panels side by side: by bands alone the right panel's lower balloon (い) would wait for the left panel's upper one (う), which is higher.
-const framed = (x1: number, x2: number): Paint => [[x1, 20, x2, 23, 0], [x1, 697, x2, 700, 0], [x1, 20, x1 + 3, 700, 0], [x2 - 3, 20, x2, 700, 0]];
+const panelBoxes = [{ x1: 380, y1: 20, x2: 700, y2: 700 }, { x1: 20, y1: 20, x2: 340, y2: 700 }];
 test("two panels side by side are read one panel after the other, not band by band across both", async () => {
   const right = [[600, 40, 660, 200], [450, 330, 550, 500]] as [number, number, number, number][], left = [[180, 100, 320, 330], [60, 380, 240, 680]] as [number, number, number, number][];
-  const readsOn = async (paint: Paint) => (await analyzeImage(env(det(...[...right, ...left].map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), page(paint, 720, 720))).sources.join("");
-  expect(await readsOn([...framed(380, 700), ...framed(20, 340)])).toBe("あいうえ"); // right panel, then left panel
-  expect(await readsOn([])).toBe("あういえ"); // no panels found: the bands, right panel's い after the left panel's う
+  const readsOn = async (panels?: Env["panels"]) => { const e = env(det(...[...right, ...left].map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"); if (panels) e.panels = panels; return (await analyzeImage(e, page([], 720, 720))).sources.join(""); };
+  expect(await readsOn(async () => panelBoxes)).toBe("あいうえ"); // right panel, then left panel
+  expect(await readsOn()).toBe("あういえ"); // no panels: the bands, right panel's い after the left panel's う
+});
+// A failing panel net leaves the page in bands and logs once.
+test("a failing panel net leaves the page in bands and logs once", async () => {
+  const right = [[600, 40, 660, 200], [450, 330, 550, 500]] as [number, number, number, number][], left = [[180, 100, 320, 330], [60, 380, 240, 680]] as [number, number, number, number][], logs: string[] = [];
+  const e = { ...env(det(...[...right, ...left].map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), panels: async () => { throw new Error("net down"); }, log: (m: string) => logs.push(m) };
+  expect((await analyzeImage(e, page([], 720, 720))).sources.join("")).toBe("あういえ");
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).toContain("panel net failed: net down");
+});
+// The panel net runs once per page and only on pages that read as manga, not strips or a horizontal Chinese page.
+test("the panel net runs once per page and only on pages that use panels", async () => {
+  let calls = 0;
+  const panels: Env["panels"] = async () => { calls++; return []; }, d = det([600, 200, 660, 270, 2], [100, 100, 200, 200, 2]);
+  await analyzeImage({ ...env(d, letter, "japanese"), panels }, page([], 720, 720));
+  expect(calls).toBe(1);
+  calls = 0;
+  await analyzeImage({ ...env(d, letter, "japanese"), panels }, page([], 400, 1300));
+  expect(calls).toBe(0); // a strip
+  calls = 0;
+  await analyzeImage({ ...env(d, letter, "chinese"), panels }, page([], 720, 720));
+  expect(calls).toBe(0); // squarish boxes: a horizontal Chinese page
 });
 // The site's reading direction (`Env.dir`) decides the left/right order of vertical pages: bands and the panels of a row. "rtl" is what an unset direction already does here.
 test("a site read left to right reads the bands and the panels of a vertical page left to right; right to left changes nothing", async () => {
   const band1: [number, number, number, number][] = [[540, 20, 600, 300], [350, 40, 450, 320]], band2: [number, number, number, number][] = [[460, 380, 600, 680], [220, 400, 400, 700]];
-  const on = async (dir: Env["dir"], boxes: [number, number, number, number][], paint: Paint = []) => (await analyzeImage({ ...env(det(...boxes.map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), dir }, page(paint, 720, 720))).sources.join("");
+  const on = async (dir: Env["dir"], boxes: [number, number, number, number][], panels?: Env["panels"]) => { const e: Env = { ...env(det(...boxes.map((b) => [...b, 2] as [number, number, number, number, number])), letter, "japanese"), dir }; if (panels) e.panels = panels; return (await analyzeImage(e, page([], 720, 720))).sources.join(""); };
   expect(await on(undefined, [...band1, ...band2])).toBe("あいうえ");
   expect(await on("rtl", [...band1, ...band2])).toBe("あいうえ");
   expect(await on("ltr", [...band1, ...band2])).toBe("いあえう"); // each band left to right, bands still top to bottom
   const right = [[600, 40, 660, 200], [450, 330, 550, 500]] as [number, number, number, number][], left = [[180, 100, 320, 330], [60, 380, 240, 680]] as [number, number, number, number][];
-  const panels = [...framed(380, 700), ...framed(20, 340)];
+  const panels: Env["panels"] = async () => panelBoxes;
   expect(await on(undefined, [...right, ...left], panels)).toBe("あいうえ");
   expect(await on("ltr", [...right, ...left], panels)).toBe("うえあい"); // the left panel first
 });

@@ -1,0 +1,4 @@
+Panel net (models/panel-net.onnx, packaged in the extension): finds the panels of a comic page.
+Our own small network, trained on 595 hand-checked comic pages (the pages are not shipped).
+
+The first-guess boxes for the marking came from the Magi model and were corrected by hand.

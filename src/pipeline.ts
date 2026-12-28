@@ -7,7 +7,7 @@ import type { ShapeFn } from "./bubble-net";
 import { balloonInside, cleaner as makeCleaner, type Cleaned, type Interior, type Job, type Plan } from "./clean";
 import { foreignHan, kanaPoor, TILT_LETTERS } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, meet, without, type Rows } from "./typeset";
-import { panelFrames } from "./panels";
+import { orderPanels } from "./panels";
 import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, INK, median, medianRgb, MOSTLY_INK, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
 import { cut as copyOf } from "./resample";
 import type { Inpainter } from "./inpaint";
@@ -67,6 +67,8 @@ export interface Env {
   inpaint?: Inpainter;
   /** the balloon shape net (bubble-net.ts); absent (and for a box it sees no balloon in): a bubble has no measured interior, its lettering is erased as over art and the English set where it stood */
   shape?: ShapeFn;
+  /** the panel net (panel-net.ts): the page's panel boxes in page px, in no order; absent or failing: no panels, the page reads in bands */
+  panels?: (img: Img) => Promise<Box[]>;
   /** called when a unit was left as drawn only because the glyph net was busy, or a neighbour image could not be fetched: these units are not the page's last word, so they are not worth caching */
   partial?: () => void;
   /** diagnostics: receives every mask the cleaning paints */
@@ -459,7 +461,7 @@ export const stylised = (img: Img, b: Box): boolean => {
  * A free text box is a margin strip of a book page (a publisher's column down the page edge: a Jump page's logo, issue number, blurb and release date are one
  * detector box 73 x 1123 px of 870 x 1270; a zh-soshiki-2 ad strip is 66 x 1033 of 1114 x 1600) when it is at least `span` of the page's height and at least
  * `aspect` times as tall as wide. Its lettering is the publisher's, not the story's: the box and every text box inside it are never read, translated or erased,
- * and stay `logos` ignore boxes. Book pages only (`STRIP`): no webtoon was measured. A frame signal does not find it: `panelFrames` cuts the strip into slivers of
+ * and stay `logos` ignore boxes. Book pages only (`STRIP`): no webtoon was measured. A frame signal does not find it: the panel net cuts the strip into slivers of
  * its own and the ring round it is as flat as a title's (0.62 to 0.74). THIN.
  */
 const MARGIN_STRIP = { span: 0.5, aspect: 12 };
@@ -953,9 +955,10 @@ const CHINESE_READS = 2;
  * size). A text box in a bubble that reads as fragments, or Korean of one or two syllables ("…아니" read as "아"), is read again as the whole bubble interior (and
  * `regions` then holds that box), kept if that finds more letters. A Chinese probe has no reading of its own ("auto" answers the bare id): such a region is read
  * as Chinese, and kept on the same terms. A crop whose OCR fails reads as nothing (a failed probe casts no vote); the page fails only when every crop of it
- * failed. `ruby`: furigana boxes by region box; `garbled`: the region boxes read as scribble.
+ * failed. `ruby`: furigana boxes by region box; `garbled`: the region boxes read as scribble. `onLang` sees the page language as soon as it is known, so
+ * a caller can start work that depends only on it while the rest is read.
  */
-async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
+async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][], onLang?: (lang: Lang | undefined) => void) {
   const W = img.width, ruby = new Map<string, Box[]>(), tilt = new Map<string, number>(), garbled = new Set<string>(), faint = new Set<string>(), checked = new Set<string>(), doubt = new Map<string, number>(), auto = new Map<string, OcrResult>();
   // A crop whose OCR fails (worker error, deadline) reads as nothing: the region stays as drawn and the rest of the page is read; a failed probe says nothing, so it casts no vote.
   // Only when no crop of the page was read at all does the page fail (an engine that is down must not give an empty page, cached as one).
@@ -992,6 +995,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   const probes = (await Promise.all(big.map((d) => ocr(d, "auto", env.lang)))).map((v) => v.split("\n"));
   // a reading without a confidence (a test double) counts its letters
   let lang = languageVote(probes.map(([l, ...text], i) => { const r = auto.get(key(big[i]!.box)), n = letters(text.join("")); return { lang: l!, mass: r?.mass ?? n, letters: r?.letters ?? n }; }), env.lang);
+  onLang?.(lang);
   // `own`: a region whose probe read another language than the page's, with the state of that reading (the page-language read below overwrites it)
   const snap = (d: Det, text: string) => ({ text, ruby: ruby.get(key(d.box))!, tilt: tilt.get(key(d.box)) ?? 0, garbled: garbled.has(key(d.box)), doubt: doubt.get(key(d.box)) });
   const own = new Map<Det, ReturnType<typeof snap>>();
@@ -1014,6 +1018,7 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
     if (poor.length * 2 > said.length && poor.filter(foreignHan).length >= CHINESE_READS) { lang = "chinese"; probed.clear(); own.clear(); read = await readAll(lang); }
   }
   const final: Lang = lang ?? "korean"; // what the page is read as
+  onLang?.(final);
   await Promise.all(regions.flatMap((rs, k) => rs.map(async (d, i) => {
     const b = bubbleOf(d.box, dets[k]!.filter((x) => x.cls === 0)), s = read[k]![i]!;
     if (b && (final === "latin" ? fragmented(s) : letters(s) <= SHORT_READING)) {
@@ -1064,8 +1069,8 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][]) {
   return { lang, final, read, ruby, tilt, garbled, unsure: doubtful };
 }
 
-/** `frames`: the page's panels, found on first use and shared by every chunk (a long strip has many chunks, `panelFrames` reads the whole image). */
-type Page = { img: Img; /** the page's own rows are a webtoon strip's (`STRIP`; a neighbour's rows make no page one) */ strip: boolean; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; tilt: Map<string, number>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; frames: () => Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
+/** `panels`: the page's panels in reading order (the panel net's boxes passed through `orderPanels`), once per page. */
+type Page = { img: Img; /** the page's own rows are a webtoon strip's (`STRIP`; a neighbour's rows make no page one) */ strip: boolean; dets: Det[][]; regions: Det[][]; read: string[][]; final: Lang; ruby: Map<string, Box[]>; tilt: Map<string, number>; garbled: Set<string>; unsure: Set<string>; ignore: Box[]; texts: Box[]; panels: Box[]; /** vertical bands and the panels of a row read right to left (`Env.dir` is not "ltr") */ rtl: boolean };
 
 const sets = (n: number) => {
   const parent = Array.from({ length: n }, (_, i) => i), root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
@@ -1162,7 +1167,7 @@ function balloonSets(img: Img, bubbles: Det[], regions: Det[], read: string[]) {
   return { utterance, whole };
 }
 
-// A Japanese book, and any CJK page lettered in columns, is manga: the panels (`panelFrames`) read one after another, rows top to bottom, a row right
+// A Japanese book, and any CJK page lettered in columns, is manga: the panels (the panel net, ordered by `orderPanels`) read one after another, rows top to bottom, a row right
 // to left; inside a panel, bands of boxes with overlapping heights (a row of bubbles) read top to bottom, each band right to left, stacked boxes
 // (`STACKED`) top to bottom. Bands over the whole page put a bubble of the left panel of a row ahead of the lower bubbles of the right panel; sorting
 // every tall box by x alone put the bubbles of a page's lower rows ahead of its upper ones. A page with no panels found reads in bands over the page.
@@ -1253,7 +1258,7 @@ const bandOrder = (items: Ordered[], bubbles: Det[], rtl: boolean) => {
     return columns.flatMap((c) => c.sort((a, b) => a[0].box.y1 - b[0].box.y1));
   });
 };
-/** The panel (`panelFrames`) a box overlaps most, -1 when it overlaps none. */
+/** The panel (`Env.panels`) a box overlaps most, -1 when it overlaps none. */
 const panelOf = (box: Box, frames: Box[]) => {
   let best = -1, most = 0;
   frames.forEach((f, k) => {
@@ -1268,21 +1273,20 @@ const panelOf = (box: Box, frames: Box[]) => {
  * page with panels (a Spanish scan of a manga) reads panel by panel too; a strip, and a Chinese page (which may be a left to right manhua), only when lettered in columns
  * (`VERTICAL_PAGE`).
  */
-const inColumns = (regions: Det[], final: Lang, strip: boolean, panels: () => Box[]) => {
+const inColumns = (regions: Det[], final: Lang, strip: boolean, panels: Box[]) => {
   if (final === "japanese" && !strip) return true;
-  if (final === "latin" && !strip && panels().length) return true;
+  if (final === "latin" && !strip && panels.length) return true;
   const columns = regions.filter((d) => tall(d.box)).length, rows = regions.filter((d) => wide(d.box)).length;
   return cjk(final) && columns > VERTICAL_PAGE * (columns + rows);
 };
-const readingOrder = (regions: Det[], bubbles: Det[], vertical: boolean, panels: () => Box[], rtl: boolean) => {
+const readingOrder = (regions: Det[], bubbles: Det[], vertical: boolean, panels: Box[], rtl: boolean) => {
   const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
   if (!vertical) return order;
-  const frames = panels();
-  if (!frames.length) return bandOrder(order, bubbles, rtl);
+  if (!panels.length) return bandOrder(order, bubbles, rtl);
   // panels in reading order, each read in bands; a box in no panel (a margin strip, a masthead) stands at its top edge among the panels
-  const inside = frames.map(() => [] as Ordered[]), loose: Ordered[] = [], out: Ordered[] = [];
-  for (const r of order) { const k = panelOf(r[0].box, frames); (k < 0 ? loose : inside[k]!).push(r); }
-  frames.forEach((f, k) => {
+  const inside = panels.map(() => [] as Ordered[]), loose: Ordered[] = [], out: Ordered[] = [];
+  for (const r of order) { const k = panelOf(r[0].box, panels); (k < 0 ? loose : inside[k]!).push(r); }
+  panels.forEach((f, k) => {
     while (loose.length && loose[0]![0].box.y1 <= f.y1) out.push(loose.shift()!);
     out.push(...bandOrder(inside[k]!, bubbles, rtl));
   });
@@ -1370,7 +1374,7 @@ const LAYOUT_INSET = 0.12;
 /** One chunk's parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as). Ids come from `id`, one counter for the whole page. */
 function chunkParts(pg: Page, k: number, id: () => number) {
   const { img, final, garbled, unsure, ignore } = pg, regions = pg.regions[k]!, read = pg.read[k]!, bubbles = pg.dets[k]!.filter((d) => d.cls === 0);
-  const { utterance, whole } = balloonSets(img, bubbles, regions, read), columns = inColumns(regions, final, pg.strip, pg.frames);
+  const { utterance, whole } = balloonSets(img, bubbles, regions, read), columns = inColumns(regions, final, pg.strip, pg.panels);
   const balloons = new Map<number, Balloon>();
   bubbles.forEach((d, i) => {
     const g = whole.root(i), balloon = balloons.get(g) ?? balloons.set(g, { members: new Map() }).get(g)!;
@@ -1403,7 +1407,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
-  for (const [d, i] of readingOrder(regions, bubbles, columns, pg.frames, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
+  for (const [d, i] of readingOrder(regions, bubbles, columns, pg.panels, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
   mergeBlocks(parts);
   // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
@@ -1786,9 +1790,22 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   const theirs = await detectJoins(env, img, from, to, dets);
   const ignore = [...wm.ignore, ...logos.map(round)].map(down), texts = dets.flat().filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
   const regions = dets.map((ds) => regionsOf(img, ds, isWatermark, ignore));
-  const { lang, final, read, ruby, tilt, garbled, unsure } = await readPage(env, img, dets, regions);
-  let framed: Box[] | undefined;
-  const rtl = env.dir !== "ltr", pg: Page = { img, strip: page.height > STRIP * page.width, dets, regions, read, final, ruby, tilt, garbled, unsure, ignore, texts, rtl, frames: () => (framed ??= panelFrames(img.data, img.width, img.height, rtl)) };
+  const strip = page.height > STRIP * page.width, rtl = env.dir !== "ltr";
+  let panelJob: Promise<Box[]> | undefined, panelLogged = false;
+  const logPanel = (msg: string) => { if (!panelLogged) { panelLogged = true; env.log(msg); } };
+  const wantsPanels = (lang: Lang | undefined) => !!lang && !strip && regions.length > 0 && (lang === "latin" ? !!env.panels : regions.some((rs) => inColumns(rs, lang, strip, [])));
+  const startPanels = () => {
+    if (panelJob || !env.panels) return;
+    panelJob = Promise.resolve().then(() => env.panels!(img)).catch((e: unknown) => { logPanel(`panel net failed: ${e instanceof Error ? e.message : e}`); return []; });
+  };
+  // Start the panel net early when the series language already says the page uses panels; otherwise as soon as the page's own language does.
+  if (env.panels && !strip && (env.lang === "japanese" || env.lang === "latin" || (env.lang === "chinese" && regions.some((rs) => inColumns(rs, "chinese", strip, []))))) startPanels();
+  const { lang, final, read, ruby, tilt, garbled, unsure } = await readPage(env, img, dets, regions, (lang) => { if (wantsPanels(lang)) startPanels(); });
+  const usePanels = wantsPanels(final);
+  if (usePanels && !env.panels) logPanel("panel net unavailable");
+  if (usePanels && env.panels && !panelJob) startPanels();
+  const panels = usePanels && panelJob ? orderPanels(await panelJob, rtl) : [];
+  const pg: Page = { img, strip, dets, regions, read, final, ruby, tilt, garbled, unsure, ignore, texts, rtl, panels };
   let nextId = 1;
   // one translate call for the whole window: chunks were translated one call each, ~2 s apiece, strictly in series
   const built = chunks.map((_, k) => chunkParts(pg, k, () => nextId++)), parts = built.flat();

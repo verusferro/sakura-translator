@@ -85,6 +85,11 @@ const bubble = "models/bubble-net.onnx", bubbleSha = "4c91ab686e5bda5a776541fe95
 const bubbleGot = new Bun.CryptoHasher("sha256").update(await Bun.file(bubble).arrayBuffer()).digest("hex");
 if (bubbleGot !== bubbleSha) throw new Error(`${bubble}: sha256 ${bubbleGot}, expected ${bubbleSha}`);
 await cp(bubble, `${out}/${bubble}`);
+// the panel net (our own, src/panel-net.ts): the committed file and its SHA-256, the only place a new version is named
+const panel = "models/panel-net.onnx", panelSha = "af19624d37683e330b7dc0436c5282fc192f47df03358312c426098ae3ed2649";
+const panelGot = new Bun.CryptoHasher("sha256").update(await Bun.file(panel).arrayBuffer()).digest("hex");
+if (panelGot !== panelSha) throw new Error(`${panel}: sha256 ${panelGot}, expected ${panelSha}`);
+await cp(panel, `${out}/${panel}`);
 // Japanese OCR (CharSpot small, fine-tuned by us, src/charspot.ts) and its vocabulary: the committed files and their SHA-256, the only place a new version is named
 for (const [file, sha] of [["models/charspot.onnx", "936ac8275ca664da1d307e76e40f37311de2d0c103046f3e1833de6f885a4d36"], ["models/charspot-vocab.json", "9f72fc7852b1432bcb61b3b94b2e4cd8abef52b01e9051550a6a3070e2b314d5"]] as const) {
   const got = new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex");
@@ -99,7 +104,7 @@ await mkdir(`${out}/licenses`, { recursive: true });
 for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
-for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "SPOTTER-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "PANEL-NET-NOTICE.txt", "SPOTTER-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 if (chrome) {
   const { browser_specific_settings: _, browser_action, content_security_policy, web_accessible_resources: resources, permissions, ...same } = await Bun.file("manifest.json").json();
   await Bun.write(`${out}/manifest.json`, JSON.stringify({
