@@ -1264,11 +1264,13 @@ const panelOf = (box: Box, frames: Box[]) => {
 };
 /**
  * Whether a page reads as manga (panels and bands, right to left unless the site's `dir` says otherwise). A page of a Japanese book does, whatever the shape of its
- * boxes: balloons of short columns are squarish and a game screen's labels are wide, and such pages read by top edge put a left panel before the right one. A strip,
- * and a Chinese page (which may be a left to right manhua), only when lettered in columns (`VERTICAL_PAGE`).
+ * boxes: balloons of short columns are squarish and a game screen's labels are wide, and such pages read by top edge put a left panel before the right one. A Latin-script
+ * page with panels (a Spanish scan of a manga) reads panel by panel too; a strip, and a Chinese page (which may be a left to right manhua), only when lettered in columns
+ * (`VERTICAL_PAGE`).
  */
-const inColumns = (regions: Det[], final: Lang, strip: boolean) => {
+const inColumns = (regions: Det[], final: Lang, strip: boolean, panels: () => Box[]) => {
   if (final === "japanese" && !strip) return true;
+  if (final === "latin" && !strip && panels().length) return true;
   const columns = regions.filter((d) => tall(d.box)).length, rows = regions.filter((d) => wide(d.box)).length;
   return cjk(final) && columns > VERTICAL_PAGE * (columns + rows);
 };
@@ -1368,7 +1370,7 @@ const LAYOUT_INSET = 0.12;
 /** One chunk's parts: lines inside one bubble become one part; free text stays per line (the translator may merge via same_as). Ids come from `id`, one counter for the whole page. */
 function chunkParts(pg: Page, k: number, id: () => number) {
   const { img, final, garbled, unsure, ignore } = pg, regions = pg.regions[k]!, read = pg.read[k]!, bubbles = pg.dets[k]!.filter((d) => d.cls === 0);
-  const { utterance, whole } = balloonSets(img, bubbles, regions, read), columns = inColumns(regions, final, pg.strip);
+  const { utterance, whole } = balloonSets(img, bubbles, regions, read), columns = inColumns(regions, final, pg.strip, pg.frames);
   const balloons = new Map<number, Balloon>();
   bubbles.forEach((d, i) => {
     const g = whole.root(i), balloon = balloons.get(g) ?? balloons.set(g, { members: new Map() }).get(g)!;
@@ -1407,7 +1409,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.
   for (let i = parts.length - 1; i >= 0; i--) if (parts[i]!.garbled) parts.splice(i, 1);
   growFree(img, parts, final, ignore);
-  if (!cjk(final)) parts.sort((a, b) => a.text.y1 - b.text.y1);
+  if (!cjk(final) && !columns) parts.sort((a, b) => a.text.y1 - b.text.y1);
   markCaptions(img, parts, ignore);
   return parts;
 }

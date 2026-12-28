@@ -334,6 +334,17 @@ test("withCharspot: furigana goes after its kanji, once in the text and not ther
   expect((await both("", {}, reads("この暮らし", 0.9, [{ ...at, base: "暮", kana: "く" }]))).ruby).toEqual([expect.objectContaining(at)]);
 });
 
+// Seitokai 195 p7: a kanji-heavy bubble with one kana is kanaPoor for both readers; PP-OCR read its horizontal 100m… as 100:, and CharSpot dropped a digit and read m…, but both have the same Han and kana
+test("withCharspot: a kana-poor reading with the same Han and kana keeps CharSpot's marks and Latin, and restores its dropped digit from PP-OCR", async () => {
+  const col = (text: string, x: number, y: number): Char[] => [...text].map((c, i) => ({ c, p: 0.92, x1: x, y1: y + i * 24, x2: x + 22, y2: y + i * 24 + 22 }));
+  const chars: Char[] = [
+    ...col("発想の", 57, 26), ...col("自由型", 23, 27),
+    { c: "1", p: 0.54, x1: 21, y1: 98, x2: 34, y2: 119 }, { c: "0", p: 0.64, x1: 35, y1: 98, x2: 49, y2: 119 },
+    { c: "m", p: 0.87, x1: 23, y1: 123, x2: 45, y2: 141 }, { c: "…", p: 0.92, x1: 32, y1: 142, x2: 37, y2: 163 },
+  ];
+  expect(lined(chars)).toBe("発想の\n自由型10m…");
+  expect((await both("発想の\n自由型100:", {}, async () => ({ chars, ruby: [] }))).text).toBe("発想の\n自由型100m…");
+});
 // Chainsaw Man p5: "1800" set sideways in one cell of a column; PP-OCR read it, CharSpot gave "0円"
 test("a digit run CharSpot shortened is PP-OCR's run again, any other difference is CharSpot's", async () => {
   expect(restoreDigits("もう残り\n1800円に\nなっちゃった", "もう残り\n0円に\nなっちゃった")).toBe("もう残り\n1800円に\nなっちゃった");

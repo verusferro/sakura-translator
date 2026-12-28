@@ -235,7 +235,7 @@ function weigh({ chars: all, ruby }: Reading) {
 
 /**
  * `ocr` with CharSpot (`read`) for Japanese. Where the language is Japanese (`lang`, or "auto" in a series known to be) CharSpot reads first, and its reading is the answer when it is `alone`. Else PP-OCR reads too and
- * its result stands for other languages, for a Latin word it is sure of and CharSpot has not (`latinWords`), for a sure reading without kana (`kanaPoor`) and where CharSpot fails or is unsure; a crop that both are unsure
+ * its result stands for other languages, for a Latin word it is sure of and CharSpot has not (`latinWords`), for a sure reading without kana (`kanaPoor`) whose Han and kana differ from PP-OCR's, and where CharSpot fails or is unsure; a crop that both are unsure
  * of (PP-OCR's: `weak`) is scribble, `garbled`. Furigana is written after its kanji in the reading that stands.
  * PP-OCR names Chinese for kana it reads as Han (ふ as 不) and for scribble it reads as Han: a probe it names Chinese is Japanese where CharSpot's kana outvote it (`outvotes`), and in a series known to be
  * Japanese it names nothing where CharSpot cannot read it surely. `spot` is the crop for CharSpot when its margin differs from PP-OCR's (`crop`).
@@ -259,7 +259,8 @@ export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     if (spare) { got = await read(spare); mine = got && weigh(got); }
     if (!r.text && lang === "auto") return mine?.alone && mine.japanese ? { ...r, text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true } : r; // a new series, and nobody can name the language: drawn shouts only CharSpot reads
     const { weak, garbled, faint, ...rest } = r, pp = r.text.slice(head.length), doubted = weak || garbled || faint, words = doubted ? [] : latinWords(pp);
-    const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted);
+    const sameHanKana = (mine?.text.match(LETTER) ?? []).join("") === (pp.match(LETTER) ?? []).join("");
+    const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted && !sameHanKana);
     const ruby = [...(mine?.ruby ?? []), ...r.ruby], checked = mine && { checked: true as const }; // the erase takes what either reader found, whichever text stands
     if (mine && better) return { ...rest, ...mine.turned, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
     return { ...rest, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine) ? { garbled: true as const } : faint ? { faint } : {}) };

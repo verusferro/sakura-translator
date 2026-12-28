@@ -162,6 +162,13 @@ test("a Japanese page of squarish balloons is read panel by panel, right to left
   expect((await analyzeImage(env(d, letter, "japanese"), page(paint, 720, 720))).sources.join("")).toBe("あい");
   expect((await analyzeImage(env(d, letter, "chinese"), page(paint, 720, 720))).sources.join("")).toBe("いあ"); // a manhua of this shape may read left to right: by top edge
 });
+test("a Latin-script manga page uses its panels in the site's direction", async () => {
+  const right = [500, 150, 640, 190] as const, left = [100, 40, 200, 80] as const;
+  const d = det([...right, 2], [...left, 2]), paint = [...framed(380, 700), ...framed(20, 340)];
+  const read = async (dir?: Env["dir"]) => (await analyzeImage({ ...env(d, (img) => img.width < 120 ? "HOLA" : "ADIOS", "latin"), dir }, page(paint, 720, 720))).sources.join("");
+  expect(await read()).toBe("ADIOSHOLA"); // right panel first by default
+  expect(await read("ltr")).toBe("HOLAADIOS"); // a site set left to right reads the left panel first
+});
 test("two boxes stacked in one band are read top to bottom, however a few px of their left edges compare", async () => {
   // a tall balloon on the right chains a title (う, 140 wide) and its description below (い, 100 wide, starting further right) into one band
   expect(await reads([600, 100, 660, 500], [200, 120, 340, 220], [230, 260, 330, 340])).toBe("あうい");
