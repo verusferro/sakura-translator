@@ -55,6 +55,10 @@ test("a reading breaks its lines where the characters go on in another column or
   expect(lined([at("行", 40, 0), at("ッ", 47, 22, 12), at("た", 40, 40), at("、", 52, 60, 8), at("よ", 10, 0), at("ね", 10, 22)])).toBe("行ッた、\nよね");
   expect(lined([at("あ", 0, 0), at("い", 22, 0), at("う", 44, 2), at("え", 0, 30), at("お", 22, 30)])).toBe("あいう\nえお"); // rows
   expect(lined([at("だ", 20, 0), at("3", 16, 24, 14), at("0", 30, 24, 14), at("万", 20, 44)])).toBe("だ30万"); // two digits in one cell of a column
+  expect(lined([at("4", 30, 10, 16), at("5", 30, 34, 16), at("歳", 30, 52, 16)])).toBe("4 5歳"); // a written space between stacked digits
+  expect(lined([at("4", 30, 10, 16), at("5", 30, 30.3, 16), at("歳", 30, 48, 16)])).toBe("45歳"); // widest ordinary gap (0.27)
+  expect(lined([at("4", 30, 10, 16), at("5", 30, 27, 16), at("歳", 30, 44, 16)])).toBe("45歳"); // ordinary leading
+  expect(lined([at("9", 0, 0, 16), at("2", 24, 0, 16), at("P", 40, 0, 16)])).toBe("92P"); // horizontal rows: a wide gap is no written space
   expect(lined([at("あ", 0, 0)])).toBe("あ");
 });
 

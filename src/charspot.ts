@@ -156,8 +156,20 @@ export function blankCut(img: Img, down: boolean): number {
   return at;
 }
 
-/** The characters as text, a \n where the reading goes on in another column (or row). */
-export const lined = (chars: Char[]): string => (chars.length ? layout(chars).lines.map((l) => l.map((c) => c.c).join("")).join("\n") : "");
+/**
+ * Two digits on one line with a gap wider than this share of the crop's median character size are separate numbers, not one: the gap a written space
+ * leaves in a vertical column (`4 5歳`).
+ */
+const SPACE_STEP = 0.35;
+/** The characters as text, a \n where the reading goes on in another column (or row), a space between spaced digits. */
+export const lined = (chars: Char[]): string => {
+  if (!chars.length) return "";
+  const { lines, down, size } = layout(chars), gap = SPACE_STEP * size, digit = /[0-9０-９]/;
+  return lines.map((l) => l.map((c, i) => {
+    const a = l[i - 1];
+    return (down && a && digit.test(a.c) && digit.test(c.c) && c.y1 - a.y2 > gap ? " " : "") + c.c;
+  }).join("")).join("\n");
+};
 
 /** A digit, or RUN characters in a row on average, scored under this may be lettering CharSpot has no eye for (four digits in one cell, a Latin word set sideways): PP-OCR is asked too. */
 const SHAKY = 0.75, RUN = 4; // RUN not tuned: the shortest sideways word seen

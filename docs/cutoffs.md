@@ -237,6 +237,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | GROW_K, GROW_MAX | src/pixels.ts | 4, 8 | - | none |
 | HALO_BORDER | src/pixels.ts | 0.3 of the box edge | no ja-fix decision; val p104 0.183 (-39%), held-out dandadan p1 0.39 (+30%) | rules/HALO_BORDER/ |
 | LINE_SURE | src/ocr.ts | 0.75 | THIN: lowest real line 0.79; ja-fix 0.68 / 0.95 (junk above it up to 0.98) | local sheets |
+| SPACE_STEP | src/charspot.ts | 0.35 character sizes | normal gap <= 0.27, spaced stacked 4 5 = 0.50 (Spy x Family p22 bubble) | test/charspot.test.ts |
 | LINE_STEP | src/charspot.ts | 0.8 character sizes | -10% / +10% (ja-fix), -12% / +45% (held out) | rules/CHARSPOT/ |
 | NATIVE_MEAN, NATIVE_KANA | src/charspot.ts | 0.8 (mean score), 0.3 (share of kana) | 7 of 108 foreign crops pass | n/a |
 | PLAN_LOOKS | src/pipeline.ts | 64 px | a size: whole pages compared with 0.6.3 | test |
@@ -691,6 +692,10 @@ A reading with a single letter (kana or kanji; marks aside) where PP-OCR saw no 
 ### `LINE_STEP`
 
 Two characters that follow each other are on different lines when their centres lie this many character sizes (the crop's median) apart across the reading direction. The pipeline tells a single column from several by the line breaks. ja-fix, 1465 steps: within a line at most 0.38, and 0.72 for two digits side by side in one cell (10); a new line from 0.88, 1.03 without a colophon read under SURE_MEAN. Held out, 1817 steps: 0.50 and 0.70 (30), then 1.16. Where both readers read the same text the lines agree with PP-OCR's in all 156 crops. Test: charspot.test.ts "a reading breaks its lines where the characters go on in another column or row".
+
+### `SPACE_STEP`
+
+Two adjacent digits in a vertical column with a gap wider than this share of the crop's median character size keep a space, so `4 5歳` does not become `45歳`. On Spy x Family page 22, the gap between 4 and 5 is 8.6 px (0.50 of median size), while gaps inside columns are 1.7 to 4.7 px (0.10 to 0.27): nearest pass 0.27, nearest fail 0.50, more than 20% either side of 0.35. Horizontal rows do not add a space: a 512-page OCR sweep changed only ja-fix page 88's horizontal `92P` (to `9 2P`) before the rule was restricted to vertical columns; the targeted re-run on that page after narrowing shows 0 changes. Synthetic test only.
 
 ### `restoreDigits`
 
