@@ -286,7 +286,6 @@ async function detectChunk(env: Env, img: Img, y0: number, y1: number): Promise<
     kept.push(d);
   }
   const columns = weakColumns(img, raw, kept);
-```
   const bubbles = kept.filter((k) => k.cls === 0);
   const hugged = (k: Det) => {
     const own = kept.filter((t) => t.cls !== 0 && bubbleOf(t.box, bubbles) === k).map((t) => t.box);
