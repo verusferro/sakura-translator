@@ -169,6 +169,12 @@ test("a Latin-script manga page uses its panels in the site's direction", async 
   expect(await read()).toBe("ADIOSHOLA"); // right panel first by default
   expect(await read("ltr")).toBe("HOLAADIOS"); // a site set left to right reads the left panel first
 });
+test("a row of balloons with wide lines is no menu in Latin script: it reads from the right too", async () => {
+  // the boxes of the Japanese menu row above: two wide ones level with each other, two squarish ones
+  const d = det([280, 20, 360, 80, 2], [100, 96, 230, 146, 2], [340, 104, 510, 154, 2], [300, 250, 380, 310, 2]), panels: Env["panels"] = async () => [{ x1: 20, y1: 10, x2: 700, y2: 700 }];
+  const said = (img: { width: number }) => (img.width < 110 ? "HOLA" : img.width < 160 ? "IZQUIERDA" : "DERECHA");
+  expect((await analyzeImage({ ...env(d, said as never, "latin"), panels }, page([], 720, 720))).sources).toEqual(["HOLA", "DERECHA", "IZQUIERDA", "HOLA"]);
+});
 test("two boxes stacked in one band are read top to bottom, however a few px of their left edges compare", async () => {
   // a tall balloon on the right chains a title (う, 140 wide) and its description below (い, 100 wide, starting further right) into one band
   expect(await reads([600, 100, 660, 500], [200, 120, 340, 220], [230, 260, 330, 340])).toBe("あうい");

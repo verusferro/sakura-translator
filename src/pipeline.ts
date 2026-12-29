@@ -1190,7 +1190,7 @@ const BAND_OVERLAP = 0.25;
 /**
  * A frame (or a page without frames) whose boxes are at least half wide horizontal ones, with wide boxes outnumbering tall ones and at least this many wide and
  * this many other boxes, reads in rows top to bottom, each row left to right: menus, stat tables and caption collages are rows of horizontal text, not
- * right-to-left columns; a frame with a single caption beside one other box keeps the band order.
+ * right-to-left columns; a frame with a single caption beside one other box keeps the band order. Not in Latin script, where every balloon's lines are wide.
  */
 const HORIZONTAL_FRAME = 2;
 /**
@@ -1225,8 +1225,8 @@ const stacked = (a: Box, b: Box) => Math.abs(a.x1 + a.x2 - b.x1 - b.x2) / 2 <= S
  * read in that column, top to bottom: by x alone a few px decided which of the two came first. A wide horizontal frame (`HORIZONTAL_FRAME`) reads rows top to
  * bottom and each row left to right instead.
  */
-const bandOrder = (items: Ordered[], bubbles: Det[], rtl: boolean) => {
-  const horizontal = items.filter(([d]) => wide(d.box)).length;
+const bandOrder = (items: Ordered[], bubbles: Det[], rtl: boolean, latin: boolean) => {
+  const horizontal = latin ? 0 : items.filter(([d]) => wide(d.box)).length;
   if (horizontal > items.filter(([d]) => tall(d.box)).length && horizontal >= HORIZONTAL_FRAME && items.length - horizontal >= HORIZONTAL_FRAME && horizontal >= items.length - horizontal) {
     const rows: Ordered[][] = [];
     let row: Ordered[] | undefined;
@@ -1275,16 +1275,16 @@ const inColumns = (regions: Det[], final: Lang, strip: boolean, panels: Box[]) =
   const columns = regions.filter((d) => tall(d.box)).length, rows = regions.filter((d) => wide(d.box)).length;
   return cjk(final) && columns > VERTICAL_PAGE * (columns + rows);
 };
-const readingOrder = (regions: Det[], bubbles: Det[], vertical: boolean, panels: Box[], rtl: boolean) => {
+const readingOrder = (regions: Det[], bubbles: Det[], vertical: boolean, panels: Box[], rtl: boolean, latin: boolean) => {
   const order = regions.map((d, i) => [d, i] as const); // already sorted by top edge
   if (!vertical) return order;
-  if (!panels.length) return bandOrder(order, bubbles, rtl);
+  if (!panels.length) return bandOrder(order, bubbles, rtl, latin);
   // panels in reading order, each read in bands; a box in no panel (a margin strip, a masthead) stands at its top edge among the panels
   const inside = panels.map(() => [] as Ordered[]), loose: Ordered[] = [], out: Ordered[] = [];
   for (const r of order) { const k = panelOf(r[0].box, panels); (k < 0 ? loose : inside[k]!).push(r); }
   panels.forEach((f, k) => {
     while (loose.length && loose[0]![0].box.y1 <= f.y1) out.push(loose.shift()!);
-    out.push(...bandOrder(inside[k]!, bubbles, rtl));
+    out.push(...bandOrder(inside[k]!, bubbles, rtl, latin));
   });
   return [...out, ...loose];
 };
@@ -1403,7 +1403,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
-  for (const [d, i] of readingOrder(regions, bubbles, columns, pg.panels, pg.rtl)) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
+  for (const [d, i] of readingOrder(regions, bubbles, columns, pg.panels, pg.rtl, final === "latin")) add(i, d.box, read[i]!, pg.ruby.get(key(d.box)) ?? []);
   mergeBlocks(parts);
   // Scribble (a drawn sound effect in a bubble, read as a few unrelated letters) is no text: left out of the request, never erased, so its
   // lettering stays as drawn. The translator would otherwise be told a bubble is always dialogue and invent a line for it.

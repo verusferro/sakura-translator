@@ -1534,6 +1534,8 @@ Since 2026-12-27 two further uses have the same share. Two speech bubbles (`bubb
 
 ### `HORIZONTAL_FRAME`
 
+Latin-script manga does not use this test: wide lines are ordinary dialogue there. On 154 recorded pages, skipping it changed seven Latin pages (six manga improvements and a less natural order on a recruitment ad). On 82 pages with matching blind labels, exact agreement went from 71 to 72, with no losses. The Japanese menu and caption cases below keep the rule.
+
 A frame (or a page without frames) whose boxes are at least half wide horizontal boxes (`wide`), with wide boxes outnumbering tall ones and at least this many wide and this many other boxes, reads in rows top to bottom and each row left to right; a frame with a single caption beside one other box keeps band order. On the 104 stored pages 4 frames pass: Spy 013 top (9 wide, 4 tall, 13 boxes, 4 other), shangri 003 whole page (3, 0, 5, 2), shangri 023 frame 2 (5, 1, 7, 2), shangri 028 frame 7 (2, 0, 4, 2). The nearest fails have one short: shangri 022 frame 2 (2, 0, 3, 1), shangri 056 frame 3 (1, 0, 2, 1), Chainsaw 015 frame 6 (1, 0, 2, 1). Nearest pass is 2 wide and 2 other; nearest fail is 1, a discrete threshold (one count, 50%; not THIN). The rule fixes shangri 003, shangri 028 and the top ten boxes of Spy 013 (lower frame still wrong); shangri 023 remains wrong. Behaviour tests: rules-group.test.ts "a wide horizontal page keeps its boxes' top-edge order" and "a horizontal row reads left to right regardless of which box is a few px higher".
 
 ### `SPAN_ROWS`
