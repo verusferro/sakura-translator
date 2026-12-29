@@ -422,6 +422,29 @@ export function largest(at: (size: number) => Layout | null, min: number, max: n
   return search((s) => { const l = at(s); return l && !l.cut ? l : null; }, WHOLE_FROM * min, cut.size) ?? cut;
 }
 
+/**
+ * `squeeze`'s numbers: `step` between the widths tried; `gain` how much taller the narrowest width must letter a balloon for it to be squeezed at all (less is not
+ * seen, and every balloon squeezed for it would differ in width from its neighbours); `tie` widths that letter within this share of the tallest count as equal, the
+ * widest of them wins.
+ */
+const SQUEEZE = { step: 0.04, gain: 0.08, tie: 0.03 };
+/**
+ * A balloon's lettering squeezed sideways: `at(q)` letters it with every glyph at `q` of its width, `size` says how tall that comes out, `narrowest` is the least
+ * `q`. Full width (1) unless the narrowest letters `SQUEEZE.gain` taller, then the widest width that comes within `SQUEEZE.tie` of that. Sizes rise as `q` falls
+ * (narrower words fit no worse), so the steps are bisected.
+ */
+export function squeeze<T>(at: (q: number) => T, size: (t: T) => number, narrowest: number): { q: number; value: T } {
+  const full = at(1), low = at(narrowest), best = size(low);
+  if (best < size(full) * (1 + SQUEEZE.gain)) return { q: 1, value: full };
+  let found = { q: narrowest, value: low };
+  // the steps between, widest first: the first that reaches the tallest size is looked for
+  for (let lo = 1, hi = Math.ceil((1 - narrowest) / SQUEEZE.step - 1e-9) - 1; lo <= hi; ) {
+    const mid = (lo + hi) >> 1, q = 1 - mid * SQUEEZE.step, value = at(q);
+    if (size(value) >= best * (1 - SQUEEZE.tie)) { found = { q, value }; hi = mid - 1; } else lo = mid + 1;
+  }
+  return found;
+}
+
 /** The most a roomy lobe may letter above its tightest sibling when the parts of a balloon share a size (`sharedSizes`): size, no pass or fail. */
 const SHARED_RATIO = 1.2;
 /**

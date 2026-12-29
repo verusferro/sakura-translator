@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { fontsIn, fromBase64, toBase64, UNZIP_MAX } from "../src/fontfile";
-import { DEFAULTS, FONTS, fontSpec, normalize, userFontsOf } from "../src/settings";
+import { voicesFor, DEFAULTS, FONTS, fontSpec, normalize, userFontsOf } from "../src/settings";
 
 const bytes = (s: string, n = 64) => Uint8Array.from({ length: n }, (_, i) => (i < s.length ? s.charCodeAt(i) : (i * 7) & 255));
 // A zip as the usual tools write one: a local header and data per entry, then the central directory and its end record.
@@ -79,6 +79,11 @@ test("ALL CAPS sets every font in capitals; an imported font then leads like the
   expect(normalize({}).allCaps).toBe(false);
   expect(normalize({ allCaps: true }).allCaps).toBe(true);
   expect(normalize({ allCaps: "yes" }).allCaps).toBe(false);
+  expect(normalize({}).voices).toEqual({ shout: "auto", thought: "auto", narration: "auto" });
+  expect(normalize({ voices: { shout: "boogaloo", thought: "nope", narration: "user:0123456789abcdef" } }).voices).toEqual({ shout: "boogaloo", thought: "auto", narration: "user:0123456789abcdef" });
+  expect(normalize({}).stretch).toBe(false);
+  expect(normalize({ stretch: true }).stretch).toBe(true);
+  expect(normalize({ stretch: "false" }).stretch).toBe(false);
 });
 
 // Firefox for Android asks for the camera and the microphone before it opens the picker of a file input whose accepted types are empty, or hold an image, video or audio type
@@ -88,4 +93,15 @@ test("choosing a font file asks for no camera or microphone, and every file the 
   expect(inputs).toHaveLength(1);
   for (const types of inputs) for (const media of ["image/", "video/", "audio/"]) expect(!types.length || types.some((t) => t.startsWith(media))).toBe(false);
   for (const ending of [".ttf", ".otf", ".woff", ".woff2", ".zip"]) expect(inputs[0]).toContain(ending);
+});
+
+test("a font family imported whole fills every voice by its styles; a single font goes to speech, or to the voice its style is for", () => {
+  const f = (name: string) => ({ id: `user:${name}` as `user:${string}`, name });
+  const [roman, italic, boldItalic] = [f("WildWords Roman"), f("WildWords Italic"), f("WildWords BoldItalic")];
+  expect(voicesFor([boldItalic, italic, roman])).toEqual({ speech: roman.id, thought: italic.id, narration: italic.id, shout: boldItalic.id });
+  expect(voicesFor([roman])).toEqual({ speech: roman.id });
+  expect(voicesFor([italic])).toEqual({ thought: italic.id, narration: italic.id });
+  expect(voicesFor([boldItalic])).toEqual({ shout: boldItalic.id });
+  expect(voicesFor([f("Comic Bold")])).toEqual({ speech: "user:Comic Bold" });
+  expect(voicesFor([])).toEqual({});
 });

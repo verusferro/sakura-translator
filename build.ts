@@ -104,7 +104,7 @@ await mkdir(`${out}/licenses`, { recursive: true });
 for (const { file } of Object.values(FACES)) await cp(`fonts/${file}`, `${out}/fonts/${file}`);
 await cp("fonts/ComicNeue-OFL.txt", `${out}/fonts/ComicNeue-OFL.txt`);
 await cp("fonts/Nunito-Latin.woff2", `${out}/fonts/Nunito-Latin.woff2`); // the options page's own face
-for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "PANEL-NET-NOTICE.txt", "SPOTTER-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
+for (const f of ["ERASE-MODELS-NOTICE.txt", "LAMA-APACHE-2.0.txt", "BUBBLE-NET-NOTICE.txt", "PANEL-NET-NOTICE.txt", "SPOTTER-NOTICE.txt", "CHARSPOT-NOTICE.txt", "CHARSPOT-APACHE-2.0.txt", "OCR-NOTICE.txt", "BubblegumSans-OFL.txt", "Boogaloo-OFL.txt", "PatrickHand-OFL.txt", "Nunito-OFL.txt", "Grandstander-OFL.txt"]) await cp(`licenses/${f}`, `${out}/licenses/${f}`);
 if (chrome) {
   const { browser_specific_settings: _, browser_action, content_security_policy, web_accessible_resources: resources, permissions, ...same } = await Bun.file("manifest.json").json();
   await Bun.write(`${out}/manifest.json`, JSON.stringify({

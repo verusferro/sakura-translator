@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, REACH, rectRegion, settle, sharedSizes, spanRegion, splitWords, tightest, widen, WHOLE_FROM, type Region, type Rows, turn, turnedRoom } from "../src/typeset";
+import { airFor, apart, without, balloonParts, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, OUTLINE, overflowBy, partition, REACH, rectRegion, settle, sharedSizes, spanRegion, splitWords, squeeze, tightest, widen, WHOLE_FROM, type Region, type Rows, turn, turnedRoom } from "../src/typeset";
 
 // every glyph is half an em wide, spaces a quarter: widths are easy to reason about
 const m = { measure: (w: string) => w.length * 0.5, space: 0.25, lh: 1.1 };
@@ -11,6 +11,28 @@ test("short text stays on one line in a wide box, a long one wraps and stays ins
   const long = layoutAt("I wanted to get through no matter what, to save your pride", m, box, 20)!;
   expect(long.lines.length).toBeGreaterThan(1);
   for (const l of long.lines) expect(width(l, 20)).toBeLessThanOrEqual(400);
+});
+
+// a sentence lettered in a box, its glyphs at `q` of their width, as content.ts letters a squeezed balloon
+const squeezedIn = (w: number, h: number) => squeeze((q) => largest((s) => layoutAt("I never said anything like that", { measure: (x) => q * m.measure(x), space: q * m.space, lh: m.lh }, rectRegion(0, 0, w, h), s), 6, 40)!, (l) => l.size, 0.72);
+
+test("a tall narrow balloon is squeezed: its letters stand taller than at full width", () => {
+  const full = largest((s) => layoutAt("I never said anything like that", m, rectRegion(0, 0, 90, 400), s), 6, 40)!;
+  const { q, value } = squeezedIn(90, 400);
+  expect(q).toBeLessThan(1);
+  expect(value.size).toBeGreaterThan(full.size * 1.2);
+  for (const l of value.lines) expect(width(l, value.size) * q).toBeLessThanOrEqual(90);
+});
+
+test("a wide balloon keeps full width: narrower letters would stand no taller", () => {
+  expect(squeezedIn(600, 120).q).toBe(1);
+});
+
+test("of the widths that letter about as tall as the narrowest, the widest is taken", () => {
+  // the size rises to 30 at q = .88 and stays there
+  expect(squeeze((q) => q, (q) => (q <= 0.89 ? 30 : 20), 0.72).q).toBeCloseTo(0.88);
+  // a gain too small to see squeezes nothing
+  expect(squeeze((q) => q, (q) => (q < 1 ? 21 : 20), 0.72).q).toBe(1);
 });
 
 test("a bubble gets a tapered stack: the middle line is the longest", () => {

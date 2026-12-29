@@ -4,8 +4,8 @@ import "./ext";
 import type { MoreReply, PatchReply, Side, TranslateReply } from "./ext";
 import { series } from "./series";
 import type { Unit } from "./pipeline";
-import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, turn, turnedRoom, widen, type Layout, type Metrics, type Region } from "./typeset";
-import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, type FontId, type UserFont } from "./settings";
+import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, squeeze, tightest, turn, turnedRoom, widen, type Layout, type Metrics, type Region } from "./typeset";
+import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, autoFont, voiceOf, VOICES, type FontId, type FontSpec, type UserFont, type Voice } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { hiddenAhead, newOwner, nextReader, PAGE_MIN_ASPECT, PAGE_MIN_WIDTH, pagesAhead, pagesLabel, pagesReached, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
@@ -65,10 +65,13 @@ let locked = false; // a page-sized canvas here cannot be read (`sigOf`)
 const trouble = () => lastError || (locked && !translated.size && !working.size ? "This site draws its pages in a way Chrome does not let extensions read. Firefox can." : "");
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 // An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
-// list changes again, e.g. a re-import); `wanted` is the stored choice, kept for when the list changes.
-let userFonts: UserFont[] = [], wanted: unknown, allCaps = false; // `allCaps`: the options page's ALL CAPS switch (own storage key)
+// list changes again, e.g. a re-import); `wanted` and `wantedVoices` are the stored choices, kept for when the list changes.
+let userFonts: UserFont[] = [], wanted: unknown, wantedVoices: Partial<Record<Voice, unknown>> = {}, allCaps = false; // `allCaps`: the options page's ALL CAPS switch (own storage key)
 const broken = new Set<string>();
-const fontOf = (v: unknown): FontId => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : DEFAULTS.font);
+const usable = (v: unknown): FontId | undefined => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : undefined);
+const fontOf = (v: unknown): FontId => usable(v) ?? DEFAULTS.font;
+/** The font a unit is lettered in: its voice's own, or the one that goes with the speech font. */
+const fontFor = (u: Pick<Unit, "kind" | "emphasis">): FontId => { const v = voiceOf(u); return v ? usable(wantedVoices[v]) ?? autoFont(v, font) : font; };
 let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
 let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key `editGlossary`, like the font and the look-ahead)
 
@@ -84,7 +87,7 @@ style.textContent = `
 .tl-patch{position:absolute;background-size:100% 100%}
 .tl-text{position:absolute;white-space:pre;text-align:center;transform:translate(-50%,-50%);font-family:var(--ff);font-weight:var(--fw);font-size:calc(var(--u,1px)*var(--s,16));line-height:var(--lh);-webkit-text-stroke:${TEXT_STROKE}em currentColor}
 .tl-text[data-g]::after{content:attr(data-g);content:attr(data-g)/"";position:absolute;inset:0;white-space:pre;background:var(--g) 0 0/var(--gs,100% 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent!important;-webkit-text-stroke-color:transparent!important;text-shadow:none!important}
-.tl-caps .tl-text{text-transform:uppercase}
+.tl-text.tl-caps{text-transform:uppercase}
 .tl-text.tl-chat{text-align:left;transform:translate(0,-50%)}
 .tl-bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;gap:6px;font:600 14px sans-serif}
 .tl-bar button{border:0;border-radius:18px;padding:8px 12px;background:#222c;color:#fff;box-shadow:0 1px 4px #0006;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:none}
@@ -255,10 +258,11 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 const isBubble = (kind: string) => /^(?:speech|thought|shout|whisper)$/.test(kind);
 
 // Canvas widths stand in for the DOM's: layout is computed once per unit and only the font-size scales on resize.
-const WIDTH = new Map<string, Map<string, number>>(); // by font and case
+const WIDTH = new Map<string, Map<string, number>>(); // by font stack and case
 const canvas = document.createElement("canvas").getContext("2d")!;
-function metrics(id: FontId): Metrics {
-  const f = fontSpec(id, userFonts, allCaps), key = `${id} ${f.caps}`, memo = WIDTH.get(key) ?? WIDTH.set(key, new Map()).get(key)!, spec = `${f.weight} 100px ${f.stack},sans-serif`;
+const specOf = (u: Unit): FontSpec => fontSpec(fontFor(u), userFonts, allCaps);
+function metrics(f: FontSpec): Metrics {
+  const key = `${f.stack} ${f.caps}`, memo = WIDTH.get(key) ?? WIDTH.set(key, new Map()).get(key)!, spec = `${f.weight} 100px ${f.stack},sans-serif`;
   const measure = (word: string) => {
     let w = memo.get(word);
     if (w === undefined) { canvas.font = spec; w = canvas.measureText(f.caps ? word.toUpperCase() : word).width / 100; memo.set(word, w); }
@@ -266,12 +270,11 @@ function metrics(id: FontId): Metrics {
   };
   return { measure, space: measure(" "), lh: f.lh };
 }
-function styleFont(layer: HTMLDivElement) {
-  const f = fontSpec(font, userFonts, allCaps);
-  layer.classList.toggle("tl-caps", f.caps);
-  layer.style.setProperty("--ff", `${f.stack},sans-serif`);
-  layer.style.setProperty("--fw", String(f.weight));
-  layer.style.setProperty("--lh", String(f.lh));
+function styleFont(el: HTMLDivElement, f: FontSpec) {
+  el.classList.toggle("tl-caps", f.caps);
+  el.style.setProperty("--ff", `${f.stack},sans-serif`);
+  el.style.setProperty("--fw", String(f.weight));
+  el.style.setProperty("--lh", String(f.lh));
 }
 // The faces go to the page as data (a @font-face url() would put this profile's moz-extension://<uuid> in a stylesheet any page
 // script can read) and only once a translation needs them. Canvas measures the fallback font until they are in.
@@ -292,14 +295,17 @@ function loadFonts(id: FontId) {
   if (!fontsReady.has(id)) {
     const timeout = Promise.withResolvers<void>();
     setTimeout(timeout.resolve, 3000); // a missing face (AnimeAce and WildWords are optional, an imported one may be gone) must not stall lettering
-    fontsReady.set(id, Promise.race([Promise.allSettled(isUserFont(id) ? [userFaceOf(id)] : FONTS[id].stack.split(",").map((name) => face(name))), timeout.promise]));
+    const loads = isUserFont(id) ? [userFaceOf(id)] : FONTS[id].stack.split(",").map(face);
+    fontsReady.set(id, Promise.race([Promise.allSettled(loads).then(() => WIDTH.clear()), timeout.promise])); // widths measured before the face was in are the fallback's
   }
   return fontsReady.get(id)!;
 }
-/** The lettering font, loaded; an imported one whose bytes can't be read gives way to the default font. */
+/** Every font in use is in: a face that turns out unreadable (`broken`) is replaced by another, which is waited for too. */
 async function fontReady() {
-  await loadFonts(font);
-  if (font !== fontOf(wanted)) { font = fontOf(wanted); await loadFonts(font); }
+  const inUse = () => [font, ...VOICES.map((v) => fontFor(v === "shout" ? { kind: v, emphasis: true } : { kind: v }))];
+  await Promise.all(inUse().map(loadFonts));
+  font = fontOf(wanted);
+  await Promise.all(inUse().map(loadFonts));
 }
 
 // Centre and half-extent of where the English may go. The detected bubble box can include a tail or a neighbouring
@@ -362,7 +368,7 @@ function regionOf(u: Unit, W: number, H: number, airShare = AIR_DEFAULT, shortTe
   return rectRegion(cx - hw, cy - hh, cx + hw, cy + hh);
 }
 
-type Placed = { u: Unit; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; /** turned about its middle like the original (radians, clockwise) */ tilt: number; /** a row whose English has no readable size in it: the original stays */ drawn?: true; /** a row aligned to its list's edge instead of centred */ align?: "left" | "right"; at: (size: number) => Layout | null; more?: Placed[] };
+type Placed = { u: Unit; /** the glyphs' share of their width (`SQUEEZE_MIN`) */ q: number; lay: Layout; cx: number; cy: number; bottom: number; stroke: boolean; /** turned about its middle like the original (radians, clockwise) */ tilt: number; /** a row whose English has no readable size in it: the original stays */ drawn?: true; /** a row aligned to its list's edge instead of centred */ align?: "left" | "right"; at: (size: number) => Layout | null; more?: Placed[] };
 /**
  * The glyph sizes `sourceEm` assumes: `default` px for a unit with no measured glyph height, `em` the factor from the glyph's ink height to its em where no halo
  * measurement gives it.
@@ -452,15 +458,27 @@ const CLASH_TRIES = 16;
  */
 const OUTLINE_GUESS = 0.01;
 /**
+ * The narrowest lettering of a balloon: below this share of the font's width the upright strokes get too thin relative to the horizontal strokes. THIN.
+ */
+const SQUEEZE_MIN = 0.72;
+/** The share of a balloon's inner height reserved at each end when squeezing: a limit on growth, not a target. THIN. */
+const STRETCH_PAD = 0.2;
+/** Below this word count, squeezed replies grow no taller than the page's usual lettering (the median of its blocks). THIN. */
+const STRETCH_WORDS = 4;
+/** Opt-in condensed lettering for tight balloons. */
+let stretch = false;
+/**
  * The lettering of every unit of a page. A unit is one balloon (see `Unit`): its English is one block in its whole room, or, where
  * the pipeline cut the balloon (a peanut, a pinched or stepped one), one part per lobe, each laid out in its own room (a unit's lines
  * can never meet another's). Of several utterances of a balloon without lobes (`Unit.rooms`) a part per utterance is made, each in its
  * part of the room, and the balloon stays one block only where the parts cannot all reach the readable minimum
  * without their lines coming nearer than `PART_GAP` (see `chosen`; the plans made for that are the ones used). The parts of one balloon share a size
- * (`sharedSizes`). The parts come after the units in `own`; `home` is the unit they belong to.
+ * (`sharedSizes`). A balloon whose letters would stand taller narrower is squeezed, all its parts alike (`SQUEEZE_MIN`, typeset.ts `squeeze`). The parts come after
+ * the units in `own`; `home` is the unit they belong to.
  */
-function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
-  const m = metrics(id), min = Math.max(MIN_SIZE.px, W * MIN_SIZE.share), ceil = W * CEIL;
+function layOut(units: Unit[], W: number, H: number): Placed[] {
+  const min = Math.max(MIN_SIZE.px, W * MIN_SIZE.share), ceil = W * CEIL;
+  const narrowed = (m: Metrics, q: number): Metrics => q === 1 ? m : { measure: (w) => q * m.measure(w), space: q * m.space, lh: m.lh };
   const heights = units.flatMap((u) => u.glyphH && /\p{L}/u.test(u.en) ? [u.glyphH] : []).sort((a, b) => a - b);
   const medianGlyph = heights[(heights.length - 1) >> 1] ?? 0;
   const floor = Math.min(W * FLOOR.max, Math.max(W * FLOOR.min, medianGlyph * FLOOR.glyph));
@@ -469,7 +487,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const biggest = (at: (size: number) => Layout | null, min: number, max: number) => largest(at, min, max, true);
   // The size rules for one unit lettered as one block in its room; `shared`: one of the parts of a balloon (lobes of a peanut, or an
   // utterance each), `others`: the other units of the page.
-  type Plan = { drawn?: true; u: Unit; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean; /** laid out in its room turned level about this point (`turnedRoom`), and turned back by `place` */ about?: [number, number] };
+  type Plan = { drawn?: true; u: Unit; q: number; region: Region; fit: Layout; base: Region | undefined; reach: number; at: (r: Region, fill?: boolean) => (s: number) => Layout | null; fill: number | undefined; orig: number; stroke: boolean; narrowDialogue: boolean; shared: boolean; /** laid out in its room turned level about this point (`turnedRoom`), and turned back by `place` */ about?: [number, number] };
   // The lines of a list or table (`row`) come from one detected box each column (`rowOf`): they keep the edge their lettering shares, and columns side by side are one table with
   // one size. A weak label (`label`: a stat the detector scored low) joins the column it stands in.
   type Column = { box: Unit["box"]; units: Unit[]; table: Unit[]; align?: "left" | "right"; anchor: number };
@@ -495,17 +513,18 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const rowSize = new Map<Unit, number>();
   // Lettering that was turned is laid out in the turned balloon, or in the turned area of free text (the kind says nothing about which: a handwritten aside outside
   // any balloon is often "speech"). One with no readable size there, and the parts of one balloon (lobes, or several utterances, which may lean apart) are lettered level.
-  const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true): Plan => {
+  const plan = (u: Unit, shared: boolean, others: Unit[], lettered = true, q = 1): Plan => { // `q`: the glyphs' share of their width
     if (u.tilt && !u.spread) {
       const { x1, y1, x2, y2 } = u.area, step = 4, room = u.interior ?? { y0: y1, step, spans: Array.from({ length: Math.floor((y2 - y1) / step) }, (): [number, number] => [x1, x2]) }; // not tuned: rows of a rectangle
       const r = regionOf(u, W, H), about: [number, number] = [r.cx, r.cy];
-      const p = level({ ...u, interior: turnedRoom(room, u.tilt, ...about) }, shared, [], lettered, r);
+      const p = level({ ...u, interior: turnedRoom(room, u.tilt, ...about) }, shared, [], lettered, q, r);
       if (p.fit.size >= min) return { ...p, u, about };
     }
-    return level(u, shared, others, lettered);
+    return level(u, shared, others, lettered, q);
   };
-  const level = (u: Unit, shared: boolean, others: Unit[], lettered: boolean, upright?: Region): Plan => { // `upright`: the room before it was turned, which says what kind of balloon it is; nothing beside a turned one on the page can be compared with it, so it runs past the room only as far as its lettering did. `lettered`: `u.text` is the lettering of one utterance (not the union of a balloon's several), upright like its room
+  const level = (u: Unit, shared: boolean, others: Unit[], lettered: boolean, q: number, upright?: Region): Plan => { // `upright`: the room before it was turned, which says what kind of balloon it is; nothing beside a turned one on the page can be compared with it, so it runs past the room only as far as its lettering did. `lettered`: `u.text` is the lettering of one utterance (not the union of a balloon's several), upright like its room
     let text = u.en;
+    const m = narrowed(metrics(specOf(u)), q);
     const sourceLines = u.src.split("\n").filter((l) => l.trim());
     const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(u.src);
     let region = regionOf(u, W, H);
@@ -549,7 +568,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       const pad = effectShare(u) * s, room = r.bottom - r.top;
       // Limit the available height before breaking lines: rejecting the preferred stack afterward can discard a
       // perfectly fitting, shorter stack at the same size. Tall captions keep the same 20% breathing room as dialogue.
-      const limit = longDialogue || tall ? room * (fill ? TALL_HEIGHT.fill : TALL_HEIGHT.limit) : room;
+      const limit = q < 1 ? room * (1 - 2 * STRETCH_PAD) : longDialogue || tall ? room * (fill ? TALL_HEIGHT.fill : TALL_HEIGHT.limit) : room;
       const inkRegion: Region = { ...r, top: Math.max(r.top + pad, r.cy - limit / 2), bottom: Math.min(r.bottom - pad, r.cy + limit / 2), half: (a, b) => Math.max(0, r.half(a - pad, b + pad) - pad) };
       return u.chat ? layoutChat(text, m, inkRegion, s) : layoutAt(text, m, inkRegion, s);
     };
@@ -584,7 +603,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
       // a tall or shared unit is centred in the room it has even then (`centred` above found no readable fit, so the block stayed on the interior's centroid, off its midline)
       const c = shared || tall ? centred(region, tinyAt, reach) : null, tiny = c ? c.fit : tinyAt(region);
       if (c) region = c.region;
-      if (!tiny && u.chat) return plan({ ...u, chat: false }, shared, others, lettered); // rows that no band of the balloon holds (rows are only a list's or a chat's look): lettered as prose
+      if (!tiny && u.chat) return plan({ ...u, chat: false }, shared, others, lettered, q); // rows that no band of the balloon holds (rows are only a list's or a chat's look): lettered as prose
       fit = tiny!;
     }
     // Size rule (typeset.ts `fillSize`): a unit fills its bubble by default, at 95% of the largest size that fits the whole region (edge
@@ -598,24 +617,26 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // the 5% under the layout's limit never takes a unit that reads at the minimum below it (whole words win down to the minimum, so a
     // unit just above it must not end just under it)
     const fill = filled && Math.min(Math.max(filled, Math.min(min, full)), Math.max(POSTER * orig, fit.size));
-    return { u, region, fit, base, reach, at, fill, orig, stroke: !!u.stroke, narrowDialogue, shared, ...(drawn && { drawn }) };
+    return { u, q, region, fit, base, reach, at, fill, orig, stroke: !!u.stroke, narrowDialogue, shared, ...(drawn && { drawn }) };
   };
-  type Item = Plan & { scale?: number };
+  // the size a plan takes before the parts of its balloon are compared: a unit that is not filling is kept to 1.3 times its source's size
+  const ownSize = (o: Item) => Math.min(o.most ?? Infinity, o.fill ?? (o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))));
+  type Item = Plan & { scale?: number; /** a squeezed short line's ceiling (`STRETCH_WORDS`) */ most?: number };
   const known = new Map<Unit, Item>(), planned = new Map<object, Item>(), group = new Map<number, number[]>();
   const place = (its: Item[], i: number, together?: number[]): Placed => {
-    const { u, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue, about, drawn } = its[i]!;
+    const { u, q, region: found, base, reach, fit, at: atIn, stroke, narrowDialogue, about, drawn } = its[i]!;
     const row = rowSize.get(u), info = columnOf.get(u);
-    if (u.row && drawn) return { u, lay: fit, cx: found.cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), drawn };
+    if (u.row && drawn) return { u, q, lay: fit, cx: found.cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), drawn };
     if (row !== undefined && info) {
       const lay = atIn(found)(row);
-      if (!lay) return { u, lay: fit, cx: found.cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), drawn: true };
+      if (!lay) return { u, q, lay: fit, cx: found.cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), drawn: true };
       const { align } = info, cx = align === "left" ? info.anchor + lay.w / 2 : align === "right" ? info.anchor - lay.w / 2 : info.anchor;
-      return { u, lay, cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), ...(align && { align }) };
+      return { u, q, lay, cx, cy: found.cy, bottom: found.bottom, stroke, tilt: 0, at: atIn(found), ...(align && { align }) };
     }
-    // The parts of a balloon share a size (typeset.ts `sharedSizes`). A unit that is not filling is kept to 1.3 times its source's size.
+    // The parts of a balloon share a size (typeset.ts `sharedSizes`).
     const members = together ?? (u.spread ? group.get(i) ?? [i] : [i]); // the parts of one balloon (`together`: those `chosen` is still lettering) and one utterance spread over lobes share a size
     const single = !u.chat && !isBubble(u.kind) && !u.contained && !u.label && !!u.text && u.src.split("\n").filter((l) => l.trim()).length === 1; // its English is no taller than the line was
-    const size = Math.min(single ? u.text!.y2 - u.text!.y1 : Infinity, (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => { const o = its[j]!; return o.fill ?? (o.narrowDialogue || o.shared ? o.fit.size : Math.min(o.fit.size, POSTER * (o.orig || Infinity))); }))[members.indexOf(i)]!);
+    const size = Math.min(single ? u.text!.y2 - u.text!.y1 : Infinity, (its[i]!.scale ?? 1) * sharedSizes(members.map((j) => ownSize(its[j]!)))[members.indexOf(i)]!);
     // A lobe of a shared balloon may sit up to 15% of its height off the middle, wherever its largest size fits (a pinched
     // corner). The lobes share a size, usually below that one, and at it the middle often fits in whole words: centre the
     // block again for that size where it does.
@@ -625,7 +646,7 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     // Readability wins over prettier, smaller stacks in narrow dialogue; the interior still bounds every line.
     const lay = u.chat ? fit : narrowDialogue ? at(size) ?? fit : settle(at, size) ?? fit;
     const tilt = about ? u.tilt! : 0, [cx, cy] = about ? turn(region.cx, region.cy, tilt, ...about) : [u.chat ? region.cx - lay.edge! : region.cx, region.cy];
-    return { u, lay, cx, cy, bottom: region.bottom, stroke, tilt, at, ...(drawn && { drawn }) };
+    return { u, q, lay, cx, cy, bottom: region.bottom, stroke, tilt, at, ...(drawn && { drawn }) };
   };
   // each line of a block as a rectangle, outline and glow included (lines are centred; a layout without line widths, a chat's, is one rectangle)
   const lines = (p: Placed) => p.lay.lines.map((_, k) => {
@@ -641,6 +662,11 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     }
     return [x - pad, p.cy - p.lay.h / 2 - pad, x + p.lay.w + pad, p.cy + p.lay.h / 2 + pad] as const;
   };
+  // the parts of one balloon, every one readable and `PART_GAP` from the others
+  const clear = (laid: Placed[]) => {
+    const boxes = laid.map(lines);
+    return laid.every((q) => q.lay.size >= min) && laid.every((q, i) => laid.every((r, j) => j <= i || boxes[i]!.every((a) => boxes[j]!.every((b) => Math.hypot(Math.max(0, a[0] - b[2], b[0] - a[2]), Math.max(0, a[1] - b[3], b[1] - a[3])) >= PART_GAP * Math.max(q.lay.size, r.lay.size)))));
+  };
   // Several utterances in one balloon (`Unit.rooms`): one part each (the user's choice, "parts, unless they clash"), each in the room the pipeline flooded
   // from its own lettering (cut apart from its siblings' where they overlap), lettered like a lobe of a peanut (`plan` with `shared`: the size of its own
   // source, `Unit.rooms[].src`), all at one size (`sharedSizes`). Parts whose lines come nearer than `PART_GAP` shrink together; one merged block where
@@ -648,20 +674,19 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
   const chosen = units.map((u): Unit => {
     if (!u.rooms) return u;
     const { rooms, ...block } = u, rest = units.filter((o) => o !== u);
-    const parts = rooms.map((p) => plan({ ...block, en: p.en, interior: p.room, text: p.box, src: p.src, spread: true }, true, rest)), all = parts.map((_, j) => j);
-    const letter = (scale: number) => { const its = parts.map((p): Item => ({ ...p, scale })), laid = its.map((_, k) => place(its, k, all)); return { its, laid, boxes: laid.map(lines) }; };
-    const clear = ({ laid, boxes }: ReturnType<typeof letter>) => laid.every((q) => q.lay.size >= min) && laid.every((q, i) => laid.every((r, j) => j <= i || boxes[i]!.every((a) => boxes[j]!.every((b) => Math.hypot(Math.max(0, a[0] - b[2], b[0] - a[2]), Math.max(0, a[1] - b[3], b[1] - a[3])) >= PART_GAP * Math.max(q.lay.size, r.lay.size)))));
+    const parts = rooms.map((p) => plan({ ...block, en: p.en, interior: p.room, text: p.box, src: p.src, kind: p.kind ?? block.kind, emphasis: p.emphasis, spread: true }, true, rest)), all = parts.map((_, j) => j);
+    const letter = (scale: number) => { const its = parts.map((p): Item => ({ ...p, scale })); return { its, laid: its.map((_, k) => place(its, k, all)) }; };
     // Parts that come nearer than `PART_GAP` shrink together, 8% at a time as overprinting blocks do (see below), the last step landing on the readable minimum.
-    let best = letter(1), scale = 1, ok = clear(best);
+    let best = letter(1), scale = 1, ok = clear(best.laid);
     while (!ok) {
       const floor = min / (Math.min(...best.laid.map((q) => q.lay.size)) / scale); // the scale at which the smallest part is at the readable minimum
       if (scale <= floor) break;
       best = letter((scale = Math.max(scale * SHRINK, floor)));
-      ok = clear(best);
+      ok = clear(best.laid);
     }
     // The balloon is one block only where its parts cannot clear each other at the readable minimum.
     if (ok) {
-      const list = rooms.map((p) => ({ en: p.en, room: p.room }));
+      const list = rooms.map((p) => ({ en: p.en, room: p.room, kind: p.kind, emphasis: p.emphasis }));
       list.forEach((p, k) => planned.set(p, best.its[k]!));
       return { ...block, parts: list, spread: true };
     }
@@ -673,18 +698,37 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
     if (!u.parts) return;
     const members = [i];
     u.parts.forEach((p, k) => {
-      const part: Unit = { ...u, en: p.en, interior: p.room };
+      const part: Unit = { ...u, en: p.en, interior: p.room, kind: p.kind ?? u.kind, emphasis: p.emphasis };
       if (planned.has(p)) known.set(part, planned.get(p)!);
       if (k) { members.push(own.length); home.push(i); own.push(part); } else own[i] = part;
     });
     for (const j of members) group.set(j, members);
   });
-  const items = own.map((u, i) => known.get(u) ?? plan(u, !!u.spread && group.has(i), own.filter((_, j) => j !== i)));
+  const items: Item[] = own.map((u, i) => known.get(u) ?? plan(u, !!u.spread && group.has(i), own.filter((_, j) => j !== i)));
   for (const table of new Set(columns.map((c) => c.table))) {
     const fits = table.map((u) => items[own.indexOf(u)]!).map((it) => (it.drawn ? 0 : it.fit.size)), size = Math.max(min, Math.min(...fits));
     for (const u of table) rowSize.set(u, size);
   }
   // Rows of one list or table share the largest size that fits every readable row of it; a row that cannot fit at that size stays as drawn.
+  // Balloons whose letters stand taller narrower are squeezed, the parts of one alike. Only measured balloons: free lettering has no inner height to fill, rows are
+  // left-aligned.
+  const sizes = stretch ? items.map(ownSize).sort((a, b) => a - b) : [];
+  const usual = sizes[(sizes.length - 1) >> 1] ?? 0;
+  if (stretch) chosen.forEach((u, i) => {
+    if (!u.interior || !isBubble(u.kind) || u.chat) return;
+    const members = group.get(i) ?? [i], flat = members.map((j) => items[j]!), most = u.en.trim().split(/\s+/).length < STRETCH_WORDS ? usual : Infinity;
+    const { q, value } = squeeze((width) => width === 1 ? flat : members.map((j, k): Item => {
+      const v = own[j]!, original = flat[k]!;
+      return { ...plan(v, original.shared, own.filter((_, o) => o !== j), !known.has(v), width), scale: original.scale, most };
+    }), (its) => Math.min(most, tightest(its.map(ownSize))), SQUEEZE_MIN);
+    if (q === 1) return;
+    // Taller parts must still clear each other where the parts at full width did.
+    if (members.length > 1) {
+      const all = members.map((_, j) => j);
+      if (!clear(all.map((k) => place(value, k, all))) && clear(all.map((k) => place(flat, k, all)))) return;
+    }
+    members.forEach((j, k) => { items[j] = value[k]!; });
+  });
   const placed = items.map((_, i) => place(items, i));
   // cramped pages: a block never overprints an earlier one. Free text on an open surface (prose, narration) slides down
   // past it while it stays in its area, the way English runs longer than the Japanese it replaces; otherwise the later
@@ -709,8 +753,9 @@ function layOut(units: Unit[], W: number, H: number, id: FontId): Placed[] {
 // The outline of text over art: a ring of hard (unblurred) shadows. -webkit-text-stroke with paint-order ate into the
 // glyphs in Firefox; shadows leave the fill untouched and look the same everywhere. A thick ring (from 0.08 em) has 24
 // directions plus a second ring at half the radius: the offset copies of thin strokes would otherwise leave scallops.
-const ring = (color: string, width: number) => {
-  const round = (r: number, n: number) => Array.from({ length: n }, (_, i) => `${(r * Math.cos((2 * Math.PI * i) / n)).toFixed(4)}em ${(r * Math.sin((2 * Math.PI * i) / n)).toFixed(4)}em ${color}`);
+// `q`: the lettering's squeeze, which the ring's sideways offsets are widened by so it stays as thick on the sides.
+const ring = (color: string, width: number, q: number) => {
+  const round = (r: number, n: number) => Array.from({ length: n }, (_, i) => `${((r * Math.cos((2 * Math.PI * i) / n)) / q).toFixed(4)}em ${(r * Math.sin((2 * Math.PI * i) / n)).toFixed(4)}em ${color}`);
   return (width < 0.08 ? round(width, 16) : [...round(width, 24), ...round(width / 2, 12)]).join(","); // not tuned: sizes of a rendering (a ring thicker than 0.08 em has 24 directions plus a half-radius ring: thin ones would scallop)
 };
 // per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
@@ -852,9 +897,10 @@ function mirror(layer: HTMLDivElement) {
     });
   }
 }
-function textEl({ u, lay, cx, cy, stroke, tilt, align }: Placed, W: number, H: number) {
+function textEl({ u, q, lay, cx, cy, stroke, tilt, align }: Placed, W: number, H: number) {
   const el = document.createElement("div");
   el.className = `tl-text${u.chat ? " tl-chat" : ""}`;
+  styleFont(el, specOf(u));
   el.textContent = lay.lines.join("\n");
   if (u.style?.gradient) { // a second copy of the letters over the plain ones (`::after`), so the outline and glow stay under the fill
     el.dataset.g = el.textContent;
@@ -865,7 +911,7 @@ function textEl({ u, lay, cx, cy, stroke, tilt, align }: Placed, W: number, H: n
   el.style.top = pct(cy, H);
   if (align) el.style.textAlign = align;
   el.style.setProperty("--s", String(lay.size));
-  if (tilt) el.style.transform = `translate(-50%,-50%) rotate(${tilt.toFixed(3)}rad)`;
+  if (tilt || q < 1) el.style.transform = `translate(-50%,-50%)${tilt ? ` rotate(${tilt.toFixed(3)}rad)` : ""}${q < 1 ? ` scaleX(${q.toFixed(2)})` : ""}`;
   // inline !important: dark-mode extensions (Dark Reader) override inline colours with their own !important rules
   el.style.setProperty("color", `rgb(${u.fg})`, "important");
   // ...and pin the glyph fill to it: Dark Reader's own rule for an inline `color: rgb(0, 0, 0) !important` sets -webkit-text-fill-color to its light text colour, which left black lettering hollow inside its dark stroke.
@@ -873,14 +919,14 @@ function textEl({ u, lay, cx, cy, stroke, tilt, align }: Placed, W: number, H: n
   // Foreground thickening can swallow a thin measured outline, especially a pale rim around coloured lettering.
   if (u.style?.outline) el.style.setProperty("-webkit-text-stroke", "0", "important");
   const shadows: string[] = [];
-  if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, outlineEm(u)));
-  else if (stroke && !u.style?.glow) shadows.push(ring(`rgb(${ringColour(u.bg, u.fg)})`, BG_RING));
+  if (u.style?.outline) shadows.push(ring(`rgb(${u.style.outline.color})`, outlineEm(u), q));
+  else if (stroke && !u.style?.glow) shadows.push(ring(`rgb(${ringColour(u.bg, u.fg)})`, BG_RING, q));
   if (u.style?.glow) {
     const g = u.style.glow, radius = g.radius / sourceEm(u);
     // The measured glow is a profile from the lettering's edge (a plateau of `strength`, then a gaussian tail of radius 2σ). A blur of the lettering itself keeps only about a third of the strength at the edge of thin strokes, so the glow is drawn
     // as the lettering shifted outward by half the radius in 12 directions (a grown copy), each blurred by half the radius at half the strength, under the plain blur: edge opacity near `strength`, the tail unchanged. Sizes of a rendering, no pass/fail.
     const grown = radius * 0.5; // not tuned: sizes of a rendering, the grown copy is half the glow's radius, 12 directions
-    for (let i = 0; i < 12; i++) shadows.push(`${(grown * Math.cos((2 * Math.PI * i) / 12)).toFixed(4)}em ${(grown * Math.sin((2 * Math.PI * i) / 12)).toFixed(4)}em ${grown}em rgba(${g.color},${g.strength / 2})`);
+    for (let i = 0; i < 12; i++) shadows.push(`${((grown * Math.cos((2 * Math.PI * i) / 12)) / q).toFixed(4)}em ${(grown * Math.sin((2 * Math.PI * i) / 12)).toFixed(4)}em ${grown}em rgba(${g.color},${g.strength / 2})`);
     shadows.push(`0 0 ${radius}em rgba(${g.color},${g.strength})`);
   }
   if (shadows.length) el.style.setProperty("text-shadow", shadows.join(","), "important");
@@ -942,7 +988,7 @@ function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
 function lettering(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!;
   layer.querySelectorAll(".tl-text").forEach((e) => e.remove());
-  s.placed = layOut(s.units, s.W, s.H, font);
+  s.placed = layOut(s.units, s.W, s.H);
   reveal(layer, s, s.placed.keys());
 }
 /** The next part of a tall strip: its units join the layer's (in page order), and the page is lettered afresh from all of them, as for a font change. Units already up keep their erase and are not taken down. */
@@ -983,8 +1029,7 @@ function newLayer(img: PageEl, units: Unit[], near: Near = {}, open: Side[] = []
   // ("Let's hurry once we get there." became "LET'S AND HURRY GET THERE."). translate="no" keeps page translators off it.
   layer.translate = false;
   layer.lang = "en";
-  styleFont(layer);
-  layerUnits.set(layer, { img, near, open, tried: {}, seen: {}, waits: waitsAt({ img, near, open, tried: {}, seen: {} }), units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map(), mirrors: {} });
+  layerUnits.set(layer, { img, near, open, tried: {}, seen: {}, waits: waitsAt({ img, near, open, tried: {}, seen: {} }), units, W, H, placed: layOut(units, W, H), erase: new Map(), patched: new Map(), mirrors: {} });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
@@ -1521,15 +1566,18 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); broken.clear(); }
   if (changes.allCaps) allCaps = changes.allCaps.newValue === true;
-  if (changes.font || changes.userFonts || changes.allCaps) {
+  if (changes.voices) wantedVoices = (changes.voices.newValue ?? {}) as typeof wantedVoices;
+  if (changes.stretch) stretch = changes.stretch.newValue === true;
+  if (changes.font || changes.userFonts || changes.allCaps || changes.voices || changes.stretch) {
     if (changes.font) wanted = changes.font.newValue;
     font = fontOf(wanted);
-    if (layers.size) void fontReady().then(() => { for (const layer of layers.values()) { styleFont(layer); lettering(layer); } });
+    if (auto || working.size || layers.size) void fontReady().then( // also with no overlay up yet: a page being translated is lettered in it
+      () => { for (const layer of layers.values()) lettering(layer); });
   }
 });
 const initialPage = currentPage, initialKey = enabledKey;
 void loadBar(initialKey);
-browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "ahead", "editGlossary"]).then((s) => {
+browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "voices", "stretch", "ahead", "editGlossary"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
@@ -1537,6 +1585,8 @@ browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "ahead", 
   }
   userFonts = userFontsOf(s.userFonts);
   allCaps = s.allCaps === true;
+  wantedVoices = (s.voices ?? {}) as typeof wantedVoices;
+  stretch = s.stretch === true;
   wanted = s.font;
   font = fontOf(wanted);
   lookahead = aheadOf(s.ahead);

@@ -7,11 +7,14 @@ const baked = typeof __BAKED_KEYS__ === "undefined" ? { orKey: "", clineKey: "" 
  * a Max plan's monthly API credits are already paid for (spent by any key of the linked Console organization), so they are used before pay-per-token OpenRouter. */
 export const PROVIDER_IDS = ["opencode", "clinepass", "claude", "openrouter", "gemini", "custom"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
+
 /** @font-face names → file under fonts/. Every bundled face is SIL OFL; any other font is imported by the user and kept in storage (see `UserFont`). */
 // Bubblegum Sans draws "~" as a hyphen-like dash, so its range stops short of it and "~" comes from the next face in the stack.
 export const FACES: Record<string, { file: string; weight: number; range?: string }> = {
   TLCN: { file: "ComicNeue-Bold.woff2", weight: 700 }, TLBG: { file: "BubblegumSans-Regular.woff2", weight: 400, range: "U+0-7D,U+7F-10FFFF" },
   TLBO: { file: "Boogaloo-Regular.woff2", weight: 400 }, TLPH: { file: "PatrickHand-Regular.woff2", weight: 400 },
+  TLCNI: { file: "ComicNeue-BoldItalic-Latin.woff2", weight: 700 },
+  TLGS: { file: "Grandstander-BoldItalic-Latin.woff2", weight: 700 },
 };
 export const faceCss = (name: string, url: string) => `@font-face{font-family:${name};font-weight:${FACES[name]!.weight};src:url(${url});${FACES[name]!.range ? `unicode-range:${FACES[name]!.range}` : ""}}`;
 /** The blank between two lines of lettering, in em, on top of the face's cap height. */
@@ -30,6 +33,8 @@ export const FONTS = {
   boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
   patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
   comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
+  comicItalic: { label: "Comic Neue Bold Italic, ALL CAPS", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
+  grandstander: { label: "Grandstander Bold Italic, ALL CAPS", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
 } as const;
 type BundledFont = keyof typeof FONTS;
 /**
@@ -48,13 +53,33 @@ export const userKey = (id: UserFont["id"]) => `userfont:${id.slice(5)}`;
 export const userFontsOf = (v: unknown): UserFont[] =>
   Array.isArray(v) ? v.filter((f): f is UserFont => isUserFont(f?.id) && typeof f.name === "string" && f.cap > 0 && f.drop >= 0) : [];
 export const FONT_IDS = Object.keys(FONTS) as BundledFont[];
+export type FontSpec = { label: string; stack: string; caps: boolean; weight: number; lh: number };
+/** The leading of a font measured on the page or at import; it stays in a sane range for an odd font's measurements. */
+const leading = (cap: number, drop: number, caps: boolean) => Math.min(1.4, Math.max(0.8, cap + (caps ? 0 : drop) + LINE_GAP));
 /** How font `id` is set: a bundled one from FONTS, an imported one from its entry in `users` (one no longer imported: the default font);
  * `allCaps` (the options switch) sets every font in capitals. */
-export function fontSpec(id: FontId, users: readonly UserFont[], allCaps: boolean): { label: string; stack: string; caps: boolean; weight: number; lh: number } {
+export function fontSpec(id: FontId, users: readonly UserFont[], allCaps: boolean): FontSpec {
   const u = isUserFont(id) ? users.find((f) => f.id === id) : undefined;
   if (!u) { const f = FONTS[isUserFont(id) ? DEFAULTS.font as BundledFont : id]; return { ...f, caps: f.caps || allCaps }; }
-  // the leading stays in a sane range for an odd font's measurements
-  return { label: u.name, stack: userFace(u.id), caps: allCaps, weight: 400, lh: Math.min(1.4, Math.max(0.8, u.cap + (allCaps ? 0 : u.drop) + LINE_GAP)) };
+  return { label: u.name, stack: userFace(u.id), caps: allCaps, weight: 400, lh: leading(u.cap, u.drop, allCaps) };
+}
+
+/** The voices that can have a font of their own besides speech. */
+export const VOICES = ["shout", "thought", "narration"] as const;
+export type Voice = (typeof VOICES)[number];
+/** A voice's stored choice: a font, or the one that goes with the speech font. */
+export type VoiceFont = FontId | "auto";
+/** Whose voice a unit is lettered in; undefined = speech. A quiet line is speech, however thick its pen. */
+export const voiceOf = (u: { kind: string; emphasis?: true }): Voice | undefined =>
+  u.kind === "thought" || u.kind === "narration" ? u.kind : u.emphasis && /^(?:speech|shout)$/.test(u.kind) ? "shout" : undefined;
+/** The font "auto" stands for: the faces chosen to go with the default lettering, or the speech font itself, which may have no sibling. */
+export const autoFont = (v: Voice, speech: FontId): FontId => speech !== DEFAULTS.font ? speech : v === "shout" ? "grandstander" : "comicItalic";
+/** Which voice each freshly imported font is for, by the style in its name: a family imported whole fills them all. The first of a style wins. */
+export function voicesFor(fonts: readonly { id: FontId; name: string }[]): Partial<Record<Voice | "speech", FontId>> {
+  const italic = (n: string) => /italic|oblique/i.test(n), bold = (n: string) => /bold|heavy|black/i.test(n);
+  const first = (want: (n: string) => boolean) => fonts.find((f) => want(f.name))?.id;
+  const speech = first((n) => !italic(n) && !bold(n)), slanted = first((n) => italic(n) && !bold(n)), loud = first((n) => italic(n) && bold(n)) ?? first(bold);
+  return speech || slanted ? { ...(speech && { speech }), ...(slanted && { thought: slanted, narration: slanted }), ...(loud && { shout: loud }) } : loud ? (fonts.length === 1 && !italic(fonts[0]!.name) ? { speech: loud } : { shout: loud }) : {};
 }
 
 /** `url`: only the custom provider's, its server address (see providers.ts `endpoint`). */
@@ -77,12 +102,16 @@ export type Settings = {
   fallbackOff: ProviderId[];
   /** lettering font (read by the content script) */
   font: FontId;
+  /** Match emphasis, thoughts and narration in the default lettering preset. */
+  /** the font of each voice besides speech (`font`) */
+  voices: Record<Voice, VoiceFont>;
   /** pages pre-translated ahead of the one being read (0 = none), see `aheadOf` */
   ahead: number;
   /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
   editGlossary: boolean;
   /** sets the lettering in capitals in every font (read by the content script from its own storage key `allCaps`), see `fontSpec` */
   allCaps: boolean;
+  stretch: boolean;
   /** each provider's API key and chosen model */
   providers: Record<ProviderId, ProviderConfig>;
   /** the REV these settings were normalized under */
@@ -161,6 +190,8 @@ export const DEFAULTS: Settings = {
   ahead: 3,
   editGlossary: false,
   allCaps: false,
+  voices: { shout: "auto", thought: "auto", narration: "auto" },
+  stretch: false,
   rev: REV,
 };
 
@@ -196,6 +227,8 @@ export function normalize(saved: unknown): Settings {
     ahead: aheadOf(s.ahead),
     editGlossary: s.editGlossary === true,
     allCaps: s.allCaps === true,
+    voices: Object.fromEntries(VOICES.map((v) => { const f = (s.voices as Partial<Record<Voice, unknown>> | undefined)?.[v]; return [v, FONT_IDS.find((id) => id === f) ?? (isUserFont(f) ? f : "auto")]; })) as Record<Voice, VoiceFont>,
+    stretch: s.stretch === true,
     rev: REV,
   };
 }

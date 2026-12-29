@@ -249,8 +249,8 @@ const strip = (x1: number, x2: number, y1: number, y2: number): Unit["interior"]
 const A = "Why would you ever say a thing like that to me after all the years we spent together", B = "I really thought that you were on my side again and that nothing would ever change that";
 const half = (r: NonNullable<Unit["interior"]>, from: number, to: number) => ({ ...r, spans: r.spans.map(([l, x], i): [number, number] => { const y = r.y0 + i * r.step; return y >= from && y < to ? [l, x] : [0, 0]; }) });
 const columns = (x2: number, boxes = [box((100 + x2) / 2 + 30, 300, x2 - 40, 700), box(110, 300, (100 + x2) / 2 - 30, 700)]): Unit => ({ ...unit(250, 500, `${A} ${B}`, strip(100, x2, 200, 800)), text: box(150, 300, x2 - 50, 700), rooms: [{ en: A, src: "あ", box: boxes[0]!, room: strip((100 + x2) / 2, x2, 200, 800)! }, { en: B, src: "あ", box: boxes[1]!, room: strip(100, (100 + x2) / 2, 200, 800)! }] });
-/** The lettering of each text element: size, its horizontal extent (the canvas of this test gives every glyph half an em) and the row it stands on. */
-const extents = (layer: El) => layer.querySelectorAll(".tl-text").map((t) => { const lines = t.textContent.split("\n"), size = Number(t.style["--s"]), w = Math.max(...lines.map((x) => x.length)) * 0.5 * size, cx = (parseFloat(String(t.style.left)) / 100) * W, cy = (parseFloat(String(t.style.top)) / 100) * H, h = lines.length * size * fontSpec(DEFAULTS.font, [], false).lh; return { size, x1: cx - w / 2, x2: cx + w / 2, y1: cy - h / 2, y2: cy + h / 2, cy }; });
+/** The lettering of each text element: size, its horizontal extent (the canvas of this test gives every glyph half an em; a squeeze narrows it) and the row it stands on. */
+const extents = (layer: El) => layer.querySelectorAll(".tl-text").map((t) => { const lines = t.textContent.split("\n"), size = Number(t.style["--s"]), q = Number(/scaleX\(([\d.]+)\)/.exec(String(t.style.transform))?.[1] ?? 1), w = Math.max(...lines.map((x) => x.length)) * 0.5 * size * q, cx = (parseFloat(String(t.style.left)) / 100) * W, cy = (parseFloat(String(t.style.top)) / 100) * H, h = lines.length * size * fontSpec(DEFAULTS.font, [], false).lh; return { size, x1: cx - w / 2, x2: cx + w / 2, y1: cy - h / 2, y2: cy + h / 2, cy }; });
 
 test("a balloon of two utterances is lettered as parts, each in the column of its source", async () => {
   const layer = hook.newLayer(img, [columns(400)]);
@@ -655,6 +655,21 @@ test("the next strip is a candidate however far down it starts, once it has a so
   second.src = second.currentSrc = "https://images.test/2"; // encoded: the next tick takes it
   expect(hook.candidates()).toEqual([first, second]);
   site.els = [];
+});
+
+test("each line is set in its voice's font: the one that goes with the speech font, or the one picked for that voice", async () => {
+  const layer = hook.newLayer({ ...img }, [{ ...unit(200, 200, "Hey!!!"), kind: "shout" }, { ...unit(600, 300, "Get out"), kind: "speech", emphasis: true }, { ...unit(200, 700, "Dear son"), kind: "thought" }]);
+  await hook.show(layer, ok(0, 1, 2));
+  const first = () => layer.querySelectorAll(".tl-text").map((t) => String(t.style["--ff"]).split(",")[0]);
+  expect(first()).toEqual(["TLCN", "TLGS", "TLCNI"]);
+  changed({ font: { newValue: "patrick" } }, "local");
+  hook.lettering(layer);
+  expect(first()).toEqual(["TLPH", "TLPH", "TLPH"]);
+  changed({ font: { newValue: "scanlation" } }, "local");
+  changed({ voices: { newValue: { shout: "boogaloo", thought: "user:0123456789abcdef", narration: "auto" } } }, "local");
+  hook.lettering(layer);
+  expect(first()).toEqual(["TLCN", "TLBO", "TLCNI"]); // the thought's font is not on this device: the automatic one
+  changed({ voices: { newValue: undefined } }, "local");
 });
 
 test("a unit that reaches past the image's edge (read with the neighbour's rows) is lettered where it is, not squeezed inside", () => {

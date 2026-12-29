@@ -84,15 +84,17 @@
   .result { flex: 1; min-width: 0; font-size: 16px; overflow-wrap: anywhere; }
   .result.ok { color: var(--ok); }
   .result.bad, .hint.bad { color: var(--danger); }
-  #fonts { display: grid; gap: 8px; }
-  .font { display: block; position: relative; min-height: 40px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
-  .font:has(input:checked) { border-color: var(--accent-ink); box-shadow: inset 0 0 0 1px var(--accent-ink); background: color-mix(in srgb, var(--accent) 30%, var(--card)); }
-  .font:has(input:focus-visible) { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
-  .font input { position: absolute; opacity: 0; pointer-events: none; }
-  .font b { display: block; font-weight: 500; font-size: 14px; color: var(--muted); }
-  .font .sample { display: block; margin-top: 2px; font-size: 21px; line-height: 1.15; overflow-wrap: anywhere; }
-  .font .remove { position: absolute; top: 4px; right: 4px; min-width: 40px; padding: 0; }
-  .font:has(.remove) { padding-right: 52px; }
+  /* A row per voice: its name over a sample line in its font, the menu that picks the font beside it (under it on a phone). */
+  .voice { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 15em); align-items: center; gap: 6px 16px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .voice:first-child { padding-top: 0; border-top: 0; }
+  .voice b { display: block; font-weight: 500; font-size: 15px; color: var(--muted); }
+  .voice .sample { display: block; font-size: 22px; line-height: 1.25; overflow-wrap: anywhere; }
+  .voice select { margin: 0; }
+  @media (max-width: 480px) { .voice { grid-template-columns: minmax(0, 1fr); } }
+  .imports { margin-top: 4px; flex-wrap: wrap; }
+  #imported { margin: 0; padding: 0; list-style: none; }
+  #imported li { display: flex; align-items: center; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
+  #imported .remove { flex: none; min-width: 40px; padding: 0; border: 0; background: none; color: var(--muted); }
   #ahead { display: block; width: 100%; min-height: 36px; margin: 0; accent-color: var(--accent-ink); }
   #ahead-value { flex: none; font-weight: 600; }
   #path p { margin: 6px 0 0; }
@@ -134,7 +136,7 @@
   @media (min-width: 960px) {
     body:not(.popup) main { max-width: 1060px; display: grid; grid-template-columns: 1fr 1fr; column-gap: 16px; align-items: start; }
     body:not(.popup) :is(header, .hero) { grid-column: 1 / -1; }
-    body:not(.popup) #translation { grid-column: 1; grid-row: 3 / span 4; }
+    body:not(.popup) #translation { grid-column: 1; grid-row: 3 / span 5; }
     body:not(.popup) main > section:not(.hero, #translation) { grid-column: 2; }
   }
   /* The desktop toolbar popup (popup.html): this site, its reading direction and the pages ahead, then a button to the full page. */
@@ -191,12 +193,17 @@
     <div class="row between"><label class="field" for="ahead">Pages translated ahead</label><output id="ahead-value" for="ahead">3</output></div>
     <input id="ahead" type="range" min="0" max="10" step="1" value="3" />
     <details class="plain full"><summary>About translating ahead</summary><p class="hint">0 means only the page you are on. Long strips count up to this many screens, or one strip if it is longer. More pages use more of your provider's quota and device memory.</p></details>
-    <span class="field sep full" id="fonts-label">Lettering font</span>
-    <div id="fonts" class="full" role="radiogroup" aria-labelledby="fonts-label"></div>
-    <div class="row full" style="margin-top: 8px"><button id="font-import" type="button">Import font</button><!-- without accept, Firefox for Android asks for the camera and the microphone before it opens the file picker --><input id="font-file" type="file" accept=".ttf,.otf,.woff,.woff2,.zip" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>
-    <p class="hint full">Use a TTF, OTF, WOFF, WOFF2 or ZIP file.<br>Recommended download: Wild Words</p>
-    <label class="switch sep full"><span><b>ALL CAPS lettering</b></span><input id="all-caps" type="checkbox" role="switch" /></label>
     <label class="switch sep full"><span><b>Edit glossary on pages</b><small>Adds a book button to translated pages.</small></span><input id="glossary-edit" type="checkbox" role="switch" /></label>
+  </section>
+
+  <section class="card full" id="lettering">
+    <h2>Lettering</h2>
+    <div id="voices"></div>
+    <div class="row imports"><button id="font-import" type="button">Import fonts</button><!-- without accept, Firefox for Android asks for the camera and the microphone before it opens the file picker --><input id="font-file" type="file" accept=".ttf,.otf,.woff,.woff2,.zip" multiple hidden /><span id="font-msg" class="result" role="status"></span></div>
+    <details class="plain" id="imported-box" hidden><summary></summary><ul id="imported"></ul></details>
+    <p class="hint">A whole family fills every voice.<br>Recommended download: Wild Words</p>
+    <label class="switch sep"><span><b>ALL CAPS lettering</b></span><input id="all-caps" type="checkbox" role="switch" /></label>
+    <label class="switch sep"><span><b>Stretch lettering</b><small>Make letters taller and narrower in tight bubbles.</small></span><input id="stretch" type="checkbox" role="switch" /></label>
   </section>
 
   <section class="card minor full">
@@ -225,7 +232,7 @@
     </details>
     <details><summary>Credits and licences</summary>
       <p class="hint">Sakura Translator is free software under the <a href="LICENSE" target="_blank" rel="noopener noreferrer">GNU GPL v3</a>; source at <a href="https://github.com/verusferro/sakura-translator" target="_blank" rel="noopener noreferrer">github.com/verusferro/sakura-translator</a>.</p>
-      <p class="hint">The eraser is made from <a href="https://huggingface.co/dreMaz/AnimeMangaInpainting" target="_blank" rel="noopener noreferrer">LaMa-manga</a> by dreMaz (MIT). <a href="licenses/ERASE-MODELS-NOTICE.txt" target="_blank" rel="noopener noreferrer">Erase model notices</a>. Japanese text is read by <a href="https://huggingface.co/muscgab/manga-ocr-charspot" target="_blank" rel="noopener noreferrer">CharSpot</a> by muscgab (Apache-2.0), fine-tuned for this extension. <a href="licenses/CHARSPOT-NOTICE.txt" target="_blank" rel="noopener noreferrer">Japanese OCR model notices</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>, <a href="licenses/Nunito-OFL.txt" target="_blank" rel="noopener noreferrer">Nunito</a> (this page).</p>
+      <p class="hint">The eraser is made from <a href="https://huggingface.co/dreMaz/AnimeMangaInpainting" target="_blank" rel="noopener noreferrer">LaMa-manga</a> by dreMaz (MIT). <a href="licenses/ERASE-MODELS-NOTICE.txt" target="_blank" rel="noopener noreferrer">Erase model notices</a>. Japanese text is read by <a href="https://huggingface.co/muscgab/manga-ocr-charspot" target="_blank" rel="noopener noreferrer">CharSpot</a> by muscgab (Apache-2.0), fine-tuned for this extension. <a href="licenses/CHARSPOT-NOTICE.txt" target="_blank" rel="noopener noreferrer">Japanese OCR model notices</a>. Fonts under the SIL Open Font License: <a href="fonts/ComicNeue-OFL.txt" target="_blank" rel="noopener noreferrer">Comic Neue</a>, <a href="licenses/Grandstander-OFL.txt" target="_blank" rel="noopener noreferrer">Grandstander</a>, <a href="licenses/BubblegumSans-OFL.txt" target="_blank" rel="noopener noreferrer">Bubblegum Sans</a>, <a href="licenses/Boogaloo-OFL.txt" target="_blank" rel="noopener noreferrer">Boogaloo</a>, <a href="licenses/PatrickHand-OFL.txt" target="_blank" rel="noopener noreferrer">Patrick Hand</a>, <a href="licenses/Nunito-OFL.txt" target="_blank" rel="noopener noreferrer">Nunito</a> (this page).</p>
     </details>
   </section>
   <button id="all-settings" class="primary" type="button"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><mask id="gear-hole"><rect width="24" height="24" fill="#fff" /><circle cx="12.00" cy="3.80" r="3" fill="#fff" /><circle cx="19.10" cy="7.90" r="3" fill="#fff" /><circle cx="19.10" cy="16.10" r="3" fill="#fff" /><circle cx="12.00" cy="20.20" r="3" fill="#fff" /><circle cx="4.90" cy="16.10" r="3" fill="#fff" /><circle cx="4.90" cy="7.90" r="3" fill="#fff" /><circle cx="12" cy="12" r="3.2" fill="#000" /></mask><g fill="currentColor" mask="url(#gear-hole)"><circle cx="12" cy="12" r="7.6" /><circle cx="12.00" cy="3.80" r="3" /><circle cx="19.10" cy="7.90" r="3" /><circle cx="19.10" cy="16.10" r="3" /><circle cx="12.00" cy="20.20" r="3" /><circle cx="4.90" cy="16.10" r="3" /><circle cx="4.90" cy="7.90" r="3" /></g></svg>All settings</button>

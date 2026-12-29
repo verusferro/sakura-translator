@@ -28,7 +28,7 @@ const calls: Calls = {
   "contentScripts.unregister": (id: string) => chrome.scripting.unregisterContentScripts({ ids: [id] }),
 };
 // what content.ts reads and writes, never `settings`
-const READS = /^(?:(?:site|bar|userfont):|(?:font|userFonts|allCaps|ahead|editGlossary)$)/, WRITES = /^(?:bar|error):/;
+const READS = /^(?:(?:site|bar|userfont):|(?:font|userFonts|allCaps|voices|stretch|ahead|editGlossary)$)/, WRITES = /^(?:bar|error):/;
 const only = (keys: string[], allowed: RegExp) => { if (!keys.every((k) => allowed.test(k))) throw new Error("not allowed"); };
 const pageCalls: Calls = {
   "storage.get": async (keys: string | string[]) => { only([keys].flat(), READS); return local.get(keys); },

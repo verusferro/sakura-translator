@@ -32,7 +32,7 @@ class El {
   }
   toBlob(cb: (b: { arrayBuffer(): Promise<ArrayBuffer> } | null) => void) { cb({ arrayBuffer: async () => new Uint8Array([this.width & 255, this.height & 255, this.draws.length]).buffer }); }
 }
-type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El }; layOut(units: Unit[], W: number, H: number, font: string): { tilt: number }[]; srcOf(el: object): string; canvasRows(el: object, side: "above" | "below"): string | undefined; neighbour(img: object, side: "above" | "below"): { el: object; src: string; rows?: string } | undefined };
+type Hook = { work(img: object, again?: boolean): Promise<void>; tick(): void; sync(): void; renames: [string, string][]; respell(units: Unit[]): boolean; glossary: { panel: El }; layOut(units: Unit[], W: number, H: number, font: string): { tilt: number; q: number }[]; srcOf(el: object): string; canvasRows(el: object, side: "above" | "below"): string | undefined; neighbour(img: object, side: "above" | "below"): { el: object; src: string; rows?: string } | undefined };
 let hook: Hook, early: (m: { type: "early"; ask: string; unit?: Unit }) => void;
 const beside = new El("body"); // what the script puts next to the images
 const sent: { type: string; src?: string; ask?: string; again?: true; above?: string; below?: string; aboveRows?: string; belowRows?: string; after?: string[] }[] = [], held: PromiseWithResolvers<void>[] = [], created: El[] = [];
@@ -40,6 +40,7 @@ const world = { open: undefined as string[] | undefined, page: "https://reader.t
 const leftovers = new El("body"), oldLayer = new El("div"); // what a dead script of the version before an update left in the page
 oldLayer.className = "tl-layer"; leftovers.append(oldLayer);
 type Img = ReturnType<typeof image>;
+let changed: (changes: { stretch: { newValue: boolean } }, area: string) => void;
 const image = (src: string) => ({
   localName: "img", naturalWidth: 800, naturalHeight: 1200, clientWidth: 800, offsetLeft: 0, offsetTop: 0, offsetWidth: 800, offsetHeight: 1200, complete: true,
   src, currentSrc: src, srcset: "", dataset: {}, parentElement: null, isConnected: true, loading: "", after(_layer: El) {}, addEventListener() {},
@@ -74,7 +75,7 @@ beforeAll(async () => {
         if (world.holdReplies) { const gate = Promise.withResolvers<void>(); held.push(gate); await gate.promise; }
         return world.fails ? { error: "no usable reply" } : { units: structuredClone(world.units ?? [unit]), key: "tl:k", ...(world.open && { open: world.open }) };
       } },
-      storage: { local: { get: async (keys: string | string[]) => Object.fromEntries([keys].flat().map((k) => [k, k.startsWith("site:") || k === "editGlossary" ? true : undefined])), set: async () => {} }, onChanged: { addListener: nothing } },
+      storage: { local: { get: async (keys: string | string[]) => Object.fromEntries([keys].flat().map((k) => [k, k.startsWith("site:") || k === "editGlossary" ? true : undefined])), set: async () => {} }, onChanged: { addListener: (fn: typeof changed) => { changed = fn; } } },
     },
   };
   sandbox.globalThis = sandbox.self = sandbox;
@@ -340,6 +341,22 @@ test("a canvas or CSS-background page touching an image is a neighbour; a canvas
   expect(hook.neighbour(top2, "below")).toEqual({ el: bg, src: "https://img.test/join/bg.png" });
   bg.remove();
   world.images = []; world.extra = [];
+});
+
+test("a balloon taller than its English needs is lettered narrower, a wide one and a short line keep their width", () => {
+  const balloon = (en: string, w: number, h: number): Unit => ({ ...unit, en, box: { x1: 100, y1: 100, x2: 100 + w, y2: 100 + h }, area: { x1: 100, y1: 100, x2: 100 + w, y2: 100 + h }, glyphH: 30, interior: { y0: 100, step: 4, spans: Array.from({ length: h / 4 }, (): [number, number] => [100, 100 + w]) } });
+  const q = (u: Unit) => hook.layOut([u], 800, 1200, "comic")[0]!.q;
+  const tall = balloon("I never said anything like that", 100, 400);
+  expect(q(tall)).toBe(1);
+  changed({ stretch: { newValue: true } }, "local");
+  try {
+    expect(q(tall)).toBeLessThan(1);
+    expect(q(balloon("I never said anything like that", 600, 200))).toBe(1);
+    expect(q(balloon("Huh, what?", 100, 400))).toBe(1);
+  } finally {
+    changed({ stretch: { newValue: false } }, "local");
+  }
+  expect(q(tall)).toBe(1);
 });
 
 test("only the images that touch a page are sent as its neighbours", async () => {

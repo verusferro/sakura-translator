@@ -14,7 +14,7 @@ Translates manga, manhwa and manhua into English in place. Detection, OCR, erasi
 - Hold the **TL** button to translate the page again; **Original** shows the untouched page.
 - Per-series names and context; optional glossary to fix names.
 - Providers: OpenCode Go, ClinePass, Claude, OpenRouter (has a free option), Gemini, or any OpenAI-compatible server, local ones included. Optional fallback between them.
-- Four free comic fonts, or import your own. We recommend Wild Words (paid), a comic font also used in manga translations.
+- Free comic fonts with their own look for shouts, thoughts and narration, or import your own for each. We recommend Wild Words (paid), a comic font also used in manga translations.
 
 ![Settings page](readme-assets/settings.webp)
 

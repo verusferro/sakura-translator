@@ -9,7 +9,7 @@ import { foreignHan, kanaPoor, TILT_LETTERS } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, meet, without, type Rows } from "./typeset";
 import { orderPanels } from "./panels";
 import { JOIN_EDGE } from "./join";
-import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, INK, median, medianRgb, MOSTLY_INK, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
+import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, INK, luma, median, medianRgb, MOSTLY_INK, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
 import { cut as copyOf } from "./resample";
 import type { Inpainter } from "./inpaint";
 import type { LetterStyle } from "./style";
@@ -42,7 +42,9 @@ export type Analysis = {
  * `area`). `pending`: the patch isn't ready yet (see `Analysis.patches`). `glyphH`: median source line height (a cap for the English font size). `stroke`: the surface is rebuilt art,
  * so English needs an outline in `bg`.
  */
-export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: { en: string; room: Rows }[]; spread?: true; rooms?: { en: string; box: Box; src: string; room: Rows }[]; src: string; text?: Box; kind: string; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number; /** a row of a list or table: left as drawn where its English has no readable size; `rowOf`: the list's own box (rows of one list share a size and an edge), `rowBox`: the line's own ink extent */ row?: true; rowOf?: Box; rowBox?: Box; label?: true };
+/** How one utterance of a balloon of several is spoken, where it differs from the balloon: its own voice picks its font (settings.ts `voiceOf`). */
+type Spoken = { kind?: string; emphasis?: true };
+export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: ({ en: string; room: Rows } & Spoken)[]; spread?: true; rooms?: ({ en: string; box: Box; src: string; room: Rows } & Spoken)[]; src: string; text?: Box; kind: string; emphasis?: true; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number; /** a row of a list or table: left as drawn where its English has no readable size; `rowOf`: the list's own box (rows of one list share a size and an edge), `rowBox`: the line's own ink extent */ row?: true; rowOf?: Box; rowBox?: Box; label?: true };
 /** `area` moved down or up (not resized, not sideways: a glow reaches about as far to either side, but further below or above the glyphs than the other way when art or a gradient shapes it) so that its middle row is the middle row of `face`, as far as the rows `top` to `bottom` allow (the page, or the art that ended the area: `paperRoom`). */
 export const centreOn = (area: Box, face: Box, top: number, bottom: number): Box => {
   const dy = Math.max(top - area.y1, Math.min(bottom - area.y2, (face.y1 + face.y2 - area.y1 - area.y2) / 2));
@@ -88,7 +90,7 @@ export interface Env {
 /** cls 0 bubble, 1 text_bubble, 2 text_free. `row`: a row of a list or table, its own text; `vouched`: a label taken under `TEXT_FLOOR` (`weakLabels`). */
 type Det = { box: Box; cls: number; score: number; cut?: Box; row?: true; rowOf?: Box; rowBox?: Box; vouched?: true };
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
-type Part = { id: number; kind: string; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page reads as manga (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true; row?: true; rowOf?: Box; rowBox?: Box; label?: true };
+type Part = { id: number; kind: string; emphasis?: true; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page reads as manga (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true; row?: true; rowOf?: Box; rowBox?: Box; label?: true };
 /** A drawn balloon, decided once per page: the detector bubbles that are one balloon, each with its box and every lettering box in it.
  * Its translated parts (one per utterance, see `analyzeImage`) are erased and lettered together, over the members they sit in. */
 type Balloon = { members: Map<number, { box: Box; owned: Box[] }> };
@@ -1518,14 +1520,14 @@ async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: stri
  * Chinese too) or Japanese in rows (the source has kana). Chinese in rows may be a webtoon: left to right. */
 export const lobesRtl = (dir: Dir | undefined, src: string, columns: boolean) => dir ? dir === "rtl" : columns || /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(src);
 /** `floods`: where a balloon of several utterances (not a peanut, which has its lobes) keeps one erase, the room each utterance has on its own (see `unitsOf`). */
-export type Lettering = { said: string[]; seeds: [number, number][]; texts: Box[]; srcs: string[]; floods?: (Interior | undefined)[]; bubble: boolean; rtl: boolean };
+export type Lettering = { said: string[]; seeds: [number, number][]; texts: Box[]; srcs: string[]; /** how each of `said` is spoken */ spoken?: Spoken[]; floods?: (Interior | undefined)[]; bubble: boolean; rtl: boolean };
 /** What each balloon holds once erased: the flood of one balloon can run through a neck into its neighbour's box, so rooms that share pixels
  * are cut apart between the units' lettering. Then each balloon says how it may be lettered: a peanut (lobes) one part per lobe; several
  * utterances without lobes one part per utterance (`rooms`: `content.ts` letters them as parts unless the parts cannot clear each other). */
 export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick<Cleaned, "interior">[]) {
   const rooms = apart(units.map((u) => u.interior), lettering.map((l) => [l.seeds.reduce((s, v) => s + v[0], 0) / l.seeds.length, l.seeds.reduce((s, v) => s + v[1], 0) / l.seeds.length]));
   for (const [k, u] of units.entries()) {
-    const room = rooms[k], { said, seeds, texts, srcs, floods, bubble, rtl } = lettering[k]!;
+    const room = rooms[k], { said, seeds, texts, srcs, spoken, floods, bubble, rtl } = lettering[k]!;
     if (!room) continue;
     u.interior = room;
     // a peanut's lobes come from the cleaner's uncut interior: they give up what `apart` gave the neighbours, too
@@ -1533,11 +1535,12 @@ export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick
     // the lobes lie side by side: with a text for each, each goes to the lobe it sits in, whatever order the page read them in (a page not read in vertical bands reads by top edge)
     const byLobe = lobes?.length === said.length ? said.map((_, n) => n).sort((a, b) => (seeds[a]![0] - seeds[b]![0]) * (rtl ? -1 : 1)) : said.map((_, n) => n);
     const parts = bubble ? balloonParts({ ...room, lobes }, byLobe.map((n) => said[n]!), rtl) : undefined;
-    if (parts) { u.parts = parts; if (parts.length !== said.length) u.spread = true; }
+    // a lobe with its own text has its own voice; one text spread over the lobes has the balloon's
+    if (parts) { u.parts = parts.map((p, n) => ({ ...p, ...(parts.length === said.length ? spoken?.[byLobe[n]!] : u.emphasis && { emphasis: true as const }) })); if (parts.length !== said.length) u.spread = true; }
     else if (bubble && said.length > 1 && floods?.every(Boolean)) {
       // each utterance in the room of its own flood, cut against its sibling's (between the lettering) and against the neighbouring units' rooms
       const own = apart(floods, seeds);
-      u.rooms = said.map((en, n) => { const r = without(own[n]!, others); return { en, box: texts[n]!, src: srcs[n]!, room: { y0: r.y0, step: r.step, spans: r.spans } }; });
+      u.rooms = said.map((en, n) => { const r = without(own[n]!, others); return { en, box: texts[n]!, src: srcs[n]!, room: { y0: r.y0, step: r.step, spans: r.spans }, ...spoken?.[n] }; });
     }
   }
 }
@@ -1651,8 +1654,8 @@ function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior |
   // the patch covers whatever was painted, which can poke past the text box
   const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
   const text = round(ps.map((q) => q.text).reduce(union)), tilt = ps.map((q) => q.tilt).reduce(flatter);
-  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(p.row && { row: true }), ...(p.rowOf && { rowOf: p.rowOf }), ...(p.rowBox && { rowBox: p.rowBox }), ...(p.label && { label: true }), ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
-  return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
+  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, ...(mostlyLoud(ps) && { emphasis: true as const }), chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(p.row && { row: true }), ...(p.rowOf && { rowOf: p.rowOf }), ...(p.rowBox && { rowBox: p.rowBox }), ...(p.label && { label: true }), ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
+  return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), spoken: ps.map((q) => ({ ...(/^(?:speech|thought|shout|whisper)$/.test(q.kind) && { kind: q.kind }), ...(isLoud(q) && { emphasis: true as const }) })), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
 }
 /** The erase of a text reaches at most this many px past its box (the tracing margins, the growth, the seam), and further only where it glows: `GLOW_REACH` lines of text, here its box's longer side. A size. */
 const EARLY_CLEAR = 40;
@@ -1757,6 +1760,46 @@ async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jo
   return { units, patches };
 }
 
+/** Lettered in the shout face: drawn thicker than the page's speech, or a balloon the model calls a shout (a crowd's shouts are often drawn thinner; a cut-off one ends without "!"). */
+const isLoud = (q: Part) => !!q.emphasis || (q.kind === "shout" && !q.free);
+/** Several utterances lettered as one block have one face: emphasis needs the loud ones to hold most of the text. Lobes and rooms have their own (`letterRooms`). */
+const mostlyLoud = (ps: Part[]) => ps.reduce((n, q) => n + (isLoud(q) ? 1 : -1) * q.src.length, 0) > 0;
+/** Stroke thickness relative to the page median separating ordinary from emphasized balloon lettering. THIN. */
+const BOLD_PEN = 1.5;
+/** Twice ink area / boundary pixels estimates the width of a long stroke. The minority side of
+ * mid-grey is ink, so reversed lettering works too. Use the tight OCR box, before erasure. */
+function penWidth({ data, width, height }: Img, text: Box) {
+  const b = round(text), x = Math.max(0, b.x1), y = Math.max(0, b.y1);
+  const w = Math.min(width, b.x2) - x, h = Math.min(height, b.y2) - y;
+  if (w <= 0 || h <= 0) return 0;
+  const pixels = new Uint8Array(w * h);
+  let dark = 0;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const k = ((y + j) * width + x + i) * 4;
+    if (luma(data[k]!, data[k + 1]!, data[k + 2]!) < 128) { pixels[j * w + i] = 1; dark++; }
+  }
+  const ink = dark <= pixels.length / 2 ? 1 : 0, area = ink ? dark : pixels.length - dark;
+  if (!area) return 0;
+  let edge = 0;
+  for (let p = 0; p < pixels.length; p++) {
+    if (pixels[p] !== ink) continue;
+    if (p % w === 0 || p % w === w - 1 || pixels[p - 1] !== ink || pixels[p + 1] !== ink || pixels[p - w] !== ink || pixels[p + w] !== ink) edge++;
+  }
+  return 2 * area / edge;
+}
+
+/** Thick lettering alone is no shout: strange voices, names and calm lines are drawn thick too. One that is has an exclamation mark. */
+const RAISED = /[!！‼⁉]/;
+/** Before streaming so the first preview, final page and replay use the same evidence. */
+function markEmphasis(img: Img, parts: Part[]) {
+  const samples = parts.filter((p) => !p.free && !p.garbled && /\p{L}/u.test(p.src));
+  if (samples.length < 3) return; // need a pair of peers to establish ordinary weight
+  const pens = samples.map((p) => penWidth(img, p.text)), widths = pens.filter(Boolean).sort((a, b) => a - b);
+  if (widths.length < 3) return;
+  const mid = widths.length >> 1, typical = (widths[mid]! + widths[(widths.length - 1) >> 1]!) / 2;
+  for (const [i, pen] of pens.entries()) if (pen >= BOLD_PEN * typical && RAISED.test(samples[i]!.src)) samples[i]!.emphasis = true;
+}
+
 /**
  * Detect and read the text of one image (no story context needed, so callers run this ahead for the next images and
  * windows). `translate` then translates it with `ctx`: pages don't wait for each other's translations, because the
@@ -1811,6 +1854,7 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
     return y >= own[0] && y < own[1] ? [] : ps;
   }));
   const mine = parts.filter((p) => !others.has(p));
+  markEmphasis(img, mine);
   const desk = planner(env, img, mine, ignore, [...theirs, ...[...others].map((p) => round(p.text))]);
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
   return {

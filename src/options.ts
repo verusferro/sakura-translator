@@ -2,7 +2,7 @@
 // Every change saves itself; the background page makes the Test call.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, inChrome, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
+import { aheadOf, autoFont, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, inChrome, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, VOICES, voicesFor, type Voice, type VoiceFont, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
 import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
 import { pageStats } from "./pagestore";
@@ -30,7 +30,7 @@ let shown = 0;
 const written = new Set<string>(); // settings this page saved, as stored: their change events are not another page's
 async function save() {
   written.add(JSON.stringify(s));
-  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, allCaps: s.allCaps }); // the content script reads only `font`, `userFonts`, `allCaps`, `ahead` and `editGlossary`, never the settings (provider keys)
+  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, allCaps: s.allCaps, voices: s.voices, stretch: s.stretch }); // content scripts read individual preferences, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
@@ -155,31 +155,38 @@ wireModel(model, custom, () => s.provider);
 $<HTMLDetailsElement>("others").ontoggle = renderOthers;
 $("show").onclick = () => { key.type = key.type === "password" ? "text" : "password"; $("show").textContent = key.type === "password" ? "Show" : "Hide"; };
 $("fallback").onchange = () => { s.fallback = $("fallback").checked; hint(); commit(); };
-$("fonts").onchange = (e) => { s.font = (e.target as HTMLInputElement).value as FontId; commit(); };
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
 $("all-caps").onchange = () => { s.allCaps = $("all-caps").checked; renderFonts(); commit(); };
+$("stretch").onchange = () => { s.stretch = $("stretch").checked; commit(); };
 
-// --- reading: one radio card per font, each previewed in its own face (a <select> can't style its options on Android)
+// --- lettering: a row per voice, a sample line in its font beside the menu that picks it (a <select> can't show its options in their own faces on Android)
 document.head.append(Object.assign(document.createElement("style"), {
   textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
 }));
+const ROWS: [Voice | "speech", string, string][] = [["speech", "Speech", "Is that a dragon?"], ["shout", "Shouts", "Look out!!"], ["thought", "Thoughts", "Did it hear me?"], ["narration", "Narration", "Nobody slept."]];
 function renderFonts() {
-  $("fonts").replaceChildren(...[...FONT_IDS, ...userFonts.map((f) => f.id)].map((id: FontId) => {
-    const f = fontSpec(id, userFonts, s.allCaps);
-    const label = document.createElement("label"), input = document.createElement("input"), text = document.createElement("span");
-    const name = document.createElement("b"), sample = document.createElement("span");
-    label.className = "font";
-    Object.assign(input, { type: "radio", name: "font", value: id, checked: id === s.font });
-    name.textContent = f.label;
-    sample.className = "sample";
-    sample.textContent = "Wait a sec? A huge rock monster…";
+  $("voices").replaceChildren(...ROWS.map(([voice, title, line]) => {
+    const row = el("div", "", "voice"), text = document.createElement("label"), sample = el("span", line, "sample"), pick = document.createElement("select");
+    const chosen = voice === "speech" ? s.font : s.voices[voice], f = fontSpec(chosen === "auto" ? autoFont(voice as Voice, s.font) : chosen, userFonts, s.allCaps);
+    pick.id = `voice-${voice}`; text.htmlFor = pick.id;
     sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
-    text.append(name, sample);
-    label.append(input, text);
-    // a button inside a label does not select its radio
-    if (isUserFont(id)) label.append(Object.assign(el("button", "✕", "remove"), { type: "button", title: `Remove ${f.label}`, ariaLabel: `Remove ${f.label}`, onclick: () => void removeFont(id) }));
-    return label;
+    text.append(el("b", title), sample);
+    const group = (label: string, ids: FontId[]) => { const g = document.createElement("optgroup"); g.label = label; g.append(...ids.map((id) => new Option(fontSpec(id, userFonts, false).label, id))); return g; };
+    if (voice !== "speech") pick.append(new Option("Automatic", "auto"));
+    if (userFonts.length) pick.append(group("Imported", userFonts.map((u) => u.id)));
+    pick.append(group("Built in", FONT_IDS));
+    pick.value = chosen;
+    pick.onchange = () => { if (voice === "speech") s.font = pick.value as FontId; else s.voices[voice] = pick.value as VoiceFont; renderFonts(); $(pick.id).focus(); commit(); };
+    row.append(text, pick);
+    return row;
+  }));
+  $("imported-box").hidden = !userFonts.length;
+  $("imported-box").querySelector("summary")!.textContent = `Imported fonts (${userFonts.length})`;
+  $("imported").replaceChildren(...userFonts.map((u) => {
+    const item = el("li", u.name);
+    item.append(Object.assign(el("button", "✕", "remove"), { type: "button", title: `Remove ${u.name}`, ariaLabel: `Remove ${u.name}`, onclick: () => void removeFont(u.id) }));
+    return item;
   }));
 }
 // Imported fonts are declared in this page from their stored bytes, so each one previews in its own face.
@@ -202,7 +209,7 @@ const preview = () => browser.storage.local.get(userFonts.map((f) => userKey(f.i
   Promise.allSettled(userFonts.map((f) => typeof stored[userKey(f.id)] === "string" ? declare(f.id, fromBase64(stored[userKey(f.id)] as string)) : undefined)));
 $("font-import").onclick = () => $("font-file").click();
 $("font-file").onchange = async () => {
-  const picked = [...($("font-file").files ?? [])], added: UserFont[] = [], problems: string[] = [];
+  const picked = [...($("font-file").files ?? [])], added: UserFont[] = [], chosen: UserFont[] = [], problems: string[] = [];
   $("font-file").value = "";
   userFonts = await storedFonts();
   for (const file of picked) {
@@ -212,27 +219,36 @@ $("font-file").onchange = async () => {
       for (const f of found) {
         // the same file imported twice is one entry: the id is a hash of its bytes
         const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", f.bytes)).subarray(0, 8), id = `user:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}` as const;
-        if (userFonts.some((u) => u.id === id)) continue;
+        const had = userFonts.find((u) => u.id === id);
+        if (had) { if (!chosen.includes(had)) chosen.push(had); continue; }
         await declare(id, f.bytes).catch(() => { throw new Error(`${f.name} is not a font this browser can read`); });
         await browser.storage.local.set({ [userKey(id)]: toBase64(f.bytes) }); // the bytes before the list: a listed font is always stored
         const font = { id, name: f.name, ...measured(id) };
-        userFonts.push(font); added.push(font);
+        userFonts.push(font); added.push(font); chosen.push(font);
       }
     } catch (e) { problems.push(`${file.name}: ${e instanceof Error ? e.message : e}`); }
   }
-  if (added.length) {
-    await browser.storage.local.set({ userFonts }); // listed before it is chosen
-    s.font = added[0]!.id; // a font is imported to be used
+  if (added.length) await browser.storage.local.set({ userFonts }); // listed before it is chosen
+  if (chosen.length) {
+    const { speech, ...voices } = voicesFor(chosen); // fonts are imported to be used, the ones of a family already here included
+    if (speech) s.font = speech;
+    Object.assign(s.voices, voices);
     await save();
   }
   renderFonts();
-  message($("font-msg"), [added.length ? `Imported ${added.map((f) => f.name).join(", ")}.` : "", ...problems].filter(Boolean).join(" ") || "Already imported.", problems.length ? "bad" : "ok");
+  message($("font-msg"), [added.length ? `Imported ${added.length === 1 ? added[0]!.name : `${added.length} fonts`}.` : "", ...problems].filter(Boolean).join(" ") || "Already imported.", problems.length ? "bad" : "ok");
 };
+/** Voices whose imported font is gone go back to the default. */
+function dropMissing() {
+  const gone = (f: VoiceFont) => isUserFont(f) && !userFonts.some((u) => u.id === f);
+  if (gone(s.font)) s.font = DEFAULTS.font;
+  for (const v of VOICES) if (gone(s.voices[v])) s.voices[v] = "auto";
+}
 async function removeFont(id: UserFont["id"]) {
   const gone = userFonts.find((f) => f.id === id);
   userFonts = (await storedFonts()).filter((f) => f.id !== id);
   await browser.storage.local.set({ userFonts }); // unlisted first: the content script never asks for a font that is not listed
-  if (s.font === id) { s.font = DEFAULTS.font; await save(); }
+  if (s.font === id || VOICES.some((v) => s.voices[v] === id)) { dropMissing(); await save(); }
   await browser.storage.local.remove(userKey(id));
   renderFonts();
   message($("font-msg"), `Removed ${gone?.name ?? "the font"}.`);
@@ -267,7 +283,7 @@ async function load() {
   const data = await browser.storage.local.get(["settings", "userFonts", ...(enabledKey ? [enabledKey, errorKey!, siteDirKey!] : [])]);
   s = normalize(data.settings);
   userFonts = userFontsOf(data.userFonts);
-  if (isUserFont(s.font) && !userFonts.some((f) => f.id === s.font)) s.font = DEFAULTS.font;
+  dropMissing();
   showSettings();
   void preview(); // each imported font previews in its own face once its bytes are read (the cards show the fallback until then)
   if (enabledKey) { enabled.checked = data[enabledKey] === true; $<HTMLSelectElement>("dir").value = dirOf(data[siteDirKey!]) ?? ""; showError(String(data[errorKey!] || "")); }
@@ -280,6 +296,7 @@ function showSettings() {
   $("ahead-value").textContent = String(s.ahead);
   $("glossary-edit").checked = s.editGlossary;
   $("all-caps").checked = s.allCaps;
+  $("stretch").checked = s.stretch;
   renderFonts();
   render();
 }
