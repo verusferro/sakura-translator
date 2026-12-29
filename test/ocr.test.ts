@@ -65,6 +65,18 @@ test("doubt: a non-Japanese reading carries its weakest letter under 0.3, whatev
   expect(unsure(2, undefined)).toBe(false);
 });
 
+test("ii before a capital is a pair of opening marks, whatever the line ends in; a single i may be a Turkish İ", () => {
+  const read = (text: string) => flagged({ text, ruby: [] }, { sum: 3, n: 3 }, "latin", false).text;
+  expect(read("ii¿TE PORTASTE\nMAL, VERDAD?!!")).toBe("¡¡¿TE PORTASTE\nMAL, VERDAD?!!");
+  expect(read("iiTE PORTASTE MAL O NO?!!")).toBe("¡¡TE PORTASTE MAL O NO?!!");
+  expect(flagged({ text: "iiGANGCHAN,\nFIGHTING!!", ruby: [] }, { sum: 3, n: 3 }, "japanese", false).text).toBe("¡¡GANGCHAN,\nFIGHTING!!");
+  expect(read("iiVAMOS.")).toBe("¡¡VAMOS.");
+  expect(read("iimIERDA!!")).toBe("¡¡mIERDA!!");
+  expect(read("iKI SEBEP!!")).toBe("iKI SEBEP!!");
+  expect(read("iiih!!")).toBe("iiih!!");
+  expect(read("II EDICIÓN!!")).toBe("II EDICIÓN!!");
+});
+
 // 'l' is the recognizer's guess for a bar cell the shape then says is ー (or a dash ―), '…' for dots: no letter of the reading's text, so no doubt of it
 test("what a column finally says: a cell a shape replaced or a sideways run took has no letters or doubts, a cell recovered brings its own", () => {
   const cell = (ch: string, v: number) => { const st: Stat = { sum: 0, n: 0 }; tally(st, ch, v); return st; };

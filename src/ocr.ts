@@ -148,6 +148,8 @@ export const cleanWins = (s: Stat, text: string, bar: number, held?: { stat: Sta
  */
 const ROWS_UNSURE = 0.54;
 export const unsureRows = (st: Stat) => (st.letters ?? 0) >= GARBLED_LETTERS && st.sum / Math.max(1, st.n) < ROWS_UNSURE;
+/** The reader takes a pair of opening Spanish marks for two lowercase i's; before a capital (one letter may be misread between them) `ii` is no word's start. A single `i` there is left: in Turkish it is İ. */
+const spanishOpen = (text: string) => text.replace(/^ii(?=.?\p{Lu})/u, "¡¡");
 /**
  * `v`'s flags from its confidence `st`. Both paths: `garbled` (scribble), and `faint` (any language on the rows path; on the vertical path, and for `stray`,
  * Japanese only). Japanese is `weak` when a glyph is unsure (WEAK); Chinese by the vertical path keeps its reading as it is. A sideways Latin run is read by the
@@ -160,6 +162,7 @@ export function flagged(v: OcrResult, st: Stat, lang: Lang, vertical: boolean): 
   if (vertical && !japanese) return { ...v, ...doubt };
   return {
     ...v,
+    text: spanishOpen(v.text),
     ...doubt,
     ...(japanese && (st.min ?? 1) < WEAK ? { weak: true as const } : {}),
     ...(scribble(st, lang !== "latin" && /[A-Za-z\u00c0-\u024f]/.test(v.text)) || (japanese && !vertical && unsureRows(st)) ? { garbled: true as const } : faint(st) || (japanese && stray(v.text)) ? { faint: true as const } : {}),
