@@ -79,8 +79,10 @@ test("ALL CAPS sets every font in capitals; an imported font then leads like the
   expect(normalize({}).allCaps).toBe(false);
   expect(normalize({ allCaps: true }).allCaps).toBe(true);
   expect(normalize({ allCaps: "yes" }).allCaps).toBe(false);
-  expect(normalize({}).voices).toEqual({ shout: "auto", thought: "auto", narration: "auto" });
-  expect(normalize({ voices: { shout: "boogaloo", thought: "nope", narration: "user:0123456789abcdef" } }).voices).toEqual({ shout: "boogaloo", thought: "auto", narration: "user:0123456789abcdef" });
+  const usual = { shout: "grandstander", thought: "comicItalic", narration: "comicItalic" } as const;
+  expect(normalize({}).voices).toEqual(usual);
+  expect(normalize({ font: "boogaloo" }).voices).toEqual({ shout: "boogaloo", thought: "boogaloo", narration: "boogaloo" }); // chosen before voices had fonts: kept for every line
+  expect(normalize({ font: "boogaloo", voices: { ...usual, shout: "patrick", thought: "nope" } }).voices).toEqual({ ...usual, shout: "patrick" });
   expect(normalize({}).stretch).toBe(false);
   expect(normalize({ stretch: true }).stretch).toBe(true);
   expect(normalize({ stretch: "false" }).stretch).toBe(false);

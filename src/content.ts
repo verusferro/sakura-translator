@@ -5,7 +5,7 @@ import type { MoreReply, PatchReply, Side, TranslateReply } from "./ext";
 import { series } from "./series";
 import type { Unit } from "./pipeline";
 import { airFor, AIR_DEFAULT, centred, ellipseRegion, englishBreaks, fillSize, largest, layoutAt, layoutChat, letteringEm, OUTLINE, overflowBy, REACH, rectRegion, ringColour, settle, sharedSizes, spanRegion, squeeze, tightest, turn, turnedRoom, widen, type Layout, type Metrics, type Region } from "./typeset";
-import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, autoFont, voiceOf, VOICES, type FontId, type FontSpec, type UserFont, type Voice } from "./settings";
+import { aheadOf, DEFAULTS, FACES, FONT_IDS, FONTS, fontSpec, isUserFont, siteKey, userFace, userFontsOf, userKey, voiceOf, VOICES, voicesOf, type FontId, type FontSpec, type UserFont } from "./settings";
 import { fromBase64 } from "./fontfile";
 import { hiddenAhead, newOwner, nextReader, PAGE_MIN_ASPECT, PAGE_MIN_WIDTH, pagesAhead, pagesLabel, pagesReached, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
@@ -66,12 +66,12 @@ const trouble = () => lastError || (locked && !translated.size && !working.size 
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 // An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
 // list changes again, e.g. a re-import); `wanted` and `wantedVoices` are the stored choices, kept for when the list changes.
-let userFonts: UserFont[] = [], wanted: unknown, wantedVoices: Partial<Record<Voice, unknown>> = {}, allCaps = false; // `allCaps`: the options page's ALL CAPS switch (own storage key)
+let userFonts: UserFont[] = [], wanted: unknown, wantedVoices: unknown, allCaps = false; // `allCaps`: the options page's ALL CAPS switch (own storage key)
 const broken = new Set<string>();
 const usable = (v: unknown): FontId | undefined => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : undefined);
 const fontOf = (v: unknown): FontId => usable(v) ?? DEFAULTS.font;
-/** The font a unit is lettered in: its voice's own, or the one that goes with the speech font. */
-const fontFor = (u: Pick<Unit, "kind" | "emphasis">): FontId => { const v = voiceOf(u); return v ? usable(wantedVoices[v]) ?? autoFont(v, font) : font; };
+/** The font a unit is lettered in: its voice's own. */
+const fontFor = (u: Pick<Unit, "kind" | "emphasis">): FontId => { const v = voiceOf(u); return v ? usable(voicesOf(wantedVoices, wanted)[v]) ?? DEFAULTS.voices[v] : font; };
 let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
 let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key `editGlossary`, like the font and the look-ahead)
 
@@ -1566,7 +1566,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); broken.clear(); }
   if (changes.allCaps) allCaps = changes.allCaps.newValue === true;
-  if (changes.voices) wantedVoices = (changes.voices.newValue ?? {}) as typeof wantedVoices;
+  if (changes.voices) wantedVoices = changes.voices.newValue;
   if (changes.stretch) stretch = changes.stretch.newValue === true;
   if (changes.font || changes.userFonts || changes.allCaps || changes.voices || changes.stretch) {
     if (changes.font) wanted = changes.font.newValue;
@@ -1585,7 +1585,7 @@ browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "voices",
   }
   userFonts = userFontsOf(s.userFonts);
   allCaps = s.allCaps === true;
-  wantedVoices = (s.voices ?? {}) as typeof wantedVoices;
+  wantedVoices = s.voices;
   stretch = s.stretch === true;
   wanted = s.font;
   font = fontOf(wanted);

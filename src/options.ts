@@ -2,7 +2,7 @@
 // Every change saves itself; the background page makes the Test call.
 import "./ext";
 import type { Msg, OptionsReply } from "./ext";
-import { aheadOf, autoFont, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, inChrome, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, VOICES, voicesFor, type Voice, type VoiceFont, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
+import { aheadOf, DEFAULTS, dirKey, dirOf, FACES, faceCss, FONT_IDS, fontSpec, fallbackList, inChrome, isSetUp, isUserFont, modelLabel, normalize, PROVIDER_IDS, PROVIDERS, siteKey, tryOrder, userFace, userFontsOf, VOICES, voicesFor, type Voice, userKey, type FontId, type ProviderId, type Settings, type UserFont } from "./settings";
 import { fontsIn, fromBase64, toBase64 } from "./fontfile";
 import { isGlossaryKey } from "./glossary";
 import { pageStats } from "./pagestore";
@@ -164,20 +164,19 @@ $("stretch").onchange = () => { s.stretch = $("stretch").checked; commit(); };
 document.head.append(Object.assign(document.createElement("style"), {
   textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
 }));
-const ROWS: [Voice | "speech", string, string][] = [["speech", "Speech", "Is that a dragon?"], ["shout", "Shouts", "Look out!!"], ["thought", "Thoughts", "Did it hear me?"], ["narration", "Narration", "Nobody slept."]];
+const ROWS: [Voice | "speech", string, string][] = [["speech", "Speech", "Is that yours?"], ["shout", "Shouts", "Look out!!"], ["thought", "Thoughts", "Did it hear me?"], ["narration", "Narration", "Nobody slept."]];
 function renderFonts() {
   $("voices").replaceChildren(...ROWS.map(([voice, title, line]) => {
     const row = el("div", "", "voice"), text = document.createElement("label"), sample = el("span", line, "sample"), pick = document.createElement("select");
-    const chosen = voice === "speech" ? s.font : s.voices[voice], f = fontSpec(chosen === "auto" ? autoFont(voice as Voice, s.font) : chosen, userFonts, s.allCaps);
+    const chosen = voice === "speech" ? s.font : s.voices[voice], usual = voice === "speech" ? DEFAULTS.font : DEFAULTS.voices[voice], f = fontSpec(chosen, userFonts, s.allCaps);
     pick.id = `voice-${voice}`; text.htmlFor = pick.id;
     sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
     text.append(el("b", title), sample);
-    const group = (label: string, ids: FontId[]) => { const g = document.createElement("optgroup"); g.label = label; g.append(...ids.map((id) => new Option(fontSpec(id, userFonts, false).label, id))); return g; };
-    if (voice !== "speech") pick.append(new Option("Automatic", "auto"));
+    const group = (label: string, ids: FontId[]) => { const g = document.createElement("optgroup"); g.label = label; g.append(...ids.map((id) => new Option(`${fontSpec(id, userFonts, false).label}${id === usual ? " (Default)" : ""}`, id))); return g; };
     if (userFonts.length) pick.append(group("Imported", userFonts.map((u) => u.id)));
     pick.append(group("Built in", FONT_IDS));
     pick.value = chosen;
-    pick.onchange = () => { if (voice === "speech") s.font = pick.value as FontId; else s.voices[voice] = pick.value as VoiceFont; renderFonts(); $(pick.id).focus(); commit(); };
+    pick.onchange = () => { if (voice === "speech") s.font = pick.value as FontId; else s.voices[voice] = pick.value as FontId; renderFonts(); $(pick.id).focus(); commit(); };
     row.append(text, pick);
     return row;
   }));
@@ -238,11 +237,11 @@ $("font-file").onchange = async () => {
   renderFonts();
   message($("font-msg"), [added.length ? `Imported ${added.length === 1 ? added[0]!.name : `${added.length} fonts`}.` : "", ...problems].filter(Boolean).join(" ") || "Already imported.", problems.length ? "bad" : "ok");
 };
-/** Voices whose imported font is gone go back to the default. */
+/** Voices whose imported font is gone go back to their default. */
 function dropMissing() {
-  const gone = (f: VoiceFont) => isUserFont(f) && !userFonts.some((u) => u.id === f);
+  const gone = (f: FontId) => isUserFont(f) && !userFonts.some((u) => u.id === f);
   if (gone(s.font)) s.font = DEFAULTS.font;
-  for (const v of VOICES) if (gone(s.voices[v])) s.voices[v] = "auto";
+  for (const v of VOICES) if (gone(s.voices[v])) s.voices[v] = DEFAULTS.voices[v];
 }
 async function removeFont(id: UserFont["id"]) {
   const gone = userFonts.find((f) => f.id === id);

@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
-import { autoFont, DEFAULTS, voiceOf } from "../src/settings";
+import { DEFAULTS, voiceOf } from "../src/settings";
 import { analyzeImage, letterRooms, type Unit } from "../src/pipeline";
 
 test("a voice has its own font: thoughts and narration, and an emphasized line of speech; a quiet line never shouts", () => {
   expect([voiceOf({ kind: "thought", emphasis: true }), voiceOf({ kind: "narration" }), voiceOf({ kind: "speech", emphasis: true }), voiceOf({ kind: "shout", emphasis: true })]).toEqual(["thought", "narration", "shout", "shout"]);
   expect([voiceOf({ kind: "speech" }), voiceOf({ kind: "whisper", emphasis: true }), voiceOf({ kind: "sign", emphasis: true })]).toEqual([undefined, undefined, undefined]);
-  expect([autoFont("shout", DEFAULTS.font), autoFont("thought", DEFAULTS.font), autoFont("shout", "patrick")]).toEqual(["grandstander", "comicItalic", "patrick"]);
 });
 
 test("a thick line with an exclamation mark, or any the model calls a shout, gets emphasis; a calm thick one does not", async () => {

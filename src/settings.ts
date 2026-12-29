@@ -28,13 +28,13 @@ const LINE_GAP = 0.37;
  * does not matter for ink. Bubblegum Sans and lowercase Comic Neue (descenders) keep their looser leading.
  */
 export const FONTS = {
-  scanlation: { label: "Official look", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
+  scanlation: { label: "Comic Neue", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
   bubblegum: { label: "Bubblegum Sans", stack: "TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
   boogaloo: { label: "Boogaloo", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
   patrick: { label: "Patrick Hand", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
-  comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
-  comicItalic: { label: "Comic Neue Bold Italic", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
-  grandstander: { label: "Grandstander Bold Italic", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
+  comic: { label: "Comic Neue, lowercase", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
+  comicItalic: { label: "Comic Neue Italic", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
+  grandstander: { label: "Grandstander", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
 } as const;
 type BundledFont = keyof typeof FONTS;
 /**
@@ -67,13 +67,14 @@ export function fontSpec(id: FontId, users: readonly UserFont[], allCaps: boolea
 /** The voices that can have a font of their own besides speech. */
 export const VOICES = ["shout", "thought", "narration"] as const;
 export type Voice = (typeof VOICES)[number];
-/** A voice's stored choice: a font, or the one that goes with the speech font. */
-export type VoiceFont = FontId | "auto";
 /** Whose voice a unit is lettered in; undefined = speech. A quiet line is speech, however thick its pen. */
 export const voiceOf = (u: { kind: string; emphasis?: true }): Voice | undefined =>
   u.kind === "thought" || u.kind === "narration" ? u.kind : u.emphasis && /^(?:speech|shout)$/.test(u.kind) ? "shout" : undefined;
-/** The font "auto" stands for: the faces chosen to go with the default lettering, or the speech font itself, which may have no sibling. */
-export const autoFont = (v: Voice, speech: FontId): FontId => speech !== DEFAULTS.font ? speech : v === "shout" ? "grandstander" : "comicItalic";
+/** The font of each voice as stored. Settings from before the voices had fonts (`saved` absent) keep a font the user chose for every line. */
+export const voicesOf = (saved: unknown, font: unknown): Record<Voice, FontId> => {
+  const known = (f: unknown) => FONT_IDS.find((id) => id === f) ?? (isUserFont(f) ? f : undefined), chosen = known(font);
+  return Object.fromEntries(VOICES.map((v) => [v, saved && typeof saved === "object" ? known((saved as Partial<Record<Voice, unknown>>)[v]) ?? DEFAULTS.voices[v] : chosen && chosen !== DEFAULTS.font ? chosen : DEFAULTS.voices[v]])) as Record<Voice, FontId>;
+};
 /** Which voice each freshly imported font is for, by the style in its name: a family imported whole fills them all. The first of a style wins. */
 export function voicesFor(fonts: readonly { id: FontId; name: string }[]): Partial<Record<Voice | "speech", FontId>> {
   const italic = (n: string) => /italic|oblique/i.test(n), bold = (n: string) => /bold|heavy|black/i.test(n);
@@ -104,7 +105,7 @@ export type Settings = {
   font: FontId;
   /** Match emphasis, thoughts and narration in the default lettering preset. */
   /** the font of each voice besides speech (`font`) */
-  voices: Record<Voice, VoiceFont>;
+  voices: Record<Voice, FontId>;
   /** pages pre-translated ahead of the one being read (0 = none), see `aheadOf` */
   ahead: number;
   /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
@@ -190,7 +191,7 @@ export const DEFAULTS: Settings = {
   ahead: 3,
   editGlossary: false,
   allCaps: false,
-  voices: { shout: "auto", thought: "auto", narration: "auto" },
+  voices: { shout: "grandstander", thought: "comicItalic", narration: "comicItalic" },
   stretch: false,
   rev: REV,
 };
@@ -227,7 +228,7 @@ export function normalize(saved: unknown): Settings {
     ahead: aheadOf(s.ahead),
     editGlossary: s.editGlossary === true,
     allCaps: s.allCaps === true,
-    voices: Object.fromEntries(VOICES.map((v) => { const f = (s.voices as Partial<Record<Voice, unknown>> | undefined)?.[v]; return [v, FONT_IDS.find((id) => id === f) ?? (isUserFont(f) ? f : "auto")]; })) as Record<Voice, VoiceFont>,
+    voices: voicesOf(s.voices, s.font),
     stretch: s.stretch === true,
     rev: REV,
   };

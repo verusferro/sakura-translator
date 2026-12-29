@@ -666,9 +666,9 @@ test("each line is set in its voice's font: the one that goes with the speech fo
   hook.lettering(layer);
   expect(first()).toEqual(["TLPH", "TLPH", "TLPH"]);
   changed({ font: { newValue: "scanlation" } }, "local");
-  changed({ voices: { newValue: { shout: "boogaloo", thought: "user:0123456789abcdef", narration: "auto" } } }, "local");
+  changed({ voices: { newValue: { shout: "boogaloo", thought: "user:0123456789abcdef", narration: "comicItalic" } } }, "local");
   hook.lettering(layer);
-  expect(first()).toEqual(["TLCN", "TLBO", "TLCNI"]); // the thought's font is not on this device: the automatic one
+  expect(first()).toEqual(["TLCN", "TLBO", "TLCNI"]); // the thought's font is not on this device: the default one
   changed({ voices: { newValue: undefined } }, "local");
 });
 
