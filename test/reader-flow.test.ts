@@ -12,7 +12,7 @@ beforeAll(async () => {
     plugins: [{ name: "controlled-reader-replies", setup(b) {
       b.onLoad({ filter: /\/pipeline\.ts$/ }, () => ({ loader: "js", contents: "export const analyzeImage=(env,img,rows)=>fixture.analyze(env,img,rows);export const shifted=(u,dy)=>fixture.shifted(u,dy);export const PROMPT_ID=\"p1\";export const STRIP=3;" }));
       b.onLoad({ filter: /\/providers\.ts$/ }, () => ({ loader: "js", contents: "export const ping=async()=>({});" }));
-      b.onLoad({ filter: /\/pagestore\.ts$/ }, () => ({ loader: "js", contents: "export const getPage=async(k)=>structuredClone(pages[k]);export const putPage=async(k,row)=>{writes.push(k);pages[k]=structuredClone(row)};export const dropPages=async(stale)=>{for(const k of Object.keys(pages))if(stale(k))delete pages[k]};" })); // the real store: pagestore.test.ts
+      b.onLoad({ filter: /\/pagestore\.ts$/ }, () => ({ loader: "js", contents: "export const getPage=async(k)=>structuredClone(pages[k]);export const putPage=async(k,row)=>{writes.push(k);pages[k]=structuredClone(row)};export const dropPages=async(stale)=>{for(const k of Object.keys(pages))if(stale(k))delete pages[k]};export const pagesHeld=async()=>Object.entries(pages).map(([key,{open,read,renewed}])=>({key,open,read,renewed}));" })); // the real store: pagestore.test.ts
     } }],
   });
   if (!built.success) throw new Error(built.logs.join("\n"));
@@ -1104,6 +1104,7 @@ test("a page is read with its neighbours' rows at a join that is not blank, its 
 
 test("a canvas neighbour's edge rows are cropped and decoded like a neighbour image, never fetched by URL, and its pixel id keys the cache", async () => {
   const b = background(), row = (id: number) => `data:image/png;base64,${btoa(String.fromCharCode(id))}`;
+  b.ends[70] = { above: true, below: true };
   const first = await b.besideRows(70, "px:720x2800:aaa", row(71), "px:720x800:bbb", row(72));
   if (!("units" in first)) throw new Error(first.error);
   // Half a page width (360 rows) of each canvas neighbour; the whole 1000 px tall neighbour is not sent or read.
@@ -1147,8 +1148,75 @@ test("a neighbour that fails or has another pixel width is left out; a failed on
   expect(b.fetched).not.toContain("http://192.168.0.1/page.png");
 });
 
+test("on the way back a page is not read again for neighbours that are not up yet, nor for any at an edge nothing on it ends at", async () => {
+  const b = background();
+  b.ends[70] = { above: true, below: true };
+  const joined = await b.beside(70, 71, 72);
+  await quiet();
+  for (const [above, below] of [[undefined, 72], [71, undefined], [undefined, undefined]]) expect(await b.beside(70, above, below)).toMatchObject({ key: (joined as { key: string }).key });
+  expect(b.counts[70]!.ocr).toBe(1);
+  await b.beside(70, 73, 72); // another image above, at an edge something ends at
+  expect(b.counts[70]!.ocr).toBe(2);
+  await b.beside(73, 74, 75); // nothing on this page ends at an edge
+  await quiet();
+  await b.beside(73, 76, undefined);
+  await b.translate(73);
+  expect(b.counts[73]!.ocr).toBe(1);
+});
+
+test("translated again, a page never comes back in the wording it had with other neighbours", async () => {
+  const b = background();
+  await b.beside(70, 71, 72);
+  await quiet();
+  b.replyEn[70] = "another wording";
+  await b.again(70);
+  await quiet();
+  for (const [above, below] of [[undefined, 72], [71, 72]] as const) { // also the very neighbours the old wording was read with
+    const back = await b.beside(70, above, below);
+    expect("units" in back && back.units[0]!.en).toBe("another wording");
+    await quiet();
+  }
+  const n = b.counts[70]!.ocr;
+  await b.beside(70, 71, 72);
+  expect(b.counts[70]!.ocr).toBe(n); // read anew once, then stored
+});
+
+test("a reading still running when the page is translated again is neither joined by later readers nor stored", async () => {
+  const b = background();
+  b.hold("analysis", 70);
+  const old = b.beside(70, 71, 72);
+  await until(() => b.counts[70]?.ocr === 1);
+  b.release("analysis", 70);
+  b.hold("patch", 70); // it is read and lettered, its erase still runs
+  await old;
+  b.replyEn[70] = "another wording";
+  await b.again(70);
+  await quiet();
+  const later = await b.beside(70, 71, 72);
+  expect("units" in later && later.units[0]!.en).toBe("another wording");
+  b.release("patch", 70);
+  await quiet();
+  const back = await b.beside(70, 71, 72);
+  expect("units" in back && back.units[0]!.en).toBe("another wording");
+});
+
+test("who was shown a reading that another tab had translated again still gets its erases, however late it asks", async () => {
+  const b = background();
+  b.hold("patch", 73);
+  const shown = await b.beside(73, 74, 75);
+  if (!("units" in shown)) throw new Error(shown.error);
+  expect(shown.units[0]!.pending).toBe(true);
+  await b.again(73);
+  b.release("patch", 73);
+  await quiet();
+  expect(b.pages[shown.key]).toBeUndefined();
+  const late = await b.send({ type: "patches", key: shown.key }) as unknown as { patches: Record<number, string | null> };
+  expect(late.patches[0]).toBeTruthy();
+});
+
 test("a page read with a neighbour is not the cached page read without", async () => {
   const b = background();
+  b.ends[70] = { above: false, below: true };
   const alone = await b.translate(70);
   await quiet();
   const joined = await b.beside(70, undefined, 72);
@@ -1226,6 +1294,7 @@ test("abandon drops the request it names, not another one for the same image rea
 
 test("the cache key keeps the two neighbour addresses apart, whatever they hold", async () => {
   const b = background(), at = (n: number) => `https://images.test/${n}`;
+  b.ends[70] = { above: true, below: true };
   const one = await b.beside(70, `${at(1)} ${at(2)}`, at(3)), two = await b.beside(70, at(1), `${at(2)} ${at(3)}`);
   expect("key" in one && "key" in two && one.key !== two.key).toBe(true);
 });

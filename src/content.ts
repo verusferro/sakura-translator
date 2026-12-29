@@ -10,7 +10,7 @@ import { fromBase64 } from "./fontfile";
 import { hiddenAhead, newOwner, nextReader, PAGE_MIN_ASPECT, PAGE_MIN_WIDTH, pagesAhead, pagesLabel, pagesReached, readerImage, readingOrder, sourceKind, type Box } from "./reader";
 import { respellUnit, type Rename } from "./glossary";
 import { backgroundFills, backgroundUrl } from "./pageimage";
-import { joinRows } from "./join";
+import { JOIN_EDGE, joinRows } from "./join";
 import { pressGesture } from "./press";
 import { barAtOf, barKey, DRAG_PX, EDGE, snap, topFor, type BarAt } from "./bar-place";
 import { glossaryCss, glossaryUi } from "./glossary-panel";
@@ -716,7 +716,7 @@ const ring = (color: string, width: number) => {
 // per image overlay: `units` are all of the image's units in page order and `placed` their lettering, laid out together (so a
 // first view matches a cache replay); `erase`: each unit's decoded erase patch once known (null: it has none, the original stays);
 // `patched`: the patches in the layer. A unit appears with its erase, never before.
-type Layer = { img: PageEl; /** the neighbours the page was read with */ near: Near; /** sides the page can join: a neighbour that shows up later or changes has the page read again (`joinLate`); `tried`: the last neighbour source asked for a side, so a failed ask is not repeated until it changes */ open: Side[]; tried: Partial<Record<Side, string>>; units: Unit[]; W: number; H: number; placed: Placed[]; erase: Map<number, string | null>; patched: Map<number, HTMLDivElement>; mirrors: Partial<Record<Side, HTMLDivElement>> };
+type Layer = { img: PageEl; /** the neighbours the page was read with */ near: Near; /** sides the page can join: a neighbour that shows up later or changes has the page read again (`joinLate`); `tried`: the last neighbour source asked for a side, so a failed ask is not repeated until it changes */ open: Side[]; tried: Partial<Record<Side, string>>; /** the sides whose neighbour is still to come: a balloon cut there waits for it (`waitsAt`); `seen`: when such an edge was first on screen */ waits: Side[]; seen: Partial<Record<Side, number>>; /** since when a joined image is another one in its place (`joinLate`) */ redrawn?: number; units: Unit[]; W: number; H: number; placed: Placed[]; erase: Map<number, string | null>; patched: Map<number, HTMLDivElement>; mirrors: Partial<Record<Side, HTMLDivElement>> };
 const layerUnits = new WeakMap<HTMLDivElement, Layer>();
 
 // --- a strip sliced into images: the image right above or below is read with this one (background.ts), and a balloon on the join is lettered by one of the two
@@ -772,6 +772,29 @@ function neighbour(img: PageEl, side: Side): Neighbour | undefined {
     }
   }
 }
+/** How long (ms) a balloon cut by the page's edge waits, once that edge is on screen, for a page that is not there yet (`waitsAt`), and a join for one being drawn again. A guess: a bound for boxes that never become one. */
+const WAIT_PAGE = 10_000;
+/** An image that has its picture: one `neighbour` cannot use is no page still to come. */
+const shows = (q: Element) => [q, ...q.querySelectorAll("img")].some((i) => i.localName === "img" && (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth >= PAGE_W);
+/** Whether a page is there, or still to come, directly `side` of `img`: an empty box of a page's shape is what a reader keeps for one it has not drawn yet. */
+function awaited(img: PageEl, side: Side): boolean {
+  if (neighbour(img, side)) return true;
+  const r = img.getBoundingClientRect(), next = (el: Element) => (side === "below" ? el.nextElementSibling : el.previousElementSibling);
+  for (let el: Element | null = img; el && el !== document.body; el = el.parentElement) { // the box beside it, or beside a wrapper that ends with it
+    const w = el.getBoundingClientRect();
+    if (Math.abs(side === "below" ? w.bottom - r.bottom : w.top - r.top) > TOUCH.gap) return false;
+    let q = next(el);
+    while (q?.classList.contains("tl-layer")) q = next(q);
+    if (!q) continue;
+    const box = q.getBoundingClientRect();
+    return touches(r, box, side) && box.height >= PAGE_MIN_ASPECT * box.width && !q.textContent?.trim() && !shows(q);
+  }
+  return false;
+}
+/** The sides where a balloon cut by the page's edge waits for the neighbour (`Layer.waits`): one is awaited, the page was read without it, and reading it again with it has not failed, nor has it kept the reader waiting. */
+const waitsAt = (s: Pick<Layer, "img" | "near" | "open" | "tried" | "seen">): Side[] => s.open.filter((side) => !s.near[side] && (working.has(s.img) || (!s.tried[side] && !(performance.now() - (s.seen[side] ?? Infinity) > WAIT_PAGE))) && awaited(s.img, side));
+/** Half of a balloon in English over the other half's original reads worse than the original alone. */
+const waiting = (s: Layer, i: number) => s.waits.some((side) => (side === "above" ? s.units[i]!.box.y1 <= JOIN_EDGE * s.W : s.units[i]!.box.y2 >= s.H - JOIN_EDGE * s.W));
 /** An image off screen waits while its own file, or that of the image before or after it, is still loading: the reader is elsewhere, and its neighbours are known once those have a size. */
 function loading(img: PageEl) {
   if (!isImg(img)) return false;
@@ -886,8 +909,9 @@ function clipPatch(patch: HTMLDivElement, box: Unit["box"], drawn: Unit["box"][]
 /** Puts up what `s.erase` now lets show of `units`: the erase patches (below all text, lettering of earlier batches included) and then the lettering. */
 function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
   if (layers.get(s.img) !== layer) return; // taken down while its erase was on the way: a copy made now would never go (`mirror`)
-  for (const [i, patch] of s.patched) if (s.placed[i]!.drawn) { patch.remove(); s.patched.delete(i); } // a row the layout cannot letter shows its original
-  const erased = [...units].filter((i) => s.erase.get(i) && !s.placed[i]!.drawn), firstText = layer.querySelector(".tl-text");
+  const asDrawn = (i: number) => s.placed[i]!.drawn || waiting(s, i);
+  for (const [i, patch] of s.patched) if (asDrawn(i)) { patch.remove(); s.patched.delete(i); } // a row the layout cannot letter shows its original
+  const erased = [...units].filter((i) => s.erase.get(i) && !asDrawn(i)), firstText = layer.querySelector(".tl-text");
   const fresh = erased.filter((i) => !s.patched.has(i));
   for (const i of fresh) {
     const { x1, y1, x2, y2 } = s.units[i]!.box, patch = document.createElement("div");
@@ -900,7 +924,7 @@ function reveal(layer: HTMLDivElement, s: Layer, units: Iterable<number>) {
   if (fresh.length) { document.documentElement.append(...fresh.map((i) => s.patched.get(i)!)); void document.documentElement.offsetHeight; }
   for (const i of fresh) layer.insertBefore(s.patched.get(i)!, firstText);
   for (const i of erased) for (const p of [s.placed[i]!, ...(s.placed[i]!.more ?? [])]) layer.append(textEl(p, s.W, s.H));
-  const drawn = s.placed.flatMap((p, i) => (p.drawn ? [s.units[i]!.box] : []));
+  const drawn = s.units.flatMap((u, i) => (asDrawn(i) ? [u.box] : []));
   for (const [i, patch] of s.patched) clipPatch(patch, s.units[i]!.box, drawn);
   unmirror(s);
   mirror(layer);
@@ -916,6 +940,7 @@ function lettering(layer: HTMLDivElement) {
 function addUnits(layer: HTMLDivElement, more: Unit[]) {
   const s = layerUnits.get(layer)!;
   s.units = [...s.units, ...more];
+  s.waits = waitsAt(s); // the last part tells about the page's lower edge
   lettering(layer);
 }
 // Layers are absolute siblings of their images, so an image that moves inside its offset parent (an image or ad loaded above
@@ -940,7 +965,7 @@ function place() {
 const resized = new ResizeObserver(place);
 
 /** The overlay of an image with all its units laid out together and none shown yet (see `show`). */
-function newLayer(img: PageEl, units: Unit[], near: Near = {}): HTMLDivElement {
+function newLayer(img: PageEl, units: Unit[], near: Near = {}, open: Side[] = []): HTMLDivElement {
   const old = layers.get(img);
   if (old) { unmirror(layerUnits.get(old)!); old.remove(); }
   const layer = document.createElement("div"), W = widthOf(img), H = heightOf(img);
@@ -950,7 +975,7 @@ function newLayer(img: PageEl, units: Unit[], near: Near = {}): HTMLDivElement {
   layer.translate = false;
   layer.lang = "en";
   styleFont(layer);
-  layerUnits.set(layer, { img, near, open: [], tried: {}, units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map(), mirrors: {} });
+  layerUnits.set(layer, { img, near, open, tried: {}, seen: {}, waits: waitsAt({ img, near, open, tried: {}, seen: {} }), units, W, H, placed: layOut(units, W, H, font), erase: new Map(), patched: new Map(), mirrors: {} });
   img.after(layer);
   layers.set(img, layer);
   resized.observe(img);
@@ -1230,14 +1255,26 @@ function joinLate() {
   for (const [img, layer] of layers) {
     const s = layerUnits.get(layer)!;
     if (!s.open.length || working.size >= 4 || working.has(img) || state.get(img) !== "done") continue;
-    const found: Near = {};
-    for (const side of s.open) {
-      const n = neighbour(img, side);
-      if (!n || n.src === s.near[side]?.src || n.src === s.tried[side]) continue;
-      s.tried[side] = n.src;
-      found[side] = n;
+    // asked with both neighbours as they are now: one read with an image that is gone meanwhile is refused (`rejoin`), and a set of them is tried once
+    const now: Near = {}, there = SIDES.filter((side) => { const n = neighbour(img, side); if (n) now[side] = n; return n; });
+    // one taken down since stays joined, its rows are here; one that shows another page elsewhere is a neighbour no more; one being drawn again in its place is waited for
+    const kept: Near = {}, box = img.getBoundingClientRect();
+    let redrawn = false;
+    for (const side of SIDES) {
+      const had = s.near[side];
+      if (!had || now[side]) continue;
+      if (srcOf(had.el) === had.src) kept[side] = had; else redrawn ||= had.el.isConnected && touches(box, had.el.getBoundingClientRect(), side);
     }
-    if (found.above || found.below) void rejoin(img, { ...s.near, ...found });
+    s.redrawn = redrawn ? s.redrawn ?? performance.now() : undefined;
+    if (!(redrawn && performance.now() - s.redrawn! <= WAIT_PAGE) && s.open.some((side) => now[side] && now[side].src !== s.near[side]?.src) && there.some((side) => now[side]!.src !== s.tried[side])) {
+      for (const side of there) s.tried[side] = now[side]!.src;
+      void rejoin(img, { ...kept, ...now });
+      continue;
+    }
+    if (!s.waits.length) continue;
+    for (const side of s.waits) { const y = side === "above" ? box.top : box.bottom; if (y >= 0 && y <= innerHeight) s.seen[side] ??= performance.now(); }
+    const waits = waitsAt(s).filter((side) => s.waits.includes(side)); // what is lettered stays lettered
+    if (waits.length < s.waits.length) { s.waits = waits; lettering(layer); } // none is coming after all
   }
 }
 /** `work` for a page that already has its lettering: it stays up until the new one is whole, erases included, and stays for good if the reading fails. */
@@ -1267,9 +1304,8 @@ async function rejoin(img: PageEl, near: Near) {
     const shown = await decodeAll(patches);
     if (stale() || (!old.dataset.error && shown.some(([, url]) => !url))) return; // a page that lost an erase is no better than the one that is up
     const swapped = SIDES.filter((side) => near[side] && srcOf(near[side].el) !== near[side].src);
-    if (swapped.length) return; // read with an image that is gone: the open side tries the one there now next tick
-    const layer = newLayer(img, units, near);
-    layerUnits.get(layer)!.open = open; // keep a joined side open: a neighbour that changes is read again with this page
+    if (swapped.length) { layerUnits.get(old)!.tried = {}; return; } // read with an image that is gone: next tick asks with what is there now
+    const layer = newLayer(img, units, near, open); // a joined side stays open: a neighbour that changes is read again with this page
     if (put(layer, shown)) layer.dataset.error = "1";
     layer.dataset.done = "1";
   } catch (e) { console.warn(`[translator] ${src} not read again with its neighbour: ${e}`); } finally {
@@ -1315,7 +1351,7 @@ async function work(img: PageEl, again = false) {
       const patch = await decoded(u.patch!);
       if (stale() || mine !== voided || !previews.has(ask)) return; // taken back, or the page is whole, while it decoded
       respell([u]);
-      if (draft) addUnits(draft, [u]); else draft = newLayer(img, [u], near);
+      if (draft) addUnits(draft, [u]); else draft = newLayer(img, [u], near, joinable ? SIDES : []); // what ends at its edges is told with the reply
       put(draft, [[layerUnits.get(draft)!.units.length - 1, patch]]);
     });
     const translation = browser.runtime.sendMessage({ type: "translate", src, page, ...(png && { pixels: { png } }), ...(again && { again: true as const }), ask, ...(preview && { early: true as const }), ...(flight.offScreen && { offScreen: true as const }), ...besideOf(near), ...afterOf(src) });
@@ -1343,7 +1379,7 @@ async function work(img: PageEl, again = false) {
       for (const [i, u] of units.entries()) if (u.pending) pending.push(held + i); else now.push([held + i, u.patch]);
       const patches = await decodeAll(now); // before the overlay changes: a draft stays up until the page can take its place
       if (stale() || (part && layers.get(img) !== layer)) return;
-      if (part) addUnits(layer, units); else layer = newLayer(img, units, near);
+      if (part) addUnits(layer, units); else layer = newLayer(img, units, near, joinable ? open : []); // `open` grows with the parts; a joined side stays in it: a neighbour that changes is read again with this page
       failed = put(layer, patches) || failed;
       if (pending.length) inpainting.push(showInpainted(activePage, layer, pending, r.key, r.more ? part : undefined, r.job).catch((e) => { console.error("[translator] inpainting failed:", e); return true; }));
       held += units.length;
@@ -1361,7 +1397,6 @@ async function work(img: PageEl, again = false) {
       more = next.more === true;
       open.push(...(next.open ?? []));
     }
-    if (joinable) layerUnits.get(layer)!.open = open; // a joined side stays open: a neighbour that changes is read again with this page
     const finish = async (unsafe: boolean) => {
       if (currentPage !== activePage || layers.get(img) !== layer) return endRedo(false);
       // A bubble that could not be erased safely keeps its original lettering. That is local to this image: later pages
@@ -1403,7 +1438,7 @@ function sync() {
   for (const [img, { src }] of working) if (!img.isConnected || (src !== srcOf(img) && !small.has(srcOf(img)))) abandon(img);
   for (const img of layers.keys()) if (sources.get(img) !== srcOf(img) || !img.isConnected) {
     dropLayer(img);
-    if (!img.isConnected) { state.delete(img); sources.delete(img); }
+    state.delete(img); sources.delete(img); // the same picture may come back (a canvas cleared and drawn again): it is asked for again, from the store
   }
 }
 function tick() {

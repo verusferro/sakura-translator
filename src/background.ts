@@ -9,7 +9,7 @@ import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlos
 import { ping } from "./providers";
 import { aheadOf, dirKey, dirOf, normalize, PROVIDERS, siteKey, tryOrder, type Dir } from "./settings";
 import { pageKeys } from "./pagecache";
-import { dropPages, getPage, putPage, type PageStory } from "./pagestore";
+import { dropPages, getPage, pagesHeld, putPage, type PageRow, type PageStory } from "./pagestore";
 import { series } from "./series";
 import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
@@ -19,7 +19,7 @@ import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
 
-const CACHE_VERSION = 99; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
+const CACHE_VERSION = 100; // Bump when a stored page changes (its units, story or erase): older pages are dropped at start and rendered again from their stored replies. What each version changed: docs/cutoffs.md.
 // Compile ORT 1.30's 14 MB wasm once; structured-cloned Modules share compiled code, not mutable session heaps.
 let ortWasm: Promise<WebAssembly.Module> | undefined;
 const compileOrt = () => (ortWasm ??= fetch(browser.runtime.getURL("ort/ort-wasm-simd-threaded.wasm")).then((r) => {
@@ -81,7 +81,7 @@ const inpainters = pool("inpaint-worker.js", "inpaint/eraser.onnx", INPAINT_WORK
 const segWorkers = pool("inpaint-worker.js", "inpaint/glyph.onnx", 1, async () => ({ wasmPaths: browser.runtime.getURL("ort/"), kind: "seg" }), 0, ERASE_IDLE, INPAINT_DEADLINE);
 const inpaint: Env["inpaint"] = {
   maxSide: INPAINT_SIDE,
-  run: (job) => inpainters.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out),
+  run: (job) => inpainters.insist<{ out: Uint8Array }>({ job }, [job.rgb.buffer, job.mask.buffer]).then((r) => r.out),
   seg: (job) => segWorkers.run<{ out: Uint8Array }>({ job }, [job.rgb.buffer]).then((r) => r.out),
 };
 /** The eraser's worker boots ahead of need; a page with text outside balloons (`overArt`) also boots the glyph net while the translator answers. */
@@ -222,7 +222,7 @@ async function translateUrl(url: string, env: Env, context: () => Promise<Story>
       const data = cx.getImageData(0, 0, W, to - from);
       cv.width = cv.height = 1;
       // `page`: this image's rows of the window. `own`: a balloon belongs to the window whose middle part (not the overlap with the windows beside it) holds its centre, of this image's rows only.
-      const rows: Parameters<typeof analyzeImage>[2] = { page: [Math.max(0, -from), Math.min(to, H) - from], own: [y0 ? overlap / 2 : top, last ? H - from : to - from - overlap / 2] };
+      const rows: Parameters<typeof analyzeImage>[2] = { page: [Math.max(0, -from), Math.min(to, H) - from], own: [y0 ? overlap / 2 : top, last ? H - from : to - from - overlap / 2], strip: H > STRIP * W };
       const analysis = analyses(async () => {
         if (last) job.started = true; // work still queued can be cancelled (`abandon`, `cancel-prefetch`): for a strip until its last window starts
         const ctx = await context();
@@ -323,7 +323,34 @@ const loadSettings = async () => normalize((await browser.storage.local.get("set
 const siteDir = async (url: string | undefined): Promise<Dir | undefined> => { if (!url) return undefined; const key = dirKey(url); return dirOf((await browser.storage.local.get(key))[key]); };
 /** A page's cache row: its units as rendered by this CACHE_VERSION. Not keyed by the model: another model keeps the pages read so far ("translate again" asks
  * the new one). A forced direction changes the units, so it is part of the key; Auto has none. So are the neighbours a page is read with: a balloon on a join is in one reading and not the other. */
-const pageKey = (dir: Dir | undefined, src: string, { above, below }: Beside = {}) => `tl${CACHE_VERSION}:${dir ? `${dir}:` : ""}${above || below ? `join${JSON.stringify([above ?? null, below ?? null])}` : ""}${src}`; // as JSON: an address may hold any delimiter
+const pagePrefix = (dir: Dir | undefined) => `tl${CACHE_VERSION}:${dir ? `${dir}:` : ""}`;
+const pageKey = (dir: Dir | undefined, src: string, { above, below }: Beside = {}) => `${pagePrefix(dir)}${above || below ? `join${JSON.stringify([above ?? null, below ?? null])}` : ""}${src}`; // as JSON: an address may hold any delimiter
+/** The neighbours in a key of `src`'s page, undefined for another page's key. */
+function besideIn(key: string, dir: Dir | undefined, src: string): Beside | undefined {
+  const prefix = pagePrefix(dir);
+  if (key === prefix + src) return {};
+  if (!key.startsWith(`${prefix}join[`) || !key.endsWith(`]${src}`)) return undefined;
+  try {
+    const [above, below] = JSON.parse(key.slice(prefix.length + 4, key.length - src.length)) as (string | null)[];
+    return { above: above ?? undefined, below: below ?? undefined };
+  } catch { return undefined; } // another address that ends in this one
+}
+/** The time, never the same twice: tells a reading begun before "translate again" finished from one begun after. */
+let lastStamp = 0;
+const stamp = () => (lastStamp = Math.max(Date.now(), lastStamp + 1));
+/**
+ * The stored page of `src` that stands for one read with `now` beside it. A scrolling reader takes pages down and puts them back, so on the way back other neighbours are there than when the page
+ * was read. One changes the reading only at an edge something on the page ends at (`open`); there the page read with a neighbour that is not back yet stands too, before one read without it.
+ * A reading begun before the user had the page translated again is in the wording turned down, whatever it was read with.
+ */
+async function storedBeside(dir: Dir | undefined, src: string, now: Beside): Promise<{ key: string; row: PageRow } | undefined> {
+  const exact = pageKey(dir, src, now), sides = ["above", "below"] as const, joins = (b: Beside) => sides.filter((side) => b[side]).length;
+  const held = (await pagesHeld()).flatMap((page) => { const had = besideIn(page.key, dir, src); return had ? [{ ...page, had }] : []; }), renewed = Math.max(0, ...held.map((page) => page.renewed ?? 0));
+  const best = held.filter((page) => (page.renewed === renewed || (page.read ?? 0) >= renewed) && (page.key === exact || sides.every((side) => !now[side] || now[side] === page.had[side] || !page.open?.includes(side))))
+    .sort((a, b) => +(b.key === exact) - +(a.key === exact) || joins(b.had) - joins(a.had))[0];
+  const row = best && await getPage(best.key);
+  return row && { key: best!.key, row };
+}
 /** A page's provider replies (pipeline.ts `replyKey`), `rp:<prompt>:<image>:<items>`: kept across CACHE_VERSIONs, so a page rendered again by an update reuses its
  * English; scoped to the page, so another page with the same text asks with its own context, and "translate again" changes this page only. */
 const repliesOf = (src: string): Env["replies"] => {
@@ -336,7 +363,7 @@ const strips = { last: 0, parts: new Map<number, Promise<Part>[]>() };
 /** Keys of images whose translation returned all its units (a page still inpainting counts; a tall strip counts once every part is translated): what the pill reports as pretranslated. */
 const replied = new Set<string>(); // ponytail: grows by one short key per page read until the background restarts
 /** `whole`: settles when every part of the page is translated (true), or one failed (false): a one-part job is whole at once. */
-type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; /** asked for from below the screen: the pages on screen go first */ offScreen: boolean; /** every window is read (or the job failed) */ read: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** the sources of the pages after it on its address */ after: ReadonlySet<string>; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
+type Translation = { src: string; waiters: number; promise: Promise<TranslateReply>; whole: Promise<boolean>; sources: Promise<string[]>; sourceReady(lines: string[]): void; story: PageStory; foreground: boolean; /** asked for from below the screen: the pages on screen go first */ offScreen: boolean; /** every window is read (or the job failed) */ read: boolean; started: boolean; cancelled: boolean; owner?: PrefetchOwner; /** asked again by the user: reply not taken from the cache, higher temperature */ again: boolean; /** when it began (`stamp`) */ begun: number; /** the page was translated again meanwhile: who waits for it is served, nobody else joins it and it is not stored */ outdated: boolean; /** the sources of the pages after it on its address */ after: ReadonlySet<string>; /** balloons ready before the page's reply, and who is shown them */ early: Unit[]; watchers: ((u?: Unit) => void)[] };
 /** A page on screen is still being fetched or read: pages below the screen wait, however soon their images arrive. */
 const shownUnread = () => [...translations.values()].some((job) => job.foreground && !job.offScreen && !job.read && !job.cancelled);
 /** Sampling temperature of a "translate again" request: first translations stay at 0 so a reload shows the same English, this one asks for another wording. */
@@ -379,10 +406,11 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       await patchJobs.get(key)?.catch(() => undefined);
     }
     let job = translations.get(key);
-    if (again || !job || job.cancelled) { // "translate again" never joins a running or finished job
+    if (again || !job || job.cancelled || job.outdated) { // "translate again" never joins a running or finished job
       const sources = Promise.withResolvers<string[]>();
-      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: (lines) => { entry.read = true; sources.resolve(lines); analyses.wake(); }, read: false, offScreen: !ahead && asked.offScreen === true, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, after, early: [], watchers: [] };
+      const entry: Translation = { src, waiters: 0, promise: undefined as unknown as Promise<TranslateReply>, whole: Promise.resolve(true), sources: sources.promise, sourceReady: (lines) => { entry.read = true; sources.resolve(lines); analyses.wake(); }, read: false, offScreen: !ahead && asked.offScreen === true, story: { glossary: {} }, foreground: !ahead, started: false, cancelled: false, owner, again, begun: stamp(), outdated: false, after, early: [], watchers: [] };
       job = entry;
+      if (again) for (const [k, other] of translations) if (besideIn(k, dir, src)) other.outdated = true;
       // `sources` is settled by translateUrl once every window is read (a strip's reply comes before that); a job that failed before its windows has none
       entry.promise = run(entry).catch((e: unknown) => ({ error: String(e instanceof Error ? e.message : e) })).then((r) => { if (!("units" in r)) entry.sourceReady([]); else if (!r.more) replied.add(key); return r; });
       translations.set(key, entry);
@@ -461,7 +489,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         if (!owner.contexts.has(ctxKey)) owner.contexts.set(ctxKey, current.then((ctx) => structuredClone(ctx)));
         return owner.contexts.get(ctxKey)!;
       };
-      const hit = again ? undefined : await getPage(key); // "translate again" skips the cached page
+      const stored = again ? undefined : await storedBeside(dir, src, beside), hit = stored?.row; // "translate again" skips the cached page
       if (hit) {
         const lines = hit.units.map((u) => u.src);
         Object.assign(entry.story, hit.story);
@@ -472,7 +500,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
           mergeGlossary(ctx, entry.story.glossary);
           if (entry.story.lang) ctx.lang = entry.story.lang;
         }, () => !entry.foreground, () => entry.cancelled);
-        return { units: hit.units, key, ...(hit.open && { open: hit.open }) };
+        return { units: hit.units, key: stored!.key, ...(hit.open && { open: hit.open }) };
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       let whole = true;
@@ -499,9 +527,9 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
             console.warn("[translator] Inpainting failed; incomplete translation was not cached");
             return keep();
           }
-          if (!whole) return keep(); // the next visit renders it again from the stored reply
+          if (!whole || entry.outdated) return keep(); // the next visit renders it again from the stored reply
           const open = done.flatMap((p) => p.open);
-          await putPage(key, { units: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: patched[i] ?? undefined } : u; }), story: entry.story, ...(open.length && { open }) });
+          await putPage(key, { units: units.map((u, i) => { const { pending, ...rest } = u; return pending ? { ...rest, patch: patched[i] ?? undefined } : u; }), story: entry.story, ...(open.length && { open }), read: entry.begun, ...(entry.again && { renewed: stamp() }) });
           strips.parts.delete(job);
           return patched;
         });
@@ -510,7 +538,9 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
         else {
           // Keep both single-flight and patches alive through the final cache write, not just through inpainting.
           patchJobs.set(key, stored);
-          void stored.catch(() => undefined).finally(() => patchJobs.delete(key));
+          const drop = () => { if (patchJobs.get(key) === stored) patchJobs.delete(key); }; // not a later job's
+          // an outdated page is not stored: its erases stay a while for a reader that has yet to ask for them
+          void stored.catch(() => undefined).finally(() => { if (entry.outdated) setTimeout(drop, STRIP_KEEP); else drop(); });
         }
         return { units: first.units, key, ...(first.open.length && { open: first.open }), ...(tall ? { more: true as const, job } : {}) };
       } catch (e) {

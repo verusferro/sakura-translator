@@ -6,10 +6,13 @@ import type { Context, Unit } from "./pipeline";
 
 /** What a page adds to its series' context. */
 export type PageStory = { glossary: Record<string, string>; lang?: Context["lang"] };
-export type PageRow = { units: Unit[]; story: PageStory; /** `TranslateReply.open` */ open?: Side[] };
+export type PageRow = { units: Unit[]; story: PageStory; /** `TranslateReply.open` */ open?: Side[]; /** when its reading began */ read?: number; /** when "translate again" finished with it: older readings of the page are in a wording the user turned down */ renewed?: number };
 type Stored = Omit<PageRow, "units"> & { units: (Omit<Unit, "patch"> & { patch?: Uint8Array })[] };
+/** What a page can be chosen by without loading it. */
+type Facts = Pick<PageRow, "open" | "read" | "renewed">;
+const factsOf = ({ open, read, renewed }: Facts): Facts => ({ ...(open && { open }), ...(read !== undefined && { read }), ...(renewed !== undefined && { renewed }) });
 /** Kept apart from the rows, so sizes and ages are read without loading a page. `at`: when the page was last read or written. */
-type Meta = { at: number; bytes: number };
+type Meta = Facts & { at: number; bytes: number };
 
 /** Most bytes of pages kept, about 1,800 at the measured mean of 164 KB a page (437 MB of base64 rows for 2,000 pages). A size bound, not tuned. */
 export const PAGES_LIMIT = 300e6;
@@ -56,18 +59,25 @@ export async function getPage(key: string): Promise<PageRow | undefined> {
     if (m) meta.put({ ...m, at: Date.now() } satisfies Meta, key);
     return row;
   }).catch(broken("reading"));
-  return row && { ...row, units: row.units.map(({ patch, ...u }) => (patch ? { ...u, patch: PNG + toBase64(patch) } : u)) };
+  return row && decode(row);
+}
+
+const decode = (row: Stored): PageRow => ({ ...row, units: row.units.map(({ patch, ...u }) => (patch ? { ...u, patch: PNG + toBase64(patch) } : u)) });
+/** Every page held, without its units. */
+export async function pagesHeld(): Promise<({ key: string } & Facts)[]> {
+  const [keys, metas] = (await within("readonly", (_, meta) => Promise.all([got(meta.getAllKeys()), got<Meta[]>(meta.getAll())])).catch(broken("reading"))) ?? [[], []];
+  return [...[...unsaved].map(([key, row]) => ({ key, ...factsOf(row) })), ...keys.map((key, i) => ({ key: String(key), ...factsOf(metas[i]!) }))];
 }
 
 /** Stores a page, then drops the least recently read others until at most `limit` bytes are held. */
-export async function putPage(key: string, { units, story, open }: PageRow, limit = PAGES_LIMIT): Promise<void> {
-  const row: Stored = { story, ...(open && { open }), units: units.map(({ patch, ...u }) => (patch ? { ...u, patch: fromBase64(patch.slice(PNG.length)) } : u)) };
+export async function putPage(key: string, page: PageRow, limit = PAGES_LIMIT): Promise<void> {
+  const { units, story } = page, facts = factsOf(page), row: Stored = { story, ...facts, units: units.map(({ patch, ...u }) => (patch ? { ...u, patch: fromBase64(patch.slice(PNG.length)) } : u)) };
   // the patches' bytes and the rest as JSON: what the page holds, not the database's own overhead
   const bytes = row.units.reduce((n, u) => n + (u.patch?.byteLength ?? 0), new TextEncoder().encode(JSON.stringify([key, story, units.map(({ patch: _, ...u }) => u)])).length);
   unsaved.delete(key);
   await within("readwrite", async (rows, meta) => {
     rows.put(row, key);
-    meta.put({ at: Date.now(), bytes } satisfies Meta, key);
+    meta.put({ at: Date.now(), bytes, ...facts } satisfies Meta, key);
     const [keys, metas] = await Promise.all([got(meta.getAllKeys()), got<Meta[]>(meta.getAll())]);
     let total = metas.reduce((n, m) => n + m.bytes, 0);
     for (const [k, m] of keys.map((k, i) => [k, metas[i]!] as const).sort((a, b) => a[1].at - b[1].at)) {
@@ -78,7 +88,7 @@ export async function putPage(key: string, { units, story, open }: PageRow, limi
     }
   }).catch((e) => {
     broken("writing")(e);
-    unsaved.set(key, structuredClone({ units, story, ...(open && { open }) }));
+    unsaved.set(key, structuredClone({ units, story, ...facts }));
     if (unsaved.size > UNSAVED) unsaved.delete(unsaved.keys().next().value!);
   });
 }

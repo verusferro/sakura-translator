@@ -196,6 +196,24 @@ test("two panels side by side are read one panel after the other, not band by ba
   expect(await readsOn(async () => panelBoxes)).toBe("あいうえ"); // right panel, then left panel
   expect(await readsOn()).toBe("あういえ"); // no panels: the bands, right panel's い after the left panel's う
 });
+test("a balloon in a small panel laid over a big one is read with the small one", async () => {
+  // the big panel's balloons: あ on top, う at the bottom; the inset's い between them in height, and in both panels
+  const d = det([500, 60, 640, 200, 2], [180, 300, 300, 420, 2], [480, 520, 640, 680, 2]), panels: Env["panels"] = async () => [{ x1: 20, y1: 20, x2: 700, y2: 700 }, { x1: 140, y1: 260, x2: 340, y2: 460 }];
+  const said = (img: { width: number; height: number }) => (img.width < 170 ? "い" : img.width > 190 ? "う" : "あ");
+  expect((await analyzeImage({ ...env(d, said as never, "japanese"), panels }, page([], 720, 720))).sources.join("")).toBe("あうい");
+});
+test("the short last window of a strip is read as the strip is, without panels; a page with no text asks for none", async () => {
+  let calls = 0;
+  const panels: Env["panels"] = async () => { calls++; return [{ x1: 380, y1: 20, x2: 700, y2: 700 }, { x1: 20, y1: 20, x2: 340, y2: 700 }]; };
+  const d = det([500, 150, 640, 190, 2], [100, 40, 200, 80, 2]), said = (img: { width: number }) => (img.width < 120 ? "HOLA" : "ADIOS"), e = { ...env(d, said as never, "latin"), panels };
+  const rows = { own: [0, 720] as [number, number], page: [0, 720] as [number, number] };
+  expect((await analyzeImage(e, page([], 720, 720), { ...rows, strip: true })).sources.join("")).toBe("HOLAADIOS");
+  expect(calls).toBe(0);
+  expect((await analyzeImage(e, page([], 720, 720), { ...rows, strip: false })).sources.join("")).toBe("ADIOSHOLA");
+  calls = 0;
+  await analyzeImage({ ...env(det(), letter, "japanese"), lang: "japanese", panels }, page([], 720, 720));
+  expect(calls).toBe(0);
+});
 // A failing panel net leaves the page in bands and logs once.
 test("a failing panel net leaves the page in bands and logs once", async () => {
   const right = [[600, 40, 660, 200], [450, 330, 550, 500]] as [number, number, number, number][], left = [[180, 100, 320, 330], [60, 380, 240, 680]] as [number, number, number, number][], logs: string[] = [];

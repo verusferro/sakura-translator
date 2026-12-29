@@ -21,11 +21,11 @@ export type Job = { text: Box; free: boolean; keep?: Box[]; ruby?: Box[]; bubble
  * `rejected`: why no validated erase exists; nothing of the job was painted, so the caller keeps the original lettering
  * and draws no English for it (`erased` is false).
  */
-export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; style?: LetterStyle; rejected?: string; flat?: boolean };
+export type Cleaned = { box: Box; erased: boolean; bg: Rgb; fg: Rgb; glyphH?: number; interior?: Interior; area?: Box; stroke?: boolean; pending?: boolean; /** the eraser failed and the lettering is painted over in the paper's colour: readable, not the page's last word */ rough?: true; style?: LetterStyle; rejected?: string; flat?: boolean };
 type Page = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 /** A job analysed, not yet painted (see `cleaner`). */
 /** `art`: the pixels a net repaints; `traced`: the lettering traced there, not grown; `seen`: the glyph net's mask of a unit no trace found (`rescue`); `glow`: of lettering that has one, a mask of it taken to the end of the glow (told here, on the grown trace: beside a tight mask a balloon's outline would pass for one); `undo`: puts back what `refine` filled in, for a unit the net fails on; `text`: the job's text box; `ignore`: what is never painted (stamps, kept text, a caption's surround and frame, drawings). */
-export type Plan = { out: Cleaned; text: Box; bubble?: Box; ignore: Box[]; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; traced?: Mask; seen?: Mask; glow?: (m: Mask) => Mask; snap?: Rgb; overArt?: boolean; frame?: Box[]; late?: true; undo?: () => void };
+export type Plan = { out: Cleaned; text: Box; bubble?: Box; ignore: Box[]; padded: Box; fills: [Mask, Rgb][]; planes: [Mask, Plane][]; art?: Mask; traced?: Mask; seen?: Mask; glow?: (m: Mask) => Mask; snap?: Rgb; overArt?: boolean; /** a balloon whose paper is not one flat colour (art or a tint shows through): no flat fill in it */ tinted?: boolean; frame?: Box[]; late?: true; undo?: () => void };
 
 /** The context round the detector box the balloon net was trained with, a share of the box's side on every side (a net contract, bubble-net/HANDOFF.md). */
 const NET_CONTEXT = 0.16;
@@ -347,9 +347,9 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
       if (ruby) core = core ? unite(core, ruby) : ruby;
       // faint halo/JPEG ringing of the lettering, on a flat surface only, bounded to the text's own region (+12 px)
       // not tuned: the halo is bounded to the text's own region, the text box +- 12 px, geometry
-      const widened = bubble && !interior ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + EDGE), y1: Math.max(text.y1 - 12, bubble.y1 + EDGE), x2: Math.min(text.x2 + 12, bubble.x2 - EDGE), y2: Math.min(text.y2 + 12, bubble.y2 - EDGE) }) : mask;
+      const widened = bubble && !interior && !shape ? haloMask(data, W, mask, bg, { x1: Math.max(text.x1 - 12, bubble.x1 + EDGE), y1: Math.max(text.y1 - 12, bubble.y1 + EDGE), x2: Math.min(text.x2 + 12, bubble.x2 - EDGE), y2: Math.min(text.y2 + 12, bubble.y2 - EDGE) }) : mask;
       const grown = widened === mask ? mask : exclude(widened, ignore);
-      const ring = maskRing(data, W, grown, ignore);
+      const ring = shape ? null : maskRing(data, W, grown, ignore);
       // The halo is on a flat surface by construction, so it takes a plain fill even where the lettering itself needs a
       // net or plane (a net leaves faint 1-level ghosts in what it repaints).
       const halo = grown === mask ? null : { ...grown, m: grown.m.map((v, p) => (v && !mask.m[p] ? 1 : 0)) };
@@ -381,7 +381,7 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
       out.box = { x1: Math.max(0, b.x1 - SEAM), y1: Math.max(0, b.y1 - SEAM), x2: Math.min(W, b.x2 + SEAM), y2: Math.min(H, b.y2 + SEAM) };
     }
     if (art) out.pending = true;
-    return { out, text, bubble, ignore, padded, fills, planes, art, traced: art && core, seen, glow, snap, overArt: !!art && !interior, frame: caption?.frame };
+    return { out, text, bubble, ignore, padded, fills, planes, art, traced: art && core, seen, glow, snap, overArt: !!art && !interior, tinted: !!shape, frame: caption?.frame };
   };
   const plan = (job: Job): Plan => {
     const t = performance.now();
@@ -430,7 +430,7 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
       const seen = masks[i] && exclude(masks[i], p.ignore); // `rescue` saw it before `paintAll` kept the neighbours' frames from this unit
       if (!seen) return [];
       const m = clip(p.traced ? unite(seen, grow(p.traced, p.ignore, p.bubble)) : seen, p.out.box), inside = (g: Mask) => clip(exclude(g, p.ignore), p.out.box);
-      const ring = maskRing(data, W, m, p.ignore), plane = ring ? null : smoothSurface(data, W, m, p.ignore), hole = ring ? inside(soak(data, W, m, ring)) : plane || !p.glow ? m : inside(p.glow(m));
+      const ring = p.tinted ? null : maskRing(data, W, m, p.ignore), plane = ring ? null : smoothSurface(data, W, m, p.ignore), hole = ring ? inside(soak(data, W, m, ring)) : plane || !p.glow ? m : inside(p.glow(m));
       return [{ p, hole, ring, plane, clear: ring || plane ? null : openSurface(data, W, H, hole, p.ignore) }];
     });
     for (const { p, hole, ring, plane, clear } of fits) {
@@ -472,18 +472,25 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
     for (const p of plans) if (p.art) { id.set(p, arts.length); arts.push(p.art); }
     log(`clean: ${plans.length} units, ${plans.filter((p) => p.out.interior).length} bubble fills, ${plans.filter((p) => p.planes.length).length} smooth fills, ${arts.length} to inpaint, ${plans.filter((p) => p.out.rejected).length} kept original; analyse+paint ${Math.round(spent)} ms`);
     if (!arts.length || !net) return plans.map(() => true);
+    // The net failed on a balloon: its lettering is painted over in the paper's colour, so the English is there; `rough` has the page read again on a later visit.
+    const fillArt = (p: Plan) => {
+      if (!p.art || !p.out.interior) return false;
+      paint(data, W, p.art, p.out.bg);
+      p.art = undefined;
+      return p.out.rough = true;
+    };
     try {
       const { crops, failed, errors } = await inpaint(data, W, H, arts, net);
       for (const e of errors) log(`inpaint failed: ${e}`);
       const ok = (p: Plan) => !p.art || !failed.has(id.get(p)!);
-      for (const p of plans) if (!ok(p)) p.undo?.(); // it stays as drawn, all of it: a neighbour's patch may be cut over it
+      for (const p of plans) if (!ok(p) && !fillArt(p)) p.undo?.(); // it stays as drawn, all of it: a neighbour's patch may be cut over it
       // The net returns the flat surface it repaints as 252-254 instead of 255: pixels within 3 levels of that surface go back to it
       for (const p of plans) if (p.art && p.snap && ok(p)) snapToSurface(data, W, p.art, p.snap);
       log(`inpainted ${arts.length - failed.size} of ${arts.length} masks in ${crops} crops, ${Math.round(performance.now() - t)} ms`);
       return plans.map(ok);
     } catch (e) {
       log(`inpaint failed: ${e}`);
-      for (const p of plans) if (p.art) p.undo?.();
+      for (const p of plans) if (p.art && !fillArt(p)) p.undo?.();
       return plans.map((p) => !p.art);
     }
   };

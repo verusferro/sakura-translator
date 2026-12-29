@@ -26,7 +26,7 @@ class El {
 }
 let changed: (c: Record<string, { newValue?: unknown }>, area: string) => void;
 /** `work`, `candidates`: the script's own (the pages and the background's replies are the test's: `site.els`, `site.reply`). */
-type Hook = { newLayer(img: object, units: Unit[]): El; addUnits(layer: El, units: Unit[]): void; show(layer: El, units: [number, string | undefined][]): Promise<boolean>; lettering(layer: El): void; work(img: object): Promise<void>; candidates(): object[]; state(): WeakMap<object, string> };
+type Hook = { newLayer(img: object, units: Unit[], near?: object, open?: string[]): El; addUnits(layer: El, units: Unit[]): void; show(layer: El, units: [number, string | undefined][]): Promise<boolean>; lettering(layer: El): void; work(img: object): Promise<void>; candidates(): object[]; state(): WeakMap<object, string> };
 let hook: Hook;
 const site: { els: object[]; reply: (m: Record<string, unknown>) => Promise<unknown> } = { els: [], reply: async () => ({}) };
 beforeAll(async () => {
@@ -43,7 +43,7 @@ beforeAll(async () => {
   // an image "decodes" unless its patch URL says it does not
   class Image { src = ""; decode() { return this.src.startsWith("bad:") ? Promise.reject(new Error("decode")) : Promise.resolve(); } }
   const sandbox: Record<string, unknown> = {
-    console, Promise, URL, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
+    console, Promise, URL, performance, setTimeout, clearTimeout, setInterval: () => 0, fetch: async () => { throw new Error("no network"); },
     Image, FontFace: class { load() { return Promise.reject(new Error("no fonts")); } }, ResizeObserver: Observer, MutationObserver: Observer,
     location: { href: "https://reader.test/1" }, sessionStorage: { getItem: () => null, setItem: nothing, removeItem: nothing }, innerHeight: 800, addEventListener: nothing,
     document: { createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag), addEventListener: nothing, hidden: false, fonts: { add: nothing }, documentElement: { clientWidth: 800, append: nothing }, querySelectorAll: (sel: string) => sel.startsWith("img") ? site.els : [], images: [] },
@@ -128,6 +128,19 @@ test("a skipped row keeps its original under neighbouring patches, also when pat
   expect(els.every((e) => e.style.textAlign === "left")).toBe(true);
   expect(els[0]!.style.left).toBe(els[1]!.style.left); // the visible rows stay aligned to their column
   expect(String(els[0]!.style["--s"])).toBe(String(els[1]!.style["--s"]));
+});
+
+test("a balloon that starts to wait for the page above loses its erase with its English, and a neighbouring patch is cut around it", async () => {
+  const rect = (top: number) => () => ({ left: 0, top, right: W, bottom: top + H, width: W, height: H }), blank = { textContent: "", classList: { contains: () => false }, querySelectorAll: () => [], previousElementSibling: null, getBoundingClientRect: rect(0) };
+  const page = { ...img, getBoundingClientRect: rect(H), previousElementSibling: null as object | null };
+  const edge = { ...unit(250, 40, "Cut above"), box: { x1: 200, y1: 0, x2: 300, y2: 90 } }, next = { ...unit(250, 110, "Next one"), box: { x1: 200, y1: 60, x2: 300, y2: 160 } };
+  const layer = hook.newLayer(page, [edge, next], {}, ["above"]);
+  await hook.show(layer, [...ok(0), ...ok(1)]);
+  expect(patches(layer)).toEqual([0, 1]);
+  page.previousElementSibling = blank; // the reader makes room for the page above
+  hook.addUnits(layer, [unit(250, 600, "Later part")]);
+  expect(patches(layer)).toEqual([1]);
+  expect(String(layer.querySelectorAll(".tl-patch")[0]!.style.clipPath)).toContain("evenodd");
 });
 
 test("a weak label on a table row shares its size and stays in its column", async () => {

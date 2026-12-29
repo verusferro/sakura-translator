@@ -3,9 +3,9 @@
 
 import type { Box } from "./pixels";
 
-/** Two panels stand apart along an axis when they overlap there by at most this share of the shorter one: the boxes of slanted panels reach into each other. */
-const PANEL_APART = 0.3;
-/** A panel is laid over a bigger one when at least this share of it lies inside that one: it is read right after it. */
+/** Two panels stand apart along an axis when they overlap there by at most this share of the shorter one: the boxes of slanted panels reach into each other. THIN. */
+const PANEL_APART = 0.4;
+/** A panel is laid over a bigger one when at least this share of it lies inside that one: it is read right after it. THIN. */
 const PANEL_INSET = 0.8;
 /** The panels of a page in reading order: rows top to bottom, and where no row runs through (a tall panel beside a stack), columns from the reading side. A small one laid over a big one follows it. */
 export function orderPanels(panels: Box[], rtl = true): Box[] {

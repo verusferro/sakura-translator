@@ -8,6 +8,7 @@ import { balloonInside, cleaner as makeCleaner, type Cleaned, type Interior, typ
 import { foreignHan, kanaPoor, TILT_LETTERS } from "./charspot";
 import { AIR_DEFAULT, airFor, apart, balloonParts, meet, without, type Rows } from "./typeset";
 import { orderPanels } from "./panels";
+import { JOIN_EDGE } from "./join";
 import { components, dilate, GLOW_REACH, growBlock, growColumn, growGlyphs, INK, median, medianRgb, MOSTLY_INK, paperRoom, ringStats, paint, type Box, type Mask, type Rgb } from "./pixels";
 import { cut as copyOf } from "./resample";
 import type { Inpainter } from "./inpaint";
@@ -400,23 +401,18 @@ const rowsOf = (img: Img, from: number, to: number): Img => from === 0 && to ===
 const sameDet = (a: Det, b: Det) => (a.cls === 0) === (b.cls === 0) && (iou(a.box, b.box) > DUP_IOU || overlap(a.box, b.box) >= DUP_CONTAIN * Math.min(area(a.box), area(b.box)));
 
 /**
- * A join is looked at only where a box of the page's own rows ends within this many page widths of it: the detector's box of a balloon the join cuts ends on it, and
- * a page holding the centre of a balloon's lettering holds enough of the balloon for that. The other joins cost no detection (`analyzeImage`).
- */
-const JOIN_EDGE = 0.02;
-/**
  * The balloons a join of the page with a neighbour's rows cuts, found whole by a square tile across the join; `from`, `to`: the page's own rows of
  * `img`, `chunks`: their detections. Only what straddles the join counts, with the lettering inside such a balloon: it joins the piece of it the page's rows showed
  * (their chunk at that edge gets what they did not show at all). The page's own rows are detected as without neighbours, so those change no other reading; a box of
  * the tile that is two of the page's own (two joined lobes) is dropped, as `detectChunk` does. Returns the neighbours' lettering on that tile that stays theirs: not
  * read, never erased.
  */
-async function detectJoins(env: Env, img: Img, from: number, to: number, chunks: Det[][]): Promise<Box[]> {
+async function detectJoins(env: Env, img: Img, from: number, to: number, chunks: Det[][], strip: boolean): Promise<Box[]> {
   const side = Math.min(img.width, img.height), theirs: Box[] = [];
   for (const [join, edge] of [[from, 0], [to, chunks.length - 1]] as const) {
     if (join <= 0 || join >= img.height) continue;
     const top = Math.max(0, Math.min(join - (side >> 1), img.height - side));
-    const tile = withoutLogos(img)(await detectChunk(env, img, top, top + side));
+    const tile = withoutLogos(img, strip)(await detectChunk(env, img, top, top + side));
     const across = tile.filter((d) => d.box.y1 < join && d.box.y2 > join), balloons = across.filter((d) => d.cls === 0);
     for (const d of tile) {
       if (across.includes(d) || (d.cls !== 0 && bubbleOf(d.box, balloons))) {
@@ -466,8 +462,8 @@ export const stylised = (img: Img, b: Box): boolean => {
  */
 const MARGIN_STRIP = { span: 0.5, aspect: 12 };
 /** A chunk's detections without its logos: the text boxes that are `stylised`, and the free ones that are a `MARGIN_STRIP` with every text box inside one (its logo, its issue number); and a bubble that held only those (the detector boxes a logo as a bubble too; a bubble with a text box of its own is kept: its art may be coloured, a food ad round a balloon). */
-const withoutLogos = (img: Img) => (ds: Det[]): Det[] => {
-  const bubbles = ds.filter((d) => d.cls === 0), isStrip = (d: Det) => d.cls !== 0 && !bubbleOf(d.box, bubbles) && img.height <= STRIP * img.width && d.box.y2 - d.box.y1 >= MARGIN_STRIP.span * img.height && d.box.y2 - d.box.y1 >= MARGIN_STRIP.aspect * (d.box.x2 - d.box.x1);
+const withoutLogos = (img: Img, strip: boolean) => (ds: Det[]): Det[] => {
+  const bubbles = ds.filter((d) => d.cls === 0), isStrip = (d: Det) => d.cls !== 0 && !bubbleOf(d.box, bubbles) && !strip && d.box.y2 - d.box.y1 >= MARGIN_STRIP.span * img.height && d.box.y2 - d.box.y1 >= MARGIN_STRIP.aspect * (d.box.x2 - d.box.x1);
   const strips = ds.filter(isStrip), logos = ds.filter((d) => d.cls !== 0 && (stylised(img, d.box) || strips.some((s) => s === d || inside(d.box, s.box))));
   const held = (d: Det, texts: Det[]) => texts.some((t) => bubbleOf(t.box, bubbles) === d);
   return ds.filter((d) => (d.cls === 0 ? !held(d, logos) || held(d, ds.filter((t) => t.cls !== 0 && !logos.includes(t))) : !logos.includes(d)));
@@ -688,14 +684,14 @@ const CARVE_PAD = 4, CARVE_ROW = 8;
  * detected text reaching past the column, whose glyphs can cross it. A cut stamp stays inside its column, so it never
  * opens a gap. `ignore`: the boxes growth and erasing skip; `texts`: every non-stamp text box of the page.
  */
-export function watermarks(dets: Det[], W: number, H: number) {
+export function watermarks(dets: Det[], W: number, H: number, strip = H > STRIP * W) {
   const sig = (b: Box) => `${Math.round((b.x1 / W) * 20)},${Math.round((b.x2 / W) * 20)},${Math.round(((b.y2 - b.y1) / W) * 5)}`; // not tuned: signature grid, 1/20 of the width across and 1/5 of the width high
   const atEdge = (b: Box) => b.x1 < W * EDGE.left || b.x2 > W * EDGE.right;
   const stampShape = (b: Box) => b.x2 - b.x1 < W * (atEdge(b) ? STAMP_W.edge : STAMP_W.inner);
   const sigCount: Record<string, number> = {};
   for (const d of dets) if (d.cls !== 0 && stampShape(d.box)) sigCount[sig(d.box)] = (sigCount[sig(d.box)] ?? 0) + 1;
   const isWatermark = (d: Det) =>
-    H > STRIP * W && d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (!atEdge(d.box) ? WM_REPEAT.inner : d.box.y2 - d.box.y1 > STAMP_TALL * (d.box.x2 - d.box.x1) ? WM_REPEAT.tall : WM_REPEAT.edge);
+    strip && d.cls !== 0 && stampShape(d.box) && sigCount[sig(d.box)]! >= (!atEdge(d.box) ? WM_REPEAT.inner : d.box.y2 - d.box.y1 > STAMP_TALL * (d.box.x2 - d.box.x1) ? WM_REPEAT.tall : WM_REPEAT.edge);
   const wm = dets.filter(isWatermark).map((d) => d.box);
   const ignore: Box[] = wm.map(round);
   const texts = dets.filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
@@ -1258,12 +1254,12 @@ const bandOrder = (items: Ordered[], bubbles: Det[], rtl: boolean) => {
     return columns.flatMap((c) => c.sort((a, b) => a[0].box.y1 - b[0].box.y1));
   });
 };
-/** The panel (`Env.panels`) a box overlaps most, -1 when it overlaps none. */
+/** The panel (`Env.panels`) a box overlaps most, the smaller of two that hold it alike (one laid over the other), -1 when it overlaps none. */
 const panelOf = (box: Box, frames: Box[]) => {
   let best = -1, most = 0;
   frames.forEach((f, k) => {
-    const area = Math.max(0, Math.min(box.x2, f.x2) - Math.max(box.x1, f.x1)) * Math.max(0, Math.min(box.y2, f.y2) - Math.max(box.y1, f.y1));
-    if (area > most) { best = k; most = area; }
+    const held = Math.max(0, Math.min(box.x2, f.x2) - Math.max(box.x1, f.x1)) * Math.max(0, Math.min(box.y2, f.y2) - Math.max(box.y1, f.y1));
+    if (held > most || (held && held === most && area(f) < area(frames[best]!))) { best = k; most = held; }
   });
   return best;
 };
@@ -1753,6 +1749,7 @@ async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jo
   for (const i of waiting) { units[i]!.pending = true; units[i]!.patch = undefined; }
   for (const u of units) if (u.patch) u.patch = await cut(u);
   const patches = finished.then(async (ok) => {
+    if (cs.some((c) => c.rough)) env.partial?.();
     const out: Record<number, string | null> = {};
     for (const i of waiting) out[i] = ok[kept[i]!] ? await cut(units[i]!).catch(() => null) : null;
     return out;
@@ -1770,15 +1767,15 @@ async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jo
  * this one, have the rest). A balloon (or a part outside every balloon) belongs to the one that holds the centre of its
  * lettering; the others are neither sent to the translator nor erased.
  */
-export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: number, to: number]; page: [from: number, to: number] }): Promise<Analysis> {
+export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: number, to: number]; page: [from: number, to: number]; /** the image these rows are a window of is a strip (`STRIP`), however short the window */ strip?: boolean }): Promise<Analysis> {
   const [start, end] = rows?.page ?? [0, whole.height];
   // the page's rows read as without neighbours, then moved down to where they are in `img`
-  const page = rowsOf(whole, start, end);
+  const page = rowsOf(whole, start, end), strip = rows?.strip ?? page.height > STRIP * page.width;
   const chunks = chunksOf(page);
-  const raw = await detectChunks(env, page, chunks), kept = raw.map(withoutLogos(page));
+  const raw = await detectChunks(env, page, chunks), kept = raw.map(withoutLogos(page, strip));
   // a logo is kept as drawn, not forgotten: its boxes are no erase's to take (the stamps' `ignore`), and stamps repeat over every detection, so dropping a coloured one leaves its group a stamp
   const logos = raw.flat().filter((d) => d.cls !== 0 && !kept.some((ds) => ds.includes(d))).map((d) => d.box);
-  const wm = watermarks(raw.flat(), page.width, page.height), { isWatermark } = wm;
+  const wm = watermarks(raw.flat(), page.width, page.height, strip), { isWatermark } = wm;
   // A neighbour's rows stay only across a join the page's own rows show something at (`JOIN_EDGE`). The others go unread and unpainted: with them an erase
   // flooded on through a joined balloon into the neighbour's lettering, and needed a net where the page alone had a flat fill.
   const reaches = (gap: (b: Box) => number) => kept.some((ds) => ds.some((d) => gap(d.box) <= JOIN_EDGE * page.width));
@@ -1787,19 +1784,19 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   const img = rowsOf(whole, top, bottom), from = start - top, to = end - top, own = rows && ([rows.own[0] - top, rows.own[1] - top] as const);
   const down = (b: Box): Box => ({ ...b, y1: b.y1 + from, y2: b.y2 + from });
   const dets = from ? kept.map((ds) => ds.map((d): Det => ({ ...d, box: down(d.box) }))) : kept;
-  const theirs = await detectJoins(env, img, from, to, dets);
+  const theirs = await detectJoins(env, img, from, to, dets, strip);
   const ignore = [...wm.ignore, ...logos.map(round)].map(down), texts = dets.flat().filter((d) => d.cls !== 0 && !isWatermark(d)).map((d) => d.box);
   const regions = dets.map((ds) => regionsOf(img, ds, isWatermark, ignore));
-  const strip = page.height > STRIP * page.width, rtl = env.dir !== "ltr";
+  const rtl = env.dir !== "ltr", lettered = regions.some((rs) => rs.length);
   let panelJob: Promise<Box[]> | undefined, panelLogged = false;
   const logPanel = (msg: string) => { if (!panelLogged) { panelLogged = true; env.log(msg); } };
-  const wantsPanels = (lang: Lang | undefined) => !!lang && !strip && regions.length > 0 && (lang === "latin" ? !!env.panels : regions.some((rs) => inColumns(rs, lang, strip, [])));
+  const wantsPanels = (lang: Lang | undefined) => !!lang && !strip && lettered && (lang === "latin" ? !!env.panels : regions.some((rs) => inColumns(rs, lang, strip, [])));
   const startPanels = () => {
     if (panelJob || !env.panels) return;
     panelJob = Promise.resolve().then(() => env.panels!(img)).catch((e: unknown) => { logPanel(`panel net failed: ${e instanceof Error ? e.message : e}`); return []; });
   };
   // Start the panel net early when the series language already says the page uses panels; otherwise as soon as the page's own language does.
-  if (env.panels && !strip && (env.lang === "japanese" || env.lang === "latin" || (env.lang === "chinese" && regions.some((rs) => inColumns(rs, "chinese", strip, []))))) startPanels();
+  if (env.panels && !strip && lettered && (env.lang === "japanese" || env.lang === "latin" || (env.lang === "chinese" && regions.some((rs) => inColumns(rs, "chinese", strip, []))))) startPanels();
   const { lang, final, read, ruby, tilt, garbled, unsure } = await readPage(env, img, dets, regions, (lang) => { if (wantsPanels(lang)) startPanels(); });
   const usePanels = wantsPanels(final);
   if (usePanels && !env.panels) logPanel("panel net unavailable");

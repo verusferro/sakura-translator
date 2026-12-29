@@ -415,6 +415,120 @@ test("an overlay keeps the neighbour it was made with while the page is translat
   world.units = undefined;
 });
 
+test("a balloon cut by the join stays as drawn while the page below is still to come, and is lettered when none comes", async () => {
+  const first = slice("https://img.test/wait/1.jpg", 0), box = (textContent: string, height = 1200) => ({ textContent, classList: { contains: () => false }, querySelectorAll: () => [], nextElementSibling: null, getBoundingClientRect: () => ({ left: 0, top: 1200, right: 800, bottom: 1200 + height, width: 800, height }) });
+  const texts = () => overlays().at(-1)!.children.filter((c) => c.className.includes("tl-text")).length;
+  world.units = [{ ...atJoin }];
+  world.open = ["below"];
+  Object.assign(first, { nextElementSibling: box("") }); // the reader's empty box for its next page
+  await read("https://reader.test/g/12/1", [first]);
+  expect(texts()).toBe(0);
+  Object.assign(first, { nextElementSibling: null }); // it is gone: nothing comes
+  hook.tick();
+  await flush(20);
+  expect(texts()).toBeGreaterThan(0);
+  for (const [n, below] of [box("Comments (12)"), box("", 90), { ...box(""), localName: "img", complete: true, naturalWidth: 800 }].entries()) { // a page's end, a thin bar, a picture that is there and cannot be joined: no page to wait for
+    const last = Object.assign(slice(`https://img.test/wait/${n + 2}.jpg`, 0), { nextElementSibling: below });
+    await read(`https://reader.test/g/12/${n + 2}`, [last]);
+    expect(texts()).toBeGreaterThan(0);
+  }
+  // an empty box that never becomes a page holds the balloon 10 s, counted from when the reader sees it
+  const low = Object.assign(slice("https://img.test/wait/9.jpg", 0, { height: 700 }), { nextElementSibling: { ...box(""), getBoundingClientRect: () => ({ left: 0, top: 700, right: 800, bottom: 1900, width: 800, height: 1200 }) } });
+  await read("https://reader.test/g/12/9", [low]);
+  hook.tick();
+  world.now += 9_000;
+  hook.tick();
+  expect(texts()).toBe(0);
+  world.now += 2_000;
+  hook.tick();
+  expect(texts()).toBeGreaterThan(0);
+  // the empty box above goes and one below comes: the balloon above is lettered, and what is lettered below stays
+  const both = Object.assign(slice("https://img.test/wait/10.jpg", 1200), { previousElementSibling: { ...box(""), previousElementSibling: null, getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 1200, width: 800, height: 1200 }) } as object | null, nextElementSibling: null as object | null });
+  world.units = [{ ...atJoin, box: { x1: 100, y1: 0, x2: 300, y2: 90 } }, { ...atJoin }]; world.open = ["above", "below"];
+  await read("https://reader.test/g/12/10", [both]);
+  const one = texts();
+  both.previousElementSibling = null;
+  both.nextElementSibling = { ...box(""), getBoundingClientRect: () => ({ left: 0, top: 2400, right: 800, bottom: 3600, width: 800, height: 1200 }) };
+  hook.tick();
+  expect(texts()).toBeGreaterThan(one);
+  world.units = undefined; world.open = undefined; world.now = 0;
+});
+
+test("neighbours that both change while a joined reading runs are asked for again as they are, not with the one that is gone", async () => {
+  const at = (n: string, top: number) => slice(`https://img.test/pair/${n}.jpg`, top), page = at("page", 1200);
+  const asked = () => sent.filter((m) => m.type === "translate" && m.src === page.src);
+  world.units = [{ ...atJoin }]; world.open = ["above", "below"];
+  const a = at("a1", 0), b = at("b1", 2400), show = (el: Img, n: string) => Object.assign(el, { src: `https://img.test/pair/${n}.jpg`, currentSrc: `https://img.test/pair/${n}.jpg` });
+  await read("https://reader.test/g/13/1", [a, page, b]);
+  expect(asked().at(-1)).toMatchObject({ above: "https://img.test/pair/a1.jpg", below: "https://img.test/pair/b1.jpg" });
+  world.holdReplies = true;
+  show(a, "a2"); show(b, "b2");
+  hook.tick();
+  await flush(20);
+  show(a, "a3"); // it changes again meanwhile
+  world.holdReplies = false;
+  for (const g of held.splice(0)) g.resolve();
+  await flush(50);
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(asked().at(-1)).toMatchObject({ above: "https://img.test/pair/a3.jpg", below: "https://img.test/pair/b2.jpg" });
+  const n = asked().length;
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(asked()).toHaveLength(n);
+  // read alone, then with both; the one above is taken away while that runs: asked again with the one that stays
+  const last = at("last", 1200), c = at("c", 0), d = at("d", 2400);
+  await read("https://reader.test/g/13/2", [last]);
+  world.holdReplies = true; world.images = [c, last, d];
+  hook.tick();
+  await flush(20);
+  show(c, "gone"); world.images = [last, d];
+  world.holdReplies = false;
+  for (const g of held.splice(0)) g.resolve();
+  await flush(50);
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  const final = sent.filter((m) => m.type === "translate" && m.src === last.src).at(-1)!;
+  expect(final.below).toBe(d.src);
+  expect(final.above).toBeUndefined();
+  // read with one above; the reader then uses that element for another page elsewhere, and one below comes: it is joined
+  const p3 = at("p3", 1200), used = at("e", 0), f = at("f", 2400);
+  await read("https://reader.test/g/13/3", [used, p3]);
+  show(used, "elsewhere"); Object.assign(used, { getBoundingClientRect: () => ({ left: 0, top: 9000, right: 800, bottom: 10200, width: 800, height: 1200 }) });
+  world.images = [p3, f, used];
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(sent.filter((m) => m.type === "translate" && m.src === p3.src).at(-1)!.below).toBe(f.src);
+  // the one above turns into a picture that cannot be joined, in its place: one below is joined after 10 s, not never
+  const p4 = at("p4", 1200), top = at("g", 0), h = at("h", 2400), below = () => sent.filter((m) => m.type === "translate" && m.src === p4.src).at(-1)!.below;
+  await read("https://reader.test/g/13/4", [top, p4]);
+  show(top, "x"); Object.assign(top, { src: "data:image/gif;base64,x", currentSrc: "data:image/gif;base64,x", naturalWidth: 1 });
+  world.images = [p4, h];
+  hook.tick(); await flush(20);
+  expect(below()).toBeUndefined();
+  world.now += 11_000;
+  for (let i = 0; i < 3; i++) { hook.tick(); await flush(20); }
+  expect(below()).toBe(h.src);
+  world.now = 0;
+  world.images = []; world.units = undefined; world.open = undefined;
+});
+
+test("a canvas cleared and drawn again with the same picture gets its lettering back", async () => {
+  const cv = new El("canvas");
+  Object.assign(cv, { width: 720, height: 1100, clientWidth: 720, offsetWidth: 720, offsetHeight: 1100, getBoundingClientRect: () => ({ left: 0, top: 0, right: 720, bottom: 1100, width: 720, height: 1100 }) });
+  beside.append(cv);
+  world.extra = [cv]; world.units = [{ ...unit }];
+  cv.draws.push(["page"]);
+  const settle = async () => { for (let i = 0; i < 4; i++) { world.now += 400; hook.tick(); await flush(20); } };
+  await read("https://reader.test/g/14/1", []);
+  await settle();
+  expect(overlays()).toHaveLength(1);
+  cv.width = 0; // cleared: nothing on it
+  await settle();
+  expect(overlays()).toHaveLength(0);
+  cv.width = 720;
+  await settle();
+  expect(overlays()).toHaveLength(1);
+  cv.remove();
+  world.extra = []; world.units = undefined; world.now = 0;
+});
+
 test("a neighbour that shows up later has a page with something at that edge read again with it, once, the old lettering up meanwhile", async () => {
   const first = slice("https://img.test/later/1.jpg", 0), next = slice("https://img.test/later/2.jpg", 1201, { height: 0, complete: false });
   const asked = () => sent.filter((m) => m.type === "translate" && m.src === first.src);

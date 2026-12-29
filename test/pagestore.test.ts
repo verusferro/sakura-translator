@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
-import { dropPages, getPage, pageStats, putPage, type PageRow } from "../src/pagestore";
+import { dropPages, getPage, pagesHeld, pageStats, putPage, type PageRow } from "../src/pagestore";
 
 const png = (n: number) => `data:image/png;base64,${btoa("x".repeat(n))}`;
 const page = (en: string, bytes = 900): PageRow => ({ units: [{ en, patch: png(bytes) }, { en: "no erase" }] as PageRow["units"], story: { glossary: { 田: "Ta" }, lang: "japanese" } });
@@ -15,6 +15,13 @@ test("a stored page comes back as it was, patches included; an unknown one is un
   await putPage("tl1:open", { ...page("Hello"), open: ["below"] });
   expect((await getPage("tl1:open"))!.open).toEqual(["below"]);
   expect(await getPage("tl1:b")).toBeUndefined();
+});
+
+test("what a page is chosen by is told without loading it", async () => {
+  await putPage("tl1:a", { ...page("Hello"), open: ["below"], read: 5, renewed: 9 });
+  await putPage("tl1:b", page("Plain"));
+  await getPage("tl1:a"); // read since
+  expect(await pagesHeld()).toEqual([{ key: "tl1:a", open: ["below"], read: 5, renewed: 9 }, { key: "tl1:b" }]);
 });
 
 test("over the limit the least recently read page goes, never the one just written", async () => {
