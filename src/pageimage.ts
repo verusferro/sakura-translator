@@ -10,27 +10,14 @@ export function backgroundUrl(image: string | null | undefined): string | undefi
 export type BackgroundStyle = {
   backgroundSize?: string | null;
   backgroundPosition?: string | null;
-  backgroundPositionX?: string | null;
-  backgroundPositionY?: string | null;
   backgroundRepeat?: string | null;
   backgroundOrigin?: string | null;
   backgroundClip?: string | null;
   backgroundAttachment?: string | null;
 };
 
-/** `background-position` is unset/default or pins the image to the box's top-left corner. */
-function positionAtOrigin(style: BackgroundStyle): boolean {
-  let position = (style.backgroundPosition ?? "").trim().toLowerCase();
-  if (!position) {
-    const x = (style.backgroundPositionX ?? "").trim().toLowerCase(), y = (style.backgroundPositionY ?? "").trim().toLowerCase();
-    if (x || y) position = `${x || "0px"} ${y || "0px"}`;
-  }
-  if (!position) return true;
-  if (position.includes(",")) return false;
-  const tokens = position.split(/\s+/).filter(Boolean);
-  return tokens.length >= 1 && tokens.length <= 4 &&
-    tokens.every((token) => token === "left" || token === "top" || /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z%]+)?$/i.test(token));
-}
+/** `background-position` moves an image of the box's own size nowhere: keywords and percentages share out the room left over, which is none; only a length shifts it. */
+const unshifted = (position: string) => position.split(/\s+/).every((token) => /^(?:|left|right|top|bottom|center|[+-]?[\d.]+%|[+-]?0*\.?0*(?:px)?)$/.test(token));
 
 /** A positive CSS length or percentage of `basis`, or "auto", or undefined when unsupported/invalid. */
 function sizeToken(token: string, basis: number): number | "auto" | undefined {
@@ -44,12 +31,12 @@ function sizeToken(token: string, basis: number): number | "auto" | undefined {
 
 /**
  * Whether the element's inline background declarations paint its single image over exactly its box (within a CSS
- * pixel), so overlay coordinates map onto the image. Rejects contain/cover, positioned backgrounds, and sizes that
- * leave letterboxing, cropping or tiling; omitted declarations are ignored (the content script passes computed style).
+ * pixel), so overlay coordinates map onto the image. Rejects sizes that leave letterboxing, cropping or tiling (contain
+ * and cover fill a box of the image's own shape) and shifted images; omitted declarations are ignored (the content script passes computed style).
  */
 export function backgroundFills(style: BackgroundStyle, boxWidth: number, boxHeight: number, imageWidth: number, imageHeight: number): boolean {
   if (!(boxWidth > 0 && boxHeight > 0 && imageWidth > 0 && imageHeight > 0)) return false;
-  if (!positionAtOrigin(style)) return false;
+  if (!unshifted((style.backgroundPosition ?? "").trim().toLowerCase())) return false;
 
   const attachment = (style.backgroundAttachment ?? "").trim().toLowerCase();
   if (attachment && attachment !== "scroll") return false;
@@ -62,8 +49,9 @@ export function backgroundFills(style: BackgroundStyle, boxWidth: number, boxHei
 
   const size = (style.backgroundSize ?? "").trim().toLowerCase();
   if (!size) return true;
-  if (size.includes(",") || /\b(?:contain|cover)\b/.test(size)) return false;
-  const tokens = size.split(/\s+/).filter(Boolean);
+  if (size.includes(",")) return false;
+  const fit = size === "contain" ? Math.min(boxWidth / imageWidth, boxHeight / imageHeight) : size === "cover" ? Math.max(boxWidth / imageWidth, boxHeight / imageHeight) : 0;
+  const tokens = (fit ? `${fit * imageWidth}px ${fit * imageHeight}px` : size).split(/\s+/).filter(Boolean);
   if (tokens.length < 1 || tokens.length > 2) return false;
 
   const width = sizeToken(tokens[0]!, boxWidth), height = tokens[1] === undefined ? "auto" : sizeToken(tokens[1], boxHeight);
