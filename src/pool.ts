@@ -1,7 +1,7 @@
 // Worker pools. Each worker has its own copy of the model and jobs go to the least busy one. Single-thread WASM each (no
 // SharedArrayBuffer in Firefox extensions), so jobs run on separate cores and the page's own thread stays free. A pool
 // starts `eager` workers up front and grows to `size` only while every worker is busy.
-type Slot = { worker: Worker; busy: number; answered?: true; timer?: ReturnType<typeof setTimeout>; pending: Map<number, { resolve(r: never): void; reject(e: Error): void }> };
+type Slot = { worker: Worker; busy: number; answered?: true; timer?: ReturnType<typeof setTimeout>; pending: Map<number, { resolve(r: never): void; reject(e: Error): void; fresh: boolean }> };
 type Boot = [model: ArrayBuffer, wasm: WebAssembly.Module, init: object];
 /** What a pool needs from its host (the extension's background page; a test passes fakes). */
 export type PoolHost = {
@@ -74,7 +74,9 @@ export function createPool(host: PoolHost, script: string, modelFile: string, si
       slot.answered = true;
       watch(slot);
       rest();
-      if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data as never);
+      if (!e.data.error) return p?.resolve(e.data as never);
+      p?.reject(new Error(e.data.error));
+      if (p?.fresh) drop(slot, `${script}: restarted after an error`);
     };
     // a worker that fails to load would leave every request waiting forever, and its slot would keep taking jobs: drop it
     slot.worker.onerror = (e) => drop(slot, `${script}: ${e.message}`);
@@ -94,7 +96,7 @@ export function createPool(host: PoolHost, script: string, modelFile: string, si
     try { while (slots.length < Math.max(1, n)) spawn(loaded); } finally { rest(); }
   };
   /** `home`: jobs of one name go to the worker that had the last of them, when none is less busy: it kept what its runs made of that input (ocr.ts `memo`). */
-  const run = async <T>(msg: object, transfer: Transferable[], home?: string): Promise<T> => {
+  const run = async <T>(msg: object, transfer: Transferable[], home?: string, fresh = false): Promise<T> => {
     await bounded(start());
     clearTimeout(idle);
     if (!slots.length) throw new Error(`${script} stopped`); // stopped between the boot and here
@@ -116,10 +118,18 @@ export function createPool(host: PoolHost, script: string, modelFile: string, si
     }
     if (slot.busy === 1) watch(slot); // a busy worker's clock already runs
     const id = nextId++, { promise, resolve, reject } = Promise.withResolvers<T>();
-    slot.pending.set(id, { resolve, reject });
+    slot.pending.set(id, { resolve, reject, fresh });
     slot.worker.postMessage({ id, ...msg }, transfer);
     return promise;
   };
-  return { start, run, stop };
+  /**
+   * `run` for a job worth a second try. A worker that answers it with an error is replaced: its WASM heap never shrinks, so after one failed allocation its next runs fail too. The jobs lost with
+   * a worker (this one's error, a crash, the deadline) each run once more, on a new one. The first try copies the buffers, the second hands them over.
+   */
+  const insist = <T>(msg: object, transfer: Transferable[]): Promise<T> => {
+    const gen = epoch;
+    return run<T>(msg, [], undefined, true).catch((e: unknown) => { if (gen !== epoch) throw e; return run<T>(msg, transfer, undefined, true); }); // stopped on purpose, or never loaded: not again
+  };
+  return { start, run, insist, stop };
 }
 export type Pool = ReturnType<typeof createPool>;
