@@ -28,13 +28,13 @@ const LINE_GAP = 0.37;
  * does not matter for ink. Bubblegum Sans and lowercase Comic Neue (descenders) keep their looser leading.
  */
 export const FONTS = {
-  scanlation: { label: "Official look (Comic Neue Bold)", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
-  bubblegum: { label: "Bubblegum Sans, ALL CAPS", stack: "TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
-  boogaloo: { label: "Boogaloo, ALL CAPS", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
-  patrick: { label: "Patrick Hand, ALL CAPS", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
+  scanlation: { label: "Official look", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
+  bubblegum: { label: "Bubblegum Sans", stack: "TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
+  boogaloo: { label: "Boogaloo", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
+  patrick: { label: "Patrick Hand", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
   comic: { label: "Comic Neue Bold", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
-  comicItalic: { label: "Comic Neue Bold Italic, ALL CAPS", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
-  grandstander: { label: "Grandstander Bold Italic, ALL CAPS", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
+  comicItalic: { label: "Comic Neue Bold Italic", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
+  grandstander: { label: "Grandstander Bold Italic", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
 } as const;
 type BundledFont = keyof typeof FONTS;
 /**
