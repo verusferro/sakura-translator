@@ -383,6 +383,22 @@ test("a balloon past the join is shown over the neighbour too, until the neighbo
 const atJoin: Unit = { ...unit, box: { x1: 100, y1: 1150, x2: 300, y2: 1260 }, area: { x1: 100, y1: 1150, x2: 300, y2: 1260 }, patch: "data:image/png;base64,AA" };
 const copies = () => beside.children.filter((c) => c.style.clipPath), overlays = () => beside.children.filter((c) => c.withClass("tl-layer") && !c.style.clipPath);
 
+test("a balloon both pages hold is lettered over the join by the upper page alone", async () => {
+  // every page is answered alike: a balloon over its lower edge and one over its upper edge, which at the join of the two pages are one balloon
+  const over = (x: number) => { const box = { x1: x, y1: -50, x2: x + 200, y2: 60 }; return { ...atJoin, box, area: box }; };
+  world.units = [atJoin, over(100)];
+  await read("https://reader.test/g/15/1", [slice("https://img.test/both/1.jpg", 0), slice("https://img.test/both/2.jpg", 1201)]);
+  expect(copies().map((c) => c.style.clipPath)).toEqual(["inset(100% 0 -1200px 0)"]); // the upper one's, over the lower
+  world.units = [atJoin, over(500)]; // two balloons: each page letters its own
+  await read("https://reader.test/g/15/2", [slice("https://img.test/two/1.jpg", 0), slice("https://img.test/two/2.jpg", 1201)]);
+  expect(copies()).toHaveLength(2);
+  const short = { x1: 100, y1: 1100, x2: 300, y2: 1200 }; // the upper page holds only its own part: the lower one letters the balloon over the join
+  world.units = [{ ...atJoin, box: short, area: short }, { ...over(100), box: { x1: 100, y1: -110, x2: 300, y2: 60 }, area: { x1: 100, y1: -110, x2: 300, y2: 60 } }];
+  await read("https://reader.test/g/15/3", [slice("https://img.test/part/1.jpg", 0), slice("https://img.test/part/2.jpg", 1201)]);
+  expect(copies().map((c) => c.style.clipPath)).toEqual(["inset(-1200px 0 100% 0)"]);
+  world.units = undefined;
+});
+
 test("an erase that arrives for an overlay already taken down leaves no copy on the neighbour", async () => {
   const gate = Promise.withResolvers<void>(), above = slice("https://img.test/late/1.jpg", 0);
   world.units = [{ ...atJoin, patch: undefined, pending: true }];

@@ -810,6 +810,12 @@ function loading(img: PageEl) {
   }
   return waits;
 }
+/** Whether the page `above` letters unit `i` of the page `s` below it too, over the join: each box holds the other's middle. */
+function holds(above: Layer, s: Layer, i: number) {
+  const k = above.W / s.W, { x1, y1, x2, y2 } = s.units[i]!.box, b = { x1: x1 * k, y1: y1 * k + above.H, x2: x2 * k, y2: y2 * k + above.H };
+  const inside = (a: Unit["box"], o: Unit["box"]) => { const x = (o.x1 + o.x2) / 2, y = (o.y1 + o.y2) / 2; return a.x1 <= x && x <= a.x2 && a.y1 <= y && y <= a.y2; };
+  return [...above.patched.keys()].some((j) => { const a = above.units[j]!.box; return a.y2 > above.H && inside(a, b) && inside(b, a); });
+}
 function unmirror(s: Layer) {
   for (const side of SIDES) s.mirrors[side]?.remove();
   s.mirrors = {};
@@ -817,16 +823,18 @@ function unmirror(s: Layer) {
 /**
  * A balloon on a join reaches into the neighbour. A layer is clipped to its own image, so a copy of it, cut down to the neighbour's side of the join, goes beside
  * the neighbour: in its stacking context and inside whatever clips it, above its own layer. A changed layer drops its copies (`unmirror`), and this remakes them.
+ * A balloon both pages hold is lettered on both sides by the upper one: their layouts differ by a few px, a step through the letters at the join.
  */
 function mirror(layer: HTMLDivElement) {
   const s = layerUnits.get(layer)!, { img, H, near } = s;
   for (const side of SIDES) {
     let n = near[side];
     if (!n) continue;
-    const crosses = [...s.patched.keys()].some((i) => {
+    const crossing = [...s.patched.keys()].filter((i) => {
       const u = s.units[i]!, rows = u.interior;
       return side === "above" ? Math.min(u.box.y1, u.area.y1, rows?.y0 ?? 0) < 0 : Math.max(u.box.y2, u.area.y2, rows ? rows.y0 + rows.step * rows.spans.length : 0) > H;
     });
+    const above = side === "above" && layerUnits.get(layers.get(n.el)!), crosses = crossing.length > 0 && !(above && above.near.below?.src === srcOf(img) && crossing.every((i) => holds(above, s, i)));
     let there = crosses && n.el.isConnected && touches(img.getBoundingClientRect(), n.el.getBoundingClientRect(), side);
     if (crosses && !there) { // a reader may drop and re-add the elements around the screen: the same image is looked for again
       const found = neighbour(img, side);
