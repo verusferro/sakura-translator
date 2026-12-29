@@ -25,6 +25,44 @@ test("patch cutouts copy painted pixels plus a 2 px seam, and leave the corners 
   }
 });
 
+test("a footnote right under a panel is erased with its own flat paper and the panel is left as drawn; lettering over the panel still goes to the net", async () => {
+  const w = 300, h = 160, base = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let y = 0; y < 80; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; base[i] = 150 + ((x * 7 + y * 13) % 70); base[i + 1] = 90 + ((x * 5 + y * 3) % 60); base[i + 2] = 40; }
+  const letters = (y0: number) => { const d = base.slice(); for (let x = 60; x < 230; x += 12) for (let y = y0; y < y0 + 18; y++) for (let q = x; q < x + 3; q++) d.fill(130, (y * w + q) * 4, (y * w + q) * 4 + 3); return d; };
+  let runs = 0;
+  const net = { maxSide: 512, run: async (j: { rgb: { length: number } }) => { runs++; return new Uint8Array(j.rgb.length).fill(180); } };
+  const under = letters(81), before = under.slice();
+  const { cleaned, finished } = await clean({ data: under, width: w, height: h }, [{ text: { x1: 58, y1: 79, x2: 228, y2: 101 }, free: true }], { ignore: [], log: () => {}, net });
+  await finished;
+  expect(runs).toBe(0);
+  expect(cleaned[0]!.flat).toBe(true);
+  expect(under.slice(0, 80 * w * 4)).toEqual(before.slice(0, 80 * w * 4));
+  expect(under.slice(80 * w * 4).every((v) => v === 255)).toBe(true);
+  const over = letters(40);
+  await (await clean({ data: over, width: w, height: h }, [{ text: { x1: 58, y1: 38, x2: 228, y2: 60 }, free: true }], { ignore: [], log: () => {}, net })).finished;
+  expect(runs).toBeGreaterThan(0);
+});
+
+test("a big glyph's bar poking out of its text box is erased with it, not kept as a panel edge", async () => {
+  const w = 160, h = 120, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  const rect = (x1: number, y1: number, x2: number, y2: number) => { for (let y = y1; y < y2; y++) data.fill(0, (y * w + x1) * 4, (y * w + x2) * 4); for (let i = 3; i < data.length; i += 4) data[i] = 255; };
+  rect(60, 36, 100, 42); rect(78, 42, 83, 72); rect(83, 50, 94, 55); // the box starts at y 40: 4 px of the bar are above it
+  const { finished } = await clean({ data, width: w, height: h }, [{ text: { x1: 60, y1: 40, x2: 100, y2: 72 }, free: true }], { ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(255) } });
+  await finished;
+  expect(data.some((v) => v < 200)).toBe(false);
+});
+
+test("letters that cross the edge of the panel above them are not cut at it", async () => {
+  for (const top of [76, 79]) {
+  const w = 300, h = 160, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  data.forEach((_, i) => { if (i % 4 < 3 && i < 80 * w * 4) data[i] = 190; }); // a plain grey panel down to y 80
+  for (let x = 60, k = 0; x < 230; x += 12, k++) for (let y = k % 4 ? 84 : top; y < 100; y++) data.fill(0, (y * w + x) * 4, (y * w + x + 3) * 4), [0, 1, 2].forEach((q) => { data[(y * w + x + q) * 4 + 3] = 255; });
+  const { finished } = await clean({ data, width: w, height: h }, [{ text: { x1: 58, y1: 78, x2: 228, y2: 101 }, free: true }], { ignore: [], log: () => {}, net: { maxSide: 512, run: async (j) => new Uint8Array(j.rgb.length).fill(200) } });
+  await finished;
+  expect(data.some((v, i) => i % 4 < 3 && v < 60)).toBe(false);
+  }
+});
+
 test("halo growth takes faint 1-level ringing chained to the lettering, never dark pixels or exact surface, and nothing on a busy surface", () => {
   const w = 60, h = 40, px = new Uint8ClampedArray(w * h * 4).fill(255);
   const set = (x: number, y: number, v: number) => { for (let c = 0; c < 3; c++) px[(y * w + x) * 4 + c] = v; };

@@ -127,7 +127,7 @@ const RING = 4;
  * Distance (L1 levels) from the ring's median colour within which a ring pixel is flat surface (`flat`, the share the callers compare with `FLAT_SURROUND` 0.8 and
  * `CAPTION_FLAT` 0.85: two numbers on purpose), and the surface colour's own sample.
  */
-const RING_TOL = 40;
+export const RING_TOL = 40;
 
 /**
  * Median color of a thin ring just outside the text box (the surface the text sits on), and `flat`:

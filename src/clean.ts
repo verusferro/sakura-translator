@@ -5,7 +5,7 @@
 import type { ShapeFn } from "./bubble-net";
 import { glyphsIn, inpaint, SEG_GROW, SEG_REACH, type Inpainter } from "./inpaint";
 import { cut } from "./resample";
-import { artMask, bounds, bubbleInterior, components, count, dilate, drawings, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, keepOwn, lineHeight, luma, maskRing, openSurface, outlinedLetters, ownHue, ownInk, paint, paintPlane, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
+import { artMask, bounds, bubbleInterior, components, count, dilate, drawings, exclude, FLAT_SURROUND, flatCaption, glowMask, glyphMask, haloedGlyphs, HALO, inkOf, keepOwn, lineHeight, luma, maskRing, openSurface, outlinedLetters, ownHue, ownInk, paint, paintPlane, RING_TOL, ringStats, roomSpans, rubyInk, smoothSurface, soak, unite, type Box, type Mask, type Plane, type Rgb, type Traced } from "./pixels";
 import { measureStyle, type LetterStyle } from "./style";
 
 /** Where English may be laid out in a flat-filled bubble: see `interiorSpans`. `lobes`: the room of each lobe of a peanut balloon, left to right. */
@@ -208,6 +208,45 @@ export function traceLettering(data: Page["data"], W: number, H: number, text: B
   return g;
 }
 /**
+ * A row (or column) beside free text is solid art, the edge of a panel, when under this share of it is the paper the text stands on (pass = art). Lettering
+ * always leaves more paper than this between its strokes. Evidence: docs/cutoffs.md.
+ */
+const EDGE_PAPER = 0.1;
+/**
+ * The art flush beside free text that stands on flat paper (a footnote right under a panel): everything past the first solid row or column on one side, or
+ * undefined. Only where the ring is flat once that side is left out and most of the text's own box is that paper, so the art is a neighbour and not what the
+ * text is lettered over.
+ */
+function edgeBeside(data: Page["data"], W: number, H: number, text: Box, ignore: Box[]): Box | undefined {
+  // not tuned: geometry, the line is looked for from 2 px inside the text box (a detector box can overlap the panel by that much; further in it would cut the letters) to past the ring
+  const inset = 2, reach = 8;
+  const beyond = (side: number, at: number): Box => side === 0 ? { x1: 0, y1: 0, x2: W, y2: at } : side === 1 ? { x1: 0, y1: at, x2: W, y2: H } : side === 2 ? { x1: 0, y1: 0, x2: at, y2: H } : { x1: at, y1: 0, x2: W, y2: H };
+  for (let side = 0; side < 4; side++) {
+    const rows = side < 2, before = side % 2 === 0, edge = [text.y1, text.y2, text.x1, text.x2][side]!;
+    const { bg, flat } = ringStats(data, W, H, text, [...ignore, beyond(side, edge)]);
+    if (flat < FLAT_SURROUND) continue;
+    const from = rows ? text.x1 : text.y1, to = rows ? text.x2 : text.y2, end = rows ? H : W, across = rows ? W : H, short = Math.min(text.x2 - text.x1, text.y2 - text.y1);
+    const isPaper = (x: number, y: number) => { const i = (y * W + x) * 4; return Math.abs(data[i]! - bg[0]) + Math.abs(data[i + 1]! - bg[1]) + Math.abs(data[i + 2]! - bg[2]) <= RING_TOL; };
+    let own = 0;
+    for (let y = text.y1; y < text.y2; y++) for (let x = text.x1; x < text.x2; x++) own += +isPaper(x, y);
+    if (own * 2 < (text.x2 - text.x1) * (text.y2 - text.y1)) continue; // not tuned: the majority
+    for (let k = -inset; k < reach; k++) {
+      const line = before ? edge - 1 - k : edge + k;
+      if (line < 0 || line >= end) break;
+      let paper = 0;
+      for (let q = from; q < to; q++) paper += +(rows ? isPaper(q, line) : isPaper(line, q));
+      if (paper >= EDGE_PAPER * (to - from)) continue;
+      // a panel goes on past the text, by a line of it at least on one side; the bar of a big glyph ends with the lettering
+      const on = (a: number, b: number) => { if (a < 0 || b > across) return false; for (let q = a; q < b; q++) if (rows ? isPaper(q, line) : isPaper(line, q)) return false; return true; };
+      if (!on(to, to + short) && !on(from - short, from)) continue;
+      // ink of the text's own colour straight across the line is lettering that stands over both: its half over there would stay
+      const pen = inkOf(data, W, H, text, bg), step = before ? 1 : -1, inked = (q: number, l: number) => { const i = (rows ? l * W + q : q * W + l) * 4; return !!pen && Math.abs(data[i]! - pen[0]) + Math.abs(data[i + 1]! - pen[1]) + Math.abs(data[i + 2]! - pen[2]) <= RING_TOL; };
+      for (let q = from; q < to; q++) if (inked(q, line + step) && inked(q, line)) return undefined;
+      return beyond(side, before ? line + 1 : line);
+    }
+  }
+}
+/**
  * The surface is light above this luma (pass = light): when nothing of the lettering was traced and none of its ink was found (`inkOf`), a unit is lettered in
  * black on a light surface and white on a dark one.
  */
@@ -277,9 +316,12 @@ export function cleaner(img: Page, { ignore: marks, net, log, trace }: { ignore:
     // is the surface: its flood holds the interior within the paper tolerance, which is what `flat` asks of a ring (`RING_TOL` 40 over 35).
     const caption = job.free ? flatCaption(data, W, H, text) : null;
     // never painted nor traced inside a bubble: watermark stamps, and the drawings that float in the paper between its lettering (a small head)
-    const ignore = interior && bubble ? [...stamps, ...drawings(data, W, interior.mask, interior.color, job.columns ?? [text], bubble)] : caption ? [...stamps, ...caption.outside] : stamps;
+    let ignore = interior && bubble ? [...stamps, ...drawings(data, W, interior.mask, interior.color, job.columns ?? [text], bubble)] : caption ? [...stamps, ...caption.outside] : stamps;
     if (interior) interior.mask = exclude(interior.mask, ignore);
-    const surround = caption ? { bg: caption.color, flat: 1 } : ringStats(data, W, H, text, ignore);
+    let surround = caption ? { bg: caption.color, flat: 1 } : ringStats(data, W, H, text, ignore);
+    // a panel edge right beside free text is a neighbour of its paper: never traced, sampled nor erased, like what lies outside a caption's frame
+    const edge = job.free && surround.flat < FLAT_SURROUND ? edgeBeside(data, W, H, text, ignore) : undefined;
+    if (edge) { ignore = [...ignore, edge]; surround = ringStats(data, W, H, text, ignore); }
     const bg = interior?.color ?? surround.bg;
     const light = luma(...bg) > LIGHT_LUMA, pen = (): Rgb => inkOf(data, W, H, text, bg) ?? (light ? [0, 0, 0] : [255, 255, 255]);
     const ink = shape?.faint ? darkInk(data, W, padded, shape.color, shape.faint, shape.mask) : undefined;
