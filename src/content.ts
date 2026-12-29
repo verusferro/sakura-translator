@@ -834,14 +834,15 @@ function mirror(layer: HTMLDivElement) {
       const u = s.units[i]!, rows = u.interior;
       return side === "above" ? Math.min(u.box.y1, u.area.y1, rows?.y0 ?? 0) < 0 : Math.max(u.box.y2, u.area.y2, rows ? rows.y0 + rows.step * rows.spans.length : 0) > H;
     });
-    const above = side === "above" && layerUnits.get(layers.get(n.el)!), crosses = crossing.length > 0 && !(above && above.near.below?.src === srcOf(img) && crossing.every((i) => holds(above, s, i)));
-    let there = crosses && n.el.isConnected && touches(img.getBoundingClientRect(), n.el.getBoundingClientRect(), side);
-    if (crosses && !there) { // a reader may drop and re-add the elements around the screen: the same image is looked for again
+    let there = crossing.length > 0 && n.el.isConnected && touches(img.getBoundingClientRect(), n.el.getBoundingClientRect(), side);
+    if (crossing.length && !there) { // a reader may drop and re-add the elements around the screen: the same image is looked for again
       const found = neighbour(img, side);
       if (found?.src === n.src) { n = near[side] = found; there = true; s.mirrors[side]?.remove(); } // its copy stands beside the element that went
     }
+    // the page above letters it only while it stands there: one the reader hid, or a replacement not lettered yet, does not
+    const above = side === "above" && layerUnits.get(layers.get(n.el)!), owned = above && above.near.below?.src === srcOf(img) && crossing.every((i) => holds(above, s, i));
     let copy = s.mirrors[side];
-    if (!there || srcOf(n.el) !== n.src) { copy?.remove(); delete s.mirrors[side]; continue; }
+    if (!there || owned || srcOf(n.el) !== n.src) { copy?.remove(); delete s.mirrors[side]; continue; }
     const el = n.el;
     if (!copy?.isConnected) (layers.get(el) ?? el).after(copy = s.mirrors[side] = layer.cloneNode(true) as HTMLDivElement);
     // the copy stands where this image would if it met the neighbour exactly; only what reaches past it, over the neighbour, shows

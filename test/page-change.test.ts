@@ -399,6 +399,18 @@ test("a balloon both pages hold is lettered over the join by the upper page alon
   world.units = undefined;
 });
 
+test("the lower page letters the balloon over the join itself while the upper one is hidden behind a replacement not translated yet", async () => {
+  const box = { x1: 100, y1: -50, x2: 300, y2: 60 }, upper = slice("https://img.test/swap/1.jpg", 0), lower = slice("https://img.test/swap/2.jpg", 1201);
+  world.units = [atJoin, { ...atJoin, box, area: box }];
+  await read("https://reader.test/g/16/1", [upper, lower]);
+  expect(copies().map((c) => c.style.clipPath)).toEqual(["inset(100% 0 -1200px 0)"]);
+  upper.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }); // display: none
+  world.images = [upper, slice("https://img.test/swap/1.jpg", 0, { complete: false }), lower];
+  hook.tick();
+  expect(copies().map((c) => c.style.clipPath)).toEqual(["inset(-1200px 0 100% 0)"]);
+  world.units = undefined;
+});
+
 test("an erase that arrives for an overlay already taken down leaves no copy on the neighbour", async () => {
   const gate = Promise.withResolvers<void>(), above = slice("https://img.test/late/1.jpg", 0);
   world.units = [{ ...atJoin, patch: undefined, pending: true }];
