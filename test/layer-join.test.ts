@@ -488,6 +488,14 @@ test("a word is cut when no whole-word layout reaches the readable minimum, and 
   expect(sizeOf(layer)[0]!.size).toBeGreaterThan(7);
 });
 
+test("two title lines on one sign keep a like size: the larger gives way, not always the later", async () => {
+  const line = (en: string, x1: number, y1: number, x2: number, y2: number): Unit => ({ box: { x1, y1, x2, y2 }, area: { x1, y1, x2, y2 }, text: { x1: x1 + 12, y1: y1 + 10, x2: x2 - 12, y2: y2 - 27 }, bg: [255, 230, 120], fg: [0, 0, 0], en, src: "市場の日", kind: "sign", chat: false, glyphH: 21, patch: "data:image/png;base64,AA" });
+  const layer = hook.newLayer({ ...img }, [line("Komona City:", 85, 26, 254, 98), line("Market Day", 173, 39, 314, 111)]);
+  await hook.show(layer, ok(0, 1));
+  const [a, b] = sizeOf(layer);
+  expect(Math.max(a!.size, b!.size) / Math.min(a!.size, b!.size)).toBeLessThan(1.25);
+});
+
 test("an overprint that clears at exactly the readable minimum is resolved there, not left because the next 8% step would cross it", async () => {
   const mk = (cy: number, en: string): Unit => ({ ...unit(300, cy, en), interior: undefined, glyphH: 10, box: { x1: 250, y1: cy - 5, x2: 350, y2: cy + 5 }, area: { x1: 200, y1: cy - 12, x2: 400, y2: cy + 12 } });
   const layer = hook.newLayer(img, [mk(600, "Hello there my friend"), mk(610, "Not much and you friend")]);

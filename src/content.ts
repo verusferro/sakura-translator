@@ -740,9 +740,11 @@ function layOut(units: Unit[], W: number, H: number): Placed[] {
       const dy = rect(other!)[3] - rect(p)[1];
       if (!isBubble(p.u.kind) && !p.tilt && p.cy + dy + p.lay.h / 2 <= p.bottom) p.cy += dy; // not tuned: half the block's height
       else { // 8% smaller, never under the readable minimum (which itself is tried before stopping)
-        const to = Math.max(min, p.lay.size * SHRINK), smaller = to < p.lay.size ? p.at(to) : null;
+        // Of two free blocks the larger one gives way: two lines of one sign keep a like size, where the later one alone would end tiny beside the first.
+        const big = !isBubble(p.u.kind) && !isBubble(other!.u.kind) && !other!.u.row && !other!.u.chat && other!.lay.size > p.lay.size ? other! : p;
+        const to = Math.max(min, big.lay.size * SHRINK), smaller = to < big.lay.size ? big.at(to) : null;
         if (!smaller) break;
-        p.lay = smaller;
+        big.lay = smaller;
       }
     }
   }
