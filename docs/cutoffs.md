@@ -11,6 +11,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 
 | Name | File | Value | Margin | Crops |
 |---|---|---|---|---|
+| AGREED_LETTERS, AGREED_SHARE | src/charspot.ts | 4 letters, 0.5 of the longer reading | letters 0% / -75%; share 0% / -10%; THIN | charspot.test; rules/AGREED_SHARE/ |
 | AHEAD_WIDTH_RATIO | src/reader.ts | 1.5 page widths | guess; 1.42 and 1.5 wide-tall desktop pages keep all limit pages; an 8.8-screen strip counts as one | synthetic test, rules-behaviour.test.ts |
 | AIR_DEFAULT | src/content.ts | 0.1 | - | rules/AIR_DEFAULT/ |
 | AIR.max | src/typeset.ts | 36 px | - | rules/AIR_MAX/ |
@@ -725,6 +726,14 @@ Held out (nothing was set on them): 1,148 Chinese crops of the 14 series of ocr-
 OUTVOTE_KANA: the highest that fails has 2 kana (6 Chinese crops; Japanese ones are lost there too), the lowest that passes 3 (Japanese; also 2 of the 3 wrong wins). OUTVOTE_SHARE decides nothing held out (Chinese wins with 3 kana or more are at 0.43 to 0.50, Japanese at 0.44 and up); on the crops it was set on (943 Chinese) it stops the ones with 3 kana in 9 or 10 letters (0.30 to 0.33), nearest pass 0.45.
 
 In a series known to be Japanese a probe CharSpot cannot read surely names nothing (scribble read as Han by PP-OCR); 94 to 98% of Chinese crops still name Chinese there.
+
+### `AGREED_LETTERS`, `AGREED_SHARE`
+
+A crop both readers are unsure of was scribble, so one weak glyph in a long line threw the line out (shangri-1 p52: "巻き付く 噛みつく 尻尾" left in Japanese, its sentence cut in two). Two readers invent different nonsense for scribble. On 506 Japanese pages (ja-b1, ja-fix, ja-b2, shangri-1 and 193 pages of other series) 97 crops were thrown out this way and 17 more because PP-OCR read no letter surely: every one with two or more letters in common (longest common subsequence, furigana aside) is real lettering, every scribble has none or one.
+
+Four letters and half of the longer reading take in 7 crops. Nearest pass: 4 letters, 0.50 (a magazine's colour-page notice). Nearest fail: 14 letters, 0.45 (a newspaper heading in English); below it the readings are too poor to translate. The nearest scribble has 1 letter in common, so the cut decides how good a reading must be, not what is scribble. Where the lines run down CharSpot's reading stands (it was the right one in both such crops), where they run across PP-OCR's (better in 3 of 5, worse in 1).
+
+ja-fix has one such crop (a single letter in common, still out), so nothing was tuned there.
 
 ### `POOR_KANA`
 

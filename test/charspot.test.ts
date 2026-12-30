@@ -312,6 +312,21 @@ test("withCharspot: a single letter PP-OCR does not back is a stroke of the draw
   expect(await both("十", { weak: true }, reads("あ", 0.78))).toMatchObject({ text: "十", garbled: true });
 });
 
+test("withCharspot: a reading both readers are unsure of is lettering where they read mostly the same, scribble where they do not", async () => {
+  // a free caption of three words: each reader stumbles on another letter of it
+  const sent = await both("巻ぎ付く\n嚙みつく\n尻尾", { weak: true }, reads("巻き付く噛みつく尻尾", 0.69));
+  expect(sent.text).toContain("尻尾");
+  expect(sent.garbled).toBeUndefined();
+  // where its lines run down CharSpot's reading stands, where they run across PP-OCR's
+  const down = async (): Promise<Reading> => ({ chars: glyph("巻き付く噛みつく尻尾", 0.69).map((c, i) => ({ ...c, x1: 0, x2: 16, y1: 20 * i, y2: 20 * i + 16 })), ruby: [] });
+  const across = async (): Promise<Reading> => ({ chars: glyph("巻き付く噛みつく尻尾", 0.69).map((c, i) => ({ ...c, y1: 0, y2: 16, x1: 20 * i, x2: 20 * i + 16 })), ruby: [] });
+  expect((await both("巻ぎ付く\n力气\n嚙みつく\n尻尾", { weak: true }, down)).text).not.toContain("力气");
+  expect((await both("巻ぎ付く\n力气\n嚙みつく\n尻尾", { weak: true }, across)).text).toContain("力气");
+  expect(await both("一一711一1", { weak: true }, reads("い燕", 0.69))).toMatchObject({ garbled: true }); // a dashed outline
+  expect(await both("Y巴福回", { weak: true }, reads("知型回", 0.54))).toMatchObject({ garbled: true }); // one letter in common is chance
+  expect(await both("巻ぎ付く\n嚙みつく", { garbled: true }, reads("巻き付く噛みつく", 0.69))).toMatchObject({ garbled: true }); // PP-OCR read no letter surely
+});
+
 test("withCharspot: Latin words PP-OCR is sure of keep its reading where CharSpot is shaky, Latin beside Japanese and strokes misread as letters do not", async () => {
   // comic-fuz p1: a band name set sideways in a Japanese column, which CharSpot reads as kana, four in a row under 0.75
   const sideways = async (): Promise<Reading> => ({ chars: glyph("この日のワズエアは絶好調").map((c, i) => (i >= 4 && i < 8 ? { ...c, p: 0.7 } : c)), ruby: [] });

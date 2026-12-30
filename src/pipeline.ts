@@ -1642,7 +1642,9 @@ function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior |
   // left-aligned rows only for text that is actually "name: message" lines (the translator sometimes calls an ordinary bubble "chat": seen, a gasp in a speech
   // bubble rendered left-aligned and overflowing) or a bulleted/numbered list
   const marked = lines.filter((l) => LIST_LINE.test(l)).length, list = marked >= LIST_ITEMS && marked >= LIST_MARKED * lines.length;
-  const chat = ps.length === 1 && ((chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length || list);
+  // a free post that slants is lettered along its slant, which the level rows of a chat cannot be
+  const slanted = p.free && Math.abs(p.tilt) >= TILT_LEAST;
+  const chat = ps.length === 1 && (!slanted && (chatKind ? lines.length >= CHAT_MIN_LINES : lines.length >= CHAT_MIN_LINES_PLAIN) && lines.filter((l) => CHAT_LINE.test(l)).length >= CHAT_NAMED * lines.length || list);
   const said = ps.map((q) => (chat ? (list ? lines.map((l) => l.replace(LIST_MARK, "• ")).join("\n") : q.en!) : q.en!.replace(/\s*\n\s*/g, " ")));
   const layout = ps.map((q) => q.layout).reduce(union), lw = layout.x2 - layout.x1, lh = layout.y2 - layout.y1;
   // Validated caption containers bound the lettering; only erased free text on a flat surround may grow: the room its paper leaves. Where the ring is not flat (a white caption box on black ground) the English would grow onto the ground.

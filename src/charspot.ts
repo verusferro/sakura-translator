@@ -179,6 +179,15 @@ const NATIVE_MEAN = 0.8, NATIVE_KANA = 0.3;
 const POOR_KANA = 0.2;
 /** What it takes on top of `NATIVE_*` to overrule PP-OCR's "chinese": CharSpot invents a kana or two in Chinese lettering at full confidence. THIN, on both counts. */
 const OUTVOTE_KANA = 3, OUTVOTE_SHARE = 0.4;
+/** Two readings of one crop are of real lettering when they have this many letters and digits in common, in order, and this share of the longer one: of scribble each reader makes its own nonsense. THIN: the share, though what fails it is real lettering too. */
+const AGREED_LETTERS = 4, AGREED_SHARE = 0.5;
+/** Whether both readers, each unsure, read (mostly) the same. */
+const agreed = (a: string, b: string): boolean => {
+  const [s, t] = [a, b].map((x) => [...(x.normalize("NFKC").match(/[\p{L}\p{N}]/gu) ?? [])]) as [string[], string[]];
+  let row = new Array<number>(t.length + 1).fill(0);
+  for (const c of s) { const next = [0]; for (const [j, d] of t.entries()) next.push(c === d ? row[j]! + 1 : Math.max(row[j + 1]!, next[j]!)); row = next; }
+  return row.at(-1)! >= Math.max(AGREED_LETTERS, AGREED_SHARE * Math.max(s.length, t.length));
+};
 const DIGITS = /[0-9０-９]+/g; // not tuned: ASCII and full-width digit runs
 /**
  * CharSpot gives up digits it cannot resolve: four set sideways in one cell of a column read "0" for 1800, where PP-OCR had all four. A digit run of CharSpot's
@@ -236,7 +245,7 @@ function weigh({ chars: all, ruby }: Reading) {
 /**
  * `ocr` with CharSpot (`read`) for Japanese. Where the language is Japanese (`lang`, or "auto" in a series known to be) CharSpot reads first, and its reading is the answer when it is `alone`. Else PP-OCR reads too and
  * its result stands for other languages, for a Latin word it is sure of and CharSpot has not (`latinWords`), for a sure reading without kana (`kanaPoor`) whose Han and kana differ from PP-OCR's, and where CharSpot fails or is unsure; a crop that both are unsure
- * of (PP-OCR's: `weak`) is scribble, `garbled`. Furigana is written after its kanji in the reading that stands.
+ * of (PP-OCR's: `weak`) is scribble, `garbled`, unless they read mostly the same (`agreed`): CharSpot's stands then in columns, PP-OCR's in rows. Furigana is written after its kanji in the reading that stands.
  * PP-OCR names Chinese for kana it reads as Han (ふ as 不) and for scribble it reads as Han: a probe it names Chinese is Japanese where CharSpot's kana outvote it (`outvotes`), and in a series known to be
  * Japanese it names nothing where CharSpot cannot read it surely. `spot` is the crop for CharSpot when its margin differs from PP-OCR's (`crop`).
  */
@@ -262,7 +271,9 @@ export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     const sameHanKana = (mine?.text.match(LETTER) ?? []).join("") === (pp.match(LETTER) ?? []).join("");
     const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted && !sameHanKana);
     const ruby = [...(mine?.ruby ?? []), ...r.ruby], checked = mine && { checked: true as const }; // the erase takes what either reader found, whichever text stands
-    if (mine && better) return { ...rest, ...mine.turned, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
-    return { ...rest, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine) ? { garbled: true as const } : faint ? { faint } : {}) };
+    // both unsure, of the same letters: CharSpot reads columns better, PP-OCR rows
+    const same = !garbled && !!weak && !!mine && agreed(mine.text, pp), columns = same && layout(got!.chars).down;
+    if (mine && (better || columns)) return { ...rest, ...mine.turned, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
+    return { ...rest, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine && !same) ? { garbled: true as const } : faint ? { faint } : {}) };
   };
 }
