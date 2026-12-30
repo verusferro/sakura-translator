@@ -158,14 +158,15 @@ $("fallback").onchange = () => { s.fallback = $("fallback").checked; hint(); com
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
 $("stretch").onchange = () => { s.stretch = $("stretch").checked; commit(); };
+$("pictures").onchange = () => { s.pictures = $("pictures").checked; renderFonts(); commit(); };
 
 // --- lettering: a row per voice, a sample line in its font beside the menu that picks it (a <select> can't show its options in their own faces on Android)
 document.head.append(Object.assign(document.createElement("style"), {
   textContent: Object.keys(FACES).map((name) => faceCss(name, `fonts/${FACES[name]!.file}`)).join("\n"),
 }));
-const ROWS: [Voice | "speech", string, string][] = [["speech", "Speech", "Is that yours?"], ["shout", "Shouts", "Look out!!"], ["thought", "Thoughts", "Did it hear me?"], ["narration", "Narration", "Nobody slept."]];
+const ROWS: [Voice | "speech", string, string][] = [["speech", "Speech", "Is that yours?"], ["shout", "Shouts", "Look out!!"], ["thought", "Thoughts", "Did it hear me?"], ["narration", "Narration", "Nobody slept."], ["cry", "Crying", "DON'T LEAVE ME!"], ["monster", "Monster", "I SMELL BLOOD."], ["typed", "Game and screen text", "Level 12: +5 STR"]];
 function renderFonts() {
-  $("voices").replaceChildren(...ROWS.map(([voice, title, line]) => {
+  $("voices").replaceChildren(...ROWS.filter(([voice]) => s.pictures || (voice !== "cry" && voice !== "monster" && voice !== "typed")).map(([voice, title, line]) => {
     const row = el("div", "", "voice"), text = document.createElement("label"), sample = el("span", line, "sample"), pick = document.createElement("select");
     const chosen = voice === "speech" ? s.font : s.voices[voice], usual = voice === "speech" ? DEFAULTS.font : DEFAULTS.voices[voice], f = fontSpec(chosen, userFonts);
     pick.id = `voice-${voice}`; text.htmlFor = pick.id;
@@ -294,6 +295,7 @@ function showSettings() {
   $("ahead-value").textContent = String(s.ahead);
   $("glossary-edit").checked = s.editGlossary;
   $("stretch").checked = s.stretch;
+  $("pictures").checked = s.pictures;
   renderFonts();
   render();
 }

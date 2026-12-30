@@ -70,15 +70,18 @@ test("an imported font is set as written with its measured leading; one no longe
 });
 
 test("each voice keeps its saved font; one this version lacks (the old lowercase Comic Neue) becomes the voice's default", () => {
-  const usual = { shout: "grandstander", thought: "comicItalic", narration: "comicItalic" } as const;
+  const usual = { shout: "grandstander", thought: "comicItalic", narration: "comicItalic", cry: "shantell", monster: "almendra", typed: "courier" } as const;
   expect(normalize({}).voices).toEqual(usual);
-  expect(normalize({ font: "boogaloo" }).voices).toEqual({ shout: "boogaloo", thought: "boogaloo", narration: "boogaloo" }); // chosen before voices had fonts: kept for every line
+  expect(normalize({ font: "boogaloo" }).voices).toEqual({ shout: "boogaloo", thought: "boogaloo", narration: "boogaloo", cry: "boogaloo", monster: "boogaloo", typed: "boogaloo" }); // chosen before voices had fonts: kept for every line
   expect(normalize({ font: "boogaloo", voices: { ...usual, shout: "patrick", thought: "nope" } }).voices).toEqual({ ...usual, shout: "patrick" });
   expect(normalize({ font: "comic", voices: { ...usual, shout: "comic" } })).toMatchObject({ font: DEFAULTS.font, voices: usual });
   expect(normalize({ font: "comic" }).voices).toEqual(usual);
   expect(normalize({}).stretch).toBe(false);
   expect(normalize({ stretch: true }).stretch).toBe(true);
   expect(normalize({ stretch: "false" }).stretch).toBe(false);
+  expect(normalize({}).pictures).toBe(false);
+  expect(normalize({ pictures: true }).pictures).toBe(true);
+  expect(normalize({ pictures: "true" }).pictures).toBe(false);
 });
 
 // Firefox for Android asks for the camera and the microphone before it opens the picker of a file input whose accepted types are empty, or hold an image, video or audio type

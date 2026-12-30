@@ -2,9 +2,11 @@ import { expect, test } from "bun:test";
 import { DEFAULTS, voiceOf } from "../src/settings";
 import { analyzeImage, letterRooms, type Unit } from "../src/pipeline";
 
-test("a voice has its own font: thoughts and narration, and an emphasized line of speech; a quiet line never shouts", () => {
+test("a voice has its own font: thoughts and narration, an emphasized line of speech, and a crying or monster voice over any of them; a quiet line never shouts", () => {
   expect([voiceOf({ kind: "thought", emphasis: true }), voiceOf({ kind: "narration" }), voiceOf({ kind: "speech", emphasis: true }), voiceOf({ kind: "shout", emphasis: true })]).toEqual(["thought", "narration", "shout", "shout"]);
   expect([voiceOf({ kind: "speech" }), voiceOf({ kind: "whisper", emphasis: true }), voiceOf({ kind: "sign", emphasis: true })]).toEqual([undefined, undefined, undefined]);
+  expect([voiceOf({ kind: "thought", emphasis: true, voice: "cry" }), voiceOf({ kind: "narration", voice: "monster" }), voiceOf({ kind: "shout", voice: "cry" }), voiceOf({ kind: "speech", voice: "monster" })]).toEqual(["cry", "monster", "cry", "monster"]);
+  expect([voiceOf({ kind: "sign", voice: "typed" }), voiceOf({ kind: "chat", voice: "typed" }), voiceOf({ kind: "sign" })]).toEqual(["typed", "typed", undefined]);
 });
 
 test("a thick line with an exclamation mark, or any the model calls a shout, gets emphasis; a calm thick one does not", async () => {
@@ -30,6 +32,13 @@ test("a thick line with an exclamation mark, or any the model calls a shout, get
   expect(await run([8, 3, 3], "안녕하세요")).toEqual([false, false, false]); // a name or a strange voice is drawn thick too
   expect(await run([8, 8, 8], "안녕하세요!!")).toEqual([false, false, false]); // the page's own weight
   expect(await run([3, 3, 3], "안녕하세요", "shout")).toEqual([true, true, true]); // a cut-off shout ends without one
+});
+
+test("each part of a joined balloon keeps its crying or monster voice, and the whole has one when it cannot split", () => {
+  const rows = (x1: number, x2: number) => ({ y0: 200, step: 4, spans: Array.from({ length: 50 }, (): [number, number] => [x1, x2]) }), cell = (x: number) => ({ x1: x - 20, y1: 220, x2: x + 20, y2: 380 });
+  const u: Unit = { box: cell(150), area: cell(150), bg: [255, 255, 255], fg: [0, 0, 0], en: "", src: "", kind: "speech", chat: false, interior: rows(100, 400) };
+  letterRooms([u], [{ said: ["Wah!", "Grr!"], seeds: [[150, 300], [330, 300]], texts: [cell(150), cell(330)], srcs: ["あ", "い"], spoken: [{ kind: "speech", voice: "cry" }, { kind: "speech", voice: "monster" }], floods: [rows(100, 240), rows(260, 400)], bubble: true, rtl: true }], [{ interior: { ...rows(100, 400), lobes: [rows(100, 240), rows(260, 400)] } }]);
+  expect(Object.fromEntries((u.parts ?? u.rooms)!.map((p) => [p.en, voiceOf({ kind: p.kind!, emphasis: p.emphasis, voice: p.voice })]))).toEqual({ "Wah!": "cry", "Grr!": "monster" });
 });
 
 test("each half of a joined balloon has its own voice, whichever was read first", () => {

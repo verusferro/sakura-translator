@@ -680,6 +680,32 @@ test("each line is set in its voice's font: the one that goes with the speech fo
   changed({ voices: { newValue: undefined } }, "local");
 });
 
+test("a crying, monster or typed line is set in its own face", async () => {
+  const layer = hook.newLayer({ ...img }, [
+    { ...unit(200, 200, "Wah!"), kind: "speech", voice: "cry" },
+    { ...unit(600, 300, "Grr!"), kind: "speech", voice: "monster" },
+    { ...unit(200, 500, "Level 12: +5 STR"), kind: "sign", voice: "typed" },
+  ]);
+  await hook.show(layer, ok(0, 1, 2));
+  expect(layer.querySelectorAll(".tl-text").map((t) => String(t.style["--ff"]).split(",")[0])).toEqual(["TLSH", "TLAL", "TLCP"]);
+});
+
+test("a list and a chat keep their rows in the typed face", async () => {
+  const interior: Unit["interior"] = { y0: 900, step: 4, spans: Array.from({ length: 48 }, (): [number, number] => [100, 600]) };
+  const list = { ...unit(340, 996, "• Pads ×4\n• Clip (small)\n• Electrode", interior), kind: "sign", chat: true, voice: "typed" as const };
+  const chat = { ...unit(340, 996, "Fuze: hello\nHibana: no way", interior), kind: "chat", chat: true, voice: "typed" as const };
+  for (const [u, count] of [[list, 3], [chat, 2]] as const) {
+    const layer = hook.newLayer({ ...img }, [u]);
+    await hook.show(layer, ok(0));
+    const blocks = layer.querySelectorAll(".tl-text");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]!.textContent.split("\n")).toHaveLength(count);
+    expect(blocks[0]!.className).toContain("tl-chat");
+    expect(String(blocks[0]!.style["--ff"]).split(",")[0]).toBe("TLCP");
+    expect(blocks[0]!.className).not.toContain("tl-caps");
+  }
+});
+
 test("a unit that reaches past the image's edge (read with the neighbour's rows) is lettered where it is, not squeezed inside", () => {
   const caption: Unit = { box: { x1: 200, y1: 1150, x2: 600, y2: 1330 }, area: { x1: 200, y1: 1150, x2: 600, y2: 1330 }, bg: [255, 255, 255], fg: [0, 0, 0], en: "Meanwhile, far away", src: "一方その頃", kind: "narration", chat: false, glyphH: 30, patch: "data:image/png;base64,AA" };
   const layer = hook.newLayer({ ...img }, [caption]);

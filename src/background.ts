@@ -2,7 +2,7 @@
 // Cut-offs: how each was measured, its nearest cases and its tests are in docs/cutoffs.md. THIN: a nearest case lies within about 10%, so do not move it without new evidence.
 import "./ext";
 import type { Msg, MoreReply, OptionsReply, PatchReply, Pixels, Side, TranslateReply } from "./ext";
-import { analyzeImage, PROMPT_ID, shifted, STRIP, type Context, type Env, type Img, type Reply, type Unit } from "./pipeline";
+import { analyzeImage, PROMPT_ID, shifted, STRIP, type Context, type Env, type Img, type Reply, type Unit, type VoiceReply } from "./pipeline";
 import { flatRow } from "./strip";
 import { joinRows } from "./join";
 import { applyEdit, cleanEntries, glossaryKey, HISTORY, isGlossaryKey, mergeGlossary, pinnedFixes, respellUnit, type Glossary, type Rename } from "./glossary";
@@ -15,6 +15,7 @@ import type { Box, Mask } from "./pixels";
 import type { OcrResult } from "./ocr";
 import { patchPixels } from "./clean";
 import { fingerprint, panelInput } from "./resample";
+import { drawPictures } from "./pictures";
 import { reader, withCharspot } from "./charspot";
 import { createPool, type PoolHost } from "./pool";
 import { queue } from "./queue";
@@ -352,10 +353,16 @@ async function storedBeside(dir: Dir | undefined, src: string, now: Beside): Pro
   return row && { key: best!.key, row };
 }
 /** A page's provider replies (pipeline.ts `replyKey`), `rp:<prompt>:<image>:<items>`: kept across CACHE_VERSIONs, so a page rendered again by an update reuses its
- * English; scoped to the page, so another page with the same text asks with its own context, and "translate again" changes this page only. */
+ * English; scoped to the page, so another page with the same text asks with its own context, and "translate again" changes this page only. Voice replies live
+ * under keys of their own (their prompt id in the key), so a re-render reuses them without sending a picture again. */
 const repliesOf = (src: string): Env["replies"] => {
   const at = (k: string) => `rp:${PROMPT_ID}:${src}:${k}`;
-  return { get: async (k) => (await browser.storage.local.get(at(k)))[at(k)] as Reply | undefined, set: (k, r) => browser.storage.local.set({ [at(k)]: r }) };
+  return {
+    get: async (k) => (await browser.storage.local.get(at(k)))[at(k)] as Reply | undefined,
+    set: (k, r) => browser.storage.local.set({ [at(k)]: r }),
+    getVoice: async (k) => (await browser.storage.local.get(at(k)))[at(k)] as VoiceReply | undefined,
+    setVoice: (k, r) => browser.storage.local.set({ [at(k)]: r }),
+  };
 };
 const patchJobs = new Map<string, Promise<Record<number, string | null>>>();
 /** The parts of each tall page being translated, by the job id its `translate` reply named (`job`), until its cache row is written or it failed. */
@@ -504,7 +511,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       let whole = true;
-      const env: Env = { partial: () => { whole = false; }, detect, shape, panels, ocr: withCharspot(ocr, readChars), patch, inpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { partial: () => { whole = false; }, detect, shape, panels, pictures: drawPictures, ocr: withCharspot(ocr, readChars), patch, inpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const parts = await translateUrl(src, env, context, entry, pixels, beside), first = await parts[0]!, tall = parts.length > 1;

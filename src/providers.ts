@@ -10,7 +10,7 @@ export class ProviderError extends Error {
   constructor(message: string, readonly kind: Kind, readonly status = 0) { super(message); }
 }
 /** `onText` (optional) runs whenever reply text arrives and asks the server to stream the reply, so `complete()` can tell a slow reply from a dead one; without it the reply is requested whole. `onOpen` runs when the server starts answering (response headers), before any text. */
-export type Opts = { signal?: AbortSignal; onText?: (soFar?: string) => void; onOpen?: () => void; /** sampling temperature of the OpenAI-style providers (default 0); the others ignore it */ temperature?: number };
+export type Opts = { signal?: AbortSignal; onText?: (soFar?: string) => void; onOpen?: () => void; /** sampling temperature of the OpenAI-style providers (default 0); the others ignore it */ temperature?: number; /** JPEG images, base64 without the data: prefix; sent as image parts by the providers that take them */ images?: string[] };
 
 const LIMIT = /quota|rate.?limit|usage_limit|limit.exceeded|resource_exhausted|too many requests|credit balance|insufficient.{0,20}(?:credit|fund|quota|balance)/i;
 function kindOf(status: number, detail: string): Kind {
@@ -78,9 +78,12 @@ function chunks(label: string, onText: (soFar: string) => void): (e: unknown) =>
 
 /** OpenAI-style chat completions (ClinePass, OpenRouter, a custom endpoint). With `onText` the reply streams; a server that ignores `stream` and answers with JSON still works (the text arrives at once). No key: no Authorization header (a local server). */
 async function completions(label: string, url: string, c: ProviderConfig, system: string, user: string, extra: object, o: Opts, req: { headers?: Record<string, string>; redirect?: RequestRedirect } = {}): Promise<string> {
+  const content = o.images?.length
+    ? [{ type: "text", text: user }, ...o.images.map((data) => ({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${data}` } }))]
+    : user;
   const r = await post(label, url, { ...(c.key ? { Authorization: `Bearer ${c.key}` } : {}), ...(o.onText ? { Accept: "text/event-stream" } : {}), ...req.headers },
     // temperature 0: the same OCR text must give the same English on every reload, not a fresh sample
-    { model: c.model, temperature: o.temperature ?? 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content: user }], ...(o.onText ? { stream: true } : {}) }, o, req.redirect);
+    { model: c.model, temperature: o.temperature ?? 0, ...extra, messages: [{ role: "system", content: system }, { role: "user", content }], ...(o.onText ? { stream: true } : {}) }, o, req.redirect);
   if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, chunks(label, o.onText), label);
   // Cline wraps the completion as {data: …}; the others return it bare.
   const body = await r.json() as Completion & InBody;
@@ -162,16 +165,33 @@ const CLAUDE_MAX_TOKENS = 8192;
  * replies are sampled at the default 1.0 and the same OCR text can come back worded differently on a reload.
  */
 async function claude(c: ProviderConfig, system: string, user: string, o: Opts): Promise<string> {
+  const content = o.images?.length
+    ? [{ type: "text", text: user }, ...o.images.map((data) => ({ type: "image", source: { type: "base64", media_type: "image/jpeg", data } }))]
+    : user;
   return lenient(`claude:${c.model}`, [{ thinking: { type: "disabled" } }, { thinking: { type: "between_tools" } }, {}], async (x) => {
     const r = await post("Claude", "https://api.anthropic.com/v1/messages",
       { "x-api-key": c.key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true", ...(o.onText ? { Accept: "text/event-stream" } : {}) },
-      { model: c.model, max_tokens: CLAUDE_MAX_TOKENS, system, messages: [{ role: "user", content: user }], ...x, ...(o.onText ? { stream: true } : {}) }, o);
+      { model: c.model, max_tokens: CLAUDE_MAX_TOKENS, system, messages: [{ role: "user", content }], ...x, ...(o.onText ? { stream: true } : {}) }, o);
     if (o.onText && r.headers.get("content-type")?.includes("text/event-stream")) return events(r.body!, claudeStream(o.onText), "Claude");
     const body = await r.json() as { content?: { type?: string; text?: string }[]; stop_reason?: string };
     const text = claudeReply((body.content ?? []).map((b) => (b.type === "text" ? b.text ?? "" : "")).join(""), body.stop_reason);
     o.onText?.();
     return text;
   });
+}
+
+/** Gemini's native API, used only for a request with pictures: inlineData parts (OpenAI's compatible endpoint takes image_url instead). */
+async function geminiNative(c: ProviderConfig, system: string, user: string, o: Opts): Promise<string> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(c.model)}:generateContent`;
+  const r = await post("Gemini", url, { "x-goog-api-key": c.key },
+    { ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+      contents: [{ role: "user", parts: [{ text: user }, ...o.images!.map((data) => ({ inlineData: { mimeType: "image/jpeg", data } }))] }],
+      generationConfig: { temperature: o.temperature ?? 0 } }, o);
+  const body = await r.json() as { candidates?: { content?: { parts?: { text?: string }[] } }[]; promptFeedback?: { blockReason?: string } };
+  const text = (body.candidates?.[0]?.content?.parts ?? []).map((p) => p?.text ?? "").join("").trim();
+  if (!text) throw emptyReply("Gemini", body.promptFeedback?.blockReason);
+  o.onText?.();
+  return text;
 }
 
 const OPENROUTER = "https://openrouter.ai/api/v1/chat/completions";
@@ -203,7 +223,7 @@ const CHAT: Record<ProviderId, Chat> = {
   opencode: (c, system, user, o) => lenient(`opencode:${c.model}`, [{ reasoning_effort: "none" }, { reasoning_effort: "low" }, {}],
     (x) => completions("OpenCode Go", "https://opencode.ai/inference/go/openai/v1/chat/completions", c, system, user, x, o, { headers: OPENCODE_HEADERS })),
   // Gemini 3 cannot turn thinking off; "minimal" is its lowest level. A model that refuses the field steps down to none.
-  gemini: (c, system, user, o) => lenient(`gemini:${c.model}`, [{ reasoning_effort: "minimal" }, {}],
+  gemini: (c, system, user, o) => o.images?.length ? geminiNative(c, system, user, o) : lenient(`gemini:${c.model}`, [{ reasoning_effort: "minimal" }, {}],
     (x) => completions("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", c, system, user, x, o)),
   // `effort:"none"` verified on the wire to give 0 reasoning tokens on DeepSeek Flash; a model that refuses it steps down to no field.
   // `require_parameters` keeps OpenRouter from picking a host that ignores it.
@@ -222,6 +242,19 @@ const CHAT: Record<ProviderId, Chat> = {
 export const provider = (id: ProviderId, c: ProviderConfig) => ({ chat: (system: string, user: string, opts: Opts = {}) => CHAT[id](c, system, user, opts) });
 
 const sleep = (ms: number) => { const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, ms); return promise; };
+/** `sleep`, but a stop signal ends the wait at once. */
+const pause = async (ms: number, stop?: AbortSignal): Promise<void> => {
+  if (!stop) return sleep(ms);
+  if (stop.aborted) throw new ProviderError("cancelled", "transient");
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const timer = setTimeout(resolve, ms), abort = () => { clearTimeout(timer); reject(new ProviderError("cancelled", "transient")); };
+  stop.addEventListener("abort", abort, { once: true });
+  try { await promise; } finally { stop.removeEventListener("abort", abort); }
+};
+/** Providers whose model refused pictures (HTTP 400/404/415/422 naming images or multimodal input): remembered until the browser restarts. */
+const noPictures = new Set<string>();
+const pictureKey = (id: ProviderId, c: ProviderConfig) => `${id}:${id === "custom" ? `${c.url}|` : ""}${c.model}`;
+const pictureRefusal = (e: ProviderError) => [400, 404, 415, 422].includes(e.status) && /image|multimodal|multi-modal|vision/i.test(e.message);
 /** Longest silence tolerated once a reply has started streaming (healthy streams pause for well under a second, unmeasured beyond that). Test: providers.test.ts "(e)" (cut at 15 s, restarted). */
 export const STREAM_GAP = 15_000;
 /** Longest silence before the first text when another provider can take over. Only reasoning models are ever this slow (qwen3.7-plus
@@ -280,7 +313,7 @@ const LOG_TEXT = 80;
  * filtered, truncated) is not mistaken for a dead stream and restarted. It gets one more ask without a fallback, none with
  * one. Throws a ProviderError whose message names every provider that failed. `lead` hears the reply so far each time text arrives, and "" when the reply it was hearing failed (another may start); what it throws is its own problem.
  */
-export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, temperature?: number, lead?: (soFar: string) => void): Promise<T> {
+export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, temperature?: number, lead?: (soFar: string) => void, images?: string[], stop?: AbortSignal): Promise<T> {
   const ids = tryOrder(s);
   if (!ids.length) throw new ProviderError(`${PROVIDERS[s.provider].label} isn't set up: open the extension's options`, "auth");
   const failures: string[] = [];
@@ -289,22 +322,27 @@ export async function complete<T>(s: Settings, system: string, user: string, par
   const hear = lead && ((soFar: string) => { try { if (soFar && soFar.length < heard) lead(""); heard = soFar.length; lead(soFar); } catch (e) { log(`listener failed: ${e instanceof Error ? e.message : e}`); } });
   let kind: Kind = "bad";
   for (const [i, id] of ids.entries()) {
-    const label = PROVIDERS[id].label, next = ids[i + 1];
+    const label = PROVIDERS[id].label, next = ids[i + 1], c = s.providers[id], pictures = !!images?.length;
+    if (pictures && ((id === "openrouter" && c.model === OPENROUTER_FREE) || noPictures.has(pictureKey(id, c)))) { failures.push(`${label}: takes no pictures`); continue; }
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
     // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone.
     // An OpenRouter Free or Gemini duplicate spends the daily free quota (OpenRouter's 50 a day; Gemini's 500 a day on its free tier), and a custom
     // (often local) server may take longer than that just to load its model, where a duplicate only doubles its load: never send one.
-    const noDuplicate = (id === "openrouter" && s.providers[id].model === OPENROUTER_FREE) || id === "gemini" || id === "custom";
-    const hedge = noDuplicate ? Infinity : HEDGE_DELAY;
-    const once = (signal: AbortSignal, onText: (soFar?: string) => void, onOpen: () => void) => provider(id, s.providers[id]).chat(system, user, { signal, onText, onOpen, temperature }).catch((e) => { throw asProviderError(e, label); });
+    const noDuplicate = (id === "openrouter" && c.model === OPENROUTER_FREE) || id === "gemini" || id === "custom";
+    const hedge = pictures || noDuplicate ? Infinity : HEDGE_DELAY;
+    const once = (signal: AbortSignal, onText: (soFar?: string) => void, onOpen: () => void) => provider(id, c).chat(system, user, {
+      signal: stop ? AbortSignal.any([stop, signal]) : signal, onOpen, temperature, ...(pictures ? { images } : { onText }),
+    }).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0, unusable = 0; ; attempt++) {
-        if (attempt) await sleep(BACKOFF * 2 ** attempt);
+        if (stop?.aborted) throw new ProviderError(`${label}: cancelled`, "transient");
+        if (attempt) await pause(BACKOFF * 2 ** attempt, stop);
         let text: string;
         try { text = await hedged(once, hedge, next ? FIRST_TEXT : undefined, hear); } catch (e) {
           hear?.("");
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
-          const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind);
+          const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind, errs[0]!.status);
+          if (stop?.aborted) throw error;
           // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled
           // one already cost up to a minute) and the backoff rounds are only for a provider that has no alternative
           if (attempt >= MAX_RETRIES || next || error.kind === "auth" || error.kind === "bad") throw error;
@@ -322,7 +360,9 @@ export async function complete<T>(s: Settings, system: string, user: string, par
       const error = e as ProviderError;
       failures.push(error.message);
       kind = error.kind;
-      if (error.kind === "bad" || !next) break;
+      const refused = pictures && pictureRefusal(error);
+      if (refused) noPictures.add(pictureKey(id, c));
+      if (stop?.aborted || (error.kind === "bad" && !refused) || !next) break;
       log(`${label}: ${error.kind}; trying ${PROVIDERS[next].label}`);
     }
   }

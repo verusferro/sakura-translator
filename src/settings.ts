@@ -15,6 +15,8 @@ export const FACES: Record<string, { file: string; weight: number; range?: strin
   TLBO: { file: "Boogaloo-Regular.woff2", weight: 400 }, TLPH: { file: "PatrickHand-Regular.woff2", weight: 400 },
   TLCNI: { file: "ComicNeue-BoldItalic-Latin.woff2", weight: 700 },
   TLGS: { file: "Grandstander-BoldItalic-Latin.woff2", weight: 700 },
+  TLSH: { file: "ShantellSans-ExtraBold-Latin.woff2", weight: 800 }, TLAL: { file: "Almendra-Bold-Latin.woff2", weight: 700 },
+  TLCP: { file: "CourierPrime-Bold-Latin.woff2", weight: 700 },
 };
 export const faceCss = (name: string, url: string) => `@font-face{font-family:${name};font-weight:${FACES[name]!.weight};src:url(${url});${FACES[name]!.range ? `unicode-range:${FACES[name]!.range}` : ""}}`;
 /** The blank between two lines of lettering, in em, on top of the face's cap height. */
@@ -24,8 +26,9 @@ const LINE_GAP = 0.37;
  * the official English releases, in Comic Neue Bold, the free (OFL) face closest to theirs across 24 series. It is stored for everyone who never
  * picked a font, so a new face for it reaches them too.
  * Leading: an all-caps face sets its lines its measured cap height (canvas `actualBoundingBoxAscent` of "H": Boogaloo 0.73 em, Comic Neue 0.68,
- * Patrick Hand 0.66) plus `LINE_GAP` apart, so the visible lines fill the room the layout gives them; the CSS line box
- * does not matter for ink. Bubblegum Sans keeps its looser leading.
+ * Patrick Hand 0.66, Shantell Sans ExtraBold 0.71, Almendra Bold 0.66) plus `LINE_GAP` apart, so the visible lines fill the room the layout gives them; the CSS line box
+ * does not matter for ink. Bubblegum Sans keeps its looser leading. Courier Prime is set as written (not all caps), its leading its cap height (0.58) plus its
+ * descender (0.20) plus `LINE_GAP`.
  */
 export const FONTS = {
   scanlation: { label: "Comic Neue", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
@@ -34,6 +37,9 @@ export const FONTS = {
   patrick: { label: "Patrick Hand", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
   comicItalic: { label: "Comic Neue Italic", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
   grandstander: { label: "Grandstander", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
+  shantell: { label: "Shantell Sans", stack: "TLSH,TLCN,TLPH", caps: true, weight: 800, lh: 0.71 + LINE_GAP },
+  almendra: { label: "Almendra", stack: "TLAL,TLCN,TLPH", caps: true, weight: 700, lh: 0.66 + LINE_GAP },
+  courier: { label: "Courier Prime", stack: "TLCP,TLCN,TLPH", caps: false, weight: 700, lh: 0.58 + 0.20 + LINE_GAP },
 } as const;
 type BundledFont = keyof typeof FONTS;
 /**
@@ -63,11 +69,11 @@ export function fontSpec(id: FontId, users: readonly UserFont[]): FontSpec {
 }
 
 /** The voices that can have a font of their own besides speech. */
-export const VOICES = ["shout", "thought", "narration"] as const;
+export const VOICES = ["shout", "thought", "narration", "cry", "monster", "typed"] as const;
 export type Voice = (typeof VOICES)[number];
 /** Whose voice a unit is lettered in; undefined = speech. A quiet line is speech, however thick its pen. */
-export const voiceOf = (u: { kind: string; emphasis?: true }): Voice | undefined =>
-  u.kind === "thought" || u.kind === "narration" ? u.kind : u.emphasis && /^(?:speech|shout)$/.test(u.kind) ? "shout" : undefined;
+export const voiceOf = (u: { kind: string; emphasis?: true; voice?: "cry" | "monster" | "typed" }): Voice | undefined =>
+  u.voice === "cry" || u.voice === "monster" || u.voice === "typed" ? u.voice : u.kind === "thought" || u.kind === "narration" ? u.kind : u.emphasis && /^(?:speech|shout)$/.test(u.kind) ? "shout" : undefined;
 /** The font of each voice as stored. Settings from before the voices had fonts (`saved` absent) keep a font the user chose for every line. */
 export const voicesOf = (saved: unknown, font: unknown): Record<Voice, FontId> => {
   const known = (f: unknown) => FONT_IDS.find((id) => id === f) ?? (isUserFont(f) ? f : undefined), chosen = known(font);
@@ -109,6 +115,8 @@ export type Settings = {
   /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
   editGlossary: boolean;
   stretch: boolean;
+  /** sends one small picture of each panel to the provider to find crying, monster and typed voices */
+  pictures: boolean;
   /** each provider's API key and chosen model */
   providers: Record<ProviderId, ProviderConfig>;
   /** the REV these settings were normalized under */
@@ -186,8 +194,9 @@ export const DEFAULTS: Settings = {
   },
   ahead: 3,
   editGlossary: false,
-  voices: { shout: "grandstander", thought: "comicItalic", narration: "comicItalic" },
+  voices: { shout: "grandstander", thought: "comicItalic", narration: "comicItalic", cry: "shantell", monster: "almendra", typed: "courier" },
   stretch: false,
+  pictures: false,
   rev: REV,
 };
 
@@ -224,6 +233,7 @@ export function normalize(saved: unknown): Settings {
     editGlossary: s.editGlossary === true,
     voices: voicesOf(s.voices, s.font),
     stretch: s.stretch === true,
+    pictures: s.pictures === true,
     rev: REV,
   };
 }

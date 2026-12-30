@@ -43,8 +43,9 @@ export type Analysis = {
  * so English needs an outline in `bg`.
  */
 /** How one utterance of a balloon of several is spoken, where it differs from the balloon: its own voice picks its font (settings.ts `voiceOf`). */
-type Spoken = { kind?: string; emphasis?: true };
-export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: ({ en: string; room: Rows } & Spoken)[]; spread?: true; rooms?: ({ en: string; box: Box; src: string; room: Rows } & Spoken)[]; src: string; text?: Box; kind: string; emphasis?: true; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number; /** a row of a list or table: left as drawn where its English has no readable size; `rowOf`: the list's own box (rows of one list share a size and an edge), `rowBox`: the line's own ink extent */ row?: true; rowOf?: Box; rowBox?: Box; label?: true };
+type PicVoice = "cry" | "monster" | "typed";
+type Spoken = { kind?: string; emphasis?: true; voice?: PicVoice };
+export type Unit = { box: Box; area: Box; contained?: true; bg: Rgb; fg: Rgb; patch?: string; pending?: boolean; en: string; parts?: ({ en: string; room: Rows } & Spoken)[]; spread?: true; rooms?: ({ en: string; box: Box; src: string; room: Rows } & Spoken)[]; src: string; text?: Box; kind: string; emphasis?: true; voice?: PicVoice; chat: boolean; interior?: Rows; glyphH?: number; stroke?: boolean; style?: LetterStyle; /** the original lettering is turned by this (radians, clockwise), and the English with it */ tilt?: number; /** a row of a list or table: left as drawn where its English has no readable size; `rowOf`: the list's own box (rows of one list share a size and an edge), `rowBox`: the line's own ink extent */ row?: true; rowOf?: Box; rowBox?: Box; label?: true };
 /** `area` moved down or up (not resized, not sideways: a glow reaches about as far to either side, but further below or above the glyphs than the other way when art or a gradient shapes it) so that its middle row is the middle row of `face`, as far as the rows `top` to `bottom` allow (the page, or the art that ended the area: `paperRoom`). */
 export const centreOn = (area: Box, face: Box, top: number, bottom: number): Box => {
   const dy = Math.max(top - area.y1, Math.min(bottom - area.y2, (face.y1 + face.y2 - area.y1 - area.y2) / 2));
@@ -56,6 +57,8 @@ export const shifted = (u: Unit, dy: number): Unit => {
   return { ...u, box: down(u.box), area: down(u.area), ...(u.text && { text: down(u.text) }), ...(u.rowOf && { rowOf: down(u.rowOf) }), ...(u.rowBox && { rowBox: down(u.rowBox) }), ...(u.style?.ink && { style: { ...u.style, ink: down(u.style.ink) } }), ...(u.interior && { interior: rows(u.interior) }), ...(u.parts && { parts: each(u.parts) }), ...(u.rooms && { rooms: u.rooms.map((p) => ({ ...p, box: down(p.box), room: rows(p.room) })) }) };
 };
 export type DetectFn = (chw: Float32Array, w: number, h: number) => Promise<{ labels: ArrayLike<number | bigint>; boxes: ArrayLike<number>; scores: ArrayLike<number> }>;
+/** A model's answer to the voice request (pipeline.ts `VOICE_SYSTEM`). */
+export type VoiceReply = { items: { id: number; voice: PicVoice | "none" }[] };
 export interface Env {
   detect: DetectFn;
   /** Language of the previous pages of this series: used when a page has nothing readable to tell from */
@@ -72,6 +75,8 @@ export interface Env {
   shape?: ShapeFn;
   /** the panel net (panel-net.ts): the page's panel boxes in page px, in no order; absent or failing: no panels, the page reads in bands */
   panels?: (img: Img) => Promise<Box[]>;
+  /** draws one JPEG (base64, no data: prefix) per panel that holds one of `items`, from the page's pixels (background.ts); absent: no voice pictures */
+  pictures?: (img: Img, items: { id: number; box: Box }[], panels: Box[]) => Promise<string[]>;
   /** called when a unit was left as drawn only because the glyph net was busy, or a neighbour image could not be fetched: these units are not the page's last word, so they are not worth caching */
   partial?: () => void;
   /** diagnostics: receives every mask the cleaning paints */
@@ -81,8 +86,8 @@ export interface Env {
   temperature?: number;
   /** the user's reading direction for this site (absent: inferred, see `lobesRtl` and `readingOrder`): where lettering is read right to left or left to right */
   dir?: Dir;
-  /** This page's stored provider replies by `replyKey` (absent: every page asks the provider) */
-  replies?: { get(key: string): Promise<Reply | undefined>; set(key: string, reply: Reply): Promise<void> };
+  /** This page's stored provider replies by `replyKey` (absent: every page asks the provider); voices have keys of their own */
+  replies?: { get(key: string): Promise<Reply | undefined>; set(key: string, reply: Reply): Promise<void>; getVoice?(key: string): Promise<VoiceReply | undefined>; setVoice?(key: string, reply: VoiceReply): Promise<void> };
   log(msg: string): void;
 }
 
@@ -90,7 +95,7 @@ export interface Env {
 /** cls 0 bubble, 1 text_bubble, 2 text_free. `row`: a row of a list or table, its own text; `vouched`: a label taken under `TEXT_FLOOR` (`weakLabels`). */
 type Det = { box: Box; cls: number; score: number; cut?: Box; row?: true; rowOf?: Box; rowBox?: Box; vouched?: true };
 /** `ruby`: furigana boxes (page px) beside the part's lettering, erased with it. `garbled`: every box read into it is scribble. */
-type Part = { id: number; kind: string; emphasis?: true; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page reads as manga (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true; row?: true; rowOf?: Box; rowBox?: Box; label?: true };
+type Part = { id: number; kind: string; emphasis?: true; voice?: PicVoice; noVoice?: true; src: string; text: Box; layout: Box; free: boolean; ruby: Box[]; /** the page reads as manga (`inColumns`) */ columns: boolean; tilt: number; en?: string; continues?: boolean; caption?: boolean; garbled: boolean; balloon?: Balloon; members?: Set<number>; merged?: true; row?: true; rowOf?: Box; rowBox?: Box; label?: true };
 /** A drawn balloon, decided once per page: the detector bubbles that are one balloon, each with its box and every lettering box in it.
  * Its translated parts (one per utterance, see `analyzeImage`) are erased and lettered together, over the members they sit in. */
 type Balloon = { members: Map<number, { box: Box; owned: Box[] }> };
@@ -613,6 +618,18 @@ Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, conte
 Also give every item a "voice", decided apart from its kind: speech|thought|narration|other. speech: said aloud by somebody present, also shouted, muttered or said to oneself. thought: a character thinks it silently: text on the art or in a box that is that character's own reaction, doubt, plan or self-talk in the moment. narration: told to the reader, by a narrator or a character looking back: time, place, background facts, recaps, explanations. Slanting a line that is spoken is a worse mistake than missing a thought: in a "bubble" answer speech unless the words cannot be said aloud there (a remark about the person being talked to, a plan kept secret, a reaction the others must not hear). Talking to oneself, muttering, sighs, gasps and single words in a "bubble" are speech. other: signs, screens, menus, system messages, sound effects, titles, credits, noise.
 Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null,"voice":"speech"}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
 
+/** The voice prompt, verbatim from the measured picture request; editing it asks for voices again. */
+export const VOICE_SYSTEM = `You label the voice of each line of a manga page, so it can be lettered in a matching font.
+Input JSON: {"items":[{"id","where","src"}]}: "src" is the OCR text of one item, in reading order; "where" is "bubble" or "free" (outside a balloon).
+Give every item a "voice". Decide from what is said, how it is spelled and the lines around it:
+  "cry": the speaker is crying, wailing or sobbing (a child's drawn-out bawling, "ちち〜", うえーん, "I don't wanna die…" in tears).
+  "monster": a demon, devil, ghost, beast or curse speaks as itself, in every line it says.
+  "typed": writing that exists as an object inside the story and that a character reads at that moment: a game or status window, a menu, a phone or computer screen, a letter, a note, a coded message. Never the narrator's boxes, thoughts, anything the magazine prints, shop signs, posters, footnotes or sound effects.
+  "device": the words come out of a phone, radio, TV, intercom or loudspeaker: one side of a call or broadcast, the speaker is not in the room.
+  "none": everything else. Most lines are "none", but when a speaker is a monster or a call is going on, label all of those lines.
+Output JSON only: {"items":[{"id":1,"voice":"none"}]}, one item per input item, same ids.
+You also get one picture per panel of the page, in no particular order. Each red box is one item; the red number beside it is its id. Use the art too: who is speaking, whether that speaker is crying, a monster or at the other end of a call, and the outline of the balloon (black ragged or wavering outlines often mean a monster; clipped corners with small ticks often mean a phone; windows, screens and ruled paper mean typed).`;
+
 /** A Japanese reading with the break after a stretched ending removed: a word drawn out over two columns (やぁー/だぁーっ, "I don't wanna") was translated as two noises. Japanese has no spaces, so two phrases joined so still read as two. */
 export const joinStretched = (src: string) => src.replace(/(?<=[ぁぃぅぇぉァィゥェォー]|[\u3041-\u30fe][〜~])\n(?=[\u3041-\u30ff\u4e00-\u9fff])/g, "");
 /** The request's items: what the provider is asked to translate. */
@@ -621,7 +638,53 @@ const itemsOf = (parts: Part[]) => { const run = runsOf(parts); return parts.map
 export const PROMPT_ID = [...SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
 /** The key of a window's stored reply within its page (sha256 of the request items, the OCR text): never the model, the context or the extension version, so a new
  * model, a re-render or an update keeps the English and a changed reading asks again. */
-const replyKey = async (parts: Part[]) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(itemsOf(parts)))))].map((b) => b.toString(16).padStart(2, "0")).join("");
+const hash = async (s: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+const replyKey = async (parts: Part[]) => hash(JSON.stringify(itemsOf(parts)));
+/** Which prompt a stored voice reply answered (FNV-1a of `VOICE_SYSTEM`), part of its key. */
+export const VOICE_PROMPT_ID = [...VOICE_SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
+/** How long after the translation is done the lettering waits for the voice answer. A guess, unmeasured. */
+export const VOICE_WAIT = 3000;
+const voiceItems = (parts: Part[]) => parts.map(({ id, free, src }) => ({ id, where: free ? "free" : "bubble", src }));
+const voiceKey = async (parts: Part[]) => `voice:${VOICE_PROMPT_ID}:${await hash(JSON.stringify(voiceItems(parts)))}`;
+/** The user message exactly as Python's json.dumps wrote it in the measured request (`", "` and `": "`). */
+const voiceJson = (items: { id: number; where: string; src: string }[]) =>
+  `{"items": [${items.map((i) => `{"id": ${i.id}, "where": ${JSON.stringify(i.where)}, "src": ${JSON.stringify(i.src)}}`).join(", ")}]}`;
+function parseVoice(s: string): VoiceReply {
+  const out = json(s);
+  if (!Array.isArray(out.items)) throw new Error(`voice reply has no items list: ${s.slice(0, 80)}`);
+  const items = out.items.flatMap((t: { id?: unknown; voice?: unknown }): VoiceReply["items"] => {
+    const id = typeof t?.id === "number" ? t.id : typeof t?.id === "string" && /^\d+$/.test(t.id) ? Number(t.id) : NaN;
+    if (!Number.isFinite(id)) return [];
+    return [{ id, voice: t.voice === "cry" || t.voice === "monster" || t.voice === "typed" ? t.voice : "none" }];
+  });
+  if (!items.length) throw new Error(`voice reply has no usable items: ${s.slice(0, 80)}`);
+  return { items };
+}
+const voiceMap = (reply: VoiceReply) => new Map(reply.items.flatMap(({ id, voice }): [number, PicVoice][] => (voice === "none" ? [] : [[id, voice]])));
+async function askVoices(env: Env, img: Img, parts: Part[], panels: Box[], stop: AbortSignal): Promise<Map<number, PicVoice> | undefined> {
+  try {
+    const key = await voiceKey(parts), stored = env.temperature === undefined ? await env.replies?.getVoice?.(key) : undefined;
+    if (stored) return voiceMap(stored);
+    if (!env.pictures) return undefined;
+    const frames = panels.length ? panels : [{ x1: 0, y1: 0, x2: img.width, y2: img.height }];
+    const pictures = await env.pictures(img, parts.map((p) => ({ id: p.id, box: p.text })), frames);
+    if (!pictures.length) return undefined;
+    const reply = await complete(env.settings, VOICE_SYSTEM, voiceJson(voiceItems(parts)), parseVoice, env.log, 0, undefined, pictures, stop);
+    await env.replies?.setVoice?.(key, reply);
+    return voiceMap(reply);
+  } catch (e) { env.log(`voices: ${e instanceof Error ? e.message : e}`); return undefined; } // the page is lettered without them
+}
+function applyVoices(parts: Part[], voices: Map<number, PicVoice>) {
+  for (const p of parts) {
+    const v = voices.get(p.id);
+    if (v && !p.noVoice && (v === "typed" ? /^(?:speech|shout|whisper|thought|narration|sign|chat)$/ : /^(?:speech|shout|whisper|thought|narration)$/).test(p.kind)) p.voice = v;
+  }
+}
+async function waitAtMost<T>(p: Promise<T>, ms: number, stop: () => void): Promise<T | undefined> {
+  const timeout = Promise.withResolvers<void>();
+  const timer = setTimeout(() => { stop(); timeout.resolve(); }, ms);
+  try { return await Promise.race([p, timeout.promise.then(() => undefined)]); } finally { clearTimeout(timer); }
+}
 /** Reads the items of a reply still arriving: given the text so far, the items of its own `items` list that became whole since the last call. */
 export function itemReader(): (soFar: string) => TlItem[] {
   let at = 0, from = 0, depth = 0, quoted = false, listed = false, name = 0, key = ""; // `key`: the last string of the reply's own object as written, before a list its key
@@ -1477,6 +1540,7 @@ function applyReply(parts: Part[], byId: Record<number, TlItem>) {
   const junk = new Set<Part>();
   for (const p of parts) {
     const t = byId[p.id], kind = t?.kind ?? p.kind;
+    if (/^(?:sfx|credit|watermark|noise)$/.test(kind)) p.noVoice = true;
     p.kind = kind === "sfx" ? "shout" : voiced(kind, t?.voice);
     const roman = !!t && p.free && romanized(p.src, t.en), foreign = !!t?.en.trim() && !drawable(t.en).trim();
     p.en = blank(kind, p.free) || roman ? "" : drawable(cutOffDash(p.src, t?.en ?? ""));
@@ -1545,7 +1609,7 @@ export function letterRooms(units: Unit[], lettering: Lettering[], cleaned: Pick
     const byLobe = lobes?.length === said.length ? said.map((_, n) => n).sort((a, b) => (seeds[a]![0] - seeds[b]![0]) * (rtl ? -1 : 1)) : said.map((_, n) => n);
     const parts = bubble ? balloonParts({ ...room, lobes }, byLobe.map((n) => said[n]!), rtl) : undefined;
     // a lobe with its own text has its own voice; one text spread over the lobes has the balloon's
-    if (parts) { u.parts = parts.map((p, n) => ({ ...p, ...(parts.length === said.length ? spoken?.[byLobe[n]!] : u.emphasis && { emphasis: true as const }) })); if (parts.length !== said.length) u.spread = true; }
+    if (parts) { u.parts = parts.map((p, n) => ({ ...p, ...(parts.length === said.length ? spoken?.[byLobe[n]!] : { ...(u.emphasis && { emphasis: true as const }), ...(u.voice && { voice: u.voice }) }) })); if (parts.length !== said.length) u.spread = true; }
     else if (bubble && said.length > 1 && floods?.every(Boolean)) {
       // each utterance in the room of its own flood, cut against its sibling's (between the lettering) and against the neighbouring units' rooms
       const own = apart(floods, seeds);
@@ -1664,9 +1728,9 @@ function unitOf(env: Env, img: Img, ps: Part[], c: Cleaned, floods?: (Interior |
   const a = p.free && !c.area && c.style?.ink ? centreOn(room, c.style.ink, grown && room.y1 > grown.y1 ? room.y1 : 0, grown && room.y2 < grown.y2 ? room.y2 : H) : room;
   // the patch covers whatever was painted, which can poke past the text box
   const interior = c.interior && { y0: c.interior.y0, step: c.interior.step, spans: c.interior.spans, ...(c.interior.shape && { shape: true as const }) };
-  const text = round(ps.map((q) => q.text).reduce(union)), tilt = ps.map((q) => q.tilt).reduce(flatter);
-  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, ...(mostlyLoud(ps) && { emphasis: true as const }), chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(p.row && { row: true }), ...(p.rowOf && { rowOf: p.rowOf }), ...(p.rowBox && { rowBox: p.rowBox }), ...(p.label && { label: true }), ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
-  return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), spoken: ps.map((q) => ({ ...(/^(?:speech|thought|shout|whisper)$/.test(q.kind) && { kind: q.kind }), ...(isLoud(q) && { emphasis: true as const }) })), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
+  const text = round(ps.map((q) => q.text).reduce(union)), tilt = ps.map((q) => q.tilt).reduce(flatter), voice = mostlyVoice(ps);
+  const unit: Unit = { box: c.box, area: a, ...(p.free && c.area && { contained: true as const }), bg: c.bg, fg: c.fg, patch: c.erased ? "pending" : undefined, en: said.join(" "), src: ps.map((q) => q.src).join("\n"), text, kind: p.kind, ...(mostlyLoud(ps) && { emphasis: true as const }), ...(voice && { voice }), chat, glyphH: c.glyphH, interior, stroke: c.stroke, style: c.style, ...(p.row && { row: true }), ...(p.rowOf && { rowOf: p.rowOf }), ...(p.rowBox && { rowBox: p.rowBox }), ...(p.label && { label: true }), ...(!chat && (p.free || interior) && Math.abs(tilt) >= TILT_LEAST && { tilt }) }; // a balloon whose inside was not measured has no room to turn: lettered level. Free text has its own area, whatever kind the translator calls it.
+  return { unit, letters: { said, seeds: ps.map((q): [number, number] => centre(q.text)), texts: ps.map((q) => round(q.text)), srcs: ps.map((q) => q.src), spoken: ps.map((q) => ({ ...(/^(?:speech|thought|shout|whisper)$/.test(q.kind) && { kind: q.kind }), ...(isLoud(q) && { emphasis: true as const }), ...(q.voice && { voice: q.voice }) })), floods, bubble: !p.free && !chat, rtl: lobesRtl(env.dir, p.src, p.columns) } };
 }
 /** The erase of a text reaches at most this many px past its box (the tracing margins, the growth, the seam), and further only where it glows: `GLOW_REACH` lines of text, here its box's longer side. A size. */
 const EARLY_CLEAR = 40;
@@ -1775,6 +1839,13 @@ async function unitsOf(env: Env, img: Img, parts: Part[], { painted, cleaner, jo
 const isLoud = (q: Part) => !!q.emphasis || (q.kind === "shout" && !q.free);
 /** Several utterances lettered as one block have one face: emphasis needs the loud ones to hold most of the text. Lobes and rooms have their own (`letterRooms`). */
 const mostlyLoud = (ps: Part[]) => ps.reduce((n, q) => n + (isLoud(q) ? 1 : -1) * q.src.length, 0) > 0;
+/** A voice lettered as one block needs most of its text to carry it; lobes and rooms have their own (`letterRooms`). */
+const mostlyVoice = (ps: Part[]) => {
+  const votes = new Map<PicVoice, number>(); let total = 0;
+  for (const q of ps) { total += q.src.length; if (q.voice) votes.set(q.voice, (votes.get(q.voice) ?? 0) + q.src.length); }
+  const best = [...votes].sort((a, b) => b[1] - a[1])[0];
+  return best && best[1] * 2 > total ? best[0] : undefined;
+};
 /** Stroke thickness relative to the page median separating ordinary from emphasized balloon lettering. THIN. */
 const BOLD_PEN = 1.5;
 /** Twice ink area / boundary pixels estimates the width of a long stroke. The minority side of
@@ -1883,7 +1954,11 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
       const down = (u: Unit) => (top ? shifted(u, top) : u); // from the rows of `img` to those of the caller's image
       desk.look();
       void desk.ahead(() => over).catch(() => undefined); // a plan that fails here fails again, and is reported, in `unitsOf`
-      try { await settle(env, mine, ctx, early && earlyUnits(env, img, mine, desk, (u) => { if (!over) early(u && down(u)); }, () => over)); } finally { over = true; }
+      const stop = new AbortController();
+      // measured on book pages: a strip has no panels, and a picture of a whole window of it is too small to read
+      const voice = env.settings.pictures && mine.length && !strip ? askVoices(env, img, mine, panels, stop.signal) : undefined;
+      try { try { await settle(env, mine, ctx, early && earlyUnits(env, img, mine, desk, (u) => { if (!over) early(u && down(u)); }, () => over)); } catch (e) { stop.abort(); throw e; } } finally { over = true; }
+      if (voice) { const heard = await waitAtMost(voice, VOICE_WAIT, () => stop.abort()); if (heard) applyVoices(mine, heard); }
       const out = await unitsOf(env, img, mine, desk);
       later = out.patches;
       return out.units.map(down);

@@ -71,7 +71,7 @@ const broken = new Set<string>();
 const usable = (v: unknown): FontId | undefined => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : undefined);
 const fontOf = (v: unknown): FontId => usable(v) ?? DEFAULTS.font;
 /** The font a unit is lettered in: its voice's own. */
-const fontFor = (u: Pick<Unit, "kind" | "emphasis">): FontId => { const v = voiceOf(u); return v ? usable(voicesOf(wantedVoices, wanted)[v]) ?? DEFAULTS.voices[v] : font; };
+const fontFor = (u: Pick<Unit, "kind" | "emphasis" | "voice">): FontId => { const v = voiceOf(u); return v ? usable(voicesOf(wantedVoices, wanted)[v]) ?? DEFAULTS.voices[v] : font; };
 let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
 let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key `editGlossary`, like the font and the look-ahead)
 
@@ -302,7 +302,7 @@ function loadFonts(id: FontId) {
 }
 /** Every font in use is in: a face that turns out unreadable (`broken`) is replaced by another, which is waited for too. */
 async function fontReady() {
-  const inUse = () => [font, ...VOICES.map((v) => fontFor(v === "shout" ? { kind: v, emphasis: true } : { kind: v }))];
+  const inUse = () => [font, ...VOICES.map((v) => fontFor({ kind: v, ...(v === "shout" && { emphasis: true as const }), ...((v === "cry" || v === "monster" || v === "typed") && { voice: v }) }))];
   await Promise.all(inUse().map(loadFonts));
   font = fontOf(wanted);
   await Promise.all(inUse().map(loadFonts));
@@ -674,7 +674,7 @@ function layOut(units: Unit[], W: number, H: number): Placed[] {
   const chosen = units.map((u): Unit => {
     if (!u.rooms) return u;
     const { rooms, ...block } = u, rest = units.filter((o) => o !== u);
-    const parts = rooms.map((p) => plan({ ...block, en: p.en, interior: p.room, text: p.box, src: p.src, kind: p.kind ?? block.kind, emphasis: p.emphasis, spread: true }, true, rest)), all = parts.map((_, j) => j);
+    const parts = rooms.map((p) => plan({ ...block, en: p.en, interior: p.room, text: p.box, src: p.src, kind: p.kind ?? block.kind, emphasis: p.emphasis, voice: p.voice, spread: true }, true, rest)), all = parts.map((_, j) => j);
     const letter = (scale: number) => { const its = parts.map((p): Item => ({ ...p, scale })); return { its, laid: its.map((_, k) => place(its, k, all)) }; };
     // Parts that come nearer than `PART_GAP` shrink together, 8% at a time as overprinting blocks do (see below), the last step landing on the readable minimum.
     let best = letter(1), scale = 1, ok = clear(best.laid);
@@ -686,7 +686,7 @@ function layOut(units: Unit[], W: number, H: number): Placed[] {
     }
     // The balloon is one block only where its parts cannot clear each other at the readable minimum.
     if (ok) {
-      const list = rooms.map((p) => ({ en: p.en, room: p.room, kind: p.kind, emphasis: p.emphasis }));
+      const list = rooms.map((p) => ({ en: p.en, room: p.room, kind: p.kind, emphasis: p.emphasis, voice: p.voice }));
       list.forEach((p, k) => planned.set(p, best.its[k]!));
       return { ...block, parts: list, spread: true };
     }
@@ -698,7 +698,7 @@ function layOut(units: Unit[], W: number, H: number): Placed[] {
     if (!u.parts) return;
     const members = [i];
     u.parts.forEach((p, k) => {
-      const part: Unit = { ...u, en: p.en, interior: p.room, kind: p.kind ?? u.kind, emphasis: p.emphasis };
+      const part: Unit = { ...u, en: p.en, interior: p.room, kind: p.kind ?? u.kind, emphasis: p.emphasis, voice: p.voice };
       if (planned.has(p)) known.set(part, planned.get(p)!);
       if (k) { members.push(own.length); home.push(i); own.push(part); } else own[i] = part;
     });

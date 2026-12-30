@@ -2,7 +2,7 @@
 
 # Sakura Translator
 
-Translates manga, manhwa and manhua into English in place. Detection, OCR, erasing and lettering run on your device; only the text goes to the AI provider you choose. Reads Japanese, Korean, Chinese and Spanish.
+Translates manga, manhwa and manhua into English in place. Detection, OCR, erasing and lettering run on your device; only the text goes to the AI provider you choose, unless the More voices switch is on, which also sends a small picture of each panel. Reads Japanese, Korean, Chinese and Spanish.
 
 ![Original on the left, Sakura Translator's output on the right](readme-assets/hero.webp)
 
@@ -64,7 +64,7 @@ For Ollama, start it with `OLLAMA_ORIGINS=moz-extension://*` (Chrome: `chrome-ex
 
 Full policy: [PRIVACY.md](PRIVACY.md).
 
-Page images never leave the device. The provider gets the page's recognised text, up to 40 earlier lines of the series and its name list. Free OpenRouter models and Gemini without billing may train on what they receive. Translated pages, glossaries and fonts stay in the extension's storage until you clear them in the settings; past 300 MB of translated pages, the ones you read longest ago are dropped first.
+Page images never leave the device, except when the More voices switch is on: then a small picture of each panel with text is sent to your provider to find crying, monster and game or screen text voices. The provider gets the page's recognised text, up to 40 earlier lines of the series and its name list. Free OpenRouter models and Gemini without billing may train on what they receive. Translated pages, glossaries and fonts stay in the extension's storage until you clear them in the settings; past 300 MB of translated pages, the ones you read longest ago are dropped first.
 
 ## Build
 
