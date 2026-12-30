@@ -511,7 +511,7 @@ async function translate(src: string, page: string, owner?: PrefetchOwner, pixel
       }
       if (!tryOrder(settings).length) return { error: `${PROVIDERS[settings.provider].label} isn't set up: open the extension's options` };
       let whole = true;
-      const env: Env = { partial: () => { whole = false; }, detect, shape, panels, pictures: drawPictures, ocr: withCharspot(ocr, readChars), patch, inpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
+      const env: Env = { partial: () => { whole = false; }, detect, shape, panels, pictures: drawPictures, picturesOn: async () => (await loadSettings()).pictures, ocr: withCharspot(ocr, readChars), patch, inpaint, settings, dir, replies: repliesOf(src), temperature: again ? RETRANSLATE_TEMPERATURE : undefined, log: (m) => console.log(`[translator] ${m}`) };
       void detectors.start().catch(() => undefined); // model load overlaps the image download
       try {
         const parts = await translateUrl(src, env, context, entry, pixels, beside), first = await parts[0]!, tall = parts.length > 1;

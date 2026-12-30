@@ -251,10 +251,10 @@ const pause = async (ms: number, stop?: AbortSignal): Promise<void> => {
   stop.addEventListener("abort", abort, { once: true });
   try { await promise; } finally { stop.removeEventListener("abort", abort); }
 };
-/** Providers whose model refused pictures (HTTP 400/404/415/422 naming images or multimodal input): remembered until the browser restarts. */
+/** Providers whose model takes no pictures (HTTP 400/404/415/422 saying so, not one about this picture's size or data): remembered until the browser restarts. */
 const noPictures = new Set<string>();
 const pictureKey = (id: ProviderId, c: ProviderConfig) => `${id}:${id === "custom" ? `${c.url}|` : ""}${c.model}`;
-const pictureRefusal = (e: ProviderError) => [400, 404, 415, 422].includes(e.status) && /image|multimodal|multi-modal|vision/i.test(e.message);
+const pictureRefusal = (e: ProviderError) => [400, 404, 415, 422].includes(e.status) && /image|multi-?modal|vision/i.test(e.message) && /support|multi-?modal|vision|modalit/i.test(e.message) && !/dimension|size|exceed|large|decode|corrupt|format/i.test(e.message);
 /** Longest silence tolerated once a reply has started streaming (healthy streams pause for well under a second, unmeasured beyond that). Test: providers.test.ts "(e)" (cut at 15 s, restarted). */
 export const STREAM_GAP = 15_000;
 /** Longest silence before the first text when another provider can take over. Only reasoning models are ever this slow (qwen3.7-plus
@@ -323,7 +323,7 @@ export async function complete<T>(s: Settings, system: string, user: string, par
   const hear = lead && ((soFar: string) => { try { if (soFar && soFar.length < heard) lead(""); heard = soFar.length; lead(soFar); } catch (e) { log(`listener failed: ${e instanceof Error ? e.message : e}`); } });
   let kind: Kind = "bad";
   for (const [i, id] of ids.entries()) {
-    const label = PROVIDERS[id].label, next = ids[i + 1], c = s.providers[id], takes = !(id === "openrouter" && c.model === OPENROUTER_FREE) && !noPictures.has(pictureKey(id, c));
+    const label = PROVIDERS[id].label, next = ids[i + 1], c = s.providers[id], takes = !(id === "openrouter" && (c.model === OPENROUTER_FREE || c.model === FREE_ROUTER)) && !noPictures.has(pictureKey(id, c));
     if (images?.length && !takes && !note) { failures.push(`${label}: takes no pictures`); continue; }
     let pictures = !!images?.length && takes;
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
@@ -344,11 +344,11 @@ export async function complete<T>(s: Settings, system: string, user: string, par
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind, errs[0]!.status);
           if (stop?.aborted) throw error;
-          if (pictures && note && error.kind !== "auth" && error.kind !== "limit") {
+          if (pictures && note && error.kind !== "auth") {
             if (pictureRefusal(error)) noPictures.add(pictureKey(id, c));
             log(`${label} failed with pictures (${error.message.slice(0, LOG_TEXT)}), asking without`);
-            pictures = false; attempt = -1;
-            continue;
+            pictures = false;
+            if (error.kind !== "limit") { attempt = -1; continue; } // a limit waits its turn below, or moves on
           }
           // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled
           // one already cost up to a minute) and the backoff rounds are only for a provider that has no alternative

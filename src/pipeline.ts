@@ -77,6 +77,8 @@ export interface Env {
   panels?: (img: Img) => Promise<Box[]>;
   /** draws one JPEG (base64, no data: prefix) per panel that holds one of `items`, from the page's pixels (background.ts); absent: no voice pictures */
   pictures?: (img: Img, items: { id: number; box: Box }[], panels: Box[]) => Promise<string[]>;
+  /** whether "More voices" is still on, asked right before pictures are used: a page may wait a while for its translation */
+  picturesOn?(): Promise<boolean>;
   /** called when a unit was left as drawn only because the glyph net was busy, or a neighbour image could not be fetched: these units are not the page's last word, so they are not worth caching */
   partial?: () => void;
   /** diagnostics: receives every mask the cleaning paints */
@@ -1569,7 +1571,7 @@ async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: stri
   for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
     // "translate again" (a temperature) skips the stored reply and replaces it
     const stored = attempt === 0 && key && env.temperature === undefined ? await env.replies!.get(key) : undefined;
-    const reply = stored ?? await translate(env, parts, ctx, redo, lead, draw), tl = { ...reply, items: [...reply.items, ...first.filter((f) => !reply.items.some((t) => t?.id === f.id))] };
+    const reply = stored ?? await translate(env, parts, ctx, redo, lead, attempt ? undefined : draw), tl = { ...reply, items: [...reply.items, ...first.filter((f) => !reply.items.some((t) => t?.id === f.id))] };
     const { byId, issues, merges, shifted } = checkReply(parts, tl.items, run);
     if (key && !stored && !issues.length) await env.replies!.set(key, tl); // only a clean reply is kept: a defective one is asked again next time
     if (issues.length) {
@@ -1948,7 +1950,7 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   // measured on book pages: a strip has no panels, and a picture of a whole window of it is too small to read
   let drawn: Promise<string[]> | undefined;
   const draw = env.settings.pictures && env.pictures && mine.length && !strip
-    ? () => (drawn ??= env.pictures!(img, mine.map((p) => ({ id: p.id, box: p.text })), panels.length ? panels : [{ x1: 0, y1: 0, x2: img.width, y2: img.height }])) : undefined;
+    ? async () => ((await env.picturesOn?.()) === false ? [] : (drawn ??= env.pictures!(img, mine.map((p) => ({ id: p.id, box: p.text })), panels.length ? panels : [{ x1: 0, y1: 0, x2: img.width, y2: img.height }]))) : undefined;
   const voice = draw && askVoices(env, mine, draw, stop.signal);
   return {
     ends,

@@ -680,14 +680,20 @@ test("each line is set in its voice's font: the one that goes with the speech fo
   changed({ voices: { newValue: undefined } }, "local");
 });
 
-test("a crying, monster or typed line is set in its own face", async () => {
+test("a crying, monster or typed line is set in its own face, only while More voices is on", async () => {
+  changed({ pictures: { newValue: true } }, "local");
   const layer = hook.newLayer({ ...img }, [
     { ...unit(200, 200, "Wah!"), kind: "speech", voice: "cry" },
     { ...unit(600, 300, "Grr!"), kind: "speech", voice: "monster" },
     { ...unit(200, 500, "Level 12: +5 STR"), kind: "sign", voice: "typed" },
   ]);
   await hook.show(layer, ok(0, 1, 2));
-  expect(layer.querySelectorAll(".tl-text").map((t) => String(t.style["--ff"]).split(",")[0])).toEqual(["TLSH", "TLAL", "TLCP"]);
+  const faces = () => layer.querySelectorAll(".tl-text").map((t) => String(t.style["--ff"]).split(",")[0]);
+  expect(faces()).toEqual(["TLSH", "TLAL", "TLCP"]);
+  changed({ pictures: { newValue: false } }, "local"); // a stored page keeps its voices, the switch decides
+  await hook.show(layer, ok(0, 1, 2));
+  expect(faces().filter((f) => /TLSH|TLAL|TLCP/.test(f!))).toEqual([]);
+  changed({ pictures: { newValue: true } }, "local");
 });
 
 test("a list and a chat keep their rows in the typed face", async () => {

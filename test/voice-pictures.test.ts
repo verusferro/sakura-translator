@@ -334,12 +334,51 @@ test("a translation whose pictures are refused, filtered or answered badly is as
       expect(await run(set(`optional-${fallback}-${i}`, fallback), answer)).toEqual(["api.cline.bot pictures s+note", "api.cline.bot text s"]);
     expect(await run(set("optional-false-0", false), bad[0]!)).toEqual(["api.cline.bot text s"]); // a model that takes none is remembered
     expect(await run(set("optional-false-1", false), bad[1]!)).toHaveLength(2); // one page's refusal is not
-    const free = normalize({ ...DEFAULTS, provider: "openrouter", fallback: false, providers: { ...DEFAULTS.providers, openrouter: { key: "o", model: OPENROUTER_FREE } } });
-    expect(await run(free, bad[0]!)).toEqual(["openrouter.ai text s"]);
+    const big = () => new Response(JSON.stringify({ error: { message: "image dimensions exceed the supported maximum" } }), { status: 400 });
+    for (let i = 0; i < 2; i++) expect(await run(set("optional-big", false), big)).toHaveLength(2); // nor is one picture too large
+    for (const model of [OPENROUTER_FREE, "openrouter/free"]) {
+      const free = normalize({ ...DEFAULTS, provider: "openrouter", fallback: false, providers: { ...DEFAULTS.providers, openrouter: { key: "o", model } } });
+      expect(await run(free, bad[0]!)).toEqual(["openrouter.ai text s"]);
+    }
     expect(await run(set("optional-none", false), bad[0]!, [])).toEqual(["api.cline.bot text s"]);
   } finally { globalThis.fetch = real; }
 });
 
+test("a request over a limit is asked again without its pictures, after the usual wait", async () => {
+  const real = globalThis.fetch, realSet = globalThis.setTimeout, waits: number[] = [], asked: string[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => { waits.push(ms ?? 0); return realSet(fn, ms === 4000 ? 0 : ms, ...args); }) as typeof setTimeout;
+  globalThis.fetch = asFetch(async (_url: unknown, init?: RequestInit) => {
+    const pics = Array.isArray(JSON.parse(String(init?.body)).messages[1].content);
+    asked.push(pics ? "pictures" : "text");
+    return pics ? new Response(JSON.stringify({ error: { message: "too many image tokens per minute" } }), { status: 429 }) : response({ choices: [{ message: { content: "1" } }] });
+  });
+  try {
+    expect(await complete(config("clinepass", { clinepass: "k" }), "s", "u", (t) => JSON.parse(t), () => {}, undefined, undefined, ["aW1n"], undefined, "+note")).toBe(1);
+    expect(asked).toEqual(["pictures", "text"]);
+    expect(waits).toContain(4000);
+  } finally { globalThis.fetch = real; globalThis.setTimeout = realSet; }
+});
+
+test("no picture is sent once the switch is off, and a defective reply is corrected without pictures", async () => {
+  const real = globalThis.fetch, calls: any[] = [];
+  let on = true, defective = false;
+  globalThis.fetch = asFetch(async (_url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)); calls.push(body);
+    if (isVoiceRequest(body)) return voiceAnswer([{ id: 1, voice: "cry" }]);
+    return defective && Array.isArray(body.messages[1].content) ? translation([]) : translation([1]);
+  });
+  const sent = () => calls.filter((c) => !isVoiceRequest(c)).map((c) => (Array.isArray(c.messages[1].content) ? "pictures" : "text"));
+  const env: Env = { settings: config("clinepass", { clinepass: "k" }, true), detect: freeText(), ocr: oneBox, patch: async () => "AA==", log() {}, pictures: async () => ["aW1n"], picturesOn: async () => on };
+  try {
+    const waiting = await analyzeImage(env, page());
+    on = false; // turned off while the page waits for its translation
+    expect((await waiting.translate({ previous: [], glossary: {} }))[0]?.en).toBe("Line 1");
+    expect(sent()).toEqual(["text"]);
+    calls.length = 0; on = true; defective = true;
+    expect((await (await analyzeImage(env, page())).translate({ previous: [], glossary: {} }))[0]?.en).toBe("Line 1");
+    expect(sent()).toEqual(["pictures", "text"]);
+  } finally { globalThis.fetch = real; }
+});
 test("pictures that cannot be drawn leave a plain text translation", async () => {
   const real = globalThis.fetch, calls: any[] = [];
   globalThis.fetch = asFetch(async (_url: unknown, init?: RequestInit) => { calls.push(JSON.parse(String(init?.body))); return translation([1]); });

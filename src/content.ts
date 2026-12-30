@@ -70,8 +70,9 @@ let userFonts: UserFont[] = [], wanted: unknown, wantedVoices: unknown;
 const broken = new Set<string>();
 const usable = (v: unknown): FontId | undefined => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : undefined);
 const fontOf = (v: unknown): FontId => usable(v) ?? DEFAULTS.font;
-/** The font a unit is lettered in: its voice's own. */
-const fontFor = (u: Pick<Unit, "kind" | "emphasis" | "voice">): FontId => { const v = voiceOf(u); return v ? usable(voicesOf(wantedVoices, wanted)[v]) ?? DEFAULTS.voices[v] : font; };
+let moreVoices = DEFAULTS.pictures;
+/** The font a unit is lettered in: its voice's own. A stored page keeps the voices heard from its pictures; they show only while "More voices" is on. */
+const fontFor = ({ voice, ...u }: Pick<Unit, "kind" | "emphasis" | "voice">): FontId => { const v = voiceOf(moreVoices && voice ? { ...u, voice } : u); return v ? usable(voicesOf(wantedVoices, wanted)[v]) ?? DEFAULTS.voices[v] : font; };
 let lookahead = DEFAULTS.ahead; // pages translated ahead of the one on screen: strips, hidden pages of a single-page reader, linked next pages; 0 = none
 let glossaryOn = false; // the "Edit glossary on pages" switch (own storage key `editGlossary`, like the font and the look-ahead)
 
@@ -1569,7 +1570,8 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); broken.clear(); }
   if (changes.voices) wantedVoices = changes.voices.newValue;
   if (changes.stretch) stretch = changes.stretch.newValue === true;
-  if (changes.font || changes.userFonts || changes.voices || changes.stretch) {
+  if (changes.pictures) moreVoices = changes.pictures.newValue === true;
+  if (changes.font || changes.userFonts || changes.voices || changes.stretch || changes.pictures) {
     if (changes.font) wanted = changes.font.newValue;
     font = fontOf(wanted);
     if (auto || working.size || layers.size) void fontReady().then( // also with no overlay up yet: a page being translated is lettered in it
@@ -1578,7 +1580,7 @@ browser.storage.onChanged.addListener((changes, area) => {
 });
 const initialPage = currentPage, initialKey = enabledKey;
 void loadBar(initialKey);
-browser.storage.local.get([initialKey, "font", "userFonts", "voices", "stretch", "ahead", "editGlossary"]).then((s) => {
+browser.storage.local.get([initialKey, "font", "userFonts", "voices", "stretch", "pictures", "ahead", "editGlossary"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
@@ -1587,6 +1589,7 @@ browser.storage.local.get([initialKey, "font", "userFonts", "voices", "stretch",
   userFonts = userFontsOf(s.userFonts);
   wantedVoices = s.voices;
   stretch = s.stretch === true;
+  moreVoices = s.pictures === true;
   wanted = s.font;
   font = fontOf(wanted);
   lookahead = aheadOf(s.ahead);

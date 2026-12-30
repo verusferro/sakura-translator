@@ -30,7 +30,7 @@ let shown = 0;
 const written = new Set<string>(); // settings this page saved, as stored: their change events are not another page's
 async function save() {
   written.add(JSON.stringify(s));
-  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, voices: s.voices, stretch: s.stretch }); // content scripts read individual preferences, never the settings (provider keys)
+  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, voices: s.voices, stretch: s.stretch, pictures: s.pictures }); // content scripts read individual preferences, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
