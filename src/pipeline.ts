@@ -640,6 +640,9 @@ export const PROMPT_ID = [...SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointA
  * model, a re-render or an update keeps the English and a changed reading asks again. */
 const hash = async (s: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
 const replyKey = async (parts: Part[]) => hash(JSON.stringify(itemsOf(parts)));
+/** Added to `SYSTEM` when the panel pictures go along ("More voices"). Not part of `PROMPT_ID`: turning the switch on or off keeps the stored English. */
+export const PICTURE_NOTE = `
+You also get one picture per panel of the page, in no particular order. Each red box is one item; the red number beside it is its id. Use the pictures to see who speaks to whom and what is happening, and to read a "src" the OCR got wrong. Translate only the text inside an item's red box: never describe a picture, never add text from outside the box.`;
 /** Which prompt a stored voice reply answered (FNV-1a of `VOICE_SYSTEM`), part of its key. */
 export const VOICE_PROMPT_ID = [...VOICE_SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
 /** How long (ms) after the translation is done the lettering waits for the voice answer, asked when the page was read. Live on a desktop DeepSeek answered 1.9 to 2.5 s after the pictures were sent, and 3 s cut most answers off. */
@@ -661,13 +664,11 @@ function parseVoice(s: string): VoiceReply {
   return { items };
 }
 const voiceMap = (reply: VoiceReply) => new Map(reply.items.flatMap(({ id, voice }): [number, PicVoice][] => (voice === "none" ? [] : [[id, voice]])));
-async function askVoices(env: Env, img: Img, parts: Part[], panels: Box[], stop: AbortSignal): Promise<Map<number, PicVoice> | undefined> {
+async function askVoices(env: Env, parts: Part[], draw: () => Promise<string[]>, stop: AbortSignal): Promise<Map<number, PicVoice> | undefined> {
   try {
     const key = await voiceKey(parts), stored = env.temperature === undefined ? await env.replies?.getVoice?.(key) : undefined;
     if (stored) return voiceMap(stored);
-    if (!env.pictures) return undefined;
-    const frames = panels.length ? panels : [{ x1: 0, y1: 0, x2: img.width, y2: img.height }];
-    const pictures = await env.pictures(img, parts.map((p) => ({ id: p.id, box: p.text })), frames);
+    const pictures = await draw();
     if (!pictures.length) return undefined;
     const reply = await complete(env.settings, VOICE_SYSTEM, voiceJson(voiceItems(parts)), parseVoice, env.log, 0, undefined, pictures, stop);
     await env.replies?.setVoice?.(key, reply);
@@ -706,10 +707,10 @@ export function itemReader(): (soFar: string) => TlItem[] {
     return out;
   };
 }
-async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = [], lead?: (soFar: string) => void): Promise<Reply> {
+async function translate(env: Env, parts: Part[], ctx: Context, redo: string[] = [], lead?: (soFar: string) => void, draw?: () => Promise<string[]>): Promise<Reply> {
   const user = JSON.stringify({ glossary: ctx.glossary, previous: ctx.previous.slice(-SENT_LINES).map(cutRuns), items: itemsOf(parts), ...(redo.length ? { redo } : {}) });
   // the provider layer (hedging, retries, fallback) lives in providers.ts; an unusable reply is retried like a network error
-  return complete(env.settings, SYSTEM, user, reply, env.log, env.temperature, lead);
+  return complete(env.settings, SYSTEM, user, reply, env.log, env.temperature, lead, await draw?.().catch(() => []), undefined, PICTURE_NOTE);
 }
 
 /** The page cut into full-width chunks at gutters (or quiet rows), so a chunk never slices a bubble. */
@@ -1562,13 +1563,13 @@ function fillRuns(parts: Part[], run: Record<number, number>, junk: Set<Part>, m
  * answer nothing but the item it was told to correct); after that every valid item is kept and a
  * defective one stays untranslated (omitted, unusable en) or independent (invalid same_as). A shifted reply (an id the request never had)
  * fails the window instead: its ids no longer say which balloon a line belongs to. */
-async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: string) => void) {
+async function settle(env: Env, parts: Part[], ctx: Context, lead?: (soFar: string) => void, draw?: () => Promise<string[]>) {
   let redo: string[] = [], first: TlItem[] = [];
   const run = runsOf(parts), key = env.replies && parts.length ? await replyKey(parts) : undefined;
   for (let attempt = 0; parts.length && attempt < 2; attempt++) { // not tuned: structural, one retry after a defective reply
     // "translate again" (a temperature) skips the stored reply and replaces it
     const stored = attempt === 0 && key && env.temperature === undefined ? await env.replies!.get(key) : undefined;
-    const reply = stored ?? await translate(env, parts, ctx, redo, lead), tl = { ...reply, items: [...reply.items, ...first.filter((f) => !reply.items.some((t) => t?.id === f.id))] };
+    const reply = stored ?? await translate(env, parts, ctx, redo, lead, draw), tl = { ...reply, items: [...reply.items, ...first.filter((f) => !reply.items.some((t) => t?.id === f.id))] };
     const { byId, issues, merges, shifted } = checkReply(parts, tl.items, run);
     if (key && !stored && !issues.length) await env.replies!.set(key, tl); // only a clean reply is kept: a defective one is asked again next time
     if (issues.length) {
@@ -1945,7 +1946,10 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   // asked now, not with the translation: pages wait their turn for that one, and it is when the page is painted
   const stop = new AbortController();
   // measured on book pages: a strip has no panels, and a picture of a whole window of it is too small to read
-  const voice = env.settings.pictures && mine.length && !strip ? askVoices(env, img, mine, panels, stop.signal) : undefined;
+  let drawn: Promise<string[]> | undefined;
+  const draw = env.settings.pictures && env.pictures && mine.length && !strip
+    ? () => (drawn ??= env.pictures!(img, mine.map((p) => ({ id: p.id, box: p.text })), panels.length ? panels : [{ x1: 0, y1: 0, x2: img.width, y2: img.height }])) : undefined;
+  const voice = draw && askVoices(env, mine, draw, stop.signal);
   return {
     ends,
     lang,
@@ -1958,7 +1962,7 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
       const down = (u: Unit) => (top ? shifted(u, top) : u); // from the rows of `img` to those of the caller's image
       desk.look();
       void desk.ahead(() => over).catch(() => undefined); // a plan that fails here fails again, and is reported, in `unitsOf`
-      try { try { await settle(env, mine, ctx, early && earlyUnits(env, img, mine, desk, (u) => { if (!over) early(u && down(u)); }, () => over)); } catch (e) { stop.abort(); throw e; } } finally { over = true; }
+      try { try { await settle(env, mine, ctx, early && earlyUnits(env, img, mine, desk, (u) => { if (!over) early(u && down(u)); }, () => over), draw); } catch (e) { stop.abort(); throw e; } } finally { over = true; }
       if (voice) { const heard = await waitAtMost(voice, VOICE_WAIT, () => stop.abort()); if (heard) applyVoices(mine, heard); }
       const out = await unitsOf(env, img, mine, desk);
       later = out.patches;

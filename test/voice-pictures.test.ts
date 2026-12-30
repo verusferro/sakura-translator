@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { analyzeImage, VOICE_PROMPT_ID, VOICE_SYSTEM, VOICE_WAIT, type Env, type Img, type Reply, type Unit, type VoiceReply } from "../src/pipeline";
+import { analyzeImage, PICTURE_NOTE, VOICE_PROMPT_ID, VOICE_SYSTEM, VOICE_WAIT, type Env, type Img, type Reply, type Unit, type VoiceReply } from "../src/pipeline";
 import { complete } from "../src/providers";
 import { cropsOf } from "../src/pictures";
 import { DEFAULTS, fontSpec, normalize, OPENROUTER_FREE, PROVIDER_IDS, PROVIDERS, voiceOf, type ProviderId, type Settings } from "../src/settings";
@@ -26,7 +26,7 @@ const twoBoxes = async (img: Img, lang: string) => {
 const translation = (ids: number[], kind = "narration") => response({ choices: [{ message: { content: JSON.stringify({ items: ids.map((id) => ({ id, kind, en: `Line ${id}`, same_as: null })), glossary_add: {} }) } }] });
 const voiceAnswer = (items: { id: number; voice: string }[]) => response({ choices: [{ message: { content: JSON.stringify({ items }) } }] });
 
-const isVoiceRequest = (body: any) => Array.isArray(body.messages?.[1]?.content) || Array.isArray(body.contents?.[0]?.parts) || Array.isArray(body.messages?.[0]?.content);
+const isVoiceRequest = (body: any) => body.messages?.[0]?.content === VOICE_SYSTEM;
 
 test("the voice prompt is the measured one, word for word", () => {
   expect(VOICE_PROMPT_ID).toBe("11997de2");
@@ -73,8 +73,9 @@ test("the switch on sends one picture per panel holding an item and labels each 
     };
     const units = await (await analyzeImage(env, page([100, 100, 200, 160, 300, 100, 520, 160]))).translate({ previous: [], glossary: {} });
     expect(calls).toHaveLength(2);
-    expect(typeof calls[0].messages[1].content).toBe("string"); // the translation still gets text only
-    const voiceReq = calls[1];
+    const voiceReq = calls.find(isVoiceRequest), said = calls.find((c) => !isVoiceRequest(c));
+    expect(said.messages[0].content).toEndWith(PICTURE_NOTE);
+    expect(said.messages[1].content.slice(1)).toEqual(voiceReq.messages[1].content.slice(1)); // the translation gets the same pictures
     expect(voiceReq.messages[0].content).toBe(VOICE_SYSTEM);
     expect(voiceReq.messages[1].content).toHaveLength(3); // text + one picture per panel holding an item
     expect(voiceReq.messages[1].content.slice(1).map((p: any) => p.image_url.url)).toEqual(["data:image/jpeg;base64,aW1n", "data:image/jpeg;base64,aW1n"]);
@@ -106,7 +107,7 @@ test("without panels the whole page is one picture, and the user message matches
     };
     await (await analyzeImage(env, page())).translate({ previous: [], glossary: {} });
     expect(drawnPanels).toEqual([{ x1: 0, y1: 0, x2: 720, y2: 600 }]);
-    expect(calls[1].messages[1].content[0].text).toBe('{"items": [{"id": 1, "where": "free", "src": "HOLA"}]}');
+    expect(calls.find(isVoiceRequest).messages[1].content[0].text).toBe('{"items": [{"id": 1, "where": "free", "src": "HOLA"}]}');
   } finally { globalThis.fetch = real; }
 });
 
@@ -123,6 +124,7 @@ test("a webtoon strip sends no picture, whose text would be too small to read", 
     expect([units.length > 0, asked, drawn]).toEqual([true, 0, 0]);
   } finally { globalThis.fetch = real; }
 });
+
 test("a failed, malformed or late voice answer changes nothing and never fails or delays the page", async () => {
   const real = globalThis.fetch, realSet = globalThis.setTimeout;
   const waits: number[] = [];
@@ -263,14 +265,14 @@ test("each provider style carries JPEG images in its own shape while requests wi
     const own = (id: ProviderId, model: string) => normalize({ ...DEFAULTS, provider: id, fallback: false, pictures: false, providers: { ...DEFAULTS.providers, [id]: { key: "k", model } } });
     const cline = own("clinepass", "cline-fmt-test"), claude = own("claude", "claude-fmt-test"), gemini = own("gemini", "gemini-fmt-test");
     const pic = ["aW1n", "aW1nMg=="];
-    // OpenAI style: request without images is byte-identical; with images the image_url data URLs come after the text part
+    // OpenAI style, streamed either way; with images the image_url data URLs come after the text part
     expect((await ask(cline)).body).toBe('{"model":"cline-fmt-test","temperature":0,"reasoning":{"enabled":false},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"usr"}],"stream":true}');
     const oa = await ask(cline, pic);
-    expect(oa.body).toBe('{"model":"cline-fmt-test","temperature":0,"reasoning":{"enabled":false},"messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"text","text":"usr"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aW1n"}},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aW1nMg=="}}]}]}');
+    expect(oa.body).toBe('{"model":"cline-fmt-test","temperature":0,"reasoning":{"enabled":false},"messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"text","text":"usr"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aW1n"}},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aW1nMg=="}}]}],"stream":true}');
     // Claude style: base64 image blocks after the text block; without images the content stays the string
     expect((await ask(claude)).body).toBe('{"model":"claude-fmt-test","max_tokens":8192,"system":"sys","messages":[{"role":"user","content":"usr"}],"thinking":{"type":"disabled"},"stream":true}');
     const cl = await ask(claude, pic);
-    expect(cl.body).toBe('{"model":"claude-fmt-test","max_tokens":8192,"system":"sys","messages":[{"role":"user","content":[{"type":"text","text":"usr"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"aW1n"}},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"aW1nMg=="}}]}],"thinking":{"type":"disabled"}}');
+    expect(cl.body).toBe('{"model":"claude-fmt-test","max_tokens":8192,"system":"sys","messages":[{"role":"user","content":[{"type":"text","text":"usr"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"aW1n"}},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"aW1nMg=="}}]}],"thinking":{"type":"disabled"},"stream":true}');
     // Gemini style: inlineData parts on the native API; without images the OpenAI-compatible shape stays
     const g0 = await ask(gemini);
     expect(g0.url).toBe("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
@@ -304,6 +306,48 @@ test("a model that refuses pictures is remembered per provider and model; OpenRo
     const free = normalize({ ...DEFAULTS, provider: "openrouter", fallback: false, pictures: true, providers: { ...DEFAULTS.providers, openrouter: { key: "o", model: OPENROUTER_FREE } } });
     await expect(complete(free, "s", "u", (t) => t, () => {}, undefined, undefined, ["aW1n"])).rejects.toThrow();
     expect(calls).toEqual([]);
+  } finally { globalThis.fetch = real; }
+});
+
+test("a translation whose pictures are refused, filtered or answered badly is asked again without them, at once and of the same provider", async () => {
+  const real = globalThis.fetch;
+  const bad = [
+    () => new Response(JSON.stringify({ error: { message: "This model does not support image input" } }), { status: 400 }),
+    () => new Response(JSON.stringify({ error: { message: "blocked by the content policy" } }), { status: 400 }),
+    () => response({ choices: [{ message: { content: "" } }] }),
+    () => response({ choices: [{ message: { content: "not json" } }] }),
+  ];
+  const run = async (s: Settings, answer: () => Response, images: string[] = ["aW1n"]) => {
+    const asked: string[] = [], started = Date.now();
+    globalThis.fetch = asFetch(async (url: string | URL | Request, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body)), pics = Array.isArray(b.messages[1].content);
+      asked.push(`${new URL(String(url)).hostname} ${pics ? "pictures" : "text"} ${b.messages[0].content}`);
+      return pics ? answer() : response({ choices: [{ message: { content: "1" } }] });
+    });
+    expect(await complete(s, "s", "u", (t) => JSON.parse(t), () => {}, undefined, undefined, images, undefined, "+note")).toBe(1);
+    expect(Date.now() - started).toBeLessThan(1000);
+    return asked;
+  };
+  const set = (model: string, fallback: boolean) => normalize({ ...DEFAULTS, provider: "clinepass", fallback, providers: { ...DEFAULTS.providers, clinepass: { key: "k", model }, openrouter: { key: "o", model: PROVIDERS.openrouter.model } } });
+  try {
+    for (const fallback of [false, true]) for (const [i, answer] of bad.entries())
+      expect(await run(set(`optional-${fallback}-${i}`, fallback), answer)).toEqual(["api.cline.bot pictures s+note", "api.cline.bot text s"]);
+    expect(await run(set("optional-false-0", false), bad[0]!)).toEqual(["api.cline.bot text s"]); // a model that takes none is remembered
+    expect(await run(set("optional-false-1", false), bad[1]!)).toHaveLength(2); // one page's refusal is not
+    const free = normalize({ ...DEFAULTS, provider: "openrouter", fallback: false, providers: { ...DEFAULTS.providers, openrouter: { key: "o", model: OPENROUTER_FREE } } });
+    expect(await run(free, bad[0]!)).toEqual(["openrouter.ai text s"]);
+    expect(await run(set("optional-none", false), bad[0]!, [])).toEqual(["api.cline.bot text s"]);
+  } finally { globalThis.fetch = real; }
+});
+
+test("pictures that cannot be drawn leave a plain text translation", async () => {
+  const real = globalThis.fetch, calls: any[] = [];
+  globalThis.fetch = asFetch(async (_url: unknown, init?: RequestInit) => { calls.push(JSON.parse(String(init?.body))); return translation([1]); });
+  try {
+    const env: Env = { settings: config("clinepass", { clinepass: "k" }, true), detect: freeText(), ocr: oneBox, patch: async () => "AA==", log() {}, pictures: async () => { throw new Error("no canvas"); } };
+    const [unit] = await (await analyzeImage(env, page())).translate({ previous: [], glossary: {} });
+    expect(unit?.en).toBe("Line 1");
+    expect(calls.map((c) => typeof c.messages[1].content)).toEqual(["string"]);
   } finally { globalThis.fetch = real; }
 });
 

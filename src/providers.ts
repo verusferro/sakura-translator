@@ -311,9 +311,10 @@ const LOG_TEXT = 80;
  * One translation call with the default provider, then the others if `fallback` is on. `parse` turns the whole reply into
  * the result; it runs after the hedge, never inside it, so a reply that arrived complete but is unusable (not JSON, empty,
  * filtered, truncated) is not mistaken for a dead stream and restarted. It gets one more ask without a fallback, none with
- * one. Throws a ProviderError whose message names every provider that failed. `lead` hears the reply so far each time text arrives, and "" when the reply it was hearing failed (another may start); what it throws is its own problem.
+ * one. `images` go along; with a `note` on them (added to `system`) they are optional: a provider that takes none is asked without, and so is one whose
+ * reply with them failed. Throws a ProviderError whose message names every provider that failed. `lead` hears the reply so far each time text arrives, and "" when the reply it was hearing failed (another may start); what it throws is its own problem.
  */
-export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, temperature?: number, lead?: (soFar: string) => void, images?: string[], stop?: AbortSignal): Promise<T> {
+export async function complete<T>(s: Settings, system: string, user: string, parse: (text: string) => T, log: (msg: string) => void = () => {}, temperature?: number, lead?: (soFar: string) => void, images?: string[], stop?: AbortSignal, note?: string): Promise<T> {
   const ids = tryOrder(s);
   if (!ids.length) throw new ProviderError(`${PROVIDERS[s.provider].label} isn't set up: open the extension's options`, "auth");
   const failures: string[] = [];
@@ -322,27 +323,33 @@ export async function complete<T>(s: Settings, system: string, user: string, par
   const hear = lead && ((soFar: string) => { try { if (soFar && soFar.length < heard) lead(""); heard = soFar.length; lead(soFar); } catch (e) { log(`listener failed: ${e instanceof Error ? e.message : e}`); } });
   let kind: Kind = "bad";
   for (const [i, id] of ids.entries()) {
-    const label = PROVIDERS[id].label, next = ids[i + 1], c = s.providers[id], pictures = !!images?.length;
-    if (pictures && ((id === "openrouter" && c.model === OPENROUTER_FREE) || noPictures.has(pictureKey(id, c)))) { failures.push(`${label}: takes no pictures`); continue; }
+    const label = PROVIDERS[id].label, next = ids[i + 1], c = s.providers[id], takes = !(id === "openrouter" && c.model === OPENROUTER_FREE) && !noPictures.has(pictureKey(id, c));
+    if (images?.length && !takes && !note) { failures.push(`${label}: takes no pictures`); continue; }
+    let pictures = !!images?.length && takes;
     // Only a request nobody has answered yet gets a duplicate. Headers come in 0.9-2.1 s from DeepSeek (an early role chunk, then 7-25 s of
     // silent reasoning) and in 1.6-2.5 s from qwen (opened at its first token), so 4 s leaves both alone.
     // An OpenRouter Free or Gemini duplicate spends the daily free quota (OpenRouter's 50 a day; Gemini's 500 a day on its free tier), and a custom
     // (often local) server may take longer than that just to load its model, where a duplicate only doubles its load: never send one.
     const noDuplicate = (id === "openrouter" && c.model === OPENROUTER_FREE) || id === "gemini" || id === "custom";
-    const hedge = pictures || noDuplicate ? Infinity : HEDGE_DELAY;
-    const once = (signal: AbortSignal, onText: (soFar?: string) => void, onOpen: () => void) => provider(id, c).chat(system, user, {
-      signal: stop ? AbortSignal.any([stop, signal]) : signal, onOpen, temperature, ...(pictures ? { images } : { onText }),
+    const once = (signal: AbortSignal, onText: (soFar?: string) => void, onOpen: () => void) => provider(id, c).chat(pictures && note ? system + note : system, user, {
+      signal: stop ? AbortSignal.any([stop, signal]) : signal, onOpen, temperature, onText, ...(pictures && { images }),
     }).catch((e) => { throw asProviderError(e, label); });
     try {
       for (let attempt = 0, unusable = 0; ; attempt++) {
         if (stop?.aborted) throw new ProviderError(`${label}: cancelled`, "transient");
         if (attempt) await pause(BACKOFF * 2 ** attempt, stop);
         let text: string;
-        try { text = await hedged(once, hedge, next ? FIRST_TEXT : undefined, hear); } catch (e) {
+        try { text = await hedged(once, pictures || noDuplicate ? Infinity : HEDGE_DELAY, next ? FIRST_TEXT : undefined, hear); } catch (e) {
           hear?.("");
           const errs = (e instanceof AggregateError ? e.errors : [e]).map((x) => asProviderError(x, label));
           const error = new ProviderError([...new Set(errs.map((x) => x.message))].join("; "), errs[0]!.kind, errs[0]!.status);
           if (stop?.aborted) throw error;
+          if (pictures && note && error.kind !== "auth" && error.kind !== "limit") {
+            if (pictureRefusal(error)) noPictures.add(pictureKey(id, c));
+            log(`${label} failed with pictures (${error.message.slice(0, LOG_TEXT)}), asking without`);
+            pictures = false; attempt = -1;
+            continue;
+          }
           // a rejected key or request won't improve; with another provider to go to, a failed round moves on at once (a stalled
           // one already cost up to a minute) and the backoff rounds are only for a provider that has no alternative
           if (attempt >= MAX_RETRIES || next || error.kind === "auth" || error.kind === "bad") throw error;
@@ -352,6 +359,7 @@ export async function complete<T>(s: Settings, system: string, user: string, par
         try { return parse(text); } catch (e) {
           hear?.("");
           const error = asProviderError(e, label);
+          if (pictures && note) { log(`${label} reply with pictures unusable (${error.message.slice(0, LOG_TEXT)}), asking without`); pictures = false; attempt = -1; continue; }
           if (attempt >= MAX_RETRIES || next || unusable++) throw error;
           log(`${label} reply unusable (${error.message.slice(0, LOG_TEXT)}), asking once more`);
         }
