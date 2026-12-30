@@ -320,6 +320,10 @@ test("withCharspot: a reading both readers are unsure of is lettering where they
   // where its lines run down CharSpot's reading stands, where they run across PP-OCR's
   const down = async (): Promise<Reading> => ({ chars: glyph("巻き付く噛みつく尻尾", 0.69).map((c, i) => ({ ...c, x1: 0, x2: 16, y1: 20 * i, y2: 20 * i + 16 })), ruby: [] });
   const across = async (): Promise<Reading> => ({ chars: glyph("巻き付く噛みつく尻尾", 0.69).map((c, i) => ({ ...c, y1: 0, y2: 16, x1: 20 * i, x2: 20 * i + 16 })), ruby: [] });
+  // the letters say how far such a line is turned, though neither reader is sure of their names
+  const leaning = async (): Promise<Reading> => ({ chars: (await across()).chars.map((c, i) => ({ ...c, y1: 4 * i, y2: 4 * i + 16 })), ruby: [] });
+  expect((await both("巻ぎ付く\n嚙みつく\n尻尾", { weak: true }, leaning)).tilt).toBeCloseTo(Math.atan(0.2), 2);
+  expect((await both("巻ぎ付く\n嚙みつく\n尻尾", { weak: true }, across)).tilt).toBeUndefined();
   expect((await both("巻ぎ付く\n力气\n嚙みつく\n尻尾", { weak: true }, down)).text).not.toContain("力气");
   expect((await both("巻ぎ付く\n力气\n嚙みつく\n尻尾", { weak: true }, across)).text).toContain("力气");
   expect(await both("一一711一1", { weak: true }, reads("い燕", 0.69))).toMatchObject({ garbled: true }); // a dashed outline

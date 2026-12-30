@@ -1033,7 +1033,8 @@ async function readPage(env: Env, img: Img, dets: Det[][], regions: Det[][], onL
       if (l === "chinese") { if (!READS[final].includes("chinese") && auto.get(key(d.box))?.letters) a = snap(d, await ocr(d, "chinese")); } // a CJK page's recognizer has read it already; a bare id is all "auto" says of Chinese
       else if (l !== final && LANGS.includes(l!) && text.join("\n").trim()) a = snap(d, text.join("\n"));
     }
-    if (a && (!read[k]![i]!.trim() || letters(a.text) > letters(read[k]![i]!))) {
+    // scribble has the most letters of all (halftone read as Hangul): it never replaces a reading that is none
+    if (a && (!read[k]![i]!.trim() || (letters(a.text) > letters(read[k]![i]!) && (!a.garbled || garbled.has(key(d.box)))))) {
       read[k]![i] = a.text; rs[i] = d; ruby.set(key(d.box), a.ruby); tilt.set(key(d.box), a.tilt);
       if (a.garbled) garbled.add(key(d.box)); else garbled.delete(key(d.box));
       if (a.doubt !== undefined) doubt.set(key(d.box), a.doubt); else doubt.delete(key(d.box));

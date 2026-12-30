@@ -272,8 +272,9 @@ export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Readin
     const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted && !sameHanKana);
     const ruby = [...(mine?.ruby ?? []), ...r.ruby], checked = mine && { checked: true as const }; // the erase takes what either reader found, whichever text stands
     // both unsure, of the same letters: CharSpot reads columns better, PP-OCR rows
-    const same = !garbled && !!weak && !!mine && agreed(mine.text, pp), columns = same && layout(got!.chars).down;
-    if (mine && (better || columns)) return { ...rest, ...mine.turned, ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
-    return { ...rest, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine && !same) ? { garbled: true as const } : faint ? { faint } : {}) };
+    const same = !garbled && !!weak && !!mine && agreed(mine.text, pp), columns = same && layout(got!.chars).down, lean = same && !better ? tiltOf(got!.chars) ?? r.tilt : undefined;
+    const turned = lean !== undefined ? { tilt: lean } : {}; // the letters stand where they stand, however unsure their names are
+    if (mine && (better || columns)) return { ...rest, ...(better ? mine.turned : turned), ...checked, text: head + annotated(restoreDigits(pp, mine.text), told(mine.ruby)), ruby };
+    return { ...rest, ...turned, ...checked, text: head + annotated(pp, told(mine?.ruby ?? [])), ruby, ...(garbled || (weak && mine && !same) ? { garbled: true as const } : faint ? { faint } : {}) };
   };
 }

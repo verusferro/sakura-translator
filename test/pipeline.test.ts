@@ -36,6 +36,29 @@ test("a text is lettered at the tilt its reader measured, and level where that i
     expect(await tilt("안녕", -0.2)).toBeUndefined();
   } finally { globalThis.fetch = real; }
 });
+test("a probe's scribble in another language never replaces the page language's reading, however many letters it has; its sure reading does", async () => {
+  const real = globalThis.fetch;
+  try {
+    const sent = async (garbled: boolean) => {
+      let items: { src: string }[] = [];
+      globalThis.fetch = (async (_u: unknown, init: RequestInit) => {
+        items = JSON.parse(JSON.parse(init.body as string).messages.at(-1).content).items;
+        return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: items.map((_, i) => ({ id: i + 1, kind: "sign", en: "Hi", same_as: null })), glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      // two Japanese texts, and a wide one (by its crop) that the Korean reader reads as many letters
+      const detect = async () => ({ labels: [2, 2, 2], boxes: [100, 100, 240, 160, 100, 250, 240, 310, 100, 400, 500, 460], scores: [0.9, 0.9, 0.9] });
+      const ocr: Env["ocr"] = async (img, lang) => {
+        const wide = img.width > 300;
+        if (lang !== "auto") return { text: wide ? "進行度" : "ワールドストーリー", ruby: [] };
+        return wide ? { text: "korean\n운아기어안근곳하아사를", ruby: [], mass: 2, letters: 11, ...(garbled && { garbled }) } : { text: "japanese\nワールドストーリー", ruby: [], mass: 8, letters: 9 };
+      };
+      await (await analyzeImage({ settings, detect, log() {}, ocr, patch: async () => "AA==" }, image())).translate({ previous: [], glossary: {} });
+      return items.map((i) => i.src);
+    };
+    expect(await sent(true)).toContain("進行度");
+    expect(await sent(false)).toContain("운아기어안근곳하아사를");
+  } finally { globalThis.fetch = real; }
+});
 test("a free chat post that slants keeps its slant and is no block of level rows; a level one, and a slanted list, keep their rows", async () => {
   const real = globalThis.fetch;
   try {
