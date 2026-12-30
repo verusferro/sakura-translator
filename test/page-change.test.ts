@@ -295,7 +295,7 @@ async function read(page: string, images: Img[]) {
 }
 
 test("turned lettering outside a balloon stays turned, whatever kind the translator calls it", () => {
-  const turned = (kind: string) => hook.layOut([{ ...unit, kind, tilt: 0.15 }], 800, 1200, "comic")[0]!.tilt;
+  const turned = (kind: string) => hook.layOut([{ ...unit, kind, tilt: 0.15 }], 800, 1200, "scanlation")[0]!.tilt;
   expect([turned("narration"), turned("speech"), turned("shout")]).toEqual([0.15, 0.15, 0.15]);
 });
 
@@ -345,7 +345,7 @@ test("a canvas or CSS-background page touching an image is a neighbour; a canvas
 
 test("a balloon taller than its English needs is lettered narrower, a wide one and a short line keep their width", () => {
   const balloon = (en: string, w: number, h: number): Unit => ({ ...unit, en, box: { x1: 100, y1: 100, x2: 100 + w, y2: 100 + h }, area: { x1: 100, y1: 100, x2: 100 + w, y2: 100 + h }, glyphH: 30, interior: { y0: 100, step: 4, spans: Array.from({ length: h / 4 }, (): [number, number] => [100, 100 + w]) } });
-  const q = (u: Unit) => hook.layOut([u], 800, 1200, "comic")[0]!.q;
+  const q = (u: Unit) => hook.layOut([u], 800, 1200, "scanlation")[0]!.q;
   const tall = balloon("I never said anything like that", 100, 400);
   expect(q(tall)).toBe(1);
   changed({ stretch: { newValue: true } }, "local");

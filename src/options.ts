@@ -30,7 +30,7 @@ let shown = 0;
 const written = new Set<string>(); // settings this page saved, as stored: their change events are not another page's
 async function save() {
   written.add(JSON.stringify(s));
-  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, allCaps: s.allCaps, voices: s.voices, stretch: s.stretch }); // content scripts read individual preferences, never the settings (provider keys)
+  await browser.storage.local.set({ settings: s, font: s.font, ahead: s.ahead, editGlossary: s.editGlossary, voices: s.voices, stretch: s.stretch }); // content scripts read individual preferences, never the settings (provider keys)
   $("saved").classList.add("on");
   const mine = ++shown;
   setTimeout(() => { if (mine === shown) $("saved").classList.remove("on"); }, 1500);
@@ -157,7 +157,6 @@ $("show").onclick = () => { key.type = key.type === "password" ? "text" : "passw
 $("fallback").onchange = () => { s.fallback = $("fallback").checked; hint(); commit(); };
 $("ahead").oninput = () => { s.ahead = aheadOf(Number($("ahead").value)); $("ahead-value").textContent = String(s.ahead); commit(); };
 $("glossary-edit").onchange = () => { s.editGlossary = $("glossary-edit").checked; commit(); };
-$("all-caps").onchange = () => { s.allCaps = $("all-caps").checked; renderFonts(); commit(); };
 $("stretch").onchange = () => { s.stretch = $("stretch").checked; commit(); };
 
 // --- lettering: a row per voice, a sample line in its font beside the menu that picks it (a <select> can't show its options in their own faces on Android)
@@ -168,11 +167,11 @@ const ROWS: [Voice | "speech", string, string][] = [["speech", "Speech", "Is tha
 function renderFonts() {
   $("voices").replaceChildren(...ROWS.map(([voice, title, line]) => {
     const row = el("div", "", "voice"), text = document.createElement("label"), sample = el("span", line, "sample"), pick = document.createElement("select");
-    const chosen = voice === "speech" ? s.font : s.voices[voice], usual = voice === "speech" ? DEFAULTS.font : DEFAULTS.voices[voice], f = fontSpec(chosen, userFonts, s.allCaps);
+    const chosen = voice === "speech" ? s.font : s.voices[voice], usual = voice === "speech" ? DEFAULTS.font : DEFAULTS.voices[voice], f = fontSpec(chosen, userFonts);
     pick.id = `voice-${voice}`; text.htmlFor = pick.id;
     sample.style.cssText = `font-family:${f.stack},sans-serif;font-weight:${f.weight};${f.caps ? "text-transform:uppercase" : ""}`;
     text.append(el("b", title), sample);
-    const group = (label: string, ids: FontId[]) => { const g = document.createElement("optgroup"); g.label = label; g.append(...ids.map((id) => new Option(`${fontSpec(id, userFonts, false).label}${id === usual ? " (Default)" : ""}`, id))); return g; };
+    const group = (label: string, ids: FontId[]) => { const g = document.createElement("optgroup"); g.label = label; g.append(...ids.map((id) => new Option(`${fontSpec(id, userFonts).label}${id === usual ? " (Default)" : ""}`, id))); return g; };
     if (userFonts.length) pick.append(group("Imported", userFonts.map((u) => u.id)));
     pick.append(group("Built in", FONT_IDS));
     pick.value = chosen;
@@ -294,7 +293,6 @@ function showSettings() {
   $("ahead").value = String(s.ahead);
   $("ahead-value").textContent = String(s.ahead);
   $("glossary-edit").checked = s.editGlossary;
-  $("all-caps").checked = s.allCaps;
   $("stretch").checked = s.stretch;
   renderFonts();
   render();

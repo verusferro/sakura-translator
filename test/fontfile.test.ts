@@ -62,27 +62,20 @@ test("font bytes survive storage as base64 across the chunk size", () => {
 test("an imported font is set as written with its measured leading; one no longer imported falls back to the default font", () => {
   const users = userFontsOf([{ id: "user:0123456789abcdef", name: "WildWords Roman", cap: 0.82, drop: 0.06 }, { id: "user:zz", name: "bad", cap: 0.8, drop: 0 }, { id: "user:fedcba9876543210", name: "unmeasured" }]);
   expect(users.map((u) => u.id)).toEqual(["user:0123456789abcdef"]);
-  const spec = fontSpec("user:0123456789abcdef", users, false);
+  const spec = fontSpec("user:0123456789abcdef", users);
   expect({ ...spec, lh: +spec.lh.toFixed(2) }).toEqual({ label: "WildWords Roman", stack: "TLU0123456789abcdef", caps: false, weight: 400, lh: 1.25 }); // 0.82 measured cap + 0.06 descender room + 0.37 line gap
-  expect(fontSpec("user:fedcba9876543210", users, false)).toEqual(FONTS[DEFAULTS.font as keyof typeof FONTS]);
+  expect(fontSpec("user:fedcba9876543210", users)).toEqual(FONTS[DEFAULTS.font as keyof typeof FONTS]);
   expect(normalize({ font: "user:0123456789abcdef" }).font).toBe("user:0123456789abcdef");
   for (const junk of ["user:", "user:xyz", "comicsans", 3]) expect(normalize({ font: junk }).font).toBe(DEFAULTS.font);
 });
 
-test("ALL CAPS sets every font in capitals; an imported font then leads like the bundled capital faces (no descender room)", () => {
-  const users = userFontsOf([{ id: "user:0123456789abcdef", name: "WildWords Roman", cap: 0.82, drop: 0.06 }]);
-  expect(fontSpec("user:0123456789abcdef", users, true).lh).toBeCloseTo(1.19, 6); // 0.82 cap height + 0.37 line gap, no descender room
-  expect(fontSpec("user:0123456789abcdef", users, true).caps).toBe(true);
-  expect(fontSpec("comic", users, true)).toMatchObject({ caps: true, stack: FONTS.comic.stack });
-  expect(fontSpec("comic", users, false).caps).toBe(false);
-  expect(fontSpec("boogaloo", users, false).caps).toBe(true); // a capitals-only face stays so with the switch off
-  expect(normalize({}).allCaps).toBe(false);
-  expect(normalize({ allCaps: true }).allCaps).toBe(true);
-  expect(normalize({ allCaps: "yes" }).allCaps).toBe(false);
+test("each voice keeps its saved font; one this version lacks (the old lowercase Comic Neue) becomes the voice's default", () => {
   const usual = { shout: "grandstander", thought: "comicItalic", narration: "comicItalic" } as const;
   expect(normalize({}).voices).toEqual(usual);
   expect(normalize({ font: "boogaloo" }).voices).toEqual({ shout: "boogaloo", thought: "boogaloo", narration: "boogaloo" }); // chosen before voices had fonts: kept for every line
   expect(normalize({ font: "boogaloo", voices: { ...usual, shout: "patrick", thought: "nope" } }).voices).toEqual({ ...usual, shout: "patrick" });
+  expect(normalize({ font: "comic", voices: { ...usual, shout: "comic" } })).toMatchObject({ font: DEFAULTS.font, voices: usual });
+  expect(normalize({ font: "comic" }).voices).toEqual(usual);
   expect(normalize({}).stretch).toBe(false);
   expect(normalize({ stretch: true }).stretch).toBe(true);
   expect(normalize({ stretch: "false" }).stretch).toBe(false);

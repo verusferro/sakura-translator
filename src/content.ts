@@ -66,7 +66,7 @@ const trouble = () => lastError || (locked && !translated.size && !working.size 
 // The lettering font and the look-ahead have their own storage keys: the content script never reads the settings (provider keys).
 // An imported font is the one asked for only while it is in the `userFonts` list and its bytes read (`broken`: the ones that didn't, until the
 // list changes again, e.g. a re-import); `wanted` and `wantedVoices` are the stored choices, kept for when the list changes.
-let userFonts: UserFont[] = [], wanted: unknown, wantedVoices: unknown, allCaps = false; // `allCaps`: the options page's ALL CAPS switch (own storage key)
+let userFonts: UserFont[] = [], wanted: unknown, wantedVoices: unknown;
 const broken = new Set<string>();
 const usable = (v: unknown): FontId | undefined => FONT_IDS.find((id) => id === v) ?? (isUserFont(v) && !broken.has(v) && userFonts.some((f) => f.id === v) ? v : undefined);
 const fontOf = (v: unknown): FontId => usable(v) ?? DEFAULTS.font;
@@ -260,7 +260,7 @@ const isBubble = (kind: string) => /^(?:speech|thought|shout|whisper)$/.test(kin
 // Canvas widths stand in for the DOM's: layout is computed once per unit and only the font-size scales on resize.
 const WIDTH = new Map<string, Map<string, number>>(); // by font stack and case
 const canvas = document.createElement("canvas").getContext("2d")!;
-const specOf = (u: Unit): FontSpec => fontSpec(fontFor(u), userFonts, allCaps);
+const specOf = (u: Unit): FontSpec => fontSpec(fontFor(u), userFonts);
 function metrics(f: FontSpec): Metrics {
   const key = `${f.stack} ${f.caps}`, memo = WIDTH.get(key) ?? WIDTH.set(key, new Map()).get(key)!, spec = `${f.weight} 100px ${f.stack},sans-serif`;
   const measure = (word: string) => {
@@ -1567,10 +1567,9 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (changes.editGlossary) { glossaryOn = changes.editGlossary.newValue === true; paint(); }
   if (changes.settings) stopReader(); // another provider or model (or a new look-ahead): what was read ahead belongs to the old one; the page on screen keeps translating
   if (changes.userFonts) { userFonts = userFontsOf(changes.userFonts.newValue); broken.clear(); }
-  if (changes.allCaps) allCaps = changes.allCaps.newValue === true;
   if (changes.voices) wantedVoices = changes.voices.newValue;
   if (changes.stretch) stretch = changes.stretch.newValue === true;
-  if (changes.font || changes.userFonts || changes.allCaps || changes.voices || changes.stretch) {
+  if (changes.font || changes.userFonts || changes.voices || changes.stretch) {
     if (changes.font) wanted = changes.font.newValue;
     font = fontOf(wanted);
     if (auto || working.size || layers.size) void fontReady().then( // also with no overlay up yet: a page being translated is lettered in it
@@ -1579,14 +1578,13 @@ browser.storage.onChanged.addListener((changes, area) => {
 });
 const initialPage = currentPage, initialKey = enabledKey;
 void loadBar(initialKey);
-browser.storage.local.get([initialKey, "font", "userFonts", "allCaps", "voices", "stretch", "ahead", "editGlossary"]).then((s) => {
+browser.storage.local.get([initialKey, "font", "userFonts", "voices", "stretch", "ahead", "editGlossary"]).then((s) => {
   if (currentPage === initialPage) {
     auto = s[initialKey] === true; paused = pausedFor(initialKey);
     if (auto) void browser.storage.local.set({ [errorKey]: "" });
     paint();
   }
   userFonts = userFontsOf(s.userFonts);
-  allCaps = s.allCaps === true;
   wantedVoices = s.voices;
   stretch = s.stretch === true;
   wanted = s.font;

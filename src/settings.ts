@@ -25,23 +25,22 @@ const LINE_GAP = 0.37;
  * picked a font, so a new face for it reaches them too.
  * Leading: an all-caps face sets its lines its measured cap height (canvas `actualBoundingBoxAscent` of "H": Boogaloo 0.73 em, Comic Neue 0.68,
  * Patrick Hand 0.66) plus `LINE_GAP` apart, so the visible lines fill the room the layout gives them; the CSS line box
- * does not matter for ink. Bubblegum Sans and lowercase Comic Neue (descenders) keep their looser leading.
+ * does not matter for ink. Bubblegum Sans keeps its looser leading.
  */
 export const FONTS = {
   scanlation: { label: "Comic Neue", stack: "TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
   bubblegum: { label: "Bubblegum Sans", stack: "TLBG,TLPH", caps: true, weight: 400, lh: 0.88 + LINE_GAP },
   boogaloo: { label: "Boogaloo", stack: "TLBO", caps: true, weight: 400, lh: 0.73 + LINE_GAP },
   patrick: { label: "Patrick Hand", stack: "TLPH", caps: true, weight: 400, lh: 0.66 + LINE_GAP },
-  comic: { label: "Comic Neue, lowercase", stack: "TLCN", caps: false, weight: 700, lh: 0.93 + LINE_GAP },
   comicItalic: { label: "Comic Neue Italic", stack: "TLCNI,TLCN,TLPH", caps: true, weight: 700, lh: 0.68 + LINE_GAP },
   grandstander: { label: "Grandstander", stack: "TLGS,TLCN,TLPH", caps: true, weight: 700, lh: 0.65 + LINE_GAP },
 } as const;
 type BundledFont = keyof typeof FONTS;
 /**
  * A font the user imported in the options page ("Import font"): its file is stored base64 under `userKey(id)`, the list of them under
- * `userFonts`. It is set as written (a comic font's lowercase letters are usually its capitals again, as in Wild Words) unless the ALL CAPS
- * switch is on. Its leading is measured at import the way the bundled faces' were: cap height (`cap`, "H") plus 0.17 em, plus the
- * descender of "gjpqy" (`drop`) when lowercase letters are set; in em.
+ * `userFonts`. It is set as written (a comic font's lowercase letters are usually its capitals again, as in Wild Words).
+ * Its leading is measured at import the way the bundled faces' were: cap height (`cap`, "H") plus 0.17 em, plus the
+ * descender of "gjpqy" (`drop`); in em.
  */
 export type UserFont = { id: `user:${string}`; name: string; cap: number; drop: number };
 export type FontId = BundledFont | UserFont["id"];
@@ -55,13 +54,12 @@ export const userFontsOf = (v: unknown): UserFont[] =>
 export const FONT_IDS = Object.keys(FONTS) as BundledFont[];
 export type FontSpec = { label: string; stack: string; caps: boolean; weight: number; lh: number };
 /** The leading of a font measured on the page or at import; it stays in a sane range for an odd font's measurements. */
-const leading = (cap: number, drop: number, caps: boolean) => Math.min(1.4, Math.max(0.8, cap + (caps ? 0 : drop) + LINE_GAP));
-/** How font `id` is set: a bundled one from FONTS, an imported one from its entry in `users` (one no longer imported: the default font);
- * `allCaps` (the options switch) sets every font in capitals. */
-export function fontSpec(id: FontId, users: readonly UserFont[], allCaps: boolean): FontSpec {
+const leading = (cap: number, drop: number) => Math.min(1.4, Math.max(0.8, cap + drop + LINE_GAP));
+/** How font `id` is set: a bundled one from FONTS, an imported one from its entry in `users` (one no longer imported: the default font). */
+export function fontSpec(id: FontId, users: readonly UserFont[]): FontSpec {
   const u = isUserFont(id) ? users.find((f) => f.id === id) : undefined;
-  if (!u) { const f = FONTS[isUserFont(id) ? DEFAULTS.font as BundledFont : id]; return { ...f, caps: f.caps || allCaps }; }
-  return { label: u.name, stack: userFace(u.id), caps: allCaps, weight: 400, lh: leading(u.cap, u.drop, allCaps) };
+  if (!u) return FONTS[isUserFont(id) ? DEFAULTS.font as BundledFont : id];
+  return { label: u.name, stack: userFace(u.id), caps: false, weight: 400, lh: leading(u.cap, u.drop) };
 }
 
 /** The voices that can have a font of their own besides speech. */
@@ -110,8 +108,6 @@ export type Settings = {
   ahead: number;
   /** shows the glossary button on pages (read by the content script from its own storage key `editGlossary`) */
   editGlossary: boolean;
-  /** sets the lettering in capitals in every font (read by the content script from its own storage key `allCaps`), see `fontSpec` */
-  allCaps: boolean;
   stretch: boolean;
   /** each provider's API key and chosen model */
   providers: Record<ProviderId, ProviderConfig>;
@@ -190,7 +186,6 @@ export const DEFAULTS: Settings = {
   },
   ahead: 3,
   editGlossary: false,
-  allCaps: false,
   voices: { shout: "grandstander", thought: "comicItalic", narration: "comicItalic" },
   stretch: false,
   rev: REV,
@@ -227,7 +222,6 @@ export function normalize(saved: unknown): Settings {
     providers,
     ahead: aheadOf(s.ahead),
     editGlossary: s.editGlossary === true,
-    allCaps: s.allCaps === true,
     voices: voicesOf(s.voices, s.font),
     stretch: s.stretch === true,
     rev: REV,
