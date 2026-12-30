@@ -642,8 +642,8 @@ const hash = async (s: string) => [...new Uint8Array(await crypto.subtle.digest(
 const replyKey = async (parts: Part[]) => hash(JSON.stringify(itemsOf(parts)));
 /** Which prompt a stored voice reply answered (FNV-1a of `VOICE_SYSTEM`), part of its key. */
 export const VOICE_PROMPT_ID = [...VOICE_SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
-/** How long after the translation is done the lettering waits for the voice answer. A guess, unmeasured. */
-export const VOICE_WAIT = 3000;
+/** How long (ms) after the translation is done the lettering waits for the voice answer, asked when the page was read. Live on a desktop DeepSeek answered 1.9 to 2.5 s after the pictures were sent, and 3 s cut most answers off. */
+export const VOICE_WAIT = 8000;
 const voiceItems = (parts: Part[]) => parts.map(({ id, free, src }) => ({ id, where: free ? "free" : "bubble", src }));
 const voiceKey = async (parts: Part[]) => `voice:${VOICE_PROMPT_ID}:${await hash(JSON.stringify(voiceItems(parts)))}`;
 /** The user message exactly as Python's json.dumps wrote it in the measured request (`", "` and `": "`). */
@@ -1942,6 +1942,10 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   markEmphasis(img, mine);
   const desk = planner(env, img, mine, ignore, [...theirs, ...[...others].map((p) => round(p.text))]);
   let later: Promise<Record<number, string | null>> = Promise.resolve({});
+  // asked now, not with the translation: pages wait their turn for that one, and it is when the page is painted
+  const stop = new AbortController();
+  // measured on book pages: a strip has no panels, and a picture of a whole window of it is too small to read
+  const voice = env.settings.pictures && mine.length && !strip ? askVoices(env, img, mine, panels, stop.signal) : undefined;
   return {
     ends,
     lang,
@@ -1954,9 +1958,6 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
       const down = (u: Unit) => (top ? shifted(u, top) : u); // from the rows of `img` to those of the caller's image
       desk.look();
       void desk.ahead(() => over).catch(() => undefined); // a plan that fails here fails again, and is reported, in `unitsOf`
-      const stop = new AbortController();
-      // measured on book pages: a strip has no panels, and a picture of a whole window of it is too small to read
-      const voice = env.settings.pictures && mine.length && !strip ? askVoices(env, img, mine, panels, stop.signal) : undefined;
       try { try { await settle(env, mine, ctx, early && earlyUnits(env, img, mine, desk, (u) => { if (!over) early(u && down(u)); }, () => over)); } catch (e) { stop.abort(); throw e; } } finally { over = true; }
       if (voice) { const heard = await waitAtMost(voice, VOICE_WAIT, () => stop.abort()); if (heard) applyVoices(mine, heard); }
       const out = await unitsOf(env, img, mine, desk);

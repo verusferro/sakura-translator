@@ -115,9 +115,10 @@ test("a webtoon strip sends no picture, whose text would be too small to read", 
   let asked = 0, drawn = 0;
   globalThis.fetch = asFetch(async (_url: unknown, init?: RequestInit) => { asked += +isVoiceRequest(JSON.parse(String(init?.body))); return translation([1]); });
   try {
+    let seen = 0; const once = freeText(); // the one text, not a stamp in every slice
     const one = page(), tall = { width: 720, height: 3600, data: new Uint8ClampedArray(720 * 3600 * 4).fill(255) };
     tall.data.set(one.data);
-    const env: Env = { settings: config("clinepass", { clinepass: "k" }, true), detect: freeText(), ocr: oneBox, patch: async () => "AA==", log() {}, pictures: async () => { drawn++; return ["aW1n"]; } };
+    const env: Env = { settings: config("clinepass", { clinepass: "k" }, true), detect: async (...of: Parameters<typeof once>) => (seen++ ? { labels: [], boxes: [], scores: [] } : once(...of)), ocr: oneBox, patch: async () => "AA==", log() {}, pictures: async () => { drawn++; return ["aW1n"]; } };
     const units = await (await analyzeImage(env, tall)).translate({ previous: [], glossary: {} });
     expect([units.length > 0, asked, drawn]).toEqual([true, 0, 0]);
   } finally { globalThis.fetch = real; }
