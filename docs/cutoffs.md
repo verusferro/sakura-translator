@@ -65,6 +65,7 @@ The constants in `src/` say what they separate; this file holds the evidence: ne
 | BREAK_WORD | src/typeset.ts | 7 letters | whole number | rules/BREAK_WORD/ |
 | BRIDGE | src/pixels.ts | 8 px | 12.5% (31,025 gaps at exactly 8) | rules/BRIDGE/ |
 | BUBBLE_FLOOR | src/pipeline.ts | 0.5 | 0.2% / 0.1% THIN | rules/BUBBLE_FLOOR/ |
+| HALF_SURE, HALF_GAIN, HALF_LETTER | src/charspot.ts | 0.8; 0.05; 10 px | sure +3% / -6%; gain, letter: see section; THIN | charspot.test; rules/HALF_SURE/ |
 | HUGGED | src/pipeline.ts | 0.975 | 0.6% / 0.8% THIN | rules/HUGGED/ |
 | HORIZONTAL_FRAME | src/pipeline.ts | 2 wide and 2 other boxes | nearest pass 2/2, fail 1/1 (discrete counts, 50%) | synthetic test |
 | BUBBLE_INSET | src/pipeline.ts | 0.1 | - | rules/BUBBLE_INSET/ |
@@ -726,6 +727,12 @@ Held out (nothing was set on them): 1,148 Chinese crops of the 14 series of ocr-
 OUTVOTE_KANA: the highest that fails has 2 kana (6 Chinese crops; Japanese ones are lost there too), the lowest that passes 3 (Japanese; also 2 of the 3 wrong wins). OUTVOTE_SHARE decides nothing held out (Chinese wins with 3 kana or more are at 0.43 to 0.50, Japanese at 0.44 and up); on the crops it was set on (943 Chinese) it stops the ones with 3 kana in 9 or 10 letters (0.30 to 0.33), nearest pass 0.45.
 
 In a series known to be Japanese a probe CharSpot cannot read surely names nothing (scribble read as Han by PP-OCR); 94 to 98% of Chinese crops still name Chinese there.
+
+### `HALF_SURE`, `HALF_GAIN`, `HALF_LETTER`
+
+A grey letter is printed as fine dots. At full size CharSpot reads the dots, at half size (2 x 2 px averaged) they are strokes: 毒 0.40 to 0.86 and 0.46 to 0.96 (shangri-1 p59), 0.78 to 0.92 (p60), "…兵の双刃を装備しました" 0.53 to 0.82 (p30). Reading everything at half size is worse (73 readings worse, 21 better of 1473 hand-read bench crops), so only a reading under `HALF_SURE` is read twice (35 of 1200 printed bench crops) and the half one must be sure itself and higher by `HALF_GAIN`.
+
+Bench (JMangaBench dev and test, 1473 crops): 15 readings replaced, 3 better, 0 worse, 7 letters fewer wrong. 175 hand-read game crops of ten other works: 1 replaced, 1 letter worse. Text read surely on 150 text-free crops: 8 to 10. Nearest pass 0.82 (p30), and 0.80 (chainsaw cover, neither better nor worse); nearest fails 0.72 to 0.75 (p30 a drawn ジジジ, a drawn じず): a sure half reading at `SURE_MEAN` instead lettered that sound effect in tiny type. `HALF_GAIN`: nearest fail 0.036 (p59 "ステータス美", which is above `HALF_SURE` anyway), nearest pass 0.06. `HALF_LETTER`: the median letter of the half reading in its own px; 12 passes (p60), 5.5 and 8.5 are guesses on tiny art. Test: charspot.
 
 ### `AGREED_LETTERS`, `AGREED_SHARE`
 

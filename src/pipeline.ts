@@ -1844,6 +1844,9 @@ export async function analyzeImage(env: Env, whole: Img, rows?: { own: [from: nu
   // Start the panel net early when the series language already says the page uses panels; otherwise as soon as the page's own language does.
   if (env.panels && !strip && lettered && (env.lang === "japanese" || env.lang === "latin" || (env.lang === "chinese" && regions.some((rs) => inColumns(rs, "chinese", strip, []))))) startPanels();
   const { lang, final, read, ruby, tilt, garbled, unsure } = await readPage(env, img, dets, regions, (lang) => { if (wantsPanels(lang)) startPanels(); });
+  // a label not read surely stays as drawn: no neighbour's growth or erase takes it, but for what lies in that neighbour's own box
+  const isRead = (k: number, i: number) => read[k]![i]!.trim() !== "", boxes = regions.flatMap((rs, k) => rs.filter((_, i) => isRead(k, i)).map((d) => round(d.box)));
+  ignore.push(...regions.flatMap((rs, k) => rs.filter((d, i) => d.vouched && !isRead(k, i))).flatMap((d) => boxes.reduce((ks, t) => ks.flatMap((b) => outside(b, t)), [round(d.box)])));
   const usePanels = wantsPanels(final);
   if (usePanels && !env.panels) logPanel("panel net unavailable");
   if (usePanels && env.panels && !panelJob) startPanels();

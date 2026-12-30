@@ -70,6 +70,12 @@ export function reader(pool: Pick<Pool, "run" | "stop">, log: (msg: string) => v
 export const CHAR_P = 0.5;
 /** A reading whose characters average this score or more is taken; under it CharSpot is guessing (art, scribble, print too small for its cells). THIN. */
 export const SURE_MEAN = 0.7;
+/** A reading whose characters average less than this is read again at half size, where the dots a grey letter is printed in melt into strokes; that reading stands when it averages this or more. THIN. */
+export const HALF_SURE = 0.8;
+/** And by this much more than the first. THIN. */
+export const HALF_GAIN = 0.05;
+/** The median letter of a half-size reading that stands, in its own px: smaller ones are guesses. */
+export const HALF_LETTER = 10;
 /** A reading with a single letter (marks aside) where PP-OCR saw no kana or kanji, or only doubts its own, is a stroke of the drawing (an eye reads っ, three dots う…) unless that letter scores this or more. THIN. */
 export const LONE_P = 0.92;
 /** Two characters that follow each other are on different lines when their centres lie this many character sizes (the crop's median) apart across the reading direction. Two digits set side by side in one cell of a column (30) are 0.7 apart. */
@@ -232,6 +238,13 @@ export const foreignHan = (text: string): boolean => {
 /** The furigana worth telling the translator: of a compound, or in katakana (性器 バナナ). A single kanji's hiragana is nearly always its ordinary reading, and a reading shorter than its kanji, or of one kana, is a stray stroke. */
 const told = (ruby: Ruby[]) => ruby.flatMap(({ base, kana }): [string, string][] => (base && kana && kana.length >= Math.max(2, base.length) && (base.length > 1 || /\p{Script=Katakana}/u.test(kana)) ? [[base, kana]] : []));
 
+const meanOf = (chars: Char[]) => chars.reduce((n, c) => n + c.p, 0) / Math.max(1, chars.length);
+/** `img` at half size, each pixel the average of four. */
+function halved({ data, width, height }: Img): Img {
+  const w = width >> 1, h = height >> 1, row = width * 4, out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0, o = 0; y < h; y++) for (let x = 0, i = 2 * y * row; x < w; x++, i += 8) for (let c = 0; c < 4; c++, o++) out[o] = (data[i + c]! + data[i + c + 4]! + data[i + c + row]! + data[i + c + row + 4]! + 2) >> 2;
+  return { data: out, width: w, height: h };
+}
 /** A reading as `withCharspot` weighs it: its text, whether it can be taken (`sure`) and whether PP-OCR need not be asked (`alone`). */
 function weigh({ chars: all, ruby }: Reading) {
   const chars = all.filter((c) => c.p >= CHAR_P), text = lined(chars), mass = all.reduce((n, c) => n + c.p, 0), mean = mass / Math.max(1, all.length), letters = count(text, LETTER), glyphs = count(text, /[\p{L}\p{N}]/gu);
@@ -251,25 +264,34 @@ function weigh({ chars: all, ruby }: Reading) {
  */
 export function withCharspot(ocr: Env["ocr"], read: (img: Img) => Promise<Reading | undefined>): Env["ocr"] {
   const copy = (img: Img): Img => ({ data: img.data.slice(), width: img.width, height: img.height }); // both readers take the pixels away
+  /** CharSpot's reading of `img` (left whole), at half size where that is the surer one. */
+  const look = async (img: Img): Promise<Reading | undefined> => {
+    const full = await read(copy(img)), mean = full && meanOf(full.chars);
+    if (mean === undefined || mean >= HALF_SURE || Math.min(img.width, img.height) < 2 * HALF_LETTER) return full;
+    const half = await read(halved(img)), chars = half?.chars ?? [], gain = meanOf(chars);
+    if (!half || gain < HALF_SURE || gain < mean + HALF_GAIN || layout(chars).size < HALF_LETTER) return full;
+    const back = <T extends Box>(b: T): T => ({ ...b, x1: 2 * b.x1, y1: 2 * b.y1, x2: 2 * b.x2, y2: 2 * b.y2 });
+    return { chars: chars.map(back), ruby: half.ruby.map(back) };
+  };
   return async (img, lang, series, spot) => {
     if (lang !== "japanese" && lang !== "auto") return ocr(img, lang);
     const chars = spot ?? img, head = lang === "auto" ? "japanese\n" : "", known = lang === "japanese" || series === "japanese", spare = known ? undefined : copy(chars);
-    let got = known ? await read(copy(chars)) : undefined, mine = got && weigh(got);
+    let got = known ? await look(chars) : undefined, mine = got && weigh(got);
     const own = mine?.sure && (lang === "japanese" || mine.japanese) ? { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true as const } : undefined;
     if (own && mine!.alone) return own;
     const r = await ocr(img, lang).catch((e: unknown) => { if (own) return undefined; throw e; });
     if (!r) return own!; // the second opinion failed: a sure reading stands
     if (lang === "auto" && (r.text ? r.text !== "japanese" && !r.text.startsWith(head) : series)) {
       if (r.text !== "chinese" || (series && series !== "japanese")) return r; // a series known to be another language pays no second read
-      if (spare) { got = await read(spare); mine = got && weigh(got); }
+      if (spare) { got = await look(spare); mine = got && weigh(got); }
       if (mine?.outvotes) return { text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true };
       return series === "japanese" && !mine?.sure ? { ...r, text: "" } : r;
     }
-    if (spare) { got = await read(spare); mine = got && weigh(got); }
+    if (spare) { got = await look(spare); mine = got && weigh(got); }
     if (!r.text && lang === "auto") return mine?.alone && mine.japanese ? { ...r, text: head + annotated(mine.text, told(mine.ruby)), ruby: mine.ruby, ...mine.turned, mass: mine.mass, checked: true } : r; // a new series, and nobody can name the language: drawn shouts only CharSpot reads
     const { weak, garbled, faint, ...rest } = r, pp = r.text.slice(head.length), doubted = weak || garbled || faint, words = doubted ? [] : latinWords(pp);
     const sameHanKana = (mine?.text.match(LETTER) ?? []).join("") === (pp.match(LETTER) ?? []).join("");
-    const better = mine?.sure && !(mine.stroke && (doubted || !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted && !sameHanKana);
+    const better = mine?.sure && !(mine.stroke && (doubted ? !sameHanKana : !count(pp, LETTER))) && !(words.length && (!count(pp, LETTER) || latinWords(mine.text).join(" ") !== words.join(" "))) && !(kanaPoor(mine.text) && kanaPoor(pp) && !doubted && !sameHanKana);
     const ruby = [...(mine?.ruby ?? []), ...r.ruby], checked = mine && { checked: true as const }; // the erase takes what either reader found, whichever text stands
     // both unsure, of the same letters: CharSpot reads columns better, PP-OCR rows
     const same = !garbled && !!weak && !!mine && agreed(mine.text, pp), columns = same && layout(got!.chars).down, lean = same && !better ? tiltOf(got!.chars) ?? r.tilt : undefined;

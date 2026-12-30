@@ -196,6 +196,25 @@ const rigged = (text: string, extra: Partial<OcrResult> = {}) => {
 };
 const both = async (ppText: string, extra: Partial<OcrResult>, read: () => Promise<Reading | undefined>) => withCharspot(rigged(ppText, extra).ocr, read)(img(), "japanese");
 
+test("withCharspot: an unsure reading is read again at half size, which stands where it is clearly surer and its letters are not tiny", async () => {
+  // grey printed as a checker of dots: `read` sees the dots at full size and the even grey they make at half size
+  const dots = (): Img => { const data = new Uint8ClampedArray(80 * 80 * 4).fill(255); for (let i = 0; i < 6400; i++) if ((i % 80 + (i / 80 | 0)) % 2) data.fill(0, i * 4, i * 4 + 3); return { data, width: 80, height: 80 }; };
+  const run = async (full: number, half: number, size = 30) => {
+    const seen: number[] = [];
+    const read = async (i: Img): Promise<Reading> => { seen.push(i.data[0]!); return i.width === 80 ? { chars: [{ c: "キ", p: full, x1: 0, y1: 0, x2: 60, y2: 60 }], ruby: [] } : { chars: [{ c: "毒", p: half, x1: 5, y1: 6, x2: 5 + size, y2: 6 + size }], ruby: [{ x1: 1, y1: 2, x2: 3, y2: 4, base: "毒", kana: "どく" }] }; };
+    const r = await withCharspot(async () => ({ text: "毒", ruby: [] }), read)(dots(), "japanese");
+    return { seen, text: r.text, ruby: r.ruby.map(({ x1, y1, x2, y2 }) => [x1, y1, x2, y2]) };
+  };
+  expect(await run(0.4, 0.96)).toEqual({ seen: [255, 128], text: "毒", ruby: [[2, 4, 6, 8]] }); // its boxes come back in the crop's pixels
+  expect((await run(0.72, 0.96)).text).toBe("毒");
+  expect((await run(0.85, 0.99)).seen).toEqual([255]); // sure enough: read once
+  for (const [full, half, size] of [[0.79, 0.82, 30], [0.4, 0.75, 30], [0.4, 0.96, 8]] as const) expect((await run(full, half, size)).ruby).toEqual([]); // not clearly surer, not sure, tiny
+});
+test("withCharspot: one letter is a pen stroke where PP-OCR doubts it and reads something else, lettering where it reads the same", async () => {
+  expect(await both("毒", { weak: true }, reads("毒", 0.86))).toMatchObject({ text: "毒" });
+  expect((await both("毒", { weak: true }, reads("毒", 0.86))).garbled).toBeUndefined();
+  expect((await both("音", { weak: true }, reads("っ", 0.86))).garbled).toBe(true);
+});
 test("withCharspot: a sure reading says how far the text is turned, level too; PP-OCR's tilt stands where it is unsure", async () => {
   for (const p of [0.74, 0.69]) expect((await both("もう残り1800円に", { tilt: 0.1 }, reads("もう残り0円に", p))).tilt).toBe(p > 0.7 ? undefined : 0.1);
 });

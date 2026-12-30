@@ -172,6 +172,22 @@ test("the first words of a balloon go in the lobe its reading direction starts i
   expect(firstLobe("ltr", "こんにちは", true)).toBe("left");
 });
 
+// A label under the detector's floor that is not read surely is dropped before the request: the line above it, right on its box, is erased without it (shangri-1 p60: a lone 毒 vanished).
+test("an erase never takes a label that was seen but not read", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "sign", en: "Hi", same_as: null }], glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  try {
+    const bars = (y1: number, y2: number, n: number) => Array.from({ length: n }, (_, i): [number, number, number, number, number] => [100 + i * 10, y1, 104 + i * 10, y2, 0]);
+    const img = page(720, 600, [...bars(105, 135, 20), ...bars(143, 170, 5)]), before = img.data.slice();
+    const e: Env = { settings, lang: "japanese", log() {}, patch: async () => "AA==", detect: async () => ({ labels: [2, 2], boxes: [98, 100, 304, 141, 98, 138, 148, 172], scores: [0.9, 0.25] }), ocr: async (c, l) => { const t = c.width < 120 ? "毒" : "サンラク"; return { text: l === "auto" ? `japanese\n${t}` : t, ruby: [] }; } };
+    const units = await (await analyzeImage(e, img)).translate({ previous: [], glossary: {} });
+    expect(units.map((u) => u.en)).toEqual(["Hi"]);
+    const at = (y: number) => (y * 720 + 102) * 4;
+    expect(img.data[at(120)]).toBeGreaterThan(200); // its own line is gone
+    for (let y = 143; y < 170; y++) expect(img.data[at(y)]).toBe(before[at(y)]!);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 // A text the translator leaves as drawn (a credit) is no neighbouring erase's to take: the erase of a line just below it traced its glyphs, which lie in the 8 px the trace grows past the text box.
 test("an erase never takes the glyphs of a kept neighbour, only its own", async () => {
   const realFetch = globalThis.fetch;
