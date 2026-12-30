@@ -37,7 +37,7 @@ test('neutral repeated black balloons and short edge bubble retain IDs and separ
     calls++;
     const request = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { items: { id: number; where: string }[] };
     expect(request.items).toHaveLength(4);
-    expect(request.items.every((p) => p.where === 'bubble')).toBe(true);
+    expect(request.items.every((p) => p.where !== 'free')).toBe(true);
     return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: request.items.map((p, i) => ({ id: p.id, kind: 'speech', en: i ? '' : 'Yes ♥', same_as: i ? request.items[0]!.id : null })) }) } }] } }));
   }) as typeof fetch;
   try {

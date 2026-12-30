@@ -120,7 +120,7 @@ const RUN_END = /[。．.!?！？…‥」』"”~～♥♡]\s*$/u, COLUMN_END =
  * 0.80-0.85 band goes opposite ways. THIN.
  */
 const CAPTION_FLAT = 0.85;
-type TlItem = { id: number; kind?: string; en: string; same_as?: number | null };
+type TlItem = { id: number; kind?: string; en: string; same_as?: number | null; voice?: string };
 /** A provider's parsed reply. */
 export type Reply = { items: TlItem[]; glossary_add: Record<string, string> };
 
@@ -521,7 +521,7 @@ const BOXY_LUMA = 40, BOXY_SHARE = 0.9;
  * panel (an ellipse covers at most π/4 of its box), and a tilted frame leaves them too. True when all four corner
  * squares are mostly the box's median luminance.
  */
-const boxy = (px: Uint8Array | Uint8ClampedArray, W: number, b: Box) => {
+const boxy = ({ data: px, width: W, height: H }: Img, b: Box, text?: Box) => {
   // not tuned: geometry, corner squares of 10% of the short side (at least 2 px) set 6% in (at least 3 px), clear of the outline
   const { x1, y1, x2, y2 } = round(b), side = Math.min(x2 - x1, y2 - y1), s = Math.max(2, Math.round(0.1 * side)), gap = Math.max(3, Math.round(0.06 * side));
   const lum = (x: number, y: number) => { const i = (y * W + x) * 4; return (px[i]! + px[i + 1]! + px[i + 2]!) / 3; };
@@ -532,7 +532,8 @@ const boxy = (px: Uint8Array | Uint8ClampedArray, W: number, b: Box) => {
   return [[x1 + gap, y1 + gap], [x2 - gap - s, y1 + gap], [x1 + gap, y2 - gap - s], [x2 - gap - s, y2 - gap - s]].every(([cx, cy]) => {
     let near = 0;
     for (let y = cy!; y < cy! + s; y++) for (let x = cx!; x < cx! + s; x++) near += +(Math.abs(lum(x, y) - bg) <= BOXY_LUMA);
-    return near >= BOXY_SHARE * s * s;
+    // the outline of an oval balloon cuts its corners off, white page or not (on paper too dark for `sharePaper` the corners' colour has to do)
+    return near >= BOXY_SHARE * s * s && (!text || 3 * bg < PAPER_INK || sharePaper({ data: px, width: W, height: H }, text, { x1: cx!, y1: cy!, x2: cx! + s, y2: cy! + s }, SENTENCE_WALL));
   });
 };
 /**
@@ -598,6 +599,7 @@ const SYSTEM = `You translate manga and webtoon text (Korean, Japanese, Chinese 
 - "src" comes from OCR and may hold misread characters or stray symbols (^, •, V): read it charitably. Real decorative symbols (♪ ♫ ☆ ★ ♡ ♥ ※ ~) are part of the line: keep each in the English at the matching place (usually the end), and never add one the src lacks. Letters the OCR separated by spaces, dots or ・ belong to one word (S・E X is "SEX"): never copy the separators.
 - Cut-off or interrupted speech (broken mid-word or mid-phrase, an abrupt stop, often ッ or a dash in the src, or the next speaker cutting in) ends with an em dash ("Wai—", "I'm gonna—"). A src ending in a small ッ/っ, even after …, with or without a following ! or ?, is a cut-off: "But—", "But—!", never "…" or "…!". "…" only for trailing off, hesitation or silence: never at line breaks or on every line end. One "…" is the only ellipsis mark: a src "……" or "‥" is one pause, so write "then…", never "then……" or "then...". A line starts with "…" only when its src starts with …, ‥ or ・・: never add a leading "…".
 - Label every item's "kind": speech|thought|shout|whisper|narration|sign|chat|sfx|credit|watermark|noise.
+  Text "where":"box" stands in a caption box without a tail; like a bubble it always gets English.
   Text "where":"bubble" is always dialogue (speech/thought/shout/whisper) and always gets English, even a lone sound like 아! or 쿵. If its src is garbled or damaged, give your best reading from the story; if it cannot be recovered, a short interjection matching its length and punctuation (NGH!, AHN♥, HAAH…, Hm?).
   sfx: a sound effect drawn in the art outside bubbles, never translated or romanized (not "Rutsu", "Genko"). credit: text the publisher or scanlators printed over or around the story (scanlation credits, banners, logos, author credits, margin ads, next-issue notices); it stays as drawn. watermark: a site name or URL stamped on the page.
   sign: in-world text inside the story's setting (shop signs, street signs, newspapers, posters, labels, screens). It gets English; a book or series title in the story is lettered as a title, without 『』 or quote marks. Text the publisher printed over or around the story is credit, never sign, and stays as drawn: magazine banners and blurbs, series logos and title lettering, chapter/issue numbers in banners, author and artist credits, scanlation credits, margin ads, next-issue notices.
@@ -608,12 +610,13 @@ const SYSTEM = `You translate manga and webtoon text (Korean, Japanese, Chinese 
 - Answer exactly one item per input item, with the same id: a src of several sentences stays one item holding all its English; never split an item in two or join two.
 - A src word followed by (kana) carries that word's furigana reading: use it to read names and unusual words, never copy the brackets or kana into the English.
 Input JSON: {"glossary":{...},"previous":["<original OCR of earlier pages, context only>"],"items":[{"id","where","src","continues"?,"run"?}],"redo"?:[problems]}. If "redo" is present your previous reply broke those rules: answer all items again and fix them.
-Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
+Also give every item a "voice", decided apart from its kind: speech|thought|narration|other. speech: said aloud by somebody present, also shouted, muttered or said to oneself. thought: a character thinks it silently: text on the art or in a box that is that character's own reaction, doubt, plan or self-talk in the moment. narration: told to the reader, by a narrator or a character looking back: time, place, background facts, recaps, explanations. Slanting a line that is spoken is a worse mistake than missing a thought: in a "bubble" answer speech unless the words cannot be said aloud there (a remark about the person being talked to, a plan kept secret, a reaction the others must not hear). Talking to oneself, muttering, sighs, gasps and single words in a "bubble" are speech. other: signs, screens, menus, system messages, sound effects, titles, credits, noise.
+Output JSON only: {"items":[{"id":1,"kind":"speech","en":"...","same_as":null,"voice":"speech"}],"glossary_add":{"<name exactly as written in src>":"<English spelling; gender; how others address them>"}}`;
 
 /** A Japanese reading with the break after a stretched ending removed: a word drawn out over two columns (やぁー/だぁーっ, "I don't wanna") was translated as two noises. Japanese has no spaces, so two phrases joined so still read as two. */
 export const joinStretched = (src: string) => src.replace(/(?<=[ぁぃぅぇぉァィゥェォー]|[\u3041-\u30fe][〜~])\n(?=[\u3041-\u30ff\u4e00-\u9fff])/g, "");
 /** The request's items: what the provider is asked to translate. */
-const itemsOf = (parts: Part[]) => { const run = runsOf(parts); return parts.map(({ id, free, src, continues }) => ({ id, where: free ? "free" : "bubble", src: joinStretched(cutRuns(src)), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })); };
+const itemsOf = (parts: Part[]) => { const run = runsOf(parts); return parts.map(({ id, free, caption, src, continues }) => ({ id, where: free ? "free" : caption ? "box" : "bubble", src: joinStretched(cutRuns(src)), ...(continues ? { continues } : {}), ...(run[id] != null ? { run: run[id] } : {}) })); };
 /** Which prompt a stored reply answered (FNV-1a of `SYSTEM`): a prompt edit asks the provider again, and the stores drop replies of other prompts. */
 export const PROMPT_ID = [...SYSTEM].reduce((h, c) => Math.imul(h ^ c.codePointAt(0)!, 16777619) >>> 0, 2166136261).toString(16);
 /** The key of a window's stored reply within its page (sha256 of the request items, the OCR text): never the model, the context or the extension version, so a new
@@ -1161,7 +1164,7 @@ function balloonSets(img: Img, bubbles: Det[], regions: Det[], read: string[]) {
     const together = whole.root(a) === whole.root(b), cut = !ended(i, j) && aligned(p, q) && !framed(img, p, q) && sharePaper(img, p, q, SENTENCE_WALL);
     const sentence = sameBox(p, q) || (utterance.root(i) !== utterance.root(j) && column(i) && column(j) && cut);
     // …and two rectangular caption boxes that share a frame side are two balloons, however the paper connects
-    if (sentence || cut) { if (sentence) utterance.join(i, j); whole.join(a, b); } else if (!together && !(framed(img, p, q) && boxy(img.data, img.width, bubbles[a]!.box) && boxy(img.data, img.width, bubbles[b]!.box)) && sharePaper(img, p, q, BALLOON_WALL)) whole.join(a, b);
+    if (sentence || cut) { if (sentence) utterance.join(i, j); whole.join(a, b); } else if (!together && !(framed(img, p, q) && boxy(img, bubbles[a]!.box) && boxy(img, bubbles[b]!.box)) && sharePaper(img, p, q, BALLOON_WALL)) whole.join(a, b);
   }
   return { utterance, whole };
 }
@@ -1402,7 +1405,7 @@ function chunkParts(pg: Page, k: number, id: () => number) {
     const b = own >= 0 ? bubbles[own]!.box : null;
     // provisional kind; the translator labels the real one
     const rd = regions[idx]!;
-    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], columns, tilt, caption: b ? boxy(img.data, img.width, b) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }), ...(rd.row && { row: true }), ...(rd.rowOf && { rowOf: rd.rowOf }), ...(rd.rowBox && { rowBox: rd.rowBox }), ...(rd.vouched && { label: true }) };
+    const p: Part = { id: id(), kind: b ? "speech" : "narration", src, text, layout: b ? inset(b, LAYOUT_INSET) : text, free: !b, ruby: [...ruby], columns, tilt, caption: b ? boxy(img, b, text) : false, garbled: bad, ...(own >= 0 && { balloon: balloons.get(whole.root(own)), members: new Set([own]) }), ...(rd.row && { row: true }), ...(rd.rowOf && { rowOf: rd.rowOf }), ...(rd.rowBox && { rowBox: rd.rowBox }), ...(rd.vouched && { label: true }) };
     parts.push(p);
     if (own >= 0) byUtterance[bi] = p;
   };
@@ -1464,12 +1467,17 @@ function paired(s: string): string {
   for (const i of open) drop.add(i);
   return drop.size ? cs.filter((_, i) => !drop.has(i)).join("") : s;
 }
+/** A line's kind by its voice, the surer of the two answers for who says it: thought and narration are lettered slanted, speech is not. A shout, a sign and what is not lettered keep their kind. */
+const voiced = (kind: string, voice?: string) =>
+  !/^(?:speech|whisper|thought|narration)$/.test(kind) ? kind
+  : voice === "thought" || voice === "narration" ? voice
+  : /^(?:thought|narration)$/.test(kind) && (voice === "speech" || voice === "other") ? (voice === "speech" ? "speech" : "sign") : kind;
 /** The reply's kinds and English onto the parts. Returns the junk parts (romanized sounds, blank kinds and English with CJK letters), which a run never fills. */
 function applyReply(parts: Part[], byId: Record<number, TlItem>) {
   const junk = new Set<Part>();
   for (const p of parts) {
     const t = byId[p.id], kind = t?.kind ?? p.kind;
-    p.kind = kind === "sfx" ? "shout" : kind;
+    p.kind = kind === "sfx" ? "shout" : voiced(kind, t?.voice);
     const roman = !!t && p.free && romanized(p.src, t.en), foreign = !!t?.en.trim() && !drawable(t.en).trim();
     p.en = blank(kind, p.free) || roman ? "" : drawable(cutOffDash(p.src, t?.en ?? ""));
     if (roman || foreign || (blank(kind, p.free) && !(kind === "noise" && CJK.test(p.src)))) junk.add(p);

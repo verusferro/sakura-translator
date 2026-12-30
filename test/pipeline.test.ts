@@ -59,6 +59,32 @@ test("a probe's scribble in another language never replaces the page language's 
     expect(await sent(false)).toContain("운아기어안근곳하아사를");
   } finally { globalThis.fetch = real; }
 });
+test("the request calls a rectangle a caption box, and an oval balloon a bubble, on a white page too", async () => {
+  const real = globalThis.fetch;
+  try {
+    const where = async (inside: (x: number, y: number) => number) => { // the outline: where `inside` (1 on it) is within 2%
+      const img = image(); let sent = "";
+      for (let y = 60; y < 200; y++) for (let x = 60; x < 300; x++) if (Math.abs(inside((x - 180) / 118, (y - 130) / 68) - 1) < 0.03) { const i = (y * img.width + x) * 4; img.data[i] = img.data[i + 1] = img.data[i + 2] = 0; }
+      globalThis.fetch = (async (_u: unknown, init: RequestInit) => { sent = JSON.parse(JSON.parse(init.body as string).messages.at(-1).content).items[0].where; return new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind: "speech", en: "Hi", same_as: null }], glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } }); }) as unknown as typeof fetch;
+      await (await analyzeImage({ settings, detect: inBubble, log() {}, ocr: async (_i, lang) => ({ text: lang === "auto" ? "korean\n안녕하세요" : "안녕하세요", ruby: [] }), patch: async () => "AA==" }, img)).translate({ previous: [], glossary: {} });
+      return sent;
+    };
+    expect(await where((x, y) => Math.max(Math.abs(x), Math.abs(y)))).toBe("box");
+    expect(await where((x, y) => Math.hypot(x, y))).toBe("bubble");
+  } finally { globalThis.fetch = real; }
+});
+test("a line's voice decides between speech, thought and narration; shouts, signs and a reply without voices keep their kind", async () => {
+  const real = globalThis.fetch;
+  try {
+    const kind = async (kind: string, voice?: string) => {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, kind, en: "Hello there", same_as: null, ...(voice && { voice }) }], glossary_add: {} }) } }] } }), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      const env: Env = { settings, detect: freeText, log() {}, ocr: async (_i, lang) => ({ text: lang === "auto" ? "korean\n안녕하세요" : "안녕하세요", ruby: [] }), patch: async () => "AA==" };
+      return (await (await analyzeImage(env, image())).translate({ previous: [], glossary: {} }))[0]!.kind;
+    };
+    expect([await kind("speech", "thought"), await kind("thought", "speech"), await kind("speech", "narration"), await kind("narration", "other")]).toEqual(["thought", "speech", "narration", "sign"]);
+    expect([await kind("shout", "thought"), await kind("sign", "narration"), await kind("thought"), await kind("speech", "nonsense")]).toEqual(["shout", "sign", "thought", "speech"]);
+  } finally { globalThis.fetch = real; }
+});
 test("a free chat post that slants keeps its slant and is no block of level rows; a level one, and a slanted list, keep their rows", async () => {
   const real = globalThis.fetch;
   try {
@@ -133,7 +159,7 @@ test("pipeline with on-device OCR and translator labels", async () => {
     // a lone sound inside a bubble is dialogue
     translated = { items: [{ id: 1, kind: "sfx", en: "Ah!", same_as: null }], glossary_add: {} };
     const bubble = await run(env({ korean: "아!" }, inBubble));
-    expect(sent[0]?.where).toBe("bubble");
+    expect(sent[0]?.where).toBe("box"); // a rectangle with no tail
     expect(bubble.map((u) => [u.kind, u.en])).toEqual([["shout", "Ah!"]]);
   } finally {
     globalThis.fetch = realFetch;

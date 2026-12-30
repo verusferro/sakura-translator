@@ -57,10 +57,10 @@ test("a bubble box its text spans by more than 97.5% both ways is loose text, no
   };
   try {
     expect(await where([101, 100, 299, 200])).toBe("free"); // 99% and 100%
-    expect(await where([103, 100, 297, 200])).toBe("bubble"); // 97% of the width
-    expect(await where([100, 102, 300, 198])).toBe("bubble"); // 96% of the height
+    expect(await where([103, 100, 297, 200])).toBe("box"); // 97% of the width
+    expect(await where([100, 102, 300, 198])).toBe("box"); // 96% of the height
     // two lobes whose boxes overlap: the upper lobe's text has its centre in the lower box too, but is not the lower one's (together they span more than it)
-    expect(await where([120, 120, 200, 190], [[0, [220, 30, 420, 150]], [2, [240, 50, 340, 158]]])).toBe("bubble,bubble");
+    expect(await where([120, 120, 200, 190], [[0, [220, 30, 420, 150]], [2, [240, 50, 340, 158]]])).toBe("box,box");
   } finally { globalThis.fetch = realFetch; }
 });
 
